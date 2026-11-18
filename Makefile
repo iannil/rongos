@@ -3,7 +3,7 @@ IMAGE := rongos/build
 KERNEL_VER := 6.12.8
 KERNEL_DIR := kernel/linux-$(KERNEL_VER)
 
-.PHONY: all build-image kernel-bzImage image run clean
+.PHONY: all build-image kernel-bzImage image run test clean
 
 all: kernel-bzImage
 
@@ -37,8 +37,12 @@ image: bins-in-container build/bzImage
 	mkdir -p build/fs/run build/fs/var/lib/rongos/agents
 	mkdir -p build/fs/opt/rongos/test
 	cp image/test/*.sh build/fs/opt/rongos/test/
+# 场景测试脚本与宿主 harness 同名同源(Task 12):init 经 rongos_test=<name> 调用
+	cp tests/scenarios/*.sh build/fs/opt/rongos/test/
 	ln -sf busybox build/fs/bin/sh
 	cp $(RELEASE)/agentd $(RELEASE)/agsh build/fs/
+# agsh 打包在根目录,bin 里放链接使场景脚本可裸调 agsh(ash PATH 含 /bin 不含 /)
+	ln -sf /agsh build/fs/bin/agsh
 	for a in echo counter longrun memhog spin; do \
 	  mkdir -p build/fs/agents/$$a; \
 	  cp $(RELEASE)/$$a build/fs/agents/$$a/agent; \
@@ -63,6 +67,12 @@ run: image
 	qemu-system-x86_64 -m 512M \
 	  -kernel build/bzImage -initrd build/initramfs.cpio.gz \
 	  -append "console=ttyS0 panic=-1" -nographic -no-reboot
+
+# M1 三场景 QEMU 自动化;每场景 fresh boot(rongos_test= 单值),串口日志留 /tmp
+test: image
+	sh tests/run-qemu.sh lifecycle /tmp/rongos-lifecycle.log "hello-rongos"
+	sh tests/run-qemu.sh suspend_resume /tmp/rongos-suspend.log "[aid=1 counter] tick 6"
+	sh tests/run-qemu.sh quotas /tmp/rongos-quotas.log
 
 clean:
 	rm -rf build

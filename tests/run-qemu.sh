@@ -1,0 +1,25 @@
+#!/bin/sh
+# 用法: run-qemu.sh <scenario> <log> [extra-grep-pattern]
+set -eu
+SC="$1"; LOG="$2"; PATTERN="${3:-}"
+rm -f "$LOG"
+qemu-system-x86_64 -m 512M \
+  -kernel build/bzImage -initrd build/initramfs.cpio.gz \
+  -append "console=ttyS0 rongos_test=$SC panic=-1" \
+  -display none -serial "file:$LOG" -no-reboot &
+QPID=$!
+i=0
+while [ "$i" -lt 180 ]; do
+  if grep -qF "TEST-RESULT" "$LOG" 2>/dev/null; then break; fi
+  i=$((i+1)); sleep 1
+done
+kill "$QPID" 2>/dev/null || true
+wait "$QPID" 2>/dev/null || true
+# PATTERN 可能含 BRE 元字符(如 [aid=1 counter]),一律定长匹配
+if grep -qF "TEST-RESULT pass" "$LOG" && { [ -z "$PATTERN" ] || grep -qF "$PATTERN" "$LOG"; }; then
+  echo "PASS $SC"
+else
+  echo "FAIL $SC —— 串口日志尾部:"
+  tail -40 "$LOG"
+  exit 1
+fi
