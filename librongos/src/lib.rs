@@ -1,1 +1,120 @@
-pub fn placeholder() {}
+//! ABI shim:函数签名与未来系统调用一致,内部经 UDS 调 agentd。
+//! 换真内核 API 时,调用方代码零改动。
+
+pub use abi::{ENV_AID, SOCK_PATH};
+
+use abi::{read_msg, write_msg, sock_path, Aid, AgentInfo, AgentSpec, ExitStatus, Request, Response};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+
+#[derive(Debug, PartialEq)]
+pub enum AbiError {
+    Again,       // EAGAIN:配额拒绝
+    NoSuchAgent, // ESRCH
+    Permission,  // EPERM
+    Invalid,     // EINVAL
+    Io(String),
+}
+
+pub fn call(req: Request) -> Result<Response, AbiError> {
+    let mut s = UnixStream::connect(sock_path()).map_err(|e| AbiError::Io(e.to_string()))?;
+    write_msg(&mut s, &req).map_err(|e| AbiError::Io(e.to_string()))?;
+    let resp: Response = read_msg(&mut s).map_err(|e| AbiError::Io(e.to_string()))?;
+    match resp {
+        Response::Err { code, message } => Err(err_from(code, message)),
+        ok => Ok(ok),
+    }
+}
+
+pub fn spawn(spec: &AgentSpec) -> Result<Aid, AbiError> {
+    match call(Request::Spawn(spec.clone()))? {
+        Response::Spawned(aid) => Ok(aid),
+        Response::Err { code, message } => Err(err_from(code, message)),
+        _ => Err(unexpected()),
+    }
+}
+
+pub fn suspend(aid: Aid) -> Result<(), AbiError> { check(call(Request::Suspend { aid })) }
+pub fn resume(aid: Aid) -> Result<(), AbiError> { check(call(Request::Resume { aid })) }
+pub fn kill(aid: Aid) -> Result<(), AbiError> { check(call(Request::Kill { aid })) }
+
+pub fn wait(aid: Aid) -> Result<ExitStatus, AbiError> {
+    match call(Request::Wait { aid })? {
+        Response::Status(s) => Ok(s),
+        Response::Err { code, message } => Err(err_from(code, message)),
+        _ => Err(unexpected()),
+    }
+}
+
+pub fn info(aid: Aid) -> Result<AgentInfo, AbiError> {
+    match call(Request::Info { aid })? {
+        Response::Info(i) => Ok(i),
+        Response::Err { code, message } => Err(err_from(code, message)),
+        _ => Err(unexpected()),
+    }
+}
+
+pub fn list() -> Result<Vec<AgentInfo>, AbiError> {
+    match call(Request::List)? {
+        Response::List(v) => Ok(v),
+        Response::Err { code, message } => Err(err_from(code, message)),
+        _ => Err(unexpected()),
+    }
+}
+
+/// agent 自查身份:读 RONGOS_AID(v0 单用户,信任环境;越权校验留待多用户阶段)
+pub fn self_aid() -> Option<Aid> {
+    std::env::var(ENV_AID).ok().and_then(|v| v.parse().ok())
+}
+
+fn check(r: Result<Response, AbiError>) -> Result<(), AbiError> {
+    match r? {
+        Response::Ok => Ok(()),
+        Response::Err { code, message } => Err(err_from(code, message)),
+        _ => Err(unexpected()),
+    }
+}
+
+fn err_from(code: u16, message: String) -> AbiError {
+    match code {
+        abi::EAGAIN => AbiError::Again,
+        abi::ESRCH => AbiError::NoSuchAgent,
+        abi::EPERM => AbiError::Permission,
+        abi::EINVAL => AbiError::Invalid,
+        _ => AbiError::Io(message),
+    }
+}
+
+fn unexpected() -> AbiError {
+    AbiError::Io("unexpected response".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_via_fake_server() {
+        let dir = std::env::temp_dir().join(format!("librongos-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let _ = std::fs::remove_file(&sock);
+        std::env::set_var("RONGOS_SOCK", &sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let req: abi::Request = abi::read_msg(&mut c).unwrap();
+            assert!(matches!(req, abi::Request::List));
+            abi::write_msg(&mut c, &abi::Response::List(vec![abi::AgentInfo {
+                aid: 7, parent: 0, name: "x".into(), state: abi::AgentState::Running,
+                quota: abi::Quota::default(), pid: Some(42), exit: None,
+            }])).unwrap();
+        });
+        let got = list().unwrap();
+        h.join().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].aid, 7);
+        std::env::remove_var("RONGOS_SOCK");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
