@@ -15,6 +15,11 @@ while [ "$i" -lt 180 ]; do
   if grep -qF "TEST-RESULT" "$LOG" 2>/dev/null; then break; fi
   i=$((i+1)); sleep 1
 done
+# 尾部宽限:TEST-RESULT 之后 3s 内的串口行(如 agentd died / reboot)也要落日志;
+# crash 场景 QEMU 可能已因 watchdog reboot + -no-reboot 自行退出,已退出则无需宽限,直接走判据
+if kill -0 "$QPID" 2>/dev/null; then
+  sleep 3
+fi
 kill "$QPID" 2>/dev/null || true
 wait "$QPID" 2>/dev/null || true
 # PATTERN 可能含 BRE 元字符(如 [aid=1 counter]),一律定长匹配

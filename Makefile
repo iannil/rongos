@@ -74,6 +74,10 @@ test: image
 	sh tests/run-qemu.sh lifecycle /tmp/rongos-lifecycle.log "hello-rongos"
 	sh tests/run-qemu.sh suspend_resume /tmp/rongos-suspend.log "[aid=1 counter] tick 6"
 	sh tests/run-qemu.sh quotas /tmp/rongos-quotas.log
+# M2 三场景:family=父子/级联/孤儿/兜底回收,checkpoint=落盘,agentd_crash=watchdog 重启
+	sh tests/run-qemu.sh family /tmp/rongos-family.log "reason=ParentKilled"
+	sh tests/run-qemu.sh checkpoint /tmp/rongos-checkpoint.log "tick=2"
+	sh tests/run-qemu.sh agentd_crash /tmp/rongos-crash.log "agentd died"
 
 clean:
 	rm -rf build
