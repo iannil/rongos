@@ -197,14 +197,13 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
     } else {
         None
     };
-    // 4. spawn 进程,注入身份
-    let child = std::process::Command::new(&entry)
-        .args(&spec.args)
-        .env(abi::ENV_AID, aid.to_string())
-        .env("RONGOS_SOCK", abi::sock_path())
-        .spawn();
-    let pid = match child {
-        Ok(c) => c.id(),
+    // 4. fork+execveat 受控 spawn:exec 前入 cgroup(消 M1 微秒窗口),持 fd 至 exec(消 TOCTOU)
+    let env = [
+        (abi::ENV_AID, aid.to_string()),
+        ("RONGOS_SOCK", abi::sock_path()),
+    ];
+    let pid = match crate::spawn::fork_exec(&entry, &spec.args, &env, cg.as_deref()) {
+        Ok(p) => p,
         Err(e) => {
             if let Some(d) = &cg {
                 cgroup::destroy(d);
@@ -212,9 +211,6 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             return Response::Err { code: abi::EINVAL, message: format!("启动入口失败: {e}") };
         }
     };
-    if let Some(d) = &cg {
-        cgroup::attach(d, pid);
-    }
     // 5. 入表 + 对账(同一次表锁):子进程可能在 spawn→insert 窗口内已死并被 reaper 暂存
     {
         let mut t = ctx.table.lock().unwrap();

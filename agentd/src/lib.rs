@@ -4,6 +4,7 @@ pub mod cgroup;
 pub mod checkpoint;
 pub mod manifest;
 pub mod procexport;
+pub mod spawn;
 pub mod state;
 pub mod table;
 

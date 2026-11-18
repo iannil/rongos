@@ -1,0 +1,131 @@
+//! 受控 spawn:fork + execveat(AT_EMPTY_PATH)。
+//! ① 入口以 O_RDONLY|O_CLOEXEC 打开并持 fd 至 exec——校验过的就是被执行的文件(TOCTOU 收口,
+//!    终审 triage #14 (3);亦是未来内核路径解析 syscall 的用户态预演);
+//! ② cgroup.procs 在 exec 前写入——子进程从第一条指令起就受配额约束,关闭 M1 附录 B
+//!    声明的"spawn→attach 微秒不受限"窗口;
+//! ③ exec 失败经 CLOEXEC 管道回传 errno,父进程转 EINVAL(不留半成品,spec §10);
+//! ④ execveat 走 raw syscall(libc 0.2.191 musl target 无 execveat 包装);Apple Rosetta
+//!    (OrbStack 翻译层)不实现 fork 后的 AT_EMPTY_PATH(伪 ENOENT),此时回退
+//!    /proc/self/fd/<fd> 路径的 execveat——仍按已打开文件重开,fd 锚定与 TOCTOU 语义不降;
+//!    真实 rongos 内核 AT_EMPTY_PATH 原生可用,不走回退分支。
+//!
+//! 纪律:fork 与 exec 之间只做 async-signal-safe 调用(open/write/close/syscall/
+//! getpid/_exit);argv/envp/路径 CString 全部预构建于 fork 之前;子进程内不做任何
+//! 分配(pid 十进制手写进栈缓冲)。
+
+use std::ffi::{CString, OsStr};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+pub fn fork_exec(
+    entry: &Path,
+    args: &[String],
+    env: &[(&str, String)],
+    cgroup_procs: Option<&Path>,
+) -> io::Result<u32> {
+    // —— fork 前完成全部构建(fail-fast;本阶段不持任何 fd,错误即返)——
+    let entry_c = CString::new(entry.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "入口路径含 NUL"))?;
+    let mut argv: Vec<CString> = Vec::with_capacity(args.len() + 1);
+    argv.push(entry_c.clone());
+    for a in args {
+        argv.push(CString::new(a.as_str()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "参数含 NUL"))?);
+    }
+    let mut envs: Vec<CString> = std::env::vars_os()
+        // std Command::env 语义:被覆盖键的继承项先剔除,不留同名重复条目
+        .filter(|(k, _)| !env.iter().any(|(o, _)| k.as_os_str() == OsStr::new(*o)))
+        .filter_map(|(k, v)| CString::new(format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).ok())
+        .collect();
+    for (k, v) in env {
+        envs.push(CString::new(format!("{k}={v}")).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "环境值含 NUL"))?);
+    }
+    // cgroup 入组:调用方传 cgroup 目录(M1 attach 语义),实际写入其下 cgroup.procs 文件
+    let procs_c = cgroup_procs
+        .map(|p| CString::new(p.join("cgroup.procs").as_os_str().as_bytes()))
+        .transpose()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cgroup 路径含 NUL"))?;
+    // —— 打开入口(fail-fast;此后所有错误路径必须回收 fd)——
+    let fd_entry = unsafe { libc::open(entry_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd_entry < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Rosetta 回退路径:fd 号 fork 前后一致,故 /proc/self/fd/<fd> 亦可预构建
+    // (唯一可能失败且已持 fd 的构建点,显式回收——不留泄漏)
+    let procfd_c = match CString::new(format!("/proc/self/fd/{fd_entry}")) {
+        Ok(s) => s,
+        Err(_) => {
+            unsafe { libc::close(fd_entry) };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "procfd 路径含 NUL"));
+        }
+    };
+    let mut pipefds = [0i32; 2];
+    if unsafe { libc::pipe2(pipefds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        unsafe { libc::close(fd_entry) };
+        return Err(io::Error::last_os_error());
+    }
+    let (pipe_r, pipe_w) = (pipefds[0], pipefds[1]);
+
+    // —— argv/envp 指针数组(C 惯例:以 null 结尾)——
+    let mut argv_p: Vec<*const libc::c_char> = argv.iter().map(|c| c.as_ptr()).collect();
+    argv_p.push(std::ptr::null());
+    let mut envp_p: Vec<*const libc::c_char> = envs.iter().map(|c| c.as_ptr()).collect();
+    envp_p.push(std::ptr::null());
+    let empty = b"\0";
+    let pid = unsafe { libc::fork() };
+    match pid {
+        -1 => {
+            unsafe { libc::close(fd_entry); libc::close(pipe_r); libc::close(pipe_w) };
+            Err(io::Error::last_os_error())
+        }
+        0 => unsafe {
+            // 子进程:仅 async-signal-safe 调用
+            if let Some(p) = &procs_c {
+                // 把自身 pid 手写十进制进栈缓冲(不可分配),写入 cgroup.procs;失败不阻止启动
+                let mut buf = [0u8; 16];
+                let mut i = buf.len();
+                let mut v = libc::getpid() as u32;
+                loop {
+                    i -= 1;
+                    buf[i] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 { break; }
+                }
+                let cfd = libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if cfd >= 0 {
+                    let _ = libc::write(cfd, buf[i..].as_ptr() as *const libc::c_void, buf.len() - i);
+                    libc::close(cfd);
+                }
+            }
+            // raw syscall:libc 0.2.191 musl target 无 execveat 包装,统一走 SYS_execveat
+            libc::syscall(libc::SYS_execveat, fd_entry, empty.as_ptr(), argv_p.as_ptr(), envp_p.as_ptr(), libc::AT_EMPTY_PATH);
+            // 伪 ENOENT(Apple Rosetta/OrbStack 翻译层对 fork 后的 AT_EMPTY_PATH 不实现):
+            // 回退 /proc/self/fd/<fd> 路径 execveat,内核按 fd 已打开文件重开,仍无路径 TOCTOU。
+            // 仅 ENOENT 触发——真实内核的 AT_EMPTY_PATH 失败(ENOEXEC/EACCES 等)语义明确,不得掩盖。
+            if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                libc::syscall(libc::SYS_execveat, fd_entry, procfd_c.as_ptr(), argv_p.as_ptr(), envp_p.as_ptr(), 0);
+            }
+            // exec 失败:回传 errno 一个字节,父进程读到此即知 exec 未成功
+            let e = io::Error::last_os_error().raw_os_error().unwrap_or(127) as u8;
+            let _ = libc::write(pipe_w, &e as *const u8 as *const libc::c_void, 1);
+            libc::_exit(127);
+        },
+        pid => {
+            unsafe {
+                libc::close(pipe_w);
+                libc::close(fd_entry);
+                let mut b = [0u8; 1];
+                let n = libc::read(pipe_r, b.as_mut_ptr() as *mut libc::c_void as *mut libc::c_void, 1);
+                libc::close(pipe_r);
+                if n == 1 {
+                    // exec 失败:子进程 _exit(127),此处收尸并回传 errno(子进程已回收,
+                    // 调用方只见 Err,与 Command::spawn 失败的下游语义一致)
+                    let mut st = 0i32;
+                    let _ = libc::waitpid(pid, &mut st, 0);
+                    return Err(io::Error::from_raw_os_error(b[0] as i32));
+                }
+            }
+            Ok(pid as u32)
+        }
+    }
+}
