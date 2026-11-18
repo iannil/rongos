@@ -24,6 +24,19 @@ pub fn resolve_quota(m: &Manifest, requested: &Quota) -> Quota {
     }
 }
 
+/// spawn 配额解析(spec §6):先按 M1 规则(requested>manifest>默认)得出子声明值;
+/// inherit=true 且父存在时,cpu_ms/mem_bytes 取 min(父有效值, 子声明值)——配额上限不得超父。
+/// wall_ms 是各 agent 自己的墙钟预算,不继承;parent=None(挂靠 init)时 inherit 为 no-op。
+pub fn resolve_spawn_quota(parent: Option<&Quota>, m: &Manifest, requested: &Quota, inherit: bool) -> Quota {
+    let mut q = resolve_quota(m, requested);
+    if inherit && parent.is_some() {
+        let p = parent.unwrap();
+        q.cpu_ms = q.cpu_ms.min(p.cpu_ms);
+        q.mem_bytes = q.mem_bytes.min(p.mem_bytes);
+    }
+    q
+}
+
 /// 读取并校验 bundle:返回 (manifest, 入口路径)
 pub fn load_bundle(bundle: &Path) -> Result<(Manifest, PathBuf), String> {
     let text = std::fs::read_to_string(bundle.join("manifest.toml"))
@@ -80,5 +93,38 @@ mod tests {
         std::fs::write(dir.join("manifest.toml"), "name = \"x\"\nentry = \"nope\"\n").unwrap();
         assert!(load_bundle(&dir).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn inherited_quota_takes_min_with_parent() {
+        let parent = Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, wall_ms: 0 };
+        let m = manifest(); // manifest 声明 cpu_ms=500, wall=5000,mem 未声明
+        // inherit=true:cpu=min(500,500)=500;mem=min(8MiB,默认256MiB)=8MiB;wall 不继承
+        let q = resolve_spawn_quota(Some(&parent), &m, &Quota::unspecified(), true);
+        assert_eq!(q.cpu_ms, 500);
+        assert_eq!(q.mem_bytes, 8 * 1024 * 1024);
+        assert_eq!(q.wall_ms, 5000);
+        // 子声明小于父 → 取子声明(min 生效)
+        let req = Quota { cpu_ms: 100, mem_bytes: 0, wall_ms: 0 };
+        let q = resolve_spawn_quota(Some(&parent), &m, &req, true);
+        assert_eq!(q.cpu_ms, 100);
+        assert_eq!(q.mem_bytes, 8 * 1024 * 1024);
+        // inherit=false:完全走 resolve_quota 原语义,不受父约束
+        let q = resolve_spawn_quota(Some(&parent), &m, &Quota::unspecified(), false);
+        assert_eq!(q.cpu_ms, 500);
+        assert_eq!(q.mem_bytes, 256 * 1024 * 1024);
+        // parent=0(挂靠 init):无父配额可继承,inherit 为 no-op
+        let q = resolve_spawn_quota(None, &m, &Quota::unspecified(), true);
+        assert_eq!(q.cpu_ms, 500);
+        assert_eq!(q.mem_bytes, 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn manifest_explicit_zero_overrides_default() {
+        // 语义钉死(终审 triage deferred 项的文档化):manifest 显式 0 = 覆盖默认为 0
+        // (cpu.max "0 100000" = 不限带宽)。requested 0 仍是"未指定"哨兵。
+        let m: Manifest = toml::from_str("name = \"z\"\nentry = \"agent\"\nquota_cpu_ms = 0\n").unwrap();
+        let q = resolve_spawn_quota(None, &m, &Quota::unspecified(), false);
+        assert_eq!(q.cpu_ms, 0);
     }
 }

@@ -141,9 +141,21 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
         Ok(x) => x,
         Err(e) => return Response::Err { code: abi::EINVAL, message: e },
     };
-    let quota = manifest::resolve_quota(&m, &spec.quota);
-    // 2. 登记 aid
-    let aid = ctx.table.lock().unwrap().alloc_aid();
+    // 2. 父校验 + 登记 aid(spec §6:父须存在且非 Zombie;同一次表锁内完成)
+    let (aid, parent_quota) = {
+        let mut t = ctx.table.lock().unwrap();
+        let parent_quota = if spec.parent == 0 {
+            None
+        } else {
+            match t.get(spec.parent) {
+                Some(p) if p.state != AgentState::Zombie => Some(p.quota),
+                Some(_) => return Response::Err { code: abi::ESRCH, message: format!("父 agent {} 已终止,不可挂靠", spec.parent) },
+                None => return Response::Err { code: abi::ESRCH, message: format!("父 agent 不存在: {}", spec.parent) },
+            }
+        };
+        (t.alloc_aid(), parent_quota)
+    };
+    let quota = manifest::resolve_spawn_quota(parent_quota.as_ref(), &m, &spec.quota, spec.inherit);
     // 3. cgroup(严格模式:失败即拒绝 spawn,不留半成品)
     let cg = if ctx.cgroup_enabled {
         match cgroup::create(aid, &quota) {
