@@ -4,10 +4,12 @@ fail() { echo "TEST-RESULT fail quotas: $1"; exit 1; }
 out=$(agsh -c "agent spawn /agents/longrun quota_wall_ms=3000") || fail spawn-wall
 echo "$out" | grep -q "spawned aid=1" || fail "spawn 输出: $out"
 w=$(agsh -c "agent wait 1") || fail wait-wall
+echo "$w"
 echo "$w" | grep -q "reason=WallClockExceeded" || fail "wall 原因: $w"
 out=$(agsh -c "agent spawn /agents/memhog quota_mem_bytes=16777216") || fail spawn-mem
 echo "$out" | grep -q "spawned aid=2" || fail "spawn 输出: $out"
 w=$(agsh -c "agent wait 2") || fail wait-mem
+echo "$w"
 echo "$w" | grep -q "reason=OomKilled" || fail "oom 原因: $w"
 out=$(agsh -c "agent spawn /agents/spin quota_cpu_ms=50") || fail spawn-cpu
 echo "$out" | grep -q "spawned aid=3" || fail "spawn 输出: $out"

@@ -1,7 +1,9 @@
 #!/bin/sh
 # rongos init:挂载、启用 cgroup v2 控制器、拉起 agentd、进入 agsh 或测试模式
+# /proc 先挂:busybox --install 依赖 /proc/self/exe 解析自身路径(消除 argv[0] 回退)。
+# 此刻 mount 尚未安装为独立链接(只挂这一个,随后 --install 补齐),须经 busybox 显式调用
+/bin/busybox mount -t proc none /proc
 /bin/busybox --install -s /bin
-mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev
 mount -t tmpfs none /run
@@ -33,7 +35,7 @@ echo "rongos: agentd ready"
   reboot -f
 ) &
 
-TEST=$(sed -n 's/.*rongos_test=\([a-z_]*\).*/\1/p' /proc/cmdline)
+TEST=$(sed -n 's/.*rongos_test=\([a-z0-9_]*\).*/\1/p' /proc/cmdline)
 if [ -n "$TEST" ]; then
   sh /opt/rongos/test/$TEST.sh
   echo "rongos: test $TEST finished"

@@ -1,6 +1,8 @@
 #!/bin/sh
 # 用法: run-qemu.sh <scenario> <log> [extra-grep-pattern]
 set -eu
+# 脱离仓库根调用也能找到 build/(内核与 initramfs 的相对路径基于仓库根)
+cd "$(dirname "$0")/.."
 SC="$1"; LOG="$2"; PATTERN="${3:-}"
 rm -f "$LOG"
 qemu-system-x86_64 -m 512M \

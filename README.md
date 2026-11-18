@@ -3,8 +3,8 @@
 AI Native 操作系统研究原型:agent 是第一公民。
 
 OS 之于 agent,应当如进程之于程序。rongos 把这个命题做成可启动、可测试的最小系统:
-agent 可 spawn / suspend / resume / kill,有身份(aid)、父子关系与配额,系统服务以
-tool 形式可被 agent 直接使用。
+agent 可 spawn / suspend / resume / kill,有身份(aid)与配额(M2 起扩展父子关系与
+tool 系统)。
 
 - 设计文档:[docs/superpowers/specs/2026-11-18-rongos-agent-os-design.md](docs/superpowers/specs/2026-11-18-rongos-agent-os-design.md)
 - 路线:ABI 先行(用户态模拟)→ 内核补丁。`abi/` 即未来系统调用的契约。
@@ -29,12 +29,13 @@ agent wait 1                         # 回收
 agent spawn /agents/longrun quota_wall_ms=3000   # 带配额启动
 ```
 
-agent 的 proc 视图由系统导出在 `/proc/fs/agents/<aid>`(agsh 本身无文件命令,`make test` 的场景脚本经 busybox `cat` 读取验证)。
+agent 的 proc 视图由系统导出在 `/proc/fs/agents/<aid>`(agsh 本身无文件命令;`make test` 场景以 `test -f`/`ls` 验证存在性,内容读取见 `rongos_test=proc_export` 冒烟脚本的 busybox `cat`)。
 
 ## 测试
 
 ```sh
 make test        # QEMU 端到端:生命周期 / suspend-resume / 三类配额
+# docker 直跑 cargo 的前置:需先有 rongos/build 镜像——先 `make build-image`(或先跑任一 make 目标触发构建)
 docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w rongos/build cargo test   # 宿主级单元与集成
 ```
 

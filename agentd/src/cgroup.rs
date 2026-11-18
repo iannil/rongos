@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 pub const CGROUP_BASE: &str = "/sys/fs/cgroup";
 
-/// cpu.max 采用 100ms 周期:quota_us = cpu_ms × 100。cpu_ms=50 → "5000 100000"(半数节流)。
+/// cpu.max 采用 100ms 周期:quota_us = cpu_ms × 100。cpu_ms=50 → "5000 100000"(5% 带宽;cpu_ms=500 才是半数)。
 pub fn cpu_max_line(cpu_ms: u32) -> String {
     format!("{} 100000", cpu_ms as u64 * 100)
 }

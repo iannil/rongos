@@ -19,6 +19,7 @@ pub fn transition(cur: AgentState, ev: Event) -> Result<AgentState, String> {
         (Running, Event::Freeze) => Suspended,
         (Suspended, Event::Unfreeze) => Running,
         (New, Event::Terminate) | (Running, Event::Terminate) | (Suspended, Event::Terminate) => Zombie,
+        // Dead 为终态标记,生产路径 agentd 以移除记录实现(wait 语义),供内核化时对齐 spec §5
         (Zombie, Event::Reap) => Dead,
         _ => return Err(format!("非法转移: {cur:?} --{ev:?}-->")),
     };
@@ -43,10 +44,24 @@ mod tests {
 
     #[test]
     fn illegal_transitions() {
-        assert!(transition(Zombie, Event::Freeze).is_err());
-        assert!(transition(Suspended, Event::Start).is_err());
-        assert!(transition(Running, Event::Unfreeze).is_err());
-        assert!(transition(Dead, Event::Terminate).is_err());
-        assert!(transition(Running, Event::Reap).is_err());
+        // 表驱动穷举:5 状态 × 5 事件 = 25 全组合,逐格断言期望结果
+        // (合法 7 格:Start/Freeze/Unfreeze 各 1、Terminate 3、Reap 1;其余 18 格非法)
+        use Event::{Freeze, Reap, Start, Terminate, Unfreeze};
+        for s in [New, Running, Suspended, Zombie, Dead] {
+            for ev in [Start, Freeze, Unfreeze, Terminate, Reap] {
+                let want = match (s, ev) {
+                    (New, Start) => Some(Running),
+                    (Running, Freeze) => Some(Suspended),
+                    (Suspended, Unfreeze) => Some(Running),
+                    (New | Running | Suspended, Terminate) => Some(Zombie),
+                    (Zombie, Reap) => Some(Dead),
+                    _ => None,
+                };
+                match want {
+                    Some(next) => assert_eq!(transition(s, ev), Ok(next), "{s:?} --{ev:?}-->"),
+                    None => assert!(transition(s, ev).is_err(), "{s:?} --{ev:?}--> 应非法,得到 {:?}", transition(s, ev)),
+                }
+            }
+        }
     }
 }

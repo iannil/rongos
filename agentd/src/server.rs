@@ -80,7 +80,7 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             Ok(Response::Ok)
         }),
         Request::Kill { aid } => {
-            // Zombie/不存在 → ESRCH;活体 → terminate(Normal 语义之外的 Other 原因)
+            // 不存在 → ESRCH;Zombie → Ok(无操作,Task 8 已裁定);活体 → terminate(Other)
             let known = ctx.table.lock().unwrap().get(aid).is_some();
             if !known {
                 return Response::Err { code: abi::ESRCH, message: format!("无此 agent: {aid}") };
@@ -276,11 +276,11 @@ fn mark_zombie(a: &mut Agent, status: i32) {
 }
 
 fn decode_code(status: i32) -> Option<i32> {
-    unsafe { libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) }
+    libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status))
 }
 
 fn decode_sig(status: i32) -> Option<i32> {
-    unsafe { libc::WIFSIGNALED(status).then(|| libc::WTERMSIG(status)) }
+    libc::WIFSIGNALED(status).then(|| libc::WTERMSIG(status))
 }
 
 fn publish(ctx: &Arc<Ctx>) {

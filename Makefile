@@ -31,7 +31,7 @@ kernel-bzImage: build/bzImage
 
 RELEASE := target/x86_64-unknown-linux-musl/release
 
-image: bins-in-container build/bzImage
+image: build-image bins-in-container build/bzImage
 	rm -rf build/fs
 	mkdir -p build/fs/bin build/fs/dev build/fs/proc build/fs/sys
 	mkdir -p build/fs/run build/fs/var/lib/rongos/agents
@@ -52,7 +52,8 @@ image: bins-in-container build/bzImage
 	chmod +x build/fs/init
 # busybox 必须用 musl 静态变体(Task 2 裁定);mknod/cpio 必须在容器 overlayfs 内做
 # (macOS Docker bind mount 禁 mknod);所有 docker 命令带 --platform linux/amd64。
-	id=$$(docker create --platform linux/amd64 busybox:musl) \
+# digest 钉版:本地 RepoDigests[0],防 tag 漂移改变 initramfs 内容。
+	id=$$(docker create --platform linux/amd64 busybox:musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6) \
 	  && docker cp $$id:/bin/busybox build/fs/bin/busybox && docker rm $$id >/dev/null
 	chmod +x build/fs/bin/busybox
 	docker run --rm --platform linux/amd64 -v $(CURDIR)/build:/out $(IMAGE) sh -c \

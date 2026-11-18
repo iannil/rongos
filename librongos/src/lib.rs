@@ -4,7 +4,6 @@
 pub use abi::{ENV_AID, SOCK_PATH};
 
 use abi::{read_msg, write_msg, sock_path, Aid, AgentInfo, AgentSpec, ExitStatus, Request, Response};
-use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
 #[derive(Debug, PartialEq)]
@@ -92,6 +91,18 @@ fn unexpected() -> AbiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn err_from_maps_all_errnos() {
+        assert_eq!(err_from(abi::EPERM, String::new()), AbiError::Permission);
+        assert_eq!(err_from(abi::ESRCH, String::new()), AbiError::NoSuchAgent);
+        assert_eq!(err_from(abi::EAGAIN, String::new()), AbiError::Again);
+        assert_eq!(err_from(abi::EINVAL, String::new()), AbiError::Invalid);
+        // 其他 errno 一律落 Io 且保留原始 message
+        assert_eq!(err_from(0, "x".into()), AbiError::Io("x".into()));
+        assert_eq!(err_from(2, "y".into()), AbiError::Io("y".into()));
+        assert_eq!(err_from(999, "z".into()), AbiError::Io("z".into()));
+    }
 
     #[test]
     fn list_via_fake_server() {

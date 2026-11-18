@@ -104,8 +104,6 @@ name = "librongos"
 version = "0.1.0"
 dependencies = [
  "abi",
- "serde",
- "serde_json",
 ]
 
 [[package]]
