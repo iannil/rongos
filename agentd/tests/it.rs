@@ -16,10 +16,12 @@ fn boot_server(tmp: &std::path::Path) {
     assert!(sock.exists(), "agentd socket 未就绪");
 }
 
-fn write_bundle(tmp: &std::path::Path, name: &str, entry: &str) -> String {
+/// 写测试 bundle:拷贝宿主真二进制为 bundle 内入口(entry="agent",containment 合法)。
+fn write_bundle(tmp: &std::path::Path, name: &str, src_bin: &str) -> String {
     let b = tmp.join(name);
     std::fs::create_dir_all(&b).unwrap();
-    std::fs::write(b.join("manifest.toml"), format!("name = \"{name}\"\nentry = \"{entry}\"\n")).unwrap();
+    std::fs::copy(src_bin, b.join("agent")).expect("拷贝宿主二进制入 bundle");
+    std::fs::write(b.join("manifest.toml"), format!("name = \"{name}\"\nentry = \"agent\"\n")).unwrap();
     b.to_string_lossy().into()
 }
 

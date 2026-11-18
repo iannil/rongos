@@ -44,14 +44,27 @@ pub fn resolve_spawn_quota(parent: Option<&Quota>, m: &Manifest, requested: &Quo
     q
 }
 
-/// 读取并校验 bundle:返回 (manifest, 入口路径)
+/// 读取并校验 bundle:返回 (manifest, 入口 canonical 路径)。
+///
+/// containment(v0.1 加固,终审 triage #14):entry 不得逃逸 bundle——
+/// ① 拒绝绝对路径与含 ".." 的组件;② symlink 经 canonicalize 解析后仍须落在 bundle 根内。
+/// 返回 canonical 路径供 exec,消除路径形态歧义。残余 TOCTOU(校验后 bundle 被换入
+/// 恶意 symlink)在单用户 v0 接受,已记录于计划;M3 以 execveat(AT_EMPTY_PATH) 收口。
 pub fn load_bundle(bundle: &Path) -> Result<(Manifest, PathBuf), String> {
     let text = std::fs::read_to_string(bundle.join("manifest.toml"))
         .map_err(|e| format!("读取 manifest 失败: {e}"))?;
     let m: Manifest = toml::from_str(&text).map_err(|e| format!("manifest 非法: {e}"))?;
+    if Path::new(&m.entry).is_absolute() || m.entry.split('/').any(|c| c == "..") {
+        return Err(format!("entry 逃逸 bundle: {}", m.entry));
+    }
+    let root = bundle.canonicalize().map_err(|e| format!("bundle 根解析失败: {e}"))?;
     let entry = bundle.join(&m.entry);
     if !entry.is_file() {
         return Err(format!("入口不存在: {}", entry.display()));
+    }
+    let entry = entry.canonicalize().map_err(|e| format!("入口解析失败: {e}"))?;
+    if !entry.starts_with(&root) {
+        return Err(format!("entry 解析后越出 bundle: {} -> {}", m.entry, entry.display()));
     }
     Ok((m, entry))
 }
@@ -154,5 +167,40 @@ mod tests {
         let q = resolve_spawn_quota(Some(&parent), &m, &Quota::unspecified(), true);
         assert_eq!(q.cpu_ms, 500);
         assert_eq!(q.mem_bytes, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn load_bundle_rejects_escaping_entries() {
+        let dir = std::env::temp_dir().join(format!("rongos-esc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 绝对路径
+        std::fs::write(dir.join("manifest.toml"), "name = \"a\"\nentry = \"/bin/sleep\"\n").unwrap();
+        assert!(load_bundle(&dir).is_err(), "绝对路径必须拒绝");
+        // ".." 组件
+        std::fs::write(dir.join("manifest.toml"), "name = \"a\"\nentry = \"../escape\"\n").unwrap();
+        assert!(load_bundle(&dir).is_err(), "\"..\" 组件必须拒绝");
+        // symlink 指向 bundle 外
+        let outside = dir.join("outside.sh");
+        std::fs::write(&outside, "#!/bin/sh\n").unwrap();
+        let inner = dir.join("link");
+        std::fs::copy(&outside, &dir.join("real")).unwrap();
+        let _ = std::fs::remove_file(&inner);
+        std::os::unix::fs::symlink("../outside.sh", &inner).unwrap();
+        std::fs::write(dir.join("manifest.toml"), "name = \"a\"\nentry = \"link\"\n").unwrap();
+        assert!(load_bundle(&dir).is_err(), "指向 bundle 外的 symlink 必须拒绝");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_bundle_allows_internal_symlink_and_canonicalizes() {
+        let dir = std::env::temp_dir().join(format!("rongos-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy("/bin/sleep", dir.join("real-bin")).unwrap();
+        std::os::unix::fs::symlink("real-bin", dir.join("agent")).unwrap();
+        std::fs::write(dir.join("manifest.toml"), "name = \"a\"\nentry = \"agent\"\n").unwrap();
+        let (_, entry) = load_bundle(&dir).expect("bundle 内 symlink 必须放行");
+        assert!(entry.starts_with(dir.canonicalize().unwrap()), "返回 canonical 路径: {}", entry.display());
+        assert!(entry.ends_with("real-bin"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
