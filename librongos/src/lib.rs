@@ -35,7 +35,7 @@ pub fn spawn(spec: &AgentSpec) -> Result<Aid, AbiError> {
 
 pub fn suspend(aid: Aid) -> Result<(), AbiError> { check(call(Request::Suspend { aid })) }
 pub fn resume(aid: Aid) -> Result<(), AbiError> { check(call(Request::Resume { aid })) }
-pub fn kill(aid: Aid) -> Result<(), AbiError> { check(call(Request::Kill { aid })) }
+pub fn kill(aid: Aid) -> Result<(), AbiError> { check(call(Request::Kill { aid, tree: false })) }
 
 pub fn wait(aid: Aid) -> Result<ExitStatus, AbiError> {
     match call(Request::Wait { aid })? {

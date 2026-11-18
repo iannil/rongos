@@ -79,14 +79,19 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             a.state = next;
             Ok(Response::Ok)
         }),
-        Request::Kill { aid } => {
-            // 不存在 → ESRCH;Zombie → Ok(无操作,Task 8 已裁定);活体 → terminate(Other)
+        Request::Kill { aid, tree } => {
+            // Task 1 接线:tree 标志暂忽略,Task 4 实现级联
+            let _ = tree;
+            // 不存在 → ESRCH;Zombie → Ok(无操作,M1 Task 8 已裁定);活体 → terminate(Other)
             let known = ctx.table.lock().unwrap().get(aid).is_some();
             if !known {
                 return Response::Err { code: abi::ESRCH, message: format!("无此 agent: {aid}") };
             }
             terminate(ctx, aid, ExitReason::Other);
             Response::Ok
+        }
+        Request::Checkpoint { aid: _, payload: _ } => {
+            Response::Err { code: abi::EINVAL, message: "checkpoint 未实现(计划 Task 5)".into() }
         }
         Request::Wait { aid } => {
             let mut t = ctx.table.lock().unwrap();

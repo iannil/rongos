@@ -73,6 +73,8 @@ pub enum ExitReason {
     Normal,
     WallClockExceeded,
     OomKilled,
+    /// 级联终止(tree kill)中的后代受害者;树根本身仍是 Other
+    ParentKilled,
     Other,
 }
 
@@ -99,7 +101,10 @@ pub enum Request {
     Spawn(AgentSpec),
     Suspend { aid: Aid },
     Resume { aid: Aid },
-    Kill { aid: Aid },
+    /// tree=true 时级联终止该 agent 及全部活体后代(spec §3 TREE 标志)
+    Kill { aid: Aid, tree: bool },
+    /// agent 自身上报可恢复状态(spec §3 agent_checkpoint;OS 不解释 payload)
+    Checkpoint { aid: Aid, payload: Vec<u8> },
     Wait { aid: Aid },
     Info { aid: Aid },
     List,
@@ -115,6 +120,10 @@ pub enum Response {
     Err { code: u16, message: String },
 }
 
+/// 单帧长度上限(含最大 checkpoint payload)。read_msg 在读正文前拒绝,
+/// 防恶意长度前缀触发无界分配(终审 triage:defer-M2 加固)。
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 /// 帧格式:4 字节小端长度 + serde_json 正文(abi 与 agentd 共用)
 pub fn write_msg<T: Serialize>(w: &mut impl Write, v: &T) -> std::io::Result<()> {
     let body = serde_json::to_vec(v).map_err(std::io::Error::other)?;
@@ -126,6 +135,12 @@ pub fn read_msg<T: for<'de> Deserialize<'de>>(r: &mut impl Read) -> std::io::Res
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("帧超限: {len} > {MAX_FRAME_BYTES}"),
+        ));
+    }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body)?;
     serde_json::from_slice(&body).map_err(std::io::Error::other)
@@ -159,5 +174,29 @@ mod tests {
         assert_eq!(d.wall_ms, 0);
         let u = Quota::unspecified();
         assert_eq!((u.cpu_ms, u.mem_bytes, u.wall_ms), (0, 0, 0));
+    }
+
+    #[test]
+    fn kill_tree_and_checkpoint_roundtrip() {
+        let req = Request::Kill { aid: 7, tree: true };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &req).unwrap();
+        let back: Request = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back, Request::Kill { aid: 7, tree: true }));
+
+        let req = Request::Checkpoint { aid: 3, payload: b"ckpt-1".to_vec() };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &req).unwrap();
+        let back: Request = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back, Request::Checkpoint { aid: 3, ref payload } if payload == &b"ckpt-1".to_vec()));
+    }
+
+    #[test]
+    fn read_msg_rejects_oversized_frame() {
+        // 长度前缀声称 16MiB+1:必须在读正文前拒绝,不得分配
+        let mut buf = (MAX_FRAME_BYTES as u32 + 1).to_le_bytes().to_vec();
+        buf.extend_from_slice(b"junk");
+        let err = read_msg::<Request>(&mut buf.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
