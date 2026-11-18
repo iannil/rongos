@@ -26,6 +26,9 @@ agent suspend 1                      # 冻结
 agent resume 1                       # 恢复
 agent kill 1                         # 终止
 agent wait 1                         # 回收
+agent spawn /agents/counter parent=1 inherit=true   # 父子 spawn + 配额继承
+agent kill 1 tree                                   # 级联终止全部活体后代
+agent spawn /agents/ckpt                            # 检查点演示 agent
 agent spawn /agents/longrun quota_wall_ms=3000   # 带配额启动
 ```
 
@@ -34,7 +37,7 @@ agent 的 proc 视图由系统导出在 `/proc/fs/agents/<aid>`(agsh 本身无�
 ## 测试
 
 ```sh
-make test        # QEMU 端到端:生命周期 / suspend-resume / 三类配额
+make test        # QEMU 端到端:生命周期 / suspend-resume / 三类配额 / 父子与级联 / 检查点 / agentd 崩溃守护
 # docker 直跑 cargo 的前置:需先有 rongos/build 镜像——先 `make build-image`(或先跑任一 make 目标触发构建)
 docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w rongos/build cargo test   # 宿主级单元与集成
 ```
@@ -47,7 +50,7 @@ docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w rongos/build cargo tes
 | `librongos/` | ABI shim:签名不变,UDS 实现 |
 | `agentd/` | agent 的内核参考实现:表、状态机、配额、收尸 |
 | `agsh/` | agent shell |
-| `agents/` | 内置脚本 agent(echo/counter/longrun/memhog/spin) |
+| `agents/` | 内置脚本 agent(echo/counter/longrun/memhog/spin/parent/ckpt) |
 | `image/` | init 脚本与构建容器 |
 | `tests/` | QEMU 场景测试 |
 | `kernel/` | 内核构建输入:`rongos.cfg` 配置片段 + 内核源码树(构建时下载,不入库) |
@@ -56,5 +59,5 @@ docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w rongos/build cargo tes
 ## 里程碑
 
 - [x] M1 单 agent 生命周期 + cpu/mem/wall 配额 + /proc/fs/agents
-- [ ] M2 父子 agent、配额继承、级联终止、协作式检查点
+- [x] M2 父子 agent 与配额继承(min)、tree 级联终止、孤儿挂靠 init、ZOMBIE 兜底回收(10s)、agent_checkpoint 协作式检查点
 - [ ] M3 深度挂起跨重启存活、推理网关、LLM agent + token 配额
