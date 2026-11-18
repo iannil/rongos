@@ -2,11 +2,19 @@
 
 use abi::{AgentSpec, AgentInfo, ExitStatus, Quota};
 
+/// -c/REPL 行执行流:Exit=用户要求退出;Failed=命令出错(-c 模式以此定退出码 1)
+enum Flow {
+    Continue,
+    Exit,
+    Failed,
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|s| s == "-c").unwrap_or(false) {
         let script = args.get(1).cloned().unwrap_or_default();
-        if !run_line(&script, true) {
+        // 三态(M1 遗留修复):exit → 0;命令错误 → 1;成功 → 0
+        if let Flow::Failed = run_line(&script, true) {
             std::process::exit(1);
         }
         return;
@@ -21,31 +29,31 @@ pub fn run() {
         if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
             break; // EOF(Ctrl-D)
         }
-        if !run_line(&line, false) {
+        if let Flow::Exit = run_line(&line, false) {
             break;
         }
     }
 }
 
-/// 分号顺序执行;返回 false 表示应退出 shell(exit 命令或 -c 模式遇错)
-fn run_line(line: &str, abort_on_error: bool) -> bool {
+/// 分号顺序执行;Exit 仅由 exit 命令触发
+fn run_line(line: &str, abort_on_error: bool) -> Flow {
     for cmd in line.split(';') {
         let cmd = cmd.trim();
         if cmd.is_empty() {
             continue;
         }
         match run_cmd(cmd) {
-            Ok(false) => return false,
+            Ok(false) => return Flow::Exit,
             Ok(true) => {}
             Err(e) => {
                 eprintln!("error: {e}");
                 if abort_on_error {
-                    return false;
+                    return Flow::Failed;
                 }
             }
         }
     }
-    true
+    Flow::Continue
 }
 
 fn run_cmd(cmd: &str) -> Result<bool, String> {
@@ -73,25 +81,36 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
             Ok(true)
         }
         ["agent", "spawn", path, rest @ ..] => {
-            let (quota, args) = parse_spawn_rest(rest)?;
+            let o = parse_spawn_rest(rest)?;
             let spec = AgentSpec {
                 bundle_path: path.to_string(),
-                parent: 0,
-                quota,
-                inherit: false,
+                parent: o.parent.unwrap_or(0),
+                quota: o.quota,
+                inherit: o.inherit,
                 priority: 0,
-                args,
+                args: o.args,
             };
             let aid = librongos::spawn(&spec).map_err(fmt_err)?;
             println!("spawned aid={aid}");
             Ok(true)
         }
-        ["agent", op @ ("suspend" | "resume" | "kill"), a] => {
+        ["agent", "kill", a] => {
+            let aid = parse_aid(a)?;
+            librongos::kill(aid).map_err(fmt_err)?;
+            println!("ok aid={aid}");
+            Ok(true)
+        }
+        ["agent", "kill", a, "tree"] => {
+            let aid = parse_aid(a)?;
+            librongos::kill_tree(aid).map_err(fmt_err)?;
+            println!("ok aid={aid} tree");
+            Ok(true)
+        }
+        ["agent", op @ ("suspend" | "resume"), a] => {
             let aid = parse_aid(a)?;
             let r = match *op {
                 "suspend" => librongos::suspend(aid),
-                "resume" => librongos::resume(aid),
-                _ => librongos::kill(aid),
+                _ => librongos::resume(aid),
             };
             r.map_err(fmt_err)?;
             println!("ok aid={aid}");
@@ -110,6 +129,8 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
 fn print_help() {
     println!("agent spawn <bundle> [key=val ...] [-- <agent 参数...>]");
     println!("  支持的配额键:quota_cpu_ms quota_mem_bytes quota_wall_ms");
+    println!("agent kill <aid> [tree]      # tree=级联终止全部活体后代");
+    println!("  spawn 父子键:parent=<aid> inherit=true|false");
     println!("agent ls | info <aid> | suspend <aid> | resume <aid> | kill <aid> | wait <aid> | self");
     println!("exit | help");
 }
@@ -118,9 +139,18 @@ fn parse_aid(s: &str) -> Result<u32, String> {
     s.parse::<u32>().map_err(|_| format!("aid 非法: {s}"))
 }
 
-/// 解析 spawn 的剩余 token:key=value 配额(写入 unspecified 哨兵),`--` 之后是 agent 参数
-fn parse_spawn_rest(rest: &[&str]) -> Result<(Quota, Vec<String>), String> {
+pub(crate) struct SpawnOpts {
+    pub quota: Quota,
+    pub parent: Option<u32>,
+    pub inherit: bool,
+    pub args: Vec<String>,
+}
+
+/// 解析 spawn 剩余 token:key=value 配额与父子键(写入未指定哨兵),`--` 之后是 agent 参数
+fn parse_spawn_rest(rest: &[&str]) -> Result<SpawnOpts, String> {
     let mut quota = Quota::unspecified();
+    let mut parent = None;
+    let mut inherit = false;
     let mut args = Vec::new();
     let mut in_args = false;
     for t in rest {
@@ -134,15 +164,17 @@ fn parse_spawn_rest(rest: &[&str]) -> Result<(Quota, Vec<String>), String> {
         }
         let (k, v) = t
             .split_once('=')
-            .ok_or_else(|| format!("非法参数: {t}(配额应为 key=value,agent 参数用 -- 分隔)"))?;
+            .ok_or_else(|| format!("非法参数: {t}(配额/父子应为 key=value,agent 参数用 -- 分隔)"))?;
         match k {
             "quota_cpu_ms" => quota.cpu_ms = v.parse().map_err(|_| format!("quota_cpu_ms 非法: {v}"))?,
             "quota_mem_bytes" => quota.mem_bytes = v.parse().map_err(|_| format!("quota_mem_bytes 非法: {v}"))?,
             "quota_wall_ms" => quota.wall_ms = v.parse().map_err(|_| format!("quota_wall_ms 非法: {v}"))?,
+            "parent" => parent = Some(v.parse().map_err(|_| format!("parent 非法: {v}"))?),
+            "inherit" => inherit = v.parse().map_err(|_| format!("inherit 非法(应为 true|false): {v}"))?,
             _ => return Err(format!("未知配额键: {k}")),
         }
     }
-    Ok((quota, args))
+    Ok(SpawnOpts { quota, parent, inherit, args })
 }
 
 fn fmt_err(e: librongos::AbiError) -> String {
@@ -173,16 +205,18 @@ mod tests {
 
     #[test]
     fn parse_quota_overrides_and_args() {
-        let (q, args) = parse_spawn_rest(&["quota_wall_ms=3000", "quota_cpu_ms=50", "--", "hello", "world"]).unwrap();
-        assert_eq!((q.cpu_ms, q.mem_bytes, q.wall_ms), (50, 0, 3000));
-        assert_eq!(args, vec!["hello".to_string(), "world".to_string()]);
+        let o = parse_spawn_rest(&["quota_wall_ms=3000", "quota_cpu_ms=50", "--", "hello", "world"]).unwrap();
+        assert_eq!((o.quota.cpu_ms, o.quota.mem_bytes, o.quota.wall_ms), (50, 0, 3000));
+        assert_eq!(o.args, vec!["hello".to_string(), "world".to_string()]);
     }
 
     #[test]
     fn parse_quota_no_args() {
-        let (q, args) = parse_spawn_rest(&[]).unwrap();
-        assert_eq!(q, abi::Quota::unspecified());
-        assert!(args.is_empty());
+        let o = parse_spawn_rest(&[]).unwrap();
+        assert_eq!(o.quota, abi::Quota::unspecified());
+        assert_eq!(o.parent, None);
+        assert!(!o.inherit);
+        assert!(o.args.is_empty());
     }
 
     #[test]
@@ -195,5 +229,25 @@ mod tests {
         // 注:测试函数与被测函数同名,模块内定义遮蔽 glob 导入,须显式 super:: 限定
         assert_eq!(super::parse_aid("12").unwrap(), 12);
         assert!(super::parse_aid("x").is_err());
+    }
+
+    #[test]
+    fn parse_parent_and_inherit_keys() {
+        let o = parse_spawn_rest(&["parent=7", "inherit=true", "--", "x"]).unwrap();
+        assert_eq!(o.parent, Some(7));
+        assert!(o.inherit);
+        assert_eq!(o.args, vec!["x".to_string()]);
+        let o = parse_spawn_rest(&["inherit=false"]).unwrap();
+        assert_eq!(o.parent, None);
+        assert!(!o.inherit);
+        assert!(parse_spawn_rest(&["parent=x"]).is_err());
+        assert!(parse_spawn_rest(&["inherit=maybe"]).is_err());
+    }
+
+    #[test]
+    fn flow_tri_state_for_c_mode() {
+        assert!(matches!(run_line("exit", true), Flow::Exit));
+        assert!(matches!(run_line(" bogus ", true), Flow::Failed));
+        assert!(matches!(run_line("agent self", true), Flow::Continue));
     }
 }
