@@ -1,29 +1,9 @@
 //! 进程内全栈测试:真 UDS + 真 fork/exec。容器内 cgroup 通常只读,故关闭 cgroup。
+//! 本文件只放一个测试:每测试二进制必须单测试(见 common/mod.rs 顶部说明)。
+mod common;
+
+use common::{boot_server, write_bundle};
 use std::time::Duration;
-
-fn boot_server(tmp: &std::path::Path) {
-    let sock = tmp.join("agentd.sock");
-    let proc_dir = tmp.join("agents");
-    let sock2 = sock.clone();
-    let pd = proc_dir.clone();
-    std::thread::spawn(move || agentd::serve(&sock2, &pd, false).unwrap());
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(sock.exists(), "agentd socket 未就绪");
-}
-
-/// 写测试 bundle:拷贝宿主真二进制为 bundle 内入口(entry="agent",containment 合法)。
-fn write_bundle(tmp: &std::path::Path, name: &str, src_bin: &str) -> String {
-    let b = tmp.join(name);
-    std::fs::create_dir_all(&b).unwrap();
-    std::fs::copy(src_bin, b.join("agent")).expect("拷贝宿主二进制入 bundle");
-    std::fs::write(b.join("manifest.toml"), format!("name = \"{name}\"\nentry = \"agent\"\n")).unwrap();
-    b.to_string_lossy().into()
-}
 
 #[test]
 fn full_m1_lifecycle() {
