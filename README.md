@@ -27,8 +27,9 @@ agent resume 1                       # 恢复
 agent kill 1                         # 终止
 agent wait 1                         # 回收
 agent spawn /agents/longrun quota_wall_ms=3000   # 带配额启动
-cat /proc/fs/agents/1                # agent 的 proc 视图
 ```
+
+agent 的 proc 视图由系统导出在 `/proc/fs/agents/<aid>`(agsh 本身无文件命令,`make test` 的场景脚本经 busybox `cat` 读取验证)。
 
 ## 测试
 
@@ -48,6 +49,8 @@ docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w rongos/build cargo tes
 | `agents/` | 内置脚本 agent(echo/counter/longrun/memhog/spin) |
 | `image/` | init 脚本与构建容器 |
 | `tests/` | QEMU 场景测试 |
+| `kernel/` | 内核构建输入:`rongos.cfg` 配置片段 + 内核源码树(构建时下载,不入库) |
+| `docs/` | 设计文档与开发计划 |
 
 ## 里程碑
 
