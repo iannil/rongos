@@ -26,6 +26,8 @@ pub struct Agent {
     pub pending_reason: Option<ExitReason>,
     /// 进入 Zombie 的时刻;兜底回收器据此判定宽限是否已过
     pub zombied_at: Option<Instant>,
+    /// 已有 SIGTERM 升级线程在途(终审 triage:兜底线程无上界 → 每 agent 至多一个)
+    pub escalating: bool,
     pub exit: Option<ExitStatus>,
 }
 
@@ -85,6 +87,27 @@ impl Table {
         n
     }
 
+    /// root 及其全部活体后代(New/Running/Suspended),含 root,按 aid 升序。
+    /// Zombie 后代视为已死:不可达其子(spec §6 级联沿活链传播)。
+    pub fn subtree_live(&self, root: Aid) -> Vec<Aid> {
+        let mut out = vec![root];
+        let mut i = 0;
+        while i < out.len() {
+            let cur = out[i];
+            i += 1;
+            let mut kids: Vec<Aid> = self
+                .agents
+                .values()
+                .filter(|a| a.parent == cur && a.aid != cur && a.state != AgentState::Zombie)
+                .map(|a| a.aid)
+                .collect();
+            kids.sort_unstable();
+            out.extend(kids);
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// 兜底回收:移除超过宽限的 Zombie 记录(语义等同 wait:出表即 ESRCH)。
     /// 返回 (aid, cgroup 目录) 由调用方在锁外销毁 cgroup(publish 同款纪律)。
     pub fn reap_expired_zombies(&mut self, now: Instant) -> Vec<(Aid, Option<PathBuf>)> {
@@ -123,6 +146,7 @@ mod tests {
             wall_deadline: None,
             pending_reason: None,
             zombied_at: None,
+            escalating: false,
             exit: None,
         }
     }
@@ -138,6 +162,25 @@ mod tests {
         assert_eq!(t.agents[&3].parent, 0);
         assert_eq!(t.agents[&4].parent, 2, "孙辈保持指向直接父,由其自己的死亡事件接力");
         assert_eq!(t.agents[&1].parent, 0);
+    }
+
+    #[test]
+    fn subtree_live_walks_parent_chain_and_skips_zombies() {
+        let mut t = Table::new();
+        // 结构:1(root,Running) → 2(Running) → 4(Zombie,跳过,其后代 5 不入列)
+        //                       ↘ 3(Suspended)
+        for (aid, parent, st) in [
+            (1, 0, AgentState::Running),
+            (2, 1, AgentState::Running),
+            (3, 1, AgentState::Suspended),
+            (4, 2, AgentState::Zombie),
+            (5, 4, AgentState::Running),
+            (6, 0, AgentState::Running), // 局外人
+        ] {
+            t.agents.insert(aid, agent(aid, parent, st));
+        }
+        assert_eq!(t.subtree_live(1), vec![1, 2, 3], "5 经 Zombie 父不可达,6 局外");
+        assert_eq!(t.subtree_live(5), vec![5], "孤儿子自身仍是活体,可被单独终止");
     }
 
     #[test]

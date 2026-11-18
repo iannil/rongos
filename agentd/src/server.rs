@@ -80,14 +80,26 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             Ok(Response::Ok)
         }),
         Request::Kill { aid, tree } => {
-            // Task 1 接线:tree 标志暂忽略,Task 4 实现级联
-            let _ = tree;
-            // 不存在 → ESRCH;Zombie → Ok(无操作,M1 Task 8 已裁定);活体 → terminate(Other)
+            // 不存在 → ESRCH;Zombie → Ok(无操作,M1 Task 8 已裁定);活体 → terminate
             let known = ctx.table.lock().unwrap().get(aid).is_some();
             if !known {
                 return Response::Err { code: abi::ESRCH, message: format!("无此 agent: {aid}") };
             }
-            terminate(ctx, aid, ExitReason::Other);
+            if tree {
+                // 级联(spec §3 TREE):锁内收集,锁外逐一 terminate(terminate 自取表锁)
+                let victims: Vec<(Aid, ExitReason)> = {
+                    let t = ctx.table.lock().unwrap();
+                    t.subtree_live(aid)
+                        .into_iter()
+                        .map(|v| (v, if v == aid { ExitReason::Other } else { ExitReason::ParentKilled }))
+                        .collect()
+                };
+                for (v, reason) in victims {
+                    terminate(ctx, v, reason);
+                }
+            } else {
+                terminate(ctx, aid, ExitReason::Other);
+            }
             Response::Ok
         }
         Request::Checkpoint { aid: _, payload: _ } => {
@@ -198,6 +210,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
                 .then(|| std::time::Instant::now() + Duration::from_millis(quota.wall_ms)),
             pending_reason: None,
             zombied_at: None,
+            escalating: false,
             exit: None,
         });
         if let Some((status, _)) = ctx.pending_exits.lock().unwrap().remove(&pid) {
@@ -233,6 +246,10 @@ pub(crate) fn terminate(ctx: &Arc<Ctx>, aid: Aid, reason: ExitReason) {
         if a.pending_reason.is_none() {
             a.pending_reason = Some(reason);
         }
+        if a.escalating {
+            return; // 升级线程已在途:重复 kill/wall 不叠线程,由在途线程兜底
+        }
+        a.escalating = true;
         a.pid
     };
     let Some(pid) = pid else { return };
@@ -308,6 +325,7 @@ fn mark_zombie(a: &mut Agent, status: i32) {
     a.state = AgentState::Zombie;
     a.pid = None;
     a.zombied_at = Some(std::time::Instant::now());
+    a.escalating = false;
 }
 
 fn decode_code(status: i32) -> Option<i32> {

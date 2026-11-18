@@ -37,6 +37,9 @@ pub fn suspend(aid: Aid) -> Result<(), AbiError> { check(call(Request::Suspend {
 pub fn resume(aid: Aid) -> Result<(), AbiError> { check(call(Request::Resume { aid })) }
 pub fn kill(aid: Aid) -> Result<(), AbiError> { check(call(Request::Kill { aid, tree: false })) }
 
+/// 级联终止:该 agent 及全部活体后代(spec §3 TREE 标志)
+pub fn kill_tree(aid: Aid) -> Result<(), AbiError> { check(call(Request::Kill { aid, tree: true })) }
+
 pub fn wait(aid: Aid) -> Result<ExitStatus, AbiError> {
     match call(Request::Wait { aid })? {
         Response::Status(s) => Ok(s),
