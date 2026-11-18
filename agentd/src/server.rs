@@ -197,6 +197,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             wall_deadline: (quota.wall_ms > 0)
                 .then(|| std::time::Instant::now() + Duration::from_millis(quota.wall_ms)),
             pending_reason: None,
+            zombied_at: None,
             exit: None,
         });
         if let Some((status, _)) = ctx.pending_exits.lock().unwrap().remove(&pid) {
@@ -204,6 +205,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             if let Some(a) = t.get_mut(aid) {
                 if state::transition(a.state, state::Event::Terminate).is_ok() {
                     mark_zombie(a, status);
+                    t.reparent_children(aid);
                 }
             }
         }
@@ -270,8 +272,23 @@ fn reaper_loop(ctx: Arc<Ctx>) {
             if state::transition(a.state, state::Event::Terminate).is_err() {
                 continue; // 已 Zombie
             }
+            let victim = a.aid;
             mark_zombie(a, status);
+            t.reparent_children(victim); // 孤儿挂靠 init(spec §6)
             drop(t);
+            publish(&ctx);
+        }
+        // 兜底回收(spec §10):僵尸超过宽限无人认领,agentd 代收(wait 等价语义)
+        let expired = {
+            let mut t = ctx.table.lock().unwrap();
+            t.reap_expired_zombies(std::time::Instant::now())
+        };
+        if !expired.is_empty() {
+            for (_, cg) in &expired {
+                if let Some(d) = cg {
+                    cgroup::destroy(d);
+                }
+            }
             publish(&ctx);
         }
     }
@@ -290,6 +307,7 @@ fn mark_zombie(a: &mut Agent, status: i32) {
     a.exit = Some(ExitStatus { code: decode_code(status), signal: decode_sig(status), reason });
     a.state = AgentState::Zombie;
     a.pid = None;
+    a.zombied_at = Some(std::time::Instant::now());
 }
 
 fn decode_code(status: i32) -> Option<i32> {
@@ -301,8 +319,7 @@ fn decode_sig(status: i32) -> Option<i32> {
 }
 
 fn publish(ctx: &Arc<Ctx>) {
-    let t = ctx.table.lock().unwrap();
-    procexport::sync(&ctx.proc_dir, &t);
-    drop(t);
+    let snap = ctx.table.lock().unwrap().snapshot();
+    procexport::sync(&ctx.proc_dir, &snap);
     ctx.cv.notify_all();
 }
