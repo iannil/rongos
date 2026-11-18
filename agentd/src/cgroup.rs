@@ -17,8 +17,13 @@ pub fn available() -> bool {
 pub fn create(aid: Aid, q: &Quota) -> std::io::Result<PathBuf> {
     let dir = Path::new(CGROUP_BASE).join("agents").join(aid.to_string());
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("cpu.max"), cpu_max_line(q.cpu_ms))?;
-    std::fs::write(dir.join("memory.max"), q.mem_bytes.to_string())?;
+    if let Err(e) = std::fs::write(dir.join("cpu.max"), cpu_max_line(q.cpu_ms))
+        .and_then(|_| std::fs::write(dir.join("memory.max"), q.mem_bytes.to_string()))
+    {
+        // 回滚半成品:失败路径不得留目录(否则 do_spawn 拿不到路径,泄漏 cgroup)
+        let _ = std::fs::remove_dir(&dir);
+        return Err(e);
+    }
     Ok(dir)
 }
 

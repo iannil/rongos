@@ -2,6 +2,7 @@
 
 use crate::{cgroup, manifest, procexport, state, table::{Agent, Table}};
 use abi::{read_msg, write_msg, Aid, AgentSpec, AgentState, ExitReason, ExitStatus, Request, Response};
+use std::collections::HashMap;
 use std::io::Result;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,10 @@ use std::time::Duration;
 
 pub struct Ctx {
     pub table: Mutex<Table>,
+    /// 收尸对账:pid → (waitpid 原始 status, 预留)。
+    /// 子进程在 do_spawn 的 spawn→insert 窗口内退出时,reaper 在表里找不到它,
+    /// 状态暂存于此;do_spawn 入表后(同一次表锁内)取出并直接收尸。
+    pub pending_exits: Mutex<HashMap<u32, (i32, i32)>>,
     pub cv: Condvar,
     pub proc_dir: PathBuf,
     pub cgroup_enabled: bool,
@@ -23,6 +28,7 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool) -> Result<()> {
     let listener = UnixListener::bind(sock)?;
     let ctx = Arc::new(Ctx {
         table: Mutex::new(Table::new()),
+        pending_exits: Mutex::new(HashMap::new()),
         cv: Condvar::new(),
         proc_dir: proc_dir.to_path_buf(),
         cgroup_enabled,
@@ -57,9 +63,52 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             let snap = ctx.table.lock().unwrap().snapshot();
             Response::List(snap)
         }
-        // Task 8 实现:
-        Request::Suspend { .. } | Request::Resume { .. } | Request::Kill { .. } | Request::Wait { .. } => {
-            Response::Err { code: abi::EINVAL, message: "该调用 M1 尚未接通".into() }
+        Request::Suspend { aid } => with_agent(ctx, aid, |a| {
+            let next = state::transition(a.state, state::Event::Freeze)?;
+            if let Some(pid) = a.pid {
+                let _ = unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+            }
+            a.state = next;
+            Ok(Response::Ok)
+        }),
+        Request::Resume { aid } => with_agent(ctx, aid, |a| {
+            let next = state::transition(a.state, state::Event::Unfreeze)?;
+            if let Some(pid) = a.pid {
+                let _ = unsafe { libc::kill(pid as i32, libc::SIGCONT) };
+            }
+            a.state = next;
+            Ok(Response::Ok)
+        }),
+        Request::Kill { aid } => {
+            // Zombie/不存在 → ESRCH;活体 → terminate(Normal 语义之外的 Other 原因)
+            let known = ctx.table.lock().unwrap().get(aid).is_some();
+            if !known {
+                return Response::Err { code: abi::ESRCH, message: format!("无此 agent: {aid}") };
+            }
+            terminate(ctx, aid, ExitReason::Other);
+            Response::Ok
+        }
+        Request::Wait { aid } => {
+            let mut t = ctx.table.lock().unwrap();
+            loop {
+                match t.get_mut(aid) {
+                    None => return Response::Err { code: abi::ESRCH, message: format!("无此 agent: {aid}") },
+                    Some(a) if a.state == AgentState::Zombie => {
+                        let st = a.exit.unwrap();
+                        let cg = a.cgroup.take();
+                        t.agents.remove(&aid);
+                        drop(t);
+                        if let Some(d) = cg {
+                            cgroup::destroy(&d);
+                        }
+                        publish(ctx);
+                        return Response::Status(st);
+                    }
+                    Some(_) => {
+                        t = ctx.cv.wait(t).unwrap();
+                    }
+                }
+            }
         }
     }
 }
@@ -117,7 +166,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
     if let Some(d) = &cg {
         cgroup::attach(d, pid);
     }
-    // 5. 入表 + 导出
+    // 5. 入表 + 对账(同一次表锁):子进程可能在 spawn→insert 窗口内已死并被 reaper 暂存
     {
         let mut t = ctx.table.lock().unwrap();
         t.agents.insert(aid, Agent {
@@ -133,6 +182,14 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             pending_reason: None,
             exit: None,
         });
+        if let Some((status, _)) = ctx.pending_exits.lock().unwrap().remove(&pid) {
+            // 早退对账:按暂存 status 直接收尸(reaper 不会再见到该 pid)
+            if let Some(a) = t.get_mut(aid) {
+                if state::transition(a.state, state::Event::Terminate).is_ok() {
+                    mark_zombie(a, status);
+                }
+            }
+        }
     }
     publish(ctx);
     // 6. wall 定时器(Task 8 起生效,此处先挂好线程)
@@ -188,26 +245,34 @@ fn reaper_loop(ctx: Arc<Ctx>) {
             }
             let mut t = ctx.table.lock().unwrap();
             let Some(a) = t.agents.values_mut().find(|a| a.pid == Some(pid as u32)) else {
+                // spawn→insert 窗口竞态:进程已死但还没入表,状态先暂存,
+                // do_spawn 入表时对账(否则退出状态永久丢失,agent 卡死 Running)
+                ctx.pending_exits.lock().unwrap().insert(pid as u32, (status, 0));
                 continue;
             };
             if state::transition(a.state, state::Event::Terminate).is_err() {
                 continue; // 已 Zombie
             }
-            let mut reason = a.pending_reason.take().unwrap_or(ExitReason::Normal);
-            if matches!(reason, ExitReason::Normal) {
-                if let Some(d) = &a.cgroup {
-                    if cgroup::oom_killed(d) {
-                        reason = ExitReason::OomKilled;
-                    }
-                }
-            }
-            a.exit = Some(ExitStatus { code: decode_code(status), signal: decode_sig(status), reason });
-            a.state = AgentState::Zombie;
-            a.pid = None;
+            mark_zombie(a, status);
             drop(t);
             publish(&ctx);
         }
     }
+}
+
+/// 收尸(须持表锁):按 waitpid 原始 status 填充 exit、置 Zombie、清 pid。
+fn mark_zombie(a: &mut Agent, status: i32) {
+    let mut reason = a.pending_reason.take().unwrap_or(ExitReason::Normal);
+    if matches!(reason, ExitReason::Normal) {
+        if let Some(d) = &a.cgroup {
+            if cgroup::oom_killed(d) {
+                reason = ExitReason::OomKilled;
+            }
+        }
+    }
+    a.exit = Some(ExitStatus { code: decode_code(status), signal: decode_sig(status), reason });
+    a.state = AgentState::Zombie;
+    a.pid = None;
 }
 
 fn decode_code(status: i32) -> Option<i32> {
