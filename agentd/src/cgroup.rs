@@ -27,11 +27,6 @@ pub fn create(aid: Aid, q: &Quota) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// 把进程挪进 cgroup(spawn 后立刻调用;此前有极短窗口不受限,v0 接受)
-pub fn attach(dir: &Path, pid: u32) {
-    let _ = std::fs::write(dir.join("cgroup.procs"), pid.to_string());
-}
-
 /// 回收 cgroup(进程退出后才可成功)
 pub fn destroy(dir: &Path) {
     let _ = std::fs::remove_dir(dir);

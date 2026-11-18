@@ -48,8 +48,9 @@ pub fn resolve_spawn_quota(parent: Option<&Quota>, m: &Manifest, requested: &Quo
 ///
 /// containment(v0.1 加固,终审 triage #14):entry 不得逃逸 bundle——
 /// ① 拒绝绝对路径与含 ".." 的组件;② symlink 经 canonicalize 解析后仍须落在 bundle 根内。
-/// 返回 canonical 路径供 exec,消除路径形态歧义。残余 TOCTOU(校验后 bundle 被换入
-/// 恶意 symlink)在单用户 v0 接受,已记录于计划;M3 以 execveat(AT_EMPTY_PATH) 收口。
+/// 返回 canonical 路径供 exec,消除路径形态歧义。入口 fd 持至 exec(M2 fork+execveat)
+/// 已收 open→exec 窗口;残余为校验→打开之间的 bundle swap 窗口,单用户 v0 接受
+/// (m1 计划附录 B)。
 pub fn load_bundle(bundle: &Path) -> Result<(Manifest, PathBuf), String> {
     let text = std::fs::read_to_string(bundle.join("manifest.toml"))
         .map_err(|e| format!("读取 manifest 失败: {e}"))?;

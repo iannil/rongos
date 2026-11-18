@@ -3,8 +3,8 @@
 AI Native 操作系统研究原型:agent 是第一公民。
 
 OS 之于 agent,应当如进程之于程序。rongos 把这个命题做成可启动、可测试的最小系统:
-agent 可 spawn / suspend / resume / kill,有身份(aid)与配额(M2 起扩展父子关系与
-tool 系统)。
+agent 可 spawn / suspend / resume / kill,有身份(aid)与配额(M2 起扩展父子关系、
+级联终止与协作式检查点)。
 
 - 设计文档:[docs/superpowers/specs/2026-11-18-rongos-agent-os-design.md](docs/superpowers/specs/2026-11-18-rongos-agent-os-design.md)
 - 路线:ABI 先行(用户态模拟)→ 内核补丁。`abi/` 即未来系统调用的契约。

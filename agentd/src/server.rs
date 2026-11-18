@@ -214,9 +214,20 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
     // 5. 入表 + 对账(同一次表锁):子进程可能在 spawn→insert 窗口内已死并被 reaper 暂存
     {
         let mut t = ctx.table.lock().unwrap();
+        // 窗口:步骤 2 父校验锁释放→本锁获取之间父可能死亡(父的死亡事件不会再来),
+        // 锁内按当前表复检保证不变式"parent 必指向存在的非 Zombie agent 或 0"(挂靠 init);
+        // inherit 配额保持步骤 2 校验时刻的合法快照,不重算。
+        let parent = if spec.parent == 0 {
+            0
+        } else {
+            match t.get(spec.parent) {
+                Some(p) if p.state != AgentState::Zombie => spec.parent,
+                _ => 0,
+            }
+        };
         t.agents.insert(aid, Agent {
             aid,
-            parent: spec.parent,
+            parent,
             name: m.name.clone(),
             state: AgentState::Running,
             quota,
