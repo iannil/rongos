@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "abi", "librongos", "agentd", "agsh",
     "agents/echo", "agents/counter", "agents/longrun", "agents/memhog", "agents/spin",
+    "agents/parent", "agents/ckpt",
 ]
 
 [workspace.dependencies]

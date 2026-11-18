@@ -11,6 +11,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-ckpt"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "librongos",
+]
+
+[[package]]
 name = "agent-counter"
 version = "0.1.0"
 dependencies = [
@@ -35,6 +43,14 @@ dependencies = [
 name = "agent-memhog"
 version = "0.1.0"
 dependencies = [
+ "librongos",
+]
+
+[[package]]
+name = "agent-parent"
+version = "0.1.0"
+dependencies = [
+ "abi",
  "librongos",
 ]
 
