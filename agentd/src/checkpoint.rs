@@ -1,0 +1,45 @@
+//! 协作式检查点存储(spec §9:状态语义归 agent,持久化归 OS;OS 不解释 payload)。
+//! 原子落盘:写同目录 .tmp 后 rename,崩溃不留半文件。
+
+use abi::Aid;
+use std::path::{Path, PathBuf};
+
+/// 存储根(spec §5:/var/lib/rongos/agents)。wait 回收不删除此目录(M3 深恢复需要)。
+pub const CHECKPOINT_ROOT: &str = "/var/lib/rongos/agents";
+
+pub fn path_for(root: &Path, aid: Aid) -> PathBuf {
+    root.join(aid.to_string()).join("checkpoint")
+}
+
+/// 原子写 checkpoint;返回落盘路径。超上限由调用方(server 帧/负载校验)先行拒绝。
+pub fn store_under(root: &Path, aid: Aid, payload: &[u8]) -> std::io::Result<PathBuf> {
+    let dir = root.join(aid.to_string());
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(".checkpoint.tmp");
+    std::fs::write(&tmp, payload)?;
+    let final_path = path_for(root, aid);
+    std::fs::rename(&tmp, &final_path)?;
+    Ok(final_path)
+}
+
+pub fn store(aid: Aid, payload: &[u8]) -> std::io::Result<PathBuf> {
+    store_under(Path::new(CHECKPOINT_ROOT), aid, payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_is_atomic_and_overwrites() {
+        let root = std::env::temp_dir().join(format!("rongos-ckpt-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let p1 = store_under(&root, 9, b"tick=1").unwrap();
+        assert_eq!(p1, path_for(&root, 9));
+        assert_eq!(std::fs::read(&p1).unwrap(), b"tick=1");
+        let _ = store_under(&root, 9, b"tick=2").unwrap();
+        assert_eq!(std::fs::read(&p1).unwrap(), b"tick=2", "覆盖写");
+        assert!(!root.join("9").join(".checkpoint.tmp").exists(), "tmp 不得残留");
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

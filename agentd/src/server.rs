@@ -102,8 +102,28 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             }
             Response::Ok
         }
-        Request::Checkpoint { aid: _, payload: _ } => {
-            Response::Err { code: abi::EINVAL, message: "checkpoint 未实现(计划 Task 5)".into() }
+        Request::Checkpoint { aid, payload } => {
+            // 校验在锁内(状态/限额),文件 I/O 在锁外(publish 同款纪律)
+            let verdict: std::result::Result<(), (u16, String)> = {
+                let t = ctx.table.lock().unwrap();
+                match t.get(aid) {
+                    None => Err((abi::ESRCH, format!("无此 agent: {aid}"))),
+                    Some(a) if a.state != AgentState::Running => {
+                        Err((abi::EINVAL, format!("仅 Running 可 checkpoint,当前 {:?}", a.state)))
+                    }
+                    Some(_) if payload.len() > abi::MAX_FRAME_BYTES => {
+                        Err((abi::EINVAL, format!("checkpoint 超限: {} 字节", payload.len())))
+                    }
+                    Some(_) => Ok(()),
+                }
+            };
+            if let Err((code, message)) = verdict {
+                return Response::Err { code, message };
+            }
+            match crate::checkpoint::store(aid, &payload) {
+                Ok(_) => Response::Ok,
+                Err(e) => Response::Err { code: abi::EINVAL, message: format!("checkpoint 落盘失败: {e}") },
+            }
         }
         Request::Wait { aid } => {
             let mut t = ctx.table.lock().unwrap();

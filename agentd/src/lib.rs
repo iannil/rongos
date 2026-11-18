@@ -1,6 +1,7 @@
 //! agentd:agent 的内核(参考实现)。UDS 服务 + 表 + 生命周期执行。
 
 pub mod cgroup;
+pub mod checkpoint;
 pub mod manifest;
 pub mod procexport;
 pub mod state;
