@@ -171,23 +171,31 @@ mod tests {
 
     #[test]
     fn load_bundle_rejects_escaping_entries() {
+        // bundle 取 dir 下的子目录:使 `..` 与外链 symlink 解析后落在 dir 下真实存在的文件上,
+        // 各反例均为真实逃逸(旧实现会放行),而非被既有 is_file 闸以"入口不存在"误拦。
         let dir = std::env::temp_dir().join(format!("rongos-esc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let bundle = dir.join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
         // 绝对路径
-        std::fs::write(dir.join("manifest.toml"), "name = \"a\"\nentry = \"/bin/sleep\"\n").unwrap();
-        assert!(load_bundle(&dir).is_err(), "绝对路径必须拒绝");
-        // ".." 组件
-        std::fs::write(dir.join("manifest.toml"), "name = \"a\"\nentry = \"../escape\"\n").unwrap();
-        assert!(load_bundle(&dir).is_err(), "\"..\" 组件必须拒绝");
-        // symlink 指向 bundle 外
-        let outside = dir.join("outside.sh");
-        std::fs::write(&outside, "#!/bin/sh\n").unwrap();
-        let inner = dir.join("link");
-        std::fs::copy(&outside, &dir.join("real")).unwrap();
+        std::fs::write(bundle.join("manifest.toml"), "name = \"a\"\nentry = \"/bin/sleep\"\n").unwrap();
+        assert!(load_bundle(&bundle).is_err(), "绝对路径必须拒绝");
+        // ".." 组件:逃逸目标在 bundle 外真实存在
+        std::fs::write(dir.join("escape"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bundle.join("manifest.toml"), "name = \"a\"\nentry = \"../escape\"\n").unwrap();
+        assert!(load_bundle(&bundle).is_err(), "\"..\" 组件逃逸到 bundle 外真实文件必须拒绝");
+        // ".." 组件折返 bundle 内也必须拒绝(spec:含 ".." 即拒;此例 canonicalize+starts_with
+        // 拦不住,是 ".." 字符串闸的专属负向覆盖)
+        std::fs::write(bundle.join("real"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bundle.join("manifest.toml"), "name = \"a\"\nentry = \"../bundle/real\"\n").unwrap();
+        assert!(load_bundle(&bundle).is_err(), "含 \"..\" 组件即使折返 bundle 内也必须拒绝");
+        // symlink 指向 bundle 外真实存在的文件(canonicalize+starts_with 闸的专属负向覆盖)
+        std::fs::write(dir.join("outside.sh"), "#!/bin/sh\n").unwrap();
+        let inner = bundle.join("link");
         let _ = std::fs::remove_file(&inner);
         std::os::unix::fs::symlink("../outside.sh", &inner).unwrap();
-        std::fs::write(dir.join("manifest.toml"), "name = \"a\"\nentry = \"link\"\n").unwrap();
-        assert!(load_bundle(&dir).is_err(), "指向 bundle 外的 symlink 必须拒绝");
+        std::fs::write(bundle.join("manifest.toml"), "name = \"a\"\nentry = \"link\"\n").unwrap();
+        assert!(load_bundle(&bundle).is_err(), "指向 bundle 外真实文件的 symlink 必须拒绝");
         std::fs::remove_dir_all(&dir).ok();
     }
 
