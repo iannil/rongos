@@ -1,0 +1,45 @@
+#!/bin/sh
+# rongos init:挂载、启用 cgroup v2 控制器、拉起 agentd、进入 agsh 或测试模式
+/bin/busybox --install -s /bin
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev
+mount -t tmpfs none /run
+mkdir -p /sys/fs/cgroup /run/rongos /var/lib/rongos/agents
+mount -t cgroup2 none /sys/fs/cgroup
+# 启用 cpu/memory 控制器供子组使用(root cgroup 豁免"内部进程"约束)
+echo "+cpu +memory" > /sys/fs/cgroup/cgroup.subtree_control
+# v2 控制器逐级下放:agentd 在 /sys/fs/cgroup/agents/<aid> 写 cpu.max/memory.max,
+# 这些文件只在 agents 自己的 subtree_control 也启用控制器后才存在。
+# agents 目录不直接住进程(agentd 子进程都进 <aid>),不触发 no-internal-process 约束。
+mkdir -p /sys/fs/cgroup/agents
+echo "+cpu +memory" > /sys/fs/cgroup/agents/cgroup.subtree_control
+# agent 导出目录:procfs 不允许用户态 mkdir,overmount 到 procfs 自带的 /proc/fs
+mount -t tmpfs none /proc/fs
+mkdir -p /proc/fs/agents
+
+# agentd/agsh 打包在 initramfs 根目录(不在 /bin),PATH 里没有,必须用绝对路径
+/agentd &
+AGENTD=$!
+while [ ! -S /run/rongos/agentd.sock ]; do sleep 0.1; done
+echo "rongos: agentd ready"
+
+# agentd 崩溃 = 系统级故障(v0 诚实单点):重启系统
+(
+  while kill -0 $AGENTD 2>/dev/null; do sleep 1; done
+  echo "rongos: agentd died — restarting system"
+  sync
+  sleep 1
+  reboot -f
+) &
+
+TEST=$(sed -n 's/.*rongos_test=\([a-z_]*\).*/\1/p' /proc/cmdline)
+if [ -n "$TEST" ]; then
+  sh /opt/rongos/test/$TEST.sh
+  echo "rongos: test $TEST finished"
+else
+  echo "rongos ready — 输入 help 查看 agent 命令"
+  /agsh
+fi
+sync
+reboot -f

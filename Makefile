@@ -3,7 +3,7 @@ IMAGE := rongos/build
 KERNEL_VER := 6.12.8
 KERNEL_DIR := kernel/linux-$(KERNEL_VER)
 
-.PHONY: all build-image kernel-bzImage smokefs run clean
+.PHONY: all build-image kernel-bzImage image run clean
 
 all: kernel-bzImage
 
@@ -29,27 +29,37 @@ build/bzImage: $(KERNEL_DIR)/Makefile kernel/rongos.cfg
 
 kernel-bzImage: build/bzImage
 
-# 最小冒烟系统:仅 busybox + /init(一个 shell)
-smokefs:
+RELEASE := target/x86_64-unknown-linux-musl/release
+
+image: bins-in-container build/bzImage
 	rm -rf build/fs
-	mkdir -p build/fs/{bin,dev,proc,sys}
+	mkdir -p build/fs/bin build/fs/dev build/fs/proc build/fs/sys
+	mkdir -p build/fs/run build/fs/var/lib/rongos/agents
+	mkdir -p build/fs/opt/rongos/test
+	cp image/test/*.sh build/fs/opt/rongos/test/
 	ln -sf busybox build/fs/bin/sh
-# 注:busybox:latest(amd64)为 glibc 动态链接,裸 initramfs 无 loader/libc,
-# 必须用静态构建的 musl 变体,否则 /init 无法执行。
+	cp $(RELEASE)/agentd $(RELEASE)/agsh build/fs/
+	for a in echo counter longrun memhog spin; do \
+	  mkdir -p build/fs/agents/$$a; \
+	  cp $(RELEASE)/$$a build/fs/agents/$$a/agent; \
+	  cp agents/$$a/manifest.toml build/fs/agents/$$a/manifest.toml; \
+	done
+	cp image/init.sh build/fs/init
+	chmod +x build/fs/init
+# busybox 必须用 musl 静态变体(Task 2 裁定);mknod/cpio 必须在容器 overlayfs 内做
+# (macOS Docker bind mount 禁 mknod);所有 docker 命令带 --platform linux/amd64。
 	id=$$(docker create --platform linux/amd64 busybox:musl) \
 	  && docker cp $$id:/bin/busybox build/fs/bin/busybox && docker rm $$id >/dev/null
 	chmod +x build/fs/bin/busybox
-# 注:/init 在 exec sh 前安装 busybox applet 并挂载 proc/sysfs——brief Step 4 的
-# 预期(cat /proc/meminfo 正常)要求 /proc 已挂载,而 brief 原文 init 缺此步。
-	printf '#!/bin/sh\n/bin/busybox --install -s /bin\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nexec /bin/sh\n' > build/fs/init
-	chmod +x build/fs/init
-# 注:Docker Desktop for Mac 的 bind mount 不支持 mknod,故在容器内 /tmp(overlayfs)
-# 组装 /dev/console 并打包,仅把 gzip 产物(普通文件)写回宿主。
 	docker run --rm --platform linux/amd64 -v $(CURDIR)/build:/out $(IMAGE) sh -c \
 	  'cp -a /out/fs /tmp/fs && cd /tmp/fs && mknod dev/console c 5 1 \
 	   && find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.cpio.gz'
 
-run: kernel-bzImage smokefs
+bins-in-container:
+	docker run --rm --platform linux/amd64 -v $(CURDIR):/w -w /w $(IMAGE) sh -c \
+	  'RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-musl'
+
+run: image
 	qemu-system-x86_64 -m 512M \
 	  -kernel build/bzImage -initrd build/initramfs.cpio.gz \
 	  -append "console=ttyS0 panic=-1" -nographic -no-reboot
