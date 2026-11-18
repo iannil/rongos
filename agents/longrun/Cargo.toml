@@ -1,0 +1,11 @@
+[package]
+name = "agent-longrun"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "longrun"
+path = "src/main.rs"
+
+[dependencies]
+librongos = { workspace = true }

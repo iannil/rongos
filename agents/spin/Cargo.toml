@@ -1,0 +1,11 @@
+[package]
+name = "agent-spin"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "spin"
+path = "src/main.rs"
+
+[dependencies]
+librongos = { workspace = true }

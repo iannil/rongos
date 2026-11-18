@@ -31,7 +31,7 @@ rongos 探索一个研究问题:**操作系统应该为 agent 提供什么原语
 │  │  agsh ──调用──▶ librongos ──IPC(UDS)──▶ agentd │  │
 │  │                  (ABI shim)          (agent 表) │  │
 │  │  agents/  内置脚本 agent(echo/counter/…)   │  │
-│  │  /proc/agents (agentd 导出的虚拟目录)        │  │
+│  │  /proc/fs/agents (agentd 导出的虚拟目录)     │  │
 │  └────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────┘
 ```
@@ -119,7 +119,7 @@ ZOMBIE:已终止、状态未被 `agent_wait` 回收,与进程模型一致。
 
 - 子 agent 配额上限 = min(父剩余配额, 子声明值)
 - 父终止后子挂靠 init(与 Unix 孤儿一致);级联终止走显式 `agent_kill --tree`
-- `/proc/agents`:目录 = aid,内含 state / quota / usage / parent / cmd,由 agentd 导出。`ls /proc/agents` 即 `ps`
+- `/proc/fs/agents`(tmpfs overmount,由 init 挂载到 procfs 自带的 `/proc/fs` 目录上):目录 = aid,内含 aid / parent / name / state / pid / quota,由 agentd 导出。`ls /proc/fs/agents` 即 `ps`。注:procfs 不允许用户态 mkdir,故借用 overmount;将来内核补丁可直接创建原生 `/proc/agents`
 
 ## 7. 运行时数据流
 
@@ -130,7 +130,7 @@ agsh → librongos(agent_spawn)→ UDS → agentd:
   1. 解析 bundle manifest,校验配额声明
   2. 创建 cgroup(cpu.max/memory.max,按继承规则取 min)
   3. fork/exec bundle 入口,注入环境变量 RONGOS_AID、RONGOS_SOCK
-  4. agent 表登记 NEW→RUNNING,/proc/agents 出现该 aid
+  4. agent 表登记 NEW→RUNNING,/proc/fs/agents 出现该 aid
   5. 返回 aid
 ```
 
@@ -171,7 +171,7 @@ OS 不窥探 agent 内部状态(CRIU 式透明检查点),而要求 agent 自己�
 
 ## 12. 里程碑
 
-- **M1**:镜像启动 → agsh 交互;echo / counter / longrun 三个脚本 agent 完整生命周期;cpu/mem/wall 配额强制;/proc/agents 可读
+- **M1**:镜像启动 → agsh 交互;echo / counter / longrun 三个脚本 agent 完整生命周期;cpu/mem/wall 配额强制;/proc/fs/agents 可读
 - **M2**:父子 spawn 与配额继承、`--tree` 级联终止、孤儿挂靠、ZOMBIE 回收语义、轻量 suspend + agent_checkpoint
 - **M3**:DEEP suspend/resume 跨重启存活、推理网关(UDS,按 aid 记账)、LLM demo agent(Claude API)+ token 配额强制
 
