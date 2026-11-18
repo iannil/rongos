@@ -25,14 +25,21 @@ pub fn resolve_quota(m: &Manifest, requested: &Quota) -> Quota {
 }
 
 /// spawn 配额解析(spec §6):先按 M1 规则(requested>manifest>默认)得出子声明值;
-/// inherit=true 且父存在时,cpu_ms/mem_bytes 取 min(父有效值, 子声明值)——配额上限不得超父。
+/// inherit=true 且父存在时,cpu_ms/mem_bytes 做 0 感知 min——0=该维度不限,不构成上限:
+/// 任一侧为 0 取另一侧,两侧非 0 取 min,两侧 0 得 0。不变量:子有效配额不得超父(fail-closed)。
 /// wall_ms 是各 agent 自己的墙钟预算,不继承;parent=None(挂靠 init)时 inherit 为 no-op。
 pub fn resolve_spawn_quota(parent: Option<&Quota>, m: &Manifest, requested: &Quota, inherit: bool) -> Quota {
     let mut q = resolve_quota(m, requested);
     if inherit && parent.is_some() {
         let p = parent.unwrap();
-        q.cpu_ms = q.cpu_ms.min(p.cpu_ms);
-        q.mem_bytes = q.mem_bytes.min(p.mem_bytes);
+        q.cpu_ms = match (q.cpu_ms, p.cpu_ms) {
+            (0, x) | (x, 0) => x,
+            (a, b) => a.min(b),
+        };
+        q.mem_bytes = match (q.mem_bytes, p.mem_bytes) {
+            (0, x) | (x, 0) => x,
+            (a, b) => a.min(b),
+        };
     }
     q
 }
@@ -126,5 +133,26 @@ mod tests {
         let m: Manifest = toml::from_str("name = \"z\"\nentry = \"agent\"\nquota_cpu_ms = 0\n").unwrap();
         let q = resolve_spawn_quota(None, &m, &Quota::unspecified(), false);
         assert_eq!(q.cpu_ms, 0);
+    }
+
+    #[test]
+    fn inherit_zero_parent_quota_is_not_a_cap() {
+        // 父 cpu_ms=0 = 该维度不限,不构成上限:子声明 100 应生效,不得被父的 0 钳成 0(fail-closed)
+        let parent = Quota { cpu_ms: 0, mem_bytes: 8 * 1024 * 1024, wall_ms: 0 };
+        let req = Quota { cpu_ms: 100, mem_bytes: 0, wall_ms: 0 };
+        let m = manifest();
+        let q = resolve_spawn_quota(Some(&parent), &m, &req, true);
+        assert_eq!(q.cpu_ms, 100);
+        assert_eq!(q.mem_bytes, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn inherit_child_explicit_zero_capped_by_parent() {
+        // 子 manifest 显式 0(不限带宽)在 inherit=true 时不得穿透父封顶(fail-open 阻断)
+        let parent = Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, wall_ms: 0 };
+        let m: Manifest = toml::from_str("name = \"z\"\nentry = \"agent\"\nquota_cpu_ms = 0\n").unwrap();
+        let q = resolve_spawn_quota(Some(&parent), &m, &Quota::unspecified(), true);
+        assert_eq!(q.cpu_ms, 500);
+        assert_eq!(q.mem_bytes, 8 * 1024 * 1024);
     }
 }
