@@ -17,8 +17,13 @@ $(KERNEL_DIR)/Makefile:
 	touch $@
 
 build/bzImage: $(KERNEL_DIR)/Makefile kernel/rongos.cfg
-	docker run --rm --platform linux/amd64 -v $(CURDIR):/w -w /w/$(KERNEL_DIR) $(IMAGE) sh -c \
-	  'test -f .config || (make tinyconfig && scripts/kconfig/merge_config.sh -m .config /w/kernel/rongos.cfg && make olddefconfig) && make -j$$(nproc) bzImage'
+# .config 不存在或 rongos.cfg 比 .config 新时才重新生成配置,否则跳过(依赖驱动)。
+# 固定 KBUILD_BUILD_TIMESTAMP/VERSION:macOS bind mount 的 mtime 抖动会触发多余重链,
+# 固定后内嵌构建串确定,bzImage 仅由源码+配置决定(可复现,sha 可比)。
+	docker run --rm --platform linux/amd64 -v $(CURDIR):/w -w /w/$(KERNEL_DIR) \
+	  -e KBUILD_BUILD_TIMESTAMP='Jan 01 2026 00:00:00 UTC' -e KBUILD_BUILD_VERSION=1 \
+	  -e KBUILD_BUILD_USER=rongos -e KBUILD_BUILD_HOST=rongos-build $(IMAGE) sh -c \
+	  'if ! test -f .config || test /w/kernel/rongos.cfg -nt .config; then make tinyconfig && scripts/kconfig/merge_config.sh -m .config /w/kernel/rongos.cfg && make olddefconfig; fi && make -j$$(nproc) bzImage'
 	mkdir -p build
 	cp $(KERNEL_DIR)/arch/x86/boot/bzImage build/bzImage
 
