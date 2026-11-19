@@ -36,6 +36,9 @@ image: build-image bins-in-container build/bzImage
 	mkdir -p build/fs/bin build/fs/dev build/fs/proc build/fs/sys
 	mkdir -p build/fs/run build/fs/var/lib/rongos/agents
 	mkdir -p build/fs/opt/rongos/test
+# M3a:16MB 持久盘镜像(agentd checkpoint/entry 跨重启介质);make test 各场景共用,
+# 内容随场景累积(场景隔离靠 run-qemu.sh 判据自包含,不依赖盘初始态)
+	truncate -s 16m build/persist-disk.img
 	cp image/test/*.sh build/fs/opt/rongos/test/
 # 场景测试脚本与宿主 harness 同名同源(Task 12):init 经 rongos_test=<name> 调用
 	cp tests/scenarios/*.sh build/fs/opt/rongos/test/

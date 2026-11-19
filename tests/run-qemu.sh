@@ -4,8 +4,13 @@ set -eu
 # 脱离仓库根调用也能找到 build/(内核与 initramfs 的相对路径基于仓库根)
 cd "$(dirname "$0")/.."
 SC="$1"; LOG="$2"; PATTERN="${3:-}"
+# M3a:持久盘透传(存在才挂;deep_suspend 场景需要,其余场景无盘自动走 tmpfs)
+DRIVE_ARG=""
+if [ -f build/persist-disk.img ]; then
+  DRIVE_ARG="-drive file=build/persist-disk.img,format=raw,if=virtio"
+fi
 rm -f "$LOG"
-qemu-system-x86_64 -m 512M \
+qemu-system-x86_64 -m 512M $DRIVE_ARG \
   -kernel build/bzImage -initrd build/initramfs.cpio.gz \
   -append "console=ttyS0 rongos_test=$SC panic=-1" \
   -display none -serial "file:$LOG" -no-reboot &
