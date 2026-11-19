@@ -63,7 +63,7 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             let snap = ctx.table.lock().unwrap().snapshot();
             Response::List(snap)
         }
-        Request::Suspend { aid } => with_agent(ctx, aid, |a| {
+        Request::Suspend { aid, .. } => with_agent(ctx, aid, |a| {
             let next = state::transition(a.state, state::Event::Freeze)?;
             if let Some(pid) = a.pid {
                 let _ = unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
@@ -102,7 +102,7 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             }
             Response::Ok
         }
-        Request::Checkpoint { aid, payload } => {
+        Request::Checkpoint { aid, payload, .. } => {
             // 校验在锁内(状态/限额),文件 I/O 在锁外(publish 同款纪律)
             let verdict: std::result::Result<(), (u16, String)> = {
                 let t = ctx.table.lock().unwrap();
@@ -267,7 +267,7 @@ pub(crate) fn terminate(ctx: &Arc<Ctx>, aid: Aid, reason: ExitReason) {
     let pid = {
         let mut t = ctx.table.lock().unwrap();
         let Some(a) = t.get_mut(aid) else { return };
-        if !matches!(a.state, AgentState::New | AgentState::Running | AgentState::Suspended) {
+        if !matches!(a.state, AgentState::New | AgentState::Running | AgentState::Suspended { .. }) {
             return;
         }
         if a.pending_reason.is_none() {
@@ -289,7 +289,7 @@ pub(crate) fn terminate(ctx: &Arc<Ctx>, aid: Aid, reason: ExitReason) {
             .lock()
             .unwrap()
             .get(aid)
-            .map(|a| matches!(a.state, AgentState::New | AgentState::Running | AgentState::Suspended))
+            .map(|a| matches!(a.state, AgentState::New | AgentState::Running | AgentState::Suspended { .. }))
             .unwrap_or(false);
         if alive {
             let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };

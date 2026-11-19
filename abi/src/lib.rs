@@ -16,6 +16,8 @@ pub const EINVAL: u16 = 22;
 pub const SOCK_PATH: &str = "/run/rongos/agentd.sock";
 /// spawn 时注入 agent 进程的环境变量:其 aid
 pub const ENV_AID: &str = "RONGOS_AID";
+/// resume 时注入 agent 进程的环境变量:checkpoint 文件绝对路径(agent 自行恢复语义)
+pub const ENV_CHECKPOINT: &str = "RONGOS_CHECKPOINT";
 
 /// 可被环境变量覆盖的服务地址(测试注入用)
 pub fn sock_path() -> String {
@@ -59,11 +61,15 @@ pub struct AgentSpec {
     pub args: Vec<String>,
 }
 
+/// agent 的生命周期状态
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentState {
     New,
     Running,
-    Suspended,
+    /// deep=true=DEEP 档:状态已落盘、进程已终止;deep=false=SIGSTOP 冻结
+    Suspended {
+        deep: bool,
+    },
     Zombie,
     Dead,
 }
@@ -99,12 +105,23 @@ pub struct AgentInfo {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Request {
     Spawn(AgentSpec),
-    Suspend { aid: Aid },
+    Suspend {
+        aid: Aid,
+        /// deep=true 协作式深挂起;false=M1 轻量 SIGSTOP
+        #[serde(default)]
+        deep: bool,
+    },
     Resume { aid: Aid },
     /// tree=true 时级联终止该 agent 及全部活体后代(spec §3 TREE 标志)
     Kill { aid: Aid, tree: bool },
     /// agent 自身上报可恢复状态(spec §3 agent_checkpoint;OS 不解释 payload)
-    Checkpoint { aid: Aid, payload: Vec<u8> },
+    Checkpoint {
+        aid: Aid,
+        payload: Vec<u8>,
+        /// suspend=true 携带深挂起请求,agentd 落盘后终止该进程
+        #[serde(default)]
+        suspend: bool,
+    },
     Wait { aid: Aid },
     Info { aid: Aid },
     List,
@@ -184,11 +201,11 @@ mod tests {
         let back: Request = read_msg(&mut buf.as_slice()).unwrap();
         assert!(matches!(back, Request::Kill { aid: 7, tree: true }));
 
-        let req = Request::Checkpoint { aid: 3, payload: b"ckpt-1".to_vec() };
+        let req = Request::Checkpoint { aid: 3, payload: b"ckpt-1".to_vec(), suspend: false };
         let mut buf = Vec::new();
         write_msg(&mut buf, &req).unwrap();
         let back: Request = read_msg(&mut buf.as_slice()).unwrap();
-        assert!(matches!(back, Request::Checkpoint { aid: 3, ref payload } if payload == &b"ckpt-1".to_vec()));
+        assert!(matches!(back, Request::Checkpoint { aid: 3, suspend: false, ref payload } if payload == &b"ckpt-1".to_vec()));
     }
 
     #[test]
@@ -198,5 +215,34 @@ mod tests {
         buf.extend_from_slice(b"junk");
         let err = read_msg::<Request>(&mut buf.as_slice()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn v02_suspend_and_checkpoint_fields_roundtrip() {
+        let req = Request::Suspend { aid: 4, deep: true };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &req).unwrap();
+        let back: Request = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back, Request::Suspend { aid: 4, deep: true }));
+
+        let req = Request::Checkpoint { aid: 3, payload: b"p".to_vec(), suspend: true };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &req).unwrap();
+        let back: Request = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back, Request::Checkpoint { aid: 3, suspend: true, .. }));
+
+        // v0.2 向后兼容:旧帧(无新字段)必须仍可反序列化(serde 缺省 false)
+        let legacy = br#"{"Suspend":{"aid":4}}"#;
+        let back: Request = serde_json::from_slice(legacy).unwrap();
+        assert!(matches!(back, Request::Suspend { aid: 4, deep: false }), "旧帧 deep 缺省 false: {back:?}");
+        let legacy = br#"{"Checkpoint":{"aid":3,"payload":[112]}}"#;
+        let back: Request = serde_json::from_slice(legacy).unwrap();
+        assert!(matches!(back, Request::Checkpoint { aid: 3, suspend: false, .. }), "旧帧 suspend 缺省 false: {back:?}");
+
+        assert_ne!(
+            AgentState::Suspended { deep: true },
+            AgentState::Suspended { deep: false },
+            "深浅两档是不同状态"
+        );
     }
 }

@@ -120,6 +120,7 @@ name = "librongos"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "libc",
 ]
 
 [[package]]

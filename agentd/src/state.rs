@@ -16,9 +16,9 @@ pub fn transition(cur: AgentState, ev: Event) -> Result<AgentState, String> {
     use AgentState::*;
     let ok = match (cur, ev) {
         (New, Event::Start) => Running,
-        (Running, Event::Freeze) => Suspended,
-        (Suspended, Event::Unfreeze) => Running,
-        (New, Event::Terminate) | (Running, Event::Terminate) | (Suspended, Event::Terminate) => Zombie,
+        (Running, Event::Freeze) => Suspended { deep: false },
+        (Suspended { .. }, Event::Unfreeze) => Running,
+        (New, Event::Terminate) | (Running, Event::Terminate) | (Suspended { .. }, Event::Terminate) => Zombie,
         // Dead 为终态标记,生产路径 agentd 以移除记录实现(wait 语义),供内核化时对齐 spec §5
         (Zombie, Event::Reap) => Dead,
         _ => return Err(format!("非法转移: {cur:?} --{ev:?}-->")),
@@ -34,9 +34,9 @@ mod tests {
     #[test]
     fn legal_transitions() {
         assert_eq!(transition(New, Event::Start), Ok(Running));
-        assert_eq!(transition(Running, Event::Freeze), Ok(Suspended));
-        assert_eq!(transition(Suspended, Event::Unfreeze), Ok(Running));
-        for s in [New, Running, Suspended] {
+        assert_eq!(transition(Running, Event::Freeze), Ok(Suspended { deep: false }));
+        assert_eq!(transition(Suspended { deep: false }, Event::Unfreeze), Ok(Running));
+        for s in [New, Running, Suspended { deep: false }, Suspended { deep: true }] {
             assert_eq!(transition(s, Event::Terminate), Ok(Zombie));
         }
         assert_eq!(transition(Zombie, Event::Reap), Ok(Dead));
@@ -44,16 +44,16 @@ mod tests {
 
     #[test]
     fn illegal_transitions() {
-        // 表驱动穷举:5 状态 × 5 事件 = 25 全组合,逐格断言期望结果
-        // (合法 7 格:Start/Freeze/Unfreeze 各 1、Terminate 3、Reap 1;其余 18 格非法)
+        // 表驱动穷举:状态 × 5 事件全组合,逐格断言期望结果
+        // (合法 7 格:Start/Freeze/Unfreeze 各 1、Terminate 3、Reap 1;其余非法)
         use Event::{Freeze, Reap, Start, Terminate, Unfreeze};
-        for s in [New, Running, Suspended, Zombie, Dead] {
+        for s in [New, Running, Suspended { deep: false }, Suspended { deep: true }, Zombie, Dead] {
             for ev in [Start, Freeze, Unfreeze, Terminate, Reap] {
                 let want = match (s, ev) {
                     (New, Start) => Some(Running),
-                    (Running, Freeze) => Some(Suspended),
-                    (Suspended, Unfreeze) => Some(Running),
-                    (New | Running | Suspended, Terminate) => Some(Zombie),
+                    (Running, Freeze) => Some(Suspended { deep: false }),
+                    (Suspended { .. }, Unfreeze) => Some(Running),
+                    (New | Running | Suspended { .. }, Terminate) => Some(Zombie),
                     (Zombie, Reap) => Some(Dead),
                     _ => None,
                 };

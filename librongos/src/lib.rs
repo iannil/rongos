@@ -5,6 +5,7 @@ pub use abi::{ENV_AID, SOCK_PATH};
 
 use abi::{read_msg, write_msg, sock_path, Aid, AgentInfo, AgentSpec, ExitStatus, Request, Response};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, PartialEq)]
 pub enum AbiError {
@@ -15,7 +16,31 @@ pub enum AbiError {
     Io(String),
 }
 
+/// SIGUSR1 协作暂停标志(spec §3.1):handler 只做这一件事(信号安全,无分配无 IO);
+/// 轮询节奏归 agent 主循环。经 libc::signal 安装(BSD 语义,自动重启被中断的 syscall)。
+static SUSPEND_FLAG: AtomicBool = AtomicBool::new(false);
+static INSTALL_SIGNAL: std::sync::Once = std::sync::Once::new();
+
+extern "C" fn on_suspend_signal(_: libc::c_int) {
+    SUSPEND_FLAG.store(true, Ordering::Relaxed);
+}
+
+/// 预装 SIGUSR1 handler。惰性(首次 ABI 调用时)——链接本库且启动即调库的 agent,
+/// 效果等价"进程启动预装"。SIGUSR1 默认处置是终止进程,未装 handler 的进程收到即死,
+/// 故所有经 call() 的调用方在首个请求前必然已装好。
+pub fn install_suspend_handler() {
+    INSTALL_SIGNAL.call_once(|| unsafe {
+        libc::signal(libc::SIGUSR1, on_suspend_signal as *const () as libc::sighandler_t);
+    });
+}
+
+/// agent 主循环周期调用:true 时应序列化状态并调 checkpoint_suspend()(spec §3.1)
+pub fn suspend_requested() -> bool {
+    SUSPEND_FLAG.load(Ordering::Relaxed)
+}
+
 pub fn call(req: Request) -> Result<Response, AbiError> {
+    install_suspend_handler();
     let mut s = UnixStream::connect(sock_path()).map_err(|e| AbiError::Io(e.to_string()))?;
     write_msg(&mut s, &req).map_err(|e| AbiError::Io(e.to_string()))?;
     let resp: Response = read_msg(&mut s).map_err(|e| AbiError::Io(e.to_string()))?;
@@ -33,7 +58,10 @@ pub fn spawn(spec: &AgentSpec) -> Result<Aid, AbiError> {
     }
 }
 
-pub fn suspend(aid: Aid) -> Result<(), AbiError> { check(call(Request::Suspend { aid })) }
+/// deep=false = M1 轻量(SIGSTOP);deep=true = 协作深挂起(SIGUSR1+超时降级,spec §3.1/§3.2)
+pub fn suspend(aid: Aid, deep: bool) -> Result<(), AbiError> {
+    check(call(Request::Suspend { aid, deep }))
+}
 pub fn resume(aid: Aid) -> Result<(), AbiError> { check(call(Request::Resume { aid })) }
 pub fn kill(aid: Aid) -> Result<(), AbiError> { check(call(Request::Kill { aid, tree: false })) }
 
@@ -71,10 +99,20 @@ pub fn self_aid() -> Option<Aid> {
 
 /// agent 自身上报可恢复状态(spec §3 agent_checkpoint、§9 协作式检查点)。
 /// 仅 Running 状态可调用;OS 只存取 payload,不解释内容。
-pub fn checkpoint(payload: &[u8]) -> Result<(), AbiError> {
+pub fn checkpoint(payload: &[u8]) -> Result<(), AbiError> { checkpoint_inner(payload, false) }
+
+/// 带暂停标记的 checkpoint:agentd 落盘 + 写 entry.toml 后终止本进程(SUSPENDED(DEEP))
+pub fn checkpoint_suspend(payload: &[u8]) -> Result<(), AbiError> { checkpoint_inner(payload, true) }
+
+fn checkpoint_inner(payload: &[u8], suspend: bool) -> Result<(), AbiError> {
     let aid = self_aid()
         .ok_or_else(|| AbiError::Io("RONGOS_AID 未注入:非 agent 进程不可 checkpoint".into()))?;
-    check(call(Request::Checkpoint { aid, payload: payload.to_vec() }))
+    check(call(Request::Checkpoint { aid, payload: payload.to_vec(), suspend }))
+}
+
+/// resume 后 agent 读取注入的 checkpoint 路径(spec §3.4:OS 只交付路径,状态语义归 agent)
+pub fn checkpoint_path() -> Option<String> {
+    std::env::var(abi::ENV_CHECKPOINT).ok().filter(|s| !s.is_empty())
 }
 
 fn check(r: Result<Response, AbiError>) -> Result<(), AbiError> {
@@ -157,7 +195,7 @@ mod tests {
         let h = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
             let req: abi::Request = abi::read_msg(&mut c).unwrap();
-            assert!(matches!(req, abi::Request::Checkpoint { aid: 5, ref payload } if payload == b"state"), "{req:?}");
+            assert!(matches!(req, abi::Request::Checkpoint { aid: 5, suspend: false, ref payload } if payload == b"state"), "{req:?}");
             abi::write_msg(&mut c, &abi::Response::Ok).unwrap();
         });
         std::env::set_var(abi::ENV_AID, "5");
@@ -166,5 +204,43 @@ mod tests {
         std::env::remove_var(abi::ENV_AID);
         std::env::remove_var("RONGOS_SOCK");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suspend_deep_and_checkpoint_suspend_wire_format() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("librongos-m3a-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let _ = std::fs::remove_file(&sock);
+        std::env::set_var("RONGOS_SOCK", &sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let req: abi::Request = abi::read_msg(&mut c).unwrap();
+            assert!(matches!(req, abi::Request::Suspend { aid: 6, deep: true }), "{req:?}");
+            abi::write_msg(&mut c, &abi::Response::Ok).unwrap();
+            let (mut c2, _) = l.accept().unwrap();
+            let req: abi::Request = abi::read_msg(&mut c2).unwrap();
+            assert!(matches!(req, abi::Request::Checkpoint { aid: 6, suspend: true, ref payload } if payload == b"deep"), "{req:?}");
+            abi::write_msg(&mut c2, &abi::Response::Ok).unwrap();
+        });
+        std::env::set_var(abi::ENV_AID, "6");
+        suspend(6, true).unwrap();
+        checkpoint_suspend(b"deep").unwrap();
+        h.join().unwrap();
+        std::env::remove_var(abi::ENV_AID);
+        std::env::remove_var("RONGOS_SOCK");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suspend_requested_flag_and_checkpoint_path() {
+        // 标志初值 false;checkpoint_path 读 RONGOS_CHECKPOINT
+        assert!(!suspend_requested());
+        std::env::set_var(abi::ENV_CHECKPOINT, "/var/lib/rongos/agents/1/checkpoint");
+        assert_eq!(checkpoint_path().as_deref(), Some("/var/lib/rongos/agents/1/checkpoint"));
+        std::env::remove_var(abi::ENV_CHECKPOINT);
+        assert!(checkpoint_path().is_none());
     }
 }

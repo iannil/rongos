@@ -109,7 +109,7 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
         ["agent", op @ ("suspend" | "resume"), a] => {
             let aid = parse_aid(a)?;
             let r = match *op {
-                "suspend" => librongos::suspend(aid),
+                "suspend" => librongos::suspend(aid, false),
                 _ => librongos::resume(aid),
             };
             r.map_err(fmt_err)?;

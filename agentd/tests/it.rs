@@ -33,14 +33,14 @@ fn full_m1_lifecycle() {
     assert!(librongos::list().unwrap().iter().any(|i| i.aid == aid));
 
     // —— 轻量 suspend/resume ——
-    librongos::suspend(aid).unwrap();
-    assert_eq!(librongos::info(aid).unwrap().state, abi::AgentState::Suspended);
+    librongos::suspend(aid, false).unwrap();
+    assert_eq!(librongos::info(aid).unwrap().state, abi::AgentState::Suspended { deep: false });
     librongos::resume(aid).unwrap();
     assert_eq!(librongos::info(aid).unwrap().state, abi::AgentState::Running);
 
     // 非法转移:suspend 已 suspend 的 agent 应报错
-    librongos::suspend(aid).unwrap();
-    assert!(librongos::suspend(aid).is_err());
+    librongos::suspend(aid, false).unwrap();
+    assert!(librongos::suspend(aid, false).is_err());
 
     // —— kill → Zombie 可见 → wait 回收 ——
     librongos::kill(aid).unwrap();

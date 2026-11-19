@@ -172,7 +172,7 @@ mod tests {
         for (aid, parent, st) in [
             (1, 0, AgentState::Running),
             (2, 1, AgentState::Running),
-            (3, 1, AgentState::Suspended),
+            (3, 1, AgentState::Suspended { deep: false }),
             (4, 2, AgentState::Zombie),
             (5, 4, AgentState::Running),
             (6, 0, AgentState::Running), // 局外人
