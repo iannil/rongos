@@ -18,9 +18,11 @@ pub struct Ctx {
     pub cv: Condvar,
     pub proc_dir: PathBuf,
     pub cgroup_enabled: bool,
+    /// 深挂起协作等待上限(spec §3.2:生产 5s;集成测试注入短超时),到期诚实降级 SIGSTOP
+    pub suspend_timeout: Duration,
 }
 
-pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool) -> Result<()> {
+pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: Duration) -> Result<()> {
     if let Some(parent) = sock.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -32,7 +34,18 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool) -> Result<()> {
         cv: Condvar::new(),
         proc_dir: proc_dir.to_path_buf(),
         cgroup_enabled,
+        suspend_timeout,
     });
+    // 启动扫描重建(spec §3.3):checkpoint 目录内有效 deep entry → SUSPENDED(DEEP)
+    let scanned = match crate::checkpoint::scan_suspended(Path::new(crate::checkpoint::CHECKPOINT_ROOT)) {
+        Ok(v) => v,
+        // 目录不可读:跳过重建(诚实降级,不崩 agentd;§10 单点语义不变)
+        Err(_) => Vec::new(),
+    };
+    ctx.table.lock().unwrap().adopt_suspended(scanned);
+    if !ctx.table.lock().unwrap().agents.is_empty() {
+        publish(&ctx);
+    }
     let ctx2 = ctx.clone();
     std::thread::spawn(move || reaper_loop(ctx2));
     for stream in listener.incoming() {
@@ -63,7 +76,7 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             let snap = ctx.table.lock().unwrap().snapshot();
             Response::List(snap)
         }
-        Request::Suspend { aid, .. } => with_agent(ctx, aid, |a| {
+        Request::Suspend { aid, deep: false } => with_agent(ctx, aid, |a| {
             let next = state::transition(a.state, state::Event::Freeze)?;
             if let Some(pid) = a.pid {
                 let _ = unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
@@ -71,14 +84,117 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             a.state = next;
             Ok(Response::Ok)
         }),
-        Request::Resume { aid } => with_agent(ctx, aid, |a| {
-            let next = state::transition(a.state, state::Event::Unfreeze)?;
-            if let Some(pid) = a.pid {
-                let _ = unsafe { libc::kill(pid as i32, libc::SIGCONT) };
-            }
-            a.state = next;
-            Ok(Response::Ok)
-        }),
+        Request::Suspend { aid, deep: true } => suspend_deep(ctx, aid),
+        Request::Resume { aid } => {
+            // 档位判定(锁内);DEEP 走重建(锁外 IO),轻量走原路径
+            let deep_entry = {
+                let t = ctx.table.lock().unwrap();
+                match t.get(aid) {
+                    None => return Response::Err { code: abi::ESRCH, message: format!("无此 agent: {aid}") },
+                    Some(a) => match a.state {
+                        AgentState::Suspended { deep: false } => None,
+                        AgentState::Suspended { deep: true } => Some(crate::checkpoint::Entry {
+                            name: a.name.clone(),
+                            parent: a.parent,
+                            quota: a.quota,
+                            args: a.args.clone(),
+                            bundle_path: a.bundle_path.clone(),
+                            suspend_deep: true,
+                        }),
+                        other => {
+                            return Response::Err { code: abi::EINVAL, message: format!("仅 Suspended 可 resume,当前 {other:?}") }
+                        }
+                    },
+                }
+            };
+            let Some(e) = deep_entry else {
+                return with_agent(ctx, aid, |a| {
+                    let next = state::transition(a.state, state::Event::Unfreeze)?;
+                    if let Some(pid) = a.pid {
+                        let _ = unsafe { libc::kill(pid as i32, libc::SIGCONT) };
+                    }
+                    a.state = next;
+                    Ok(Response::Ok)
+                });
+            };
+            // DEEP 重建(spec §3.4):bundle → cgroup → fork_exec(+RONGOS_CHECKPOINT)→ 入表
+            let bundle = PathBuf::from(&e.bundle_path);
+            let (_, entry) = match manifest::load_bundle(&bundle) {
+                Ok(x) => x,
+                Err(msg) => {
+                    // 失败回退:表条目原样保持 SUSPENDED(DEEP),checkpoint/entry 不删
+                    return Response::Err { code: abi::EINVAL, message: format!("resume bundle 加载失败: {msg}") };
+                }
+            };
+            let cg = if ctx.cgroup_enabled {
+                match cgroup::create(aid, &e.quota) {
+                    Ok(d) => Some(d),
+                    Err(err) => return Response::Err { code: abi::EINVAL, message: format!("resume cgroup 重建失败: {err}") },
+                }
+            } else {
+                None
+            };
+            let cp_path = crate::checkpoint::path_for(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
+            let env = [
+                (abi::ENV_AID, aid.to_string()),
+                ("RONGOS_SOCK", abi::sock_path()),
+                (abi::ENV_CHECKPOINT, cp_path.to_string_lossy().into_owned()),
+            ];
+            let pid = match crate::spawn::fork_exec(&entry, &e.args, &env, cg.as_deref()) {
+                Ok(p) => p,
+                Err(err) => {
+                    if let Some(d) = &cg {
+                        cgroup::destroy(d);
+                    }
+                    return Response::Err { code: abi::EINVAL, message: format!("resume 启动失败: {err}") };
+                }
+            };
+            let resp = {
+                let mut t = ctx.table.lock().unwrap();
+                // 父复检先于 get_mut(同一锁段;两段借用不重叠则借用检查可通过)
+                let parent = if e.parent != 0 {
+                    match t.get(e.parent) {
+                        Some(p) if p.state != AgentState::Zombie => e.parent,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                let Some(a) = t.get_mut(aid) else {
+                    // 竞态:resume 期间条目被 wait 兜底回收(DEEP 无 Zombie 路径,理论上不可达,防御)
+                    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                    if let Some(d) = &cg {
+                        cgroup::destroy(d);
+                    }
+                    return Response::Err { code: abi::ESRCH, message: format!("无此 agent: {aid}") };
+                };
+                a.parent = parent;
+                match state::transition(a.state, state::Event::Unfreeze) {
+                    Ok(next) => {
+                        a.state = next;
+                        a.pid = Some(pid);
+                        a.cgroup = cg;
+                        a.pending_reason = None;
+                        a.zombied_at = None;
+                        a.escalating = false;
+                        a.exit = None;
+                        Response::Ok
+                    }
+                    Err(msg) => {
+                        // 竞态:重建期间状态被改(kill→Zombie)。杀多余进程,条目保持现状。
+                        let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                        if let Some(d) = &cg {
+                            cgroup::destroy(d);
+                        }
+                        return Response::Err { code: abi::EINVAL, message: format!("resume 与终止竞争: {msg}") };
+                    }
+                }
+            };
+            // 离开 DEEP:entry.toml 删除(不变式:entry 存在 ⇔ 表中存在 SUSPENDED(DEEP));锁外 IO
+            crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
+            publish(ctx);
+            resp
+        }
         Request::Kill { aid, tree } => {
             // 不存在 → ESRCH;Zombie → Ok(无操作,M1 Task 8 已裁定);活体 → terminate
             let known = ctx.table.lock().unwrap().get(aid).is_some();
@@ -95,14 +211,22 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                         .collect()
                 };
                 for (v, reason) in victims {
-                    terminate(ctx, v, reason);
+                    if terminate(ctx, v, reason) {
+                        // DEEP 直杀:entry.toml 同步出清(不变式:entry 存在 ⇔ 表中存在 SUSPENDED(DEEP));
+                        // reparent 已在 terminate 锁段内完成,此处锁外 IO + publish
+                        crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), v);
+                        publish(ctx);
+                    }
                 }
             } else {
-                terminate(ctx, aid, ExitReason::Other);
+                if terminate(ctx, aid, ExitReason::Other) {
+                    crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
+                    publish(ctx);
+                }
             }
             Response::Ok
         }
-        Request::Checkpoint { aid, payload, .. } => {
+        Request::Checkpoint { aid, payload, suspend } => {
             // 校验在锁内(状态/限额),文件 I/O 在锁外(publish 同款纪律)
             let verdict: std::result::Result<(), (u16, String)> = {
                 let t = ctx.table.lock().unwrap();
@@ -120,10 +244,46 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             if let Err((code, message)) = verdict {
                 return Response::Err { code, message };
             }
-            match crate::checkpoint::store(aid, &payload) {
-                Ok(_) => Response::Ok,
-                Err(e) => Response::Err { code: abi::EINVAL, message: format!("checkpoint 落盘失败: {e}") },
+            if let Err(e) = crate::checkpoint::store(aid, &payload) {
+                return Response::Err { code: abi::EINVAL, message: format!("checkpoint 落盘失败: {e}") };
             }
+            if !suspend {
+                return Response::Ok;
+            }
+            // suspend checkpoint(spec §3.1 步 4):锁内落定 DeepFreeze → 锁外写 entry
+            // → 锁内清 pid → SIGKILL + 显式 waitpid(防 reaper 抢尸进 pending_exits)→ publish。
+            // 注:协作窗口内状态保持 Running(suspend_deep 不预转,超时降级的 Freeze 才合法),
+            // SUSPENDED(DEEP) 在此刻落定——suspend_done 轮询的就是这一状态 + pid 已清。
+            let snapshot = {
+                let mut t = ctx.table.lock().unwrap();
+                let a = t.get_mut(aid).expect("verdict 已确认在表");
+                match state::transition(a.state, state::Event::DeepFreeze) {
+                    Ok(next) => a.state = next,
+                    Err(e) => return Response::Err { code: abi::EINVAL, message: e },
+                }
+                crate::checkpoint::Entry {
+                    name: a.name.clone(),
+                    parent: a.parent,
+                    quota: a.quota,
+                    args: a.args.clone(),
+                    bundle_path: a.bundle_path.clone(),
+                    suspend_deep: true,
+                }
+            };
+            if let Err(e) = crate::checkpoint::store_entry_under(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid, &snapshot) {
+                return Response::Err { code: abi::EINVAL, message: format!("entry.toml 落盘失败: {e}") };
+            }
+            let kill_pid = {
+                let mut t = ctx.table.lock().unwrap();
+                t.get_mut(aid).and_then(|a| a.pid.take())
+            };
+            if let Some(p) = kill_pid {
+                let _ = unsafe { libc::kill(p as i32, libc::SIGKILL) };
+                let mut st = 0i32;
+                let _ = unsafe { libc::waitpid(p as i32, &mut st, 0) };
+            }
+            publish(ctx);
+            Response::Ok
         }
         Request::Wait { aid } => {
             let mut t = ctx.table.lock().unwrap();
@@ -239,6 +399,8 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             zombied_at: None,
             escalating: false,
             exit: None,
+            args: spec.args.clone(),
+            bundle_path: spec.bundle_path.clone(),
         });
         if let Some((status, _)) = ctx.pending_exits.lock().unwrap().remove(&pid) {
             // 早退对账:按暂存 status 直接收尸(reaper 不会再见到该 pid)
@@ -256,30 +418,97 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(quota.wall_ms));
-            terminate(&ctx2, aid, ExitReason::WallClockExceeded);
+            if terminate(&ctx2, aid, ExitReason::WallClockExceeded) {
+                // wall 打在 DEEP 条目上同为直杀:entry.toml 同步出清(不变式同 kill 路径)
+                crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
+                publish(&ctx2);
+            }
         });
     }
     Response::Spawned(aid)
 }
 
+/// 协作式深挂起(spec §3.1/§3.2):SIGUSR1 请求 → 等待该 agent 的 suspend checkpoint
+/// (连接线程内同步轮询;suspend_timeout 到期降级)。Ok = 深挂起完成或已诚实降级。
+fn suspend_deep(ctx: &Arc<Ctx>, aid: Aid) -> Response {
+    let pid = {
+        let t = ctx.table.lock().unwrap();
+        match t.get(aid) {
+            Some(a) => a.pid,
+            None => return Response::Err { code: abi::ESRCH, message: format!("无此 agent: {aid}") },
+        }
+        // 协作窗口内状态保持 Running:DeepFreeze 由 suspend checkpoint 到达时落定
+        // (Checkpoint 臂),超时降级的 Freeze(仅 Running 合法)才走得通(spec §3.2)
+    };
+    let Some(pid) = pid else {
+        return Response::Err { code: abi::EINVAL, message: "无 pid,不可深挂起".into() };
+    };
+    let _ = unsafe { libc::kill(pid as i32, libc::SIGUSR1) };
+    let deadline = std::time::Instant::now() + ctx.suspend_timeout;
+    while std::time::Instant::now() < deadline {
+        if suspend_done(ctx, aid) {
+            return Response::Ok;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // 截止前最后一查(checkpoint 与超时赛跑的窄窗口)
+    if suspend_done(ctx, aid) {
+        return Response::Ok;
+    }
+    // 降级(spec §3.2):SIGSTOP 转轻量档。Running 才可 Freeze——协作窗口内 agent
+    // 仍 Running;若恰好已被 kill→Zombie,transition 报错走 Err。
+    with_agent(ctx, aid, |a| {
+        let next = state::transition(a.state, state::Event::Freeze)?;
+        let _ = unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+        a.state = next;
+        Ok(Response::Ok)
+    })
+}
+
+/// 该 agent 的深挂起是否已落定(状态深档 + pid 已清)
+fn suspend_done(ctx: &Arc<Ctx>, aid: Aid) -> bool {
+    let t = ctx.table.lock().unwrap();
+    match t.get(aid) {
+        Some(a) => matches!(a.state, AgentState::Suspended { deep: true }) && a.pid.is_none(),
+        None => false,
+    }
+}
+
 /// 统一终止入口:优雅(SIGTERM)→ 2s 后强制(SIGKILL)。Task 8 供 kill/wall 复用。
-pub(crate) fn terminate(ctx: &Arc<Ctx>, aid: Aid, reason: ExitReason) {
+/// 返回是否发生 DEEP 直杀(调用方须锁外 remove_entry + publish)。
+pub(crate) fn terminate(ctx: &Arc<Ctx>, aid: Aid, reason: ExitReason) -> bool {
+    let mut deep_killed = false;
     let pid = {
         let mut t = ctx.table.lock().unwrap();
-        let Some(a) = t.get_mut(aid) else { return };
+        let Some(a) = t.get_mut(aid) else { return deep_killed };
+        if a.pid.is_none() {
+            if matches!(a.state, AgentState::Suspended { deep: true }) {
+                // DEEP kill(spec §3.4):无进程可杀,直接 Zombie(exit 无 code/signal,
+                // reason 用登记值,无登记用本次参数)。reparent 须持锁(此处持表锁):
+                // 孤儿挂靠 init;调用方据返回值在锁外清 entry.toml + publish。
+                let reason = a.pending_reason.take().unwrap_or(reason);
+                a.exit = Some(ExitStatus { code: None, signal: None, reason });
+                a.state = AgentState::Zombie;
+                a.zombied_at = Some(std::time::Instant::now());
+                a.escalating = false;
+                t.reparent_children(aid);
+                deep_killed = true;
+            }
+            return deep_killed;
+        }
         if !matches!(a.state, AgentState::New | AgentState::Running | AgentState::Suspended { .. }) {
-            return;
+            return deep_killed;
         }
         if a.pending_reason.is_none() {
             a.pending_reason = Some(reason);
         }
         if a.escalating {
-            return; // 升级线程已在途:重复 kill/wall 不叠线程,由在途线程兜底
+            return deep_killed; // 升级线程已在途:重复 kill/wall 不叠线程,由在途线程兜底
         }
         a.escalating = true;
         a.pid
     };
-    let Some(pid) = pid else { return };
+    let Some(pid) = pid else { return deep_killed };
     let _ = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     let ctx2 = ctx.clone();
     std::thread::spawn(move || {
@@ -295,6 +524,7 @@ pub(crate) fn terminate(ctx: &Arc<Ctx>, aid: Aid, reason: ExitReason) {
             let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
     });
+    deep_killed
 }
 
 fn reaper_loop(ctx: Arc<Ctx>) {
@@ -313,6 +543,14 @@ fn reaper_loop(ctx: Arc<Ctx>) {
                 ctx.pending_exits.lock().unwrap().insert(pid as u32, (status, 0));
                 continue;
             };
+            if matches!(a.state, AgentState::Suspended { deep: true }) {
+                // 深挂起收尾:进程已死但 agent 是挂起态(协作窗口内的残留尸体、
+                // 或 resume 失败回退路径的旧尸)。状态保持,不 reparent(SUSPENDED 是活体)。
+                a.pid = None;
+                drop(t);
+                publish(&ctx);
+                continue;
+            }
             if state::transition(a.state, state::Event::Terminate).is_err() {
                 continue; // 已 Zombie
             }

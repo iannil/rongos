@@ -23,6 +23,11 @@ pub fn entry_path_for(root: &Path, aid: Aid) -> PathBuf {
     root.join(aid.to_string()).join("entry.toml")
 }
 
+/// 离开 SUSPENDED(DEEP) 时删除 entry.toml(不变式收口;文件不存在亦视为成功)
+pub fn remove_entry(root: &Path, aid: Aid) {
+    let _ = std::fs::remove_file(entry_path_for(root, aid));
+}
+
 /// 表持久化条目(spec §3.3 最小字段)。suspend_deep=false 的 entry 不存在——
 /// 轻量挂起不留 entry(状态留内存,M1 语义)。
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

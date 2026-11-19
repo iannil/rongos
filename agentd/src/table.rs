@@ -29,6 +29,9 @@ pub struct Agent {
     /// 已有 SIGTERM 升级线程在途(终审 triage:兜底线程无上界 → 每 agent 至多一个)
     pub escalating: bool,
     pub exit: Option<ExitStatus>,
+    /// spawn 时的参数与 bundle 路径(DEEP entry 快照源;不进 AgentInfo)
+    pub args: Vec<String>,
+    pub bundle_path: String,
 }
 
 pub struct Table {
@@ -126,6 +129,36 @@ impl Table {
             })
             .collect()
     }
+
+    /// 启动扫描重建(spec §3.3):entry → SUSPENDED(DEEP) 条目,无 pid 无 cgroup;
+    /// 父不在表(未活过重启)→ 挂靠 init;next_aid 越过最大已见 aid(alloc 避让)。
+    pub fn adopt_suspended(&mut self, entries: Vec<(Aid, crate::checkpoint::Entry)>) {
+        for (aid, e) in entries {
+            self.next_aid = self.next_aid.max(aid + 1);
+            self.agents.insert(aid, Agent {
+                aid,
+                parent: e.parent,
+                name: e.name,
+                state: AgentState::Suspended { deep: true },
+                quota: e.quota,
+                pid: None,
+                cgroup: None,
+                wall_deadline: None,
+                pending_reason: None,
+                zombied_at: None,
+                escalating: false,
+                exit: None,
+                args: e.args,
+                bundle_path: e.bundle_path,
+            });
+        }
+        let aids: std::collections::HashSet<Aid> = self.agents.keys().copied().collect();
+        for a in self.agents.values_mut() {
+            if a.parent != 0 && !aids.contains(&a.parent) {
+                a.parent = 0;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -148,9 +181,10 @@ mod tests {
             zombied_at: None,
             escalating: false,
             exit: None,
+            args: vec![],
+            bundle_path: String::new(),
         }
     }
-
     #[test]
     fn reparent_children_moves_live_and_zombie_kids_to_init() {
         let mut t = Table::new();
@@ -204,5 +238,24 @@ mod tests {
         assert!(t.agents.contains_key(&3), "活体不动");
         assert!(zombie_expired(now - ZOMBIE_GRACE, now));
         assert!(!zombie_expired(now - ZOMBIE_GRACE + Duration::from_millis(1), now));
+    }
+
+    #[test]
+    fn adopt_suspended_rebuilds_avoids_aid_and_reparents_orphans() {
+        let mut t = Table::new();
+        // e1→aid 7 挂靠 3(3 被一并采纳,保持挂靠);e2→aid 3 挂靠 9(不在表,挂靠 init)
+        let e1 = crate::checkpoint::Entry {
+            name: "c1".into(), parent: 3, quota: Quota { cpu_ms: 100, mem_bytes: 1, wall_ms: 0 },
+            args: vec!["x".into()], bundle_path: "/agents/c".into(), suspend_deep: true,
+        };
+        let e2 = crate::checkpoint::Entry { name: "c2".into(), parent: 9, ..e1.clone() };
+        t.adopt_suspended(vec![(7, e1), (3, e2)]);
+        assert_eq!(t.agents[&3].state, AgentState::Suspended { deep: true });
+        assert_eq!(t.agents[&3].pid, None, "重建条目无进程");
+        assert_eq!(t.agents[&3].quota.cpu_ms, 100, "quota 从 entry 恢复");
+        assert_eq!(t.agents[&3].parent, 0, "父 9 不在表 → 挂靠 init");
+        assert_eq!(t.agents[&7].parent, 3, "父 3 在表 → 保持挂靠");
+        assert_eq!(t.next_aid, 8, "alloc_aid 避让:越过最大已见 aid");
+        assert_eq!(t.alloc_aid(), 8);
     }
 }
