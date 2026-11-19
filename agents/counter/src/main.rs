@@ -3,6 +3,10 @@
 //! 计数作为 payload 调 checkpoint_suspend——agentd 落盘+写 entry 后终止本进程
 //! (SUSPENDED(DEEP))。resume 时经 RONGOS_CHECKPOINT 读回 tick 计数续跑:
 //! 状态语义归 agent,OS 只存取 payload 与交付路径。
+//!
+//! 已接受原型语义(defer-M3b/内核化台账):降级 SIGSTOP→resume 后残留的 SUSPEND_FLAG
+//! 会让 agent 在下次轮询时自发完成一次深挂起——spec §3.2/§3.4 未定义该交互,
+//! 信号协议修正(如 SIGCONT 清标志)超出本轮范围。
 fn main() {
     // M3a(Task 2 审查 Minor-① 收口):启动首行显式预装 SIGUSR1 handler。
     // 惰性安装(首次 call())存在"suspend 请求先到、handler 未装"的窗口,
@@ -35,6 +39,9 @@ fn main() {
             let payload = format!("tick {n}");
             if let Err(e) = librongos::checkpoint_suspend(payload.as_bytes()) {
                 println!("[aid={aid} counter] checkpoint_suspend 失败: {e:?}");
+                // 防毒(I-4):服务端拒绝时清标志,防止热循环重试;成功路径无需清——
+                // 成功后 agentd 终止本进程(SIGKILL),标志随进程消亡。
+                librongos::clear_suspend_requested();
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(500));

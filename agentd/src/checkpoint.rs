@@ -23,9 +23,14 @@ pub fn entry_path_for(root: &Path, aid: Aid) -> PathBuf {
     root.join(aid.to_string()).join("entry.toml")
 }
 
-/// 离开 SUSPENDED(DEEP) 时删除 entry.toml(不变式收口;文件不存在亦视为成功)
+/// 离开 SUSPENDED(DEEP) 时删除 entry.toml(不变式收口;文件不存在视为正常)。
+/// 非 NotFound 的失败(M-5)打一行 stderr:静默丢错会让不变式破口无迹可查。
 pub fn remove_entry(root: &Path, aid: Aid) {
-    let _ = std::fs::remove_file(entry_path_for(root, aid));
+    if let Err(e) = std::fs::remove_file(entry_path_for(root, aid)) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("[agentd] remove_entry(aid={aid}) 失败: {e}");
+        }
+    }
 }
 
 /// 表持久化条目(spec §3.3 最小字段)。suspend_deep=false 的 entry 不存在——

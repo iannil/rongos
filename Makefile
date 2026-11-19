@@ -3,7 +3,7 @@ IMAGE := rongos/build
 KERNEL_VER := 6.12.8
 KERNEL_DIR := kernel/linux-$(KERNEL_VER)
 
-.PHONY: all build-image kernel-bzImage image run test clean
+.PHONY: all build-image kernel-bzImage image run test test-cargo clean
 
 all: kernel-bzImage
 
@@ -81,6 +81,14 @@ test: image
 	sh tests/run-qemu.sh family /tmp/rongos-family.log "reason=ParentKilled"
 	sh tests/run-qemu.sh checkpoint /tmp/rongos-checkpoint.log "tick=2"
 	sh tests/run-qemu.sh agentd_crash /tmp/rongos-crash.log "agentd died"
+
+# 宿主侧 cargo 全量测试(容器;I-1 审查:cargo test 不链接无测试的纯 bin 成员,
+# counter 须先单独构建,否则 m3_suspend 的二进制存在性断言在 fresh clone 必红。
+# registry 挂载按镜像实际 CARGO_HOME=/usr/local/cargo)
+test-cargo:
+	docker run --rm --platform linux/amd64 -v $(CURDIR):/w \
+	  -v $$HOME/.cargo/registry:/usr/local/cargo/registry -w /w $(IMAGE) sh -c \
+	  'cargo build -p agent-counter --target x86_64-unknown-linux-musl --offline && cargo test --target x86_64-unknown-linux-musl --offline 2>&1 | grep "test result" | grep -v "0 passed; 0 failed"'
 
 clean:
 	rm -rf build

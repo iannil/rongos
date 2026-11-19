@@ -39,6 +39,12 @@ pub fn suspend_requested() -> bool {
     SUSPEND_FLAG.load(Ordering::Relaxed)
 }
 
+/// checkpoint_suspend 被服务端拒绝时由 agent 主动清标志:防止主循环对毒 flag 热循环重试
+/// (成功路径无需清——agentd 随即 SIGKILL 终止该进程,标志随进程消亡)
+pub fn clear_suspend_requested() {
+    SUSPEND_FLAG.store(false, Ordering::Relaxed);
+}
+
 pub fn call(req: Request) -> Result<Response, AbiError> {
     install_suspend_handler();
     let mut s = UnixStream::connect(sock_path()).map_err(|e| AbiError::Io(e.to_string()))?;
