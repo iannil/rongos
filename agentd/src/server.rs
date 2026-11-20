@@ -181,6 +181,10 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                                 a.zombied_at = None;
                                 a.escalating = false;
                                 a.exit = None;
+                                // fix-now I-2:wall_deadline 同步重置——裁定 resume 起算新预算
+                                // (镜像 do_spawn 的 now+wall_ms 形态;线程在锁外 Ok 臂重挂)
+                                a.wall_deadline = (e.quota.wall_ms > 0)
+                                    .then(|| std::time::Instant::now() + Duration::from_millis(e.quota.wall_ms));
                                 // I-2:重建进程若在 fork_exec→入表窗口内已死,reaper 按 pid
                                 // 对不中(条目彼时 pid=None),尸体被暂存——镜像 do_spawn 对账
                                 if let Some((status, _)) = ctx.pending_exits.lock().unwrap().remove(&pid) {
@@ -210,6 +214,24 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             match resp {
                 Ok(r) => {
                     publish(ctx);
+                    // fix-now I-2:跨重启 resume 须重挂 wall 定时器线程——原线程已随
+                    // agentd 进程消失,不重挂则 quota_wall_ms>0 的 agent 永不
+                    // WallClockExceeded(静默豁免)。裁定:resume 起算新预算——重启后
+                    // 原 spawn 时刻已不存在,resume 是唯一可实现的新预算起算点。
+                    // 同 boot 内原 spawn 线程仍在途且到期更早,先到者生效;后到的本
+                    // 线程 terminate 返回 false 自然空转,不叠杀。
+                    if e.quota.wall_ms > 0 {
+                        let ctx2 = ctx.clone();
+                        let wall_ms = e.quota.wall_ms;
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(wall_ms));
+                            if terminate(&ctx2, aid, ExitReason::WallClockExceeded) {
+                                // wall 打在 DEEP 条目上同为直杀:entry.toml 同步出清(不变式同 kill 路径)
+                                crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
+                                publish(&ctx2);
+                            }
+                        });
+                    }
                     r
                 }
                 Err((code, message)) => Response::Err { code, message },
