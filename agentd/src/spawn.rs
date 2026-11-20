@@ -40,7 +40,8 @@ pub fn fork_exec(
     for (k, v) in env {
         envs.push(CString::new(format!("{k}={v}")).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "环境值含 NUL"))?);
     }
-    // cgroup 入组:调用方传 cgroup 目录(M1 attach 语义),实际写入其下 cgroup.procs 文件
+    // cgroup 入组:调用方传 cgroup 目录,实际写入其下 cgroup.procs 文件
+    // (M2 起为 exec 前入组,进程从第一条指令起受限;旧称"attach 语义"已消亡)
     let procs_c = cgroup_procs
         .map(|p| CString::new(p.join("cgroup.procs").as_os_str().as_bytes()))
         .transpose()

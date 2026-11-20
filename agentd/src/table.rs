@@ -92,6 +92,7 @@ impl Table {
 
     /// root 及其全部活体后代(New/Running/Suspended),含 root,按 aid 升序。
     /// Zombie 后代视为已死:不可达其子(spec §6 级联沿活链传播)。
+    /// 不变式:parent 只能指向已存在的更小 aid(aid 单调分配),故无环;root 不在表时调用方已先 ESRCH。
     pub fn subtree_live(&self, root: Aid) -> Vec<Aid> {
         let mut out = vec![root];
         let mut i = 0;
