@@ -106,13 +106,15 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
             println!("ok aid={aid} tree");
             Ok(true)
         }
-        ["agent", op @ ("suspend" | "resume"), a] => {
+        ["agent", "suspend", rest @ ..] => {
+            let (aid, deep) = parse_suspend_args(rest)?;
+            librongos::suspend(aid, deep).map_err(fmt_err)?;
+            println!("ok aid={aid}{}", if deep { " deep" } else { "" });
+            Ok(true)
+        }
+        ["agent", "resume", a] => {
             let aid = parse_aid(a)?;
-            let r = match *op {
-                "suspend" => librongos::suspend(aid, false),
-                _ => librongos::resume(aid),
-            };
-            r.map_err(fmt_err)?;
+            librongos::resume(aid).map_err(fmt_err)?;
             println!("ok aid={aid}");
             Ok(true)
         }
@@ -129,14 +131,33 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
 fn print_help() {
     println!("agent spawn <bundle> [key=val ...] [-- <agent 参数...>]");
     println!("  支持的配额键:quota_cpu_ms quota_mem_bytes quota_wall_ms");
-    println!("agent kill <aid> [tree]      # tree=级联终止全部活体后代");
     println!("  spawn 父子键:parent=<aid> inherit=true|false");
-    println!("agent ls | info <aid> | suspend <aid> | resume <aid> | kill <aid> | wait <aid> | self");
+    println!("agent kill <aid> [tree]      # tree=级联终止全部活体后代");
+    println!("agent suspend <aid> [deep]   # deep=协作深挂起:checkpoint 落盘后终止进程,跨重启可 resume");
+    println!("agent ls | info <aid> | resume <aid> | wait <aid> | self");
     println!("exit | help");
 }
 
 fn parse_aid(s: &str) -> Result<u32, String> {
     s.parse::<u32>().map_err(|_| format!("aid 非法: {s}"))
+}
+
+/// state 显示口径(spec §3.5):SUSPENDED 档带 deep 标记,其余沿用 Debug 拼写
+fn state_label(s: &abi::AgentState) -> String {
+    match s {
+        abi::AgentState::Suspended { deep: true } => "SUSPENDED deep=1".into(),
+        abi::AgentState::Suspended { deep: false } => "SUSPENDED".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// suspend 参数:(aid, deep);"deep" 是唯一开关,多余 token 拒绝
+fn parse_suspend_args(rest: &[&str]) -> Result<(u32, bool), String> {
+    match rest {
+        [a] => Ok((parse_aid(a)?, false)),
+        [a, "deep"] => Ok((parse_aid(a)?, true)),
+        _ => Err("用法: agent suspend <aid> [deep]".into()),
+    }
 }
 
 pub(crate) struct SpawnOpts {
@@ -194,8 +215,8 @@ fn fmt_info(i: &AgentInfo) -> String {
     let pid = i.pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into());
     let exit = i.exit.map(|e| fmt_exit(&e)).unwrap_or_else(|| "none".into());
     format!(
-        "aid={} parent={} name={} state={:?} pid={} quota=(cpu_ms={},mem_bytes={},wall_ms={}) exit={}",
-        i.aid, i.parent, i.name, i.state, pid, i.quota.cpu_ms, i.quota.mem_bytes, i.quota.wall_ms, exit
+        "aid={} parent={} name={} state={} pid={} quota=(cpu_ms={},mem_bytes={},wall_ms={}) exit={}",
+        i.aid, i.parent, i.name, state_label(&i.state), pid, i.quota.cpu_ms, i.quota.mem_bytes, i.quota.wall_ms, exit
     )
 }
 
@@ -249,5 +270,23 @@ mod tests {
         assert!(matches!(run_line("exit", true), Flow::Exit));
         assert!(matches!(run_line(" bogus ", true), Flow::Failed));
         assert!(matches!(run_line("agent self", true), Flow::Continue));
+    }
+
+    #[test]
+    fn suspend_args_parse_deep_flag() {
+        assert_eq!(super::parse_suspend_args(&["1"]).unwrap(), (1, false));
+        assert_eq!(super::parse_suspend_args(&["12", "deep"]).unwrap(), (12, true));
+        assert!(super::parse_suspend_args(&["x"]).is_err());
+        assert!(super::parse_suspend_args(&["1", "deep", "extra"]).is_err());
+        assert!(super::parse_suspend_args(&[]).is_err());
+    }
+
+    #[test]
+    fn state_label_suspended_deep_marker() {
+        // 显示口径 spec §3.5:SUSPENDED deep=1 / SUSPENDED;其余状态沿用 Debug 拼写
+        assert_eq!(state_label(&abi::AgentState::Suspended { deep: true }), "SUSPENDED deep=1");
+        assert_eq!(state_label(&abi::AgentState::Suspended { deep: false }), "SUSPENDED");
+        assert_eq!(state_label(&abi::AgentState::Running), "Running");
+        assert_eq!(state_label(&abi::AgentState::Zombie), "Zombie");
     }
 }

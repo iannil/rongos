@@ -5,7 +5,7 @@ out=$(agsh -c "agent spawn /agents/counter") || fail spawn
 echo "$out" | grep -q "spawned aid=1" || fail "spawn 输出: $out"
 sleep 2
 agsh -c "agent suspend 1" > /dev/null || fail suspend
-i=$(agsh -c "agent info 1"); echo "$i" | grep -q "state=Suspended" || fail "suspend 状态: $i"
+i=$(agsh -c "agent info 1"); echo "$i" | grep -q "state=SUSPENDED" || fail "suspend 状态: $i"
 sleep 2
 agsh -c "agent resume 1" > /dev/null || fail resume
 i=$(agsh -c "agent info 1"); echo "$i" | grep -q "state=Running" || fail "resume 状态: $i"
