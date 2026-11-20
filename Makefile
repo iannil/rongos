@@ -87,10 +87,14 @@ test: image
 # 宿主侧 cargo 全量测试(容器;I-1 审查:cargo test 不链接无测试的纯 bin 成员,
 # counter 须先单独构建,否则 m3_suspend 的二进制存在性断言在 fresh clone 必红。
 # registry 挂载按镜像实际 CARGO_HOME=/usr/local/cargo)
+# 闸门裁定(fix-now I-1):cargo test 直跑、退出码直通(POSIX make:recipe 行非零
+# 即失败)——不接 grep 显示管道:管道退出码取末位命令,红测试 FAILED 行不含排除串
+# 被 grep -v 放行 → make 洗白成 exit 0;且全绿行自身含 "0 passed; 0 failed" 子串
+# 会被该排除串误滤。
 test-cargo:
 	docker run --rm --platform linux/amd64 -v $(CURDIR):/w \
 	  -v $$HOME/.cargo/registry:/usr/local/cargo/registry -w /w $(IMAGE) sh -c \
-	  'cargo build -p agent-counter --target x86_64-unknown-linux-musl --offline && cargo test --target x86_64-unknown-linux-musl --offline 2>&1 | grep "test result" | grep -v "0 passed; 0 failed"'
+	  'cargo build -p agent-counter --target x86_64-unknown-linux-musl --offline && cargo test --target x86_64-unknown-linux-musl --offline'
 
 clean:
 	rm -rf build
