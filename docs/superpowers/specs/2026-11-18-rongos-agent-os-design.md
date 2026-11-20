@@ -157,6 +157,7 @@ OS 不窥探 agent 内部状态(CRIU 式透明检查点),而要求 agent 自己�
 ## 10. 错误处理
 
 - **agentd 崩溃** = 系统级故障:init 检测到 agentd 退出即重启系统。v0 不做 agent 表恢复,诚实声明单点;这是内核化后由内核解决的第一课。
+- **agentd/系统重启**:SUSPENDED(DEEP) agent 存活可 resume(checkpoint 目录 entry.toml 扫描重建,最小持久化);Running agent 丢失(诚实单点对活进程仍然成立);Zombie 不恢复——M3a 修订,取代本节上文"v0 不做 agent 表恢复"的绝对表述
 - **agent 崩溃**:进 ZOMBIE,exit code 与信号记录在案,`agent_wait` 回收;长期无人回收由 agentd 兜底回收。
 - **spawn 失败**:EINVAL 返回调用方,不留半成品。
 - **权限**:v0 单用户,UDS socket 限 root;EPERM 语义保留在 ABI,留给多用户阶段。

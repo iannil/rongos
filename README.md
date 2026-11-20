@@ -37,10 +37,14 @@ agent 的 proc 视图由系统导出在 `/proc/fs/agents/<aid>`(agsh 本身无�
 ## 测试
 
 ```sh
-make test        # QEMU 端到端:生命周期 / suspend-resume / 三类配额 / 父子与级联 / 检查点 / agentd 崩溃守护
+make test        # QEMU 端到端:生命周期 / suspend-resume / deep_suspend / 三类配额 / 父子与级联 / 检查点 / agentd 崩溃守护
 # docker 直跑 cargo 的前置:需先有 rongos/build 镜像——先 `make build-image`(或先跑任一 make 目标触发构建)
 docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w rongos/build cargo test   # 宿主级单元与集成
 ```
+
+| 场景 | 链路 |
+|---|---|
+| `deep_suspend` | `agent suspend <aid> deep` → 杀 QEMU → 重启 → `agent resume` 仍见 SUSPENDED deep=1 → resume 后 counter 从 checkpoint 续值 |
 
 ## 布局
 
@@ -60,4 +64,4 @@ docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w rongos/build cargo tes
 
 - [x] M1 单 agent 生命周期 + cpu/mem/wall 配额 + /proc/fs/agents
 - [x] M2 父子 agent 与配额继承(min)、tree 级联终止、孤儿挂靠 init、ZOMBIE 兜底回收(10s)、agent_checkpoint 协作式检查点
-- [ ] M3 深度挂起跨重启存活、推理网关、LLM agent + token 配额
+- [ ] M3 深度挂起跨重启存活、推理网关、LLM agent + token 配额(M3a 已交付:`agent suspend deep` 协作式深挂起——agent checkpoint 后进程终止,重启经 checkpoint 目录 entry.toml 扫描重建 SUSPENDED(DEEP),`agent resume` 跨重启从 checkpoint 续值)
