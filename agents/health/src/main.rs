@@ -193,4 +193,11 @@ mod tests {
         a.state = AgentState::Suspended { deep: true };
         assert!(matches!(judge(&a, &[9 << 20, 10 << 20, 11 << 20], 0, 0), Verdict::Ok(_)));
     }
+
+    #[test]
+    fn idle_rule_gated_on_full_rss_window() {
+        // 窗空(短命刚 spawn)+ wall 已超 10s → idle 规则不判(RSS 窗满门)
+        let v = judge(&running(9), &[], 0, 15000);
+        assert!(matches!(v, Verdict::Ok(_)));
+    }
 }

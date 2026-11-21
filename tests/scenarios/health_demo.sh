@@ -44,9 +44,13 @@ hp=$(agsh -c "agent ls" | grep "name=health" | sed -n 's/.*pid=\([0-9]*\).*/\1/p
 kill -0 "$hp" 2>/dev/null || fail "③ health 进程不在(pid=$hp)"
 # 出清(跨轮残留教训,实测 m5-test1 health_demo FAIL → m5-test2 lifecycle FAIL):
 # counter 深档条目若残留持久盘,下一轮 make test 的 lifecycle 会因 scan_suspended
-# adopt 挤占 aid 编号而 spawned aid=1 锚点失守。kill 对 SUSPENDED(DEEP) 条目是
-# 直杀(表内出清 + entry.toml 同步删除);memhog 无 entry(不协作,降级 SIGSTOP
-# 轻档,无盘面),health 自身无盘面——出清后盘上无任何 health_demo 残留。
+# adopt 挤占 aid 编号而 spawned aid=1 锚点失守;且旧条目被 adopt 后下一轮本场景
+# ②判据会被旧 SUSPENDED deep=1 假阳性命中(测试变哑)。kill 对 SUSPENDED(DEEP)
+# 条目是直杀(表内出清 + entry.toml 同步删除);memhog 无 entry(不协作,降级
+# SIGSTOP 轻档,无盘面),health 自身无盘面——出清后盘上无任何 health_demo 残留。
+# 出清失败必须 fail(否则毒性双向残留:下一轮 lifecycle 锚点 + 本场景假阳性)。
 ca=$(agsh -c "agent ls" | grep "name=counter" | sed -n 's/^aid=\([0-9]*\) .*/\1/p')
-[ -n "$ca" ] && agsh -c "agent kill $ca" > /dev/null
+if [ -n "$ca" ]; then
+  agsh -c "agent kill $ca" > /dev/null || fail "⑤出清失败(aid=$ca)"
+fi
 echo "TEST-RESULT pass health_demo"
