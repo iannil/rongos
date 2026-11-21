@@ -26,7 +26,7 @@ KARCH_x86_64 := x86_64
 KARCH_aarch64 := arm64
 
 .PHONY: all build-image build-image-aarch64 kernel-bzImage image image-aarch64 \
-  bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 \
+  bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 demo \
   test-cargo test-cargo-aarch64 clean
 
 all: kernel-bzImage
@@ -178,6 +178,27 @@ test-aarch64: image-aarch64
 	$(TEST_A64_ENV) sh tests/run-qemu.sh agentd_crash /tmp/rongos-crash-a64.log "agentd died"
 	$(TEST_A64_ENV) sh tests/run-qemu.sh deep_suspend /tmp/rongos-deep-a64.log "resumed from tick" SUSPEND-PHASE-OK
 	$(TEST_A64_ENV) sh tests/run-qemu.sh llm_tokens /tmp/rongos-llm-a64.log "reason=QuotaExceeded" SUSPEND-PHASE-OK
+
+# ---- M4 演示通路(OrbStack)----
+MACHINE_NAME := rongos-demo
+
+# M4 演示通路:OrbStack machine 内同架构 QEMU(TCG)直启 rongos initramfs。
+# /mnt/mac 是 machine 内对宿主 /Users 的读写 virtiofs(OrbStack 内建),产物免拷贝。
+# key 流转:make image-aarch64 时经 $$VAR 延迟解析+umask 077 进 build-aarch64/fs/
+# .anthropic_key(0600);VM 端零 key 明文——initramfs 里已打包,无 VM 侧操作。
+# create 参数序实证(orb create --help):DISTRO[:VERSION] 在前、机器名在后——
+# brief 代码块反序在首建机器时会 "invalid distro" 被静默吞掉,按 Interfaces 行正序。
+demo:
+	@orb create ubuntu:24.04 $(MACHINE_NAME) 2>/dev/null || true
+	@orb -m $(MACHINE_NAME) sudo apt-get install -y -qq qemu-system-arm >/dev/null 2>&1 \
+	  || orb -m $(MACHINE_NAME) sudo apt-get install -y qemu-system-arm
+	@echo "rongos-demo 就绪。VM 内启动演示(交互终端):"
+	@echo "  orb -m $(MACHINE_NAME) ssh"
+	@echo "进入后运行:"
+	@echo "  qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M \\"
+	@echo "    -kernel /mnt/mac$(CURDIR)/build-aarch64/Image \\"
+	@echo "    -initrd /mnt/mac$(CURDIR)/build-aarch64/initramfs.cpio.gz \\"
+	@echo "    -append \"console=ttyAMA0 panic=-1\" -nographic -no-reboot"
 
 # 宿主侧 cargo 全量测试(容器;I-1 审查:cargo test 不链接无测试的纯 bin 成员,
 # counter 须先单独构建,否则 m3_suspend 的二进制存在性断言在 fresh clone 必红。
