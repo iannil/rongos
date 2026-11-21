@@ -114,10 +114,11 @@ key 经 build-aarch64/fs/.anthropic_key(0600)进 initramfs,VM 端零 key 明文;
 make model-disk-aarch64
 
 # 2. 双盘启动(hvf 直通 + 4 vCPU + 2G 内存,实测 generation ~120 tok/s)
+rm -f build-aarch64/persist-disk.img && truncate -s 16m build-aarch64/persist-disk.img   # 演示盘用全新文件(旧账本会顶掉本次 quota_tokens 演示)
 make run-hvf
 # 系统内:
 #   起一个计数器          → nl: agent spawn /agents/counter(真实本地解析,自动执行)
-#   列出所有 agent        → nl: agent ls
+#   列出所有 agent        → nl: agent ls(实测样例)
 #   agent ls             → 保留字照常(NL 入口不劫持确定性命令)
 ```
 

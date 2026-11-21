@@ -1429,4 +1429,4 @@ make run-hvf
 - 不做(spec §2 YAGNI):多上游自动 fallback(单本地+单远端+opt-in 回落)、模型权重进 initramfs、kernel 内推理、hint 文件协议、agsh 多轮对话、模型选择自动化
 - 衔接:真板卡(M5 板卡线)只剩板级引导一步——板卡形态 llama-server 跑 rongos 用户态原生(无 QEMU);model-disk.img 即真机 data 分区烧写物
 - backlog 承接(M3b/M4 遗留):Register 鉴权/孤儿户头/hook 收敛/出清顺序/probe watch 重复探发/真实 key 三连——均不进 M5 范围
-- M5 内遗留(台账记 Minor):health 死亡不重启(init 拉起一次,再死不拉——v0 无 service agent watch 循环);health wall 近似(采样轮数×5s,非真 wall);nl_demo 的 on 档真实解析不进自动判据(test-hvf 冒烟 + make demo 人工)
+- M5 内遗留(台账记 Minor):health 死亡不重启(init 拉起一次,再死不拉——v0 无 service agent watch 循环);health wall 近似(首见轮起算×5s,非真 wall);nl_demo 的 on 档真实解析不进自动判据(on 档不进自动判据,make run-hvf/demo 人工验收;test-hvf 的 nl_demo 跑 mock 档——test-hvf 未传 EXTRA_APPEND,即无 rongos_nl 键,缺省 mock)

@@ -72,23 +72,32 @@ fn nl_route(line: &str, mode: &str) -> NlOutcome {
 /// 依赖 /models/.ready 文件协议(Task 2)——文件不存在时直接 Err(不发起 TCP)。
 /// 单轮 system prompt 要求"只输出一条 agent 命令";模型输出非命令内容(为空或
 /// 含换行截断后的空体)→ Err(调用方降级提示,不执行)。
+/// [on 冒烟实测修正] Qwen3 是 thinking 模型:缺省 think 会把 64 token 吃在推理里
+/// (content 为空/截断),必须显式关闭——两保险:请求体 chat_template_kwargs
+/// enable_thinking=false + user 尾 /no_think 软开关;system prompt 收窄为闭集
+/// (spawn 只认 /agents/counter|/agents/echo,翻译不了回 agent ls 诚实兜底)。
+/// [on 冒烟实测] 请求体构造(独立纯函数供单测):no-think 双保险在此落位。
+fn nl_request_body(line: &str) -> serde_json::Value {
+    let system = "你是 rongos 操作系统的命令解析器。把用户的自然语言翻译成一条 agent 命令,\
+从下列命令中选择最合适的一条原样输出。可用命令:\
+agent spawn /agents/counter | agent spawn /agents/echo | agent ls。\
+翻译不了就输出 agent ls。不要解释。";
+    serde_json::json!({
+        "model": "local",
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": format!("{line}\n/no_think") }
+        ],
+        "chat_template_kwargs": { "enable_thinking": false },
+        "max_tokens": 64
+    })
+}
+
 fn nl_local_infer(line: &str) -> Result<String, String> {
     if !std::path::Path::new("/models/.ready").exists() {
         return Err("llama-server 未就绪".into());
     }
-    let system = "你是 rongos 操作系统的命令解析器。把用户的自然语言翻译成一条 agent 命令。\
-只输出命令本身,不要解释、不要标点。可用命令格式:\
-agent spawn <bundle> [key=val ...] | agent kill <aid> [tree] | agent suspend <aid> [deep] | \
-agent resume <aid> | agent ls | agent info <aid> | agent wait <aid> | agent self";
-    let body = serde_json::json!({
-        "model": "local",
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": line }
-        ],
-        "max_tokens": 64
-    })
-    .to_string();
+    let body = nl_request_body(line).to_string();
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_per_call(Some(std::time::Duration::from_secs(60)))
@@ -484,5 +493,26 @@ mod tests {
             nl_route("起一个计数器", NL_OFF),
             NlOutcome::MockReply(NL_UNAVAILABLE.into())
         );
+    }
+
+    // [on 冒烟实测] Qwen3 thinking 防回归:请求体必须带 no-think 双保险
+    // (chat_template_kwargs enable_thinking=false + user 尾 /no_think)——
+    // 缺任一即 content 被推理吃空/截断,on 档假降级(2026-11-21 冒烟失败根因)。
+    // 纯函数抽面:请求体构造独立成 fn,断言 JSON 两个键在位。
+    #[test]
+    fn nl_request_body_carries_no_think_guards() {
+        let body = nl_request_body("起一个计数器");
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"],
+            serde_json::json!(false)
+        );
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        assert!(user.starts_with("起一个计数器"));
+        assert!(user.ends_with("/no_think"));
+        // system prompt 闭集兜底(模型翻译不了回 agent ls,不产生自由发挥)
+        assert!(body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("翻译不了就输出 agent ls"));
     }
 }

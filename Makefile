@@ -151,6 +151,7 @@ run-aarch64: image-aarch64
 
 # M5 演示形态:hvf 直通 + 4 vCPU + 模型盘 + rongos_nl=on(自然语言入口真本地解析)
 # + rongos_health=1(演示 health 现场处置)。
+# persist 必须 drive 0(第一块盘;单盘形态严禁裸 vda 落模型盘,init.sh I-2 探针兜底)。
 # 测试形态零回归:make test 沿 M4 缺省(512M/单 smp/hvf 不入测试路径)。
 # x86 臂 TCG 慢但仍可跑(推理 5-10 tok/s 量级,演示价值有限;run-hvf 主推 arm64)
 run-hvf: image-aarch64 model-disk-aarch64

@@ -39,6 +39,10 @@ fn main() {
     println!("[aid={self_aid} health] service agent 启动");
     // 采样窗:aid → 最近 RSS_RISE_N 条 RSS(轮换窗口,VecDeque 语义但 yagni 固定长 Vec)
     let mut windows: std::collections::HashMap<u32, Vec<u64>> = std::collections::HashMap::new();
+    // wall 首见轮:aid → 全局轮计数中首次采到该 agent 的轮号。wall_ms 用
+    // (当前轮 - 首见轮) × 间隔:agent 从表中消失(None 出窗)时两处一并清除。
+    let mut first_seen_round: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut round: u64 = 0;
     loop {
         match librongos::list() {
             Ok(agents) => {
@@ -58,15 +62,16 @@ fn main() {
                         }
                         None => {
                             windows.remove(&a.aid);
+                            first_seen_round.remove(&a.aid);
                         }
                     }
                     // wall 近似:spawn 时刻无登记,取 quota_wall_ms 不可用;
                     // v0 用"本进程自启动以来见过的轮数 × 间隔"近似不可行(agent 起点不一),
                     // 改取 /proc/<pid>/stat 的 starttime?——YAGNI:v0 以 RSS 规则为主判,
                     // idle 规则只对" RSS 采样窗已满"的 agent 生效(窗满 = 至少 3 轮 ≈ 15s),
-                    // wall_ms 用 采样轮数 × 轮询间隔 估算(诚实近似,注释写明)
-                    let rounds = windows.get(&a.aid).map(|w| w.len()).unwrap_or(0) as u64;
-                    let wall_ms = rounds * 5000; // 轮询间隔 5s
+                    // wall_ms 用 (当前轮 - 首见轮) × 轮询间隔 估算(首见轮起算的诚实近似,
+                    // 晚于 health 启动的 agent 也会随时间增长命中 idle 规则;注释写明)
+                    let wall_ms = (round - *first_seen_round.entry(a.aid).or_insert(round)) * 5000; // 轮询间隔 5s
                     let cm = cpu_ms(a);
                     match judge(a, windows.get(&a.aid).map(|w| w.as_slice()).unwrap_or(&[]), cm, wall_ms) {
                         Verdict::Ok(why) => {
@@ -95,6 +100,7 @@ fn main() {
             librongos::clear_suspend_requested();
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
+        round += 1;
     }
 }
 

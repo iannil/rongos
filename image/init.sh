@@ -9,11 +9,23 @@ mount -t devtmpfs none /dev
 mount -t tmpfs none /run
 mkdir -p /sys/fs/cgroup /run/rongos /var/lib/rongos/agents
 # M3a:持久盘——virtio-blk 上 minix fs 挂 /var/lib/rongos,checkpoint/entry 跨重启存活。
+# persist 必须 drive 0(第一块盘;单盘形态严禁裸 vda 落模型盘)。
 # 无盘(本地/降级调用)时跳过,保持 tmpfs 语义;首次挂载失败即裸盘,格式化后重挂。
 if [ -b /dev/vda ]; then
   if ! mount -t minix /dev/vda /var/lib/rongos 2>/dev/null; then
-    mkfs.minix /dev/vda >/dev/null 2>&1 && mount -t minix /dev/vda /var/lib/rongos \
-      || echo "rongos: persist 挂载失败,checkpoint 深挂起跨重启不可用"
+    # M5 终审 I-2:格式化回退前先探 ext4(模型盘可能落 vda——单盘形态);ext4 可挂
+    # 则 persist 缺席(minix 格式化会毁掉它),诚实跳过,严禁 mkfs.minix 自毁。
+    # 挂载点此刻还不存在(mkdir -p /models 在下方模型盘段,scoped 复审 F-1:缺
+    # mkdir 时探针恒 ENOENT 失败走 mkfs 分支,守卫成 no-op);-o ro 只读探测,
+    # 不写盘不留 ext4 日志回放。
+    mkdir -p /models
+    if mount -o ro -t ext4 /dev/vda /models 2>/dev/null; then
+      umount /models
+      echo "rongos: persist 挂载失败(vda 是 ext4 模型盘,persist 缺席)"
+    else
+      mkfs.minix /dev/vda >/dev/null 2>&1 && mount -t minix /dev/vda /var/lib/rongos \
+        || echo "rongos: persist 挂载失败,checkpoint 深挂起跨重启不可用"
+    fi
   fi
   mkdir -p /var/lib/rongos/agents
 else

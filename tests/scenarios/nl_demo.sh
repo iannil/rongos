@@ -5,7 +5,8 @@
 #    ——"nl: " 前缀 + 提示文案,测试判据取完整 "nl: 智能功能不可用,确定性命令仍可用"
 # ③ 保留字 bypass:agent ls 照常(零回归——非 NL 路径零改动)
 # ④ on 档降级路径:RONGOS_NL=on + 无模型盘 → agsh 交互(不可自动化,场景只测 mock;
-#    on 档的本地真实解析在 make test-hvf 冒烟与 make demo 人工验收)
+#    on 档仅 make run-hvf/demo 人工验收(2026-11-21 终审 run-hvf on 档冒烟已过:nl 真实解析
+#    spawned aid=2 + no-think 双保险实测,QEMU rc=0,台账记录)
 fail() { echo "TEST-RESULT fail nl_demo: $1"; exit 1; }
 out=$(agsh -c "起一个计数器")
 echo "$out" # nl 回显上串口(run-qemu PATTERN 判据要求 "nl:" 在串口日志可 grep)
