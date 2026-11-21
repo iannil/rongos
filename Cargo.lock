@@ -102,6 +102,8 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "librongos",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

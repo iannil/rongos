@@ -27,7 +27,7 @@ KARCH_aarch64 := arm64
 
 .PHONY: all build-image build-image-aarch64 kernel-bzImage image image-aarch64 \
   bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 demo \
-  test-cargo test-cargo-aarch64 clean
+  run-hvf run-hvf-x86 test-hvf test-cargo test-cargo-aarch64 clean
 
 all: kernel-bzImage
 
@@ -198,6 +198,8 @@ test: image
 	sh tests/run-qemu.sh deep_suspend /tmp/rongos-deep.log "resumed from tick" SUSPEND-PHASE-OK
 # M3b:LLM 网关 mock 全链(三步:扣账/透支+QuotaExceeded/DEEP 跨重启账本接续)
 	sh tests/run-qemu.sh llm_tokens /tmp/rongos-llm.log "reason=QuotaExceeded" SUSPEND-PHASE-OK
+# M5:NL 入口确定性双轨(mock 档全链;on 档在 test-hvf/demo 人工验收)
+	sh tests/run-qemu.sh nl_demo /tmp/rongos-nl.log "nl:"
 
 # arm64 八场景:与 x86 make test 同判据逐字复用,仅架构变量注入(spec §3.3)
 # env 前缀经 A_ 变量表折叠(MACHINE_ARGS 单引号保整词,run-qemu.sh 内再分词)

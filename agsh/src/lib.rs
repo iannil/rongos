@@ -2,6 +2,119 @@
 
 use abi::{AgentSpec, AgentInfo, ExitStatus, Quota};
 
+// M5:NL 入口路由(spec M5 §3.3)。三档缺省 mock——测试确定性双轨;
+// on 档 ureq 直连 llama-server(系统行为零记账);off 档显式关闭。
+pub(crate) const NL_UNAVAILABLE: &str = "智能功能不可用,确定性命令仍可用";
+
+/// 三档(缺省 mock);init 经 cmdline 解析注入环境变量 RONGOS_NL,agsh 读 env
+pub(crate) const NL_ON: &str = "on";
+pub(crate) const NL_MOCK: &str = "mock";
+pub(crate) const NL_OFF: &str = "off";
+
+// derive:测试用 assert_eq! 直接比 NlOutcome(brief 判据形态;声明段未给 derive,补齐)
+#[derive(Debug, PartialEq)]
+pub(crate) enum NlOutcome {
+    /// 保留字(agent/exit/help 开头):零改动走原路径
+    Bypass,
+    /// mock/off 档的固定输出(命中映射表 = 真命令;未命中 = 降级提示)
+    MockReply(String),
+    /// on 档真实解析出的命令文本(单轮 system prompt;执行语义与手敲一致)
+    Real(String),
+}
+
+fn nl_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        match std::env::var("RONGOS_NL").ok().as_deref() {
+            Some(NL_ON) => NL_ON,
+            Some(NL_OFF) => NL_OFF,
+            _ => NL_MOCK, // 缺省 mock(未设/非法值一并归 mock——诚实缺省)
+        }
+    })
+}
+
+/// 固定映射表(mock 档;测试确定性双轨——样例覆盖"可执行且判据可断言"的命令面)
+fn nl_mock_lookup(line: &str) -> Option<&'static str> {
+    match line {
+        "起一个计数器" | "跑一个计数器" | "启动计数器" => Some("agent spawn /agents/counter"),
+        "列出所有 agent" | "看看有哪些 agent" | "列出 agent" => Some("agent ls"),
+        "退出" => Some("exit"),
+        _ => None,
+    }
+}
+
+/// NL 路由(spec M5 §3.3):保留字 bypass;mock/off 固定表;on 真实直连
+fn nl_route(line: &str, mode: &str) -> NlOutcome {
+    let t = line.trim();
+    if t.starts_with("agent") || t == "exit" || t == "help" || t.is_empty() {
+        return NlOutcome::Bypass;
+    }
+    match mode {
+        NL_ON => match nl_local_infer(t) {
+            Ok(cmd) => NlOutcome::Real(cmd),
+            // 裸提示(与 mock 未命中同形;打印侧统一加 nl: 前缀)
+            Err(_) => NlOutcome::MockReply(NL_UNAVAILABLE.to_string()),
+        },
+        // mock 档:命中映射表返回裸命令,未命中返回裸降级提示——
+        // "nl: " 回显前缀由 run_line 统一加(单测 assert_eq! 直比裸值;brief 两段
+        // 代码互斥:测试断言裸值与 route 臂带前缀不能同真,以测试为判据)
+        NL_MOCK => match nl_mock_lookup(t) {
+            Some(cmd) => NlOutcome::MockReply(cmd.to_string()),
+            None => NlOutcome::MockReply(NL_UNAVAILABLE.to_string()),
+        },
+        // off 档(显式关闭):一律固定提示,零模型交互、零映射表查询(测试判据:
+        // off 档"起一个计数器"也只给提示——显式关闭压倒一切固定输出)
+        _ => NlOutcome::MockReply(NL_UNAVAILABLE.to_string()),
+    }
+}
+
+/// on 档真实解析:ureq 直连 llama-server /v1/chat/completions(OpenAI 兼容)。
+/// 依赖 /models/.ready 文件协议(Task 2)——文件不存在时直接 Err(不发起 TCP)。
+/// 单轮 system prompt 要求"只输出一条 agent 命令";模型输出非命令内容(为空或
+/// 含换行截断后的空体)→ Err(调用方降级提示,不执行)。
+fn nl_local_infer(line: &str) -> Result<String, String> {
+    if !std::path::Path::new("/models/.ready").exists() {
+        return Err("llama-server 未就绪".into());
+    }
+    let system = "你是 rongos 操作系统的命令解析器。把用户的自然语言翻译成一条 agent 命令。\
+只输出命令本身,不要解释、不要标点。可用命令格式:\
+agent spawn <bundle> [key=val ...] | agent kill <aid> [tree] | agent suspend <aid> [deep] | \
+agent resume <aid> | agent ls | agent info <aid> | agent wait <aid> | agent self";
+    let body = serde_json::json!({
+        "model": "local",
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": line }
+        ],
+        "max_tokens": 64
+    })
+    .to_string();
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_per_call(Some(std::time::Duration::from_secs(60)))
+            .build(),
+    );
+    // 环回明文(环回安全面=本机进程,spec M5 §3.3 已裁定;与 gateway mock 同型)
+    let mut resp = agent
+        .post("http://127.0.0.1:8901/v1/chat/completions")
+        .header("content-type", "application/json")
+        .send(&body)
+        .map_err(|e| e.to_string())?;
+    let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let cmd = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 模型可能输出 markdown 代码块或解释——只接受以 agent/exit 开头的纯命令形态
+    if cmd.starts_with("agent") || cmd == "exit" {
+        Ok(cmd)
+    } else {
+        Err(format!("模型输出非命令: {cmd}"))
+    }
+}
+
 /// -c/REPL 行执行流:Exit=用户要求退出;Failed=命令出错(-c 模式以此定退出码 1)
 enum Flow {
     Continue,
@@ -37,6 +150,36 @@ pub fn run() {
 
 /// 分号顺序执行;Exit 仅由 exit 命令触发
 fn run_line(line: &str, abort_on_error: bool) -> Flow {
+    // M5:NL 入口路由(spec M5 §3.3)——非保留字输入走 NL 分支,输出真实命令后
+    // 同行执行;mock 档命中映射表的回显与执行同型(判据:nl: <cmd> 行 + 执行效果)。
+    // "nl: " 前缀在打印侧统一加(Real 臂无前缀直接执行;MockReply 带前缀回显)
+    if let NlOutcome::MockReply(msg) | NlOutcome::Real(msg) = nl_route(line, nl_mode()) {
+        println!("nl: {msg}");
+        let cmd = msg
+            .strip_prefix("nl: ")
+            .map(|s| s.to_string())
+            .unwrap_or(msg.clone());
+        if cmd == NL_UNAVAILABLE {
+            return if abort_on_error { Flow::Failed } else { Flow::Continue }; // 降级提示,不执行
+        }
+        for c in cmd.split(';') {
+            let c = c.trim();
+            if c.is_empty() {
+                continue;
+            }
+            match run_cmd(c) {
+                Ok(false) => return Flow::Exit,
+                Ok(true) => {}
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    if abort_on_error {
+                        return Flow::Failed;
+                    }
+                }
+            }
+        }
+        return Flow::Continue;
+    }
     for cmd in line.split(';') {
         let cmd = cmd.trim();
         if cmd.is_empty() {
@@ -300,5 +443,46 @@ mod tests {
             quota: abi::Quota { cpu_ms: 1, mem_bytes: 2, wall_ms: 3, tokens: 130 }, pid: None, exit: None,
         };
         assert!(fmt_info(&info).contains("tokens=130"));
+    }
+
+    // M5:NL 入口三档路由。mock 档是缺省——测试确定性双轨(spec M5 §3.6)。
+    // nl_route 纯函数测路由,不触网(ureq 调用在 Real 臂,单独集成)。
+    #[test]
+    fn nl_route_bypasses_agent_exit_help() {
+        assert!(matches!(nl_route("agent spawn /agents/echo", NL_MOCK), NlOutcome::Bypass));
+        assert!(matches!(nl_route("exit", NL_MOCK), NlOutcome::Bypass));
+        assert!(matches!(nl_route("help", NL_MOCK), NlOutcome::Bypass));
+        assert!(matches!(nl_route("  agent ls  ", NL_ON), NlOutcome::Bypass));
+    }
+
+    #[test]
+    fn nl_route_mock_hits_fixed_table() {
+        // 固定映射表:NL → agent 命令(可执行、受 agentd 全部机制约束)
+        assert_eq!(
+            nl_route("起一个计数器", NL_MOCK),
+            NlOutcome::MockReply("agent spawn /agents/counter".into())
+        );
+        assert_eq!(
+            nl_route("列出所有 agent", NL_MOCK),
+            NlOutcome::MockReply("agent ls".into())
+        );
+    }
+
+    #[test]
+    fn nl_route_mock_miss_falls_to_hint() {
+        // 未命中映射表:mock 档诚实输出固定提示(不是假推理),系统其余照常
+        assert_eq!(
+            nl_route("帮我写一首诗", NL_MOCK),
+            NlOutcome::MockReply(NL_UNAVAILABLE.into())
+        );
+    }
+
+    #[test]
+    fn nl_route_off_is_deterministic_hint() {
+        // off 档(显式关闭):任何非保留字输入都输出固定提示,零模型交互
+        assert_eq!(
+            nl_route("起一个计数器", NL_OFF),
+            NlOutcome::MockReply(NL_UNAVAILABLE.into())
+        );
     }
 }

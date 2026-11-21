@@ -9,3 +9,5 @@ path = "src/lib.rs"
 [dependencies]
 abi = { workspace = true }
 librongos = { workspace = true }
+ureq = { workspace = true }
+serde_json = { workspace = true }
