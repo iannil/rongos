@@ -120,5 +120,5 @@ key 经 build-aarch64/fs/.anthropic_key(0600)进 initramfs,VM 端零 key 明文;
 
 - [x] M1 单 agent 生命周期 + cpu/mem/wall 配额 + /proc/fs/agents
 - [x] M2 父子 agent 与配额继承(min)、tree 级联终止、孤儿挂靠 init、ZOMBIE 兜底回收(10s)、agent_checkpoint 协作式检查点
-- [x] M3 深度挂起跨重启存活、推理网关、LLM agent + token 配额(M3a 已交付:`agent suspend deep` 协作式深挂起——agent checkpoint 后进程终止,重启经 checkpoint 目录 entry.toml 扫描重建 SUSPENDED(DEEP),`agent resume` 跨重启从 checkpoint 续值)
+- [x] M3 深度挂起跨重启存活、推理网关、LLM agent + token 配额(M3a/M3b 均已交付:`agent suspend deep` 协作式深挂起——agent checkpoint 后进程终止,重启经 checkpoint 目录 entry.toml 扫描重建 SUSPENDED(DEEP),`agent resume` 跨重启从 checkpoint 续值)
 - [x] M4 aarch64 移植 + OrbStack 真机演示通路

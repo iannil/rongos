@@ -18,6 +18,7 @@
 - **双架构互不踩**:`build/` 只属 x86_64,`build-aarch64/` 只属 aarch64;内核源树 `.config` 是**架构单槽**——x86 构建配方不能在 arm64 残留的 .config 上假 up-to-date(用架构指纹文件判据,见 Task 1)
 - **容器平台钉死**:x86 全链 `--platform linux/amd64` + `rongos/build`(digest 不变);arm64 全链 `--platform linux/arm64` + `rongos/build-arm64`(digest 钉版同惯例,Task 1 定版);测试命令里 registry 挂载 `-v $$HOME/.cargo/registry:/usr/local/cargo/registry` 两架构同
 - **aarch64 Rust 构建**:容器内 `rustup target add aarch64-unknown-linux-musl`(运行时加,实测 ~7s;不改 Dockerfile,防镜像分叉);`RUSTFLAGS="-C target-feature=+crt-static"` 同 x86_64
+  - T2 现实裁定回写(2026-11-21,终验 T7):"不改 Dockerfile" 不成立——bins_recipe 无运行时 target add,arm64 首编必红 E0463;实改为 Dockerfile 补 arm64 musl std(单一 Dockerfile 双平台,x86 镜像零触碰,与 test-cargo 模板幂等 add 共存)。详见台账 Task 2。
 - **key 安全裁定照旧(M3b)**:`ANTHROPIC_API_KEY` 经 `$$VAR` 延迟解析 + `@umask 077` 写 `build-aarch64/fs/.anthropic_key`(0600,git-ignored);测试镜像(aarch64 `make test-aarch64`)永不携带 key
 - **run-qemu.sh 参数化不动判据**:八场景判据逐字保留,只把 QEMU 二进制/kernel 名/console 名/内存参数化为环境变量注入,x86 缺省值不变(x86 零回归闸)
 - **固定值(aarch64)**:QEMU `qemu-system-aarch64`;机型 `-M virt -cpu cortex-a72`;kernel `arch/arm64/boot/Image`;console `ttyAMA0`;arm64 cfg `kernel/rongos-arm64.cfg`(rongos.cfg 38 符号全文 + arm64 补闸段);产物 `build-aarch64/`;镜像 tag `rongos/build-arm64`

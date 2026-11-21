@@ -198,6 +198,7 @@ demo:
 	@echo "  qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M \\"
 	@echo "    -kernel /mnt/mac$(CURDIR)/build-aarch64/Image \\"
 	@echo "    -initrd /mnt/mac$(CURDIR)/build-aarch64/initramfs.cpio.gz \\"
+	@echo "    -drive file=/mnt/mac$(CURDIR)/build-aarch64/demo-persist-disk.img,format=raw,if=virtio \\"
 	@echo "    -append \"console=ttyAMA0 panic=-1\" -nographic -no-reboot"
 
 # 宿主侧 cargo 全量测试(容器;I-1 审查:cargo test 不链接无测试的纯 bin 成员,
@@ -223,5 +224,6 @@ test-cargo:
 test-cargo-aarch64:
 	$(call test_cargo_recipe,aarch64)
 
+# M4:双架构产物目录一并清(x86 build/ 与 arm64 build-aarch64/ 同生命周期)
 clean:
-	rm -rf build
+	rm -rf build build-aarch64
