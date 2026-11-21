@@ -246,7 +246,7 @@ mod tests {
         let mut t = Table::new();
         // e1→aid 7 挂靠 3(3 被一并采纳,保持挂靠);e2→aid 3 挂靠 9(不在表,挂靠 init)
         let e1 = crate::checkpoint::Entry {
-            name: "c1".into(), parent: 3, quota: Quota { cpu_ms: 100, mem_bytes: 1, wall_ms: 0 },
+            name: "c1".into(), parent: 3, quota: Quota { cpu_ms: 100, mem_bytes: 1, wall_ms: 0, tokens: 0 },
             args: vec!["x".into()], bundle_path: "/agents/c".into(), suspend_deep: true,
         };
         let e2 = crate::checkpoint::Entry { name: "c2".into(), parent: 9, ..e1.clone() };

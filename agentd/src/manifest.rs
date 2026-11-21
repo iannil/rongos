@@ -21,6 +21,9 @@ pub fn resolve_quota(m: &Manifest, requested: &Quota) -> Quota {
         cpu_ms: if requested.cpu_ms > 0 { requested.cpu_ms } else { m.quota_cpu_ms.unwrap_or(d.cpu_ms) },
         mem_bytes: if requested.mem_bytes > 0 { requested.mem_bytes } else { m.quota_mem_bytes.unwrap_or(d.mem_bytes) },
         wall_ms: if requested.wall_ms > 0 { requested.wall_ms } else { m.quota_wall_ms.unwrap_or(d.wall_ms) },
+        // tokens 不进 manifest 合并:余额记账在 gateway ledger(M3b"两本账各管各的"),
+        // 这里只把声明值直通给 AgentSpec.quota,Register 时原样开户(0=不限)
+        tokens: requested.tokens,
     }
 }
 
@@ -100,7 +103,7 @@ mod tests {
         assert_eq!(q.mem_bytes, 256 * 1024 * 1024);
         assert_eq!(q.wall_ms, 5000);
         // requested 覆盖 manifest
-        let req = Quota { cpu_ms: 0, mem_bytes: 4096, wall_ms: 999 };
+        let req = Quota { cpu_ms: 0, mem_bytes: 4096, wall_ms: 999, tokens: 0 };
         let q = resolve_quota(&m, &req);
         assert_eq!(q.cpu_ms, 500);
         assert_eq!(q.mem_bytes, 4096);
@@ -118,7 +121,7 @@ mod tests {
 
     #[test]
     fn inherited_quota_takes_min_with_parent() {
-        let parent = Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, wall_ms: 0 };
+        let parent = Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, wall_ms: 0, tokens: 0 };
         let m = manifest(); // manifest 声明 cpu_ms=500, wall=5000,mem 未声明
         // inherit=true:cpu=min(500,500)=500;mem=min(8MiB,默认256MiB)=8MiB;wall 不继承
         let q = resolve_spawn_quota(Some(&parent), &m, &Quota::unspecified(), true);
@@ -126,7 +129,7 @@ mod tests {
         assert_eq!(q.mem_bytes, 8 * 1024 * 1024);
         assert_eq!(q.wall_ms, 5000);
         // 子声明小于父 → 取子声明(min 生效)
-        let req = Quota { cpu_ms: 100, mem_bytes: 0, wall_ms: 0 };
+        let req = Quota { cpu_ms: 100, mem_bytes: 0, wall_ms: 0, tokens: 0 };
         let q = resolve_spawn_quota(Some(&parent), &m, &req, true);
         assert_eq!(q.cpu_ms, 100);
         assert_eq!(q.mem_bytes, 8 * 1024 * 1024);
@@ -152,8 +155,8 @@ mod tests {
     #[test]
     fn inherit_zero_parent_quota_is_not_a_cap() {
         // 父 cpu_ms=0 = 该维度不限,不构成上限:子声明 100 应生效,不得被父的 0 钳成 0(fail-closed)
-        let parent = Quota { cpu_ms: 0, mem_bytes: 8 * 1024 * 1024, wall_ms: 0 };
-        let req = Quota { cpu_ms: 100, mem_bytes: 0, wall_ms: 0 };
+        let parent = Quota { cpu_ms: 0, mem_bytes: 8 * 1024 * 1024, wall_ms: 0, tokens: 0 };
+        let req = Quota { cpu_ms: 100, mem_bytes: 0, wall_ms: 0, tokens: 0 };
         let m = manifest();
         let q = resolve_spawn_quota(Some(&parent), &m, &req, true);
         assert_eq!(q.cpu_ms, 100);
@@ -163,7 +166,7 @@ mod tests {
     #[test]
     fn inherit_child_explicit_zero_capped_by_parent() {
         // 子 manifest 显式 0(不限带宽)在 inherit=true 时不得穿透父封顶(fail-open 阻断)
-        let parent = Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, wall_ms: 0 };
+        let parent = Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, wall_ms: 0, tokens: 0 };
         let m: Manifest = toml::from_str("name = \"z\"\nentry = \"agent\"\nquota_cpu_ms = 0\n").unwrap();
         let q = resolve_spawn_quota(Some(&parent), &m, &Quota::unspecified(), true);
         assert_eq!(q.cpu_ms, 500);
