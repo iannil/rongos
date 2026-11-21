@@ -19,6 +19,52 @@ if [ -b /dev/vda ]; then
 else
   echo "rongos: persist 挂载失败,checkpoint 深挂起跨重启不可用"
 fi
+
+# M5:本地智能层——检测模型盘(vda/vdb 顺序无关,Task 0 探针/实测形态两可)、
+# 挂载、拉起 llama-server。检测失败的诚实面:系统其余能力面零变化(不阻塞 boot,
+# 不打 dead-on-arrival 标签);llama-server 就绪即 /models/.ready 记号(供 agsh/health
+# 观测——文件存在即"本地智能可用",文件不存在即降级,与 llama-server 实际存活
+# 解耦:记号由 watch 循环在健康检查通过后创建,失败或退出时删除)。
+mkdir -p /models /tmp
+MODEL_DEVID=""
+for D in vdb vda; do
+  if [ -b /dev/$D ] && mount -t ext4 /dev/$D /models 2>/dev/null; then
+    MODEL_DEVID=$D
+    break
+  fi
+done
+if [ -n "$MODEL_DEVID" ] && [ -f /models/model.gguf ]; then
+  echo "rongos: model-disk ready (dev=$MODEL_DEVID)"
+  # 环回先行(实测偏离补丁):llama-server 绑 127.0.0.1 需 lo 已 up,否则 bind
+  # EADDRNOTAVAIL 秒退;detection 段在 M3b 网络段(ifconfig lo up)之前,此处
+  # 幂等提前拉起,后续 M3b 重复 up 无害。
+  ifconfig lo up
+  (while :; do
+     /models/bin/llama-server -m /models/model.gguf --host 127.0.0.1 --port 8901 -t 4 \
+       >/llama.log 2>&1
+     rm -f /models/.ready
+     echo "rongos: llama-server died — restarting"
+     sleep 1
+   done) &
+  # 就绪判据:/health HTTP 200(wget -q 拿到响应即 200;非 200 时 wget 非零)
+  i=0
+  while [ $i -lt 240 ]; do
+    if wget -q -O- http://127.0.0.1:8901/health >/dev/null 2>&1; then
+      echo ready > /models/.ready
+      echo "rongos: llama-server ready"
+      break
+    fi
+    i=$((i+1)); sleep 1
+  done
+  [ $i -lt 240 ] || echo "rongos: llama-server 未就绪(本地智能降级,系统其余照常)"
+else
+  echo "rongos: 模型盘缺席(本地智能降级,系统其余照常)"
+fi
+# M5:NL 三档 cmdline → env(cmdline rongos_nl → env RONGOS_NL,agsh 读 env;
+# 缺省不解析也不导出——agsh 侧未读到即 mock,诚实缺省)
+NL_VAL=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rongos_nl=\([a-z]*\)$/\1/p' | head -1)
+case "$NL_VAL" in on|off|mock) export RONGOS_NL=$NL_VAL ;; esac
+
 mount -t cgroup2 none /sys/fs/cgroup
 # 启用 cpu/memory 控制器供子组使用(root cgroup 豁免"内部进程"约束)
 echo "+cpu +memory" > /sys/fs/cgroup/cgroup.subtree_control
