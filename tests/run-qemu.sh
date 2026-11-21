@@ -15,6 +15,12 @@ INITRD="${INITRD:-build/initramfs.cpio.gz}"
 CONSOLE_DEV="${CONSOLE_DEV:-ttyS0}"
 MACHINE_ARGS="${MACHINE_ARGS:-}"
 BUILDDIR="${BUILDDIR:-build}"
+# M5:health_demo 经 cmdline 门控拉起 health(rongos_health=1);缺省空 → 既有
+# 场景 append 行 byte-identical 零回归。
+EXTRA_APPEND="${EXTRA_APPEND:-}"
+# M5:health_demo 场景 memhog 3 采样窗(~15s)吃 ~300MiB,512M 偏近 OOM 兜底线,
+# 场景自身升 1024M;缺省 512M 其余场景零回归。
+MEMORY_MB="${MEMORY_MB:-512M}"
 # M3a:持久盘透传(存在才挂;deep_suspend 场景需要,其余场景无盘自动走 tmpfs)
 DRIVE_ARG=""
 if [ -f "$BUILDDIR/persist-disk.img" ]; then
@@ -30,10 +36,10 @@ fi
 rm -f "$LOG"
 boot() {
   # M3b:测试镜像统一 mock 上游(确定性);make run 不带此键走 anthropic
-  $QEMU_BIN -m 512M $MACHINE_ARGS $DRIVE_ARG $MODEL_DRIVE_ARG \
+  $QEMU_BIN -m "$MEMORY_MB" $MACHINE_ARGS $DRIVE_ARG $MODEL_DRIVE_ARG \
     -nic user,model=virtio-net-pci \
     -kernel "$KIMG" -initrd "$INITRD" \
-    -append "console=$CONSOLE_DEV rongos_test=$SC rongos_llm=mock panic=-1" \
+    -append "console=$CONSOLE_DEV rongos_test=$SC rongos_llm=mock $EXTRA_APPEND panic=-1" \
     -display none -chardev "file,id=s0,path=$LOG,append=on" -serial chardev:s0 \
     -no-reboot &
   QPID=$!

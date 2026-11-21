@@ -4,7 +4,7 @@ members = [
     "abi", "librongos", "agentd", "agsh",
     "agents/echo", "agents/counter", "agents/longrun", "agents/memhog", "agents/spin",
     "agents/parent", "agents/ckpt", "gateway",
-    "agents/llm-demo", "agents/llm-loop",
+    "agents/llm-demo", "agents/llm-loop", "agents/health",
 ]
 
 [workspace.dependencies]

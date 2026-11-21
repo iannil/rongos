@@ -142,6 +142,13 @@ AGENTD=$!
 while [ ! -S /run/rongos/agentd.sock ]; do sleep 0.1; done
 echo "rongos: agentd ready"
 
+# M5:health 特权 service agent(spec M5 §3.4)——OS 的智能本身是被治理的 agent。
+# spawn 与用户同款(经 agentd/agsh 同一通路),零特权后门;死亡不重启系统
+# (service agent 非 agentd,v0 不做 watch 循环——诚实声明,与 gateway watch 同型的后续项)。
+# 缺省不拉起:八场景 aid=1 锚点不动(lifecycle 等场景 spawn 输出 spawned aid=1 是判据;
+# health 演示/测试经 cmdline rongos_health=1 显式启用)
+grep -q rongos_health=1 /proc/cmdline && /agsh -c "agent spawn /agents/health" >/dev/null 2>&1
+
 # agentd 崩溃 = 系统级故障(v0 诚实单点):重启系统
 (
   while kill -0 $AGENTD 2>/dev/null; do sleep 1; done

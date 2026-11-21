@@ -104,7 +104,7 @@ define image_recipe
 	  $(RELEASE_$(1))/mock-upstream $(A_$(1)_BUILDDIR)/fs/
 # agsh 打包在根目录,bin 里放链接使场景脚本可裸调 agsh(ash PATH 含 /bin 不含 /)
 	ln -sf /agsh $(A_$(1)_BUILDDIR)/fs/bin/agsh
-	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop; do \
+	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health; do \
 	  mkdir -p $(A_$(1)_BUILDDIR)/fs/agents/$$a; \
 	  cp $(RELEASE_$(1))/$$a $(A_$(1)_BUILDDIR)/fs/agents/$$a/agent; \
 	  cp agents/$$a/manifest.toml $(A_$(1)_BUILDDIR)/fs/agents/$$a/manifest.toml; \
@@ -200,6 +200,12 @@ test: image
 	sh tests/run-qemu.sh llm_tokens /tmp/rongos-llm.log "reason=QuotaExceeded" SUSPEND-PHASE-OK
 # M5:NL 入口确定性双轨(mock 档全链;on 档在 test-hvf/demo 人工验收)
 	sh tests/run-qemu.sh nl_demo /tmp/rongos-nl.log "nl:"
+# M5:health service agent 全链(mock 规则;RSS kill + idle deep 处置)。
+# 1024M 内存:memhog 无 cgroup 上限,512M 下 3 采样窗(~15s)吃 ~300MiB 偏近 OOM
+# 兜底线——OOM 先杀会让"memhog 消失"判据失真(不是 health 判的);升 1024M 消除歧义。
+# rongos_health=1:health 由 init cmdline 门控拉起(缺省不拉起,八场景 aid 锚点不动)。
+	MEMORY_MB=1024M EXTRA_APPEND="rongos_health=1" \
+	  sh tests/run-qemu.sh health_demo /tmp/rongos-health.log
 
 # arm64 八场景:与 x86 make test 同判据逐字复用,仅架构变量注入(spec §3.3)
 # env 前缀经 A_ 变量表折叠(MACHINE_ARGS 单引号保整词,run-qemu.sh 内再分词)
@@ -368,7 +374,7 @@ define test_cargo_recipe
 	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR):/w \
 	  -v $$HOME/.cargo/registry:/usr/local/cargo/registry -w /w $(A_$(1)_IMAGE) sh -c \
 	  'rustup target add $(A_$(1)_TARGET) \
-	   && cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop --target $(A_$(1)_TARGET) --offline \
+	   && cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health --target $(A_$(1)_TARGET) --offline \
 	   && cargo test --target $(A_$(1)_TARGET) --offline'
 endef
 
