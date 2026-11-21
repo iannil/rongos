@@ -14,6 +14,7 @@ INITRD="${INITRD:-build/initramfs.cpio.gz}"
 CONSOLE_DEV="${CONSOLE_DEV:-ttyS0}"
 MACHINE_ARGS="${MACHINE_ARGS:-}"
 BUILDDIR="${BUILDDIR:-build}"
+# M3a:持久盘透传(存在才挂;deep_suspend 场景需要,其余场景无盘自动走 tmpfs)
 DRIVE_ARG=""
 if [ -f "$BUILDDIR/persist-disk.img" ]; then
   DRIVE_ARG="-drive file=$BUILDDIR/persist-disk.img,format=raw,if=virtio"

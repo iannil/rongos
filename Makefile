@@ -26,7 +26,8 @@ KARCH_x86_64 := x86_64
 KARCH_aarch64 := arm64
 
 .PHONY: all build-image build-image-aarch64 kernel-bzImage image image-aarch64 \
-  bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 test-cargo clean
+  bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 \
+  test-cargo test-cargo-aarch64 clean
 
 all: kernel-bzImage
 
@@ -185,10 +186,21 @@ test-aarch64: image-aarch64
 # 即失败)——不接 grep 显示管道:管道退出码取末位命令,红测试 FAILED 行不含排除串
 # 被 grep -v 放行 → make 洗白成 exit 0;且全绿行自身含 "0 passed; 0 failed" 子串
 # 会被该排除串误滤。
+# M4:recipe 参数化双 target。rustup target add 幂等——aarch64 musl std 已烤进
+# build-arm64 镜像,容器内 add 为秒级 no-op;x86_64 臂重复 add 同样无害,两臂一致。
+define test_cargo_recipe
+	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR):/w \
+	  -v $$HOME/.cargo/registry:/usr/local/cargo/registry -w /w $(A_$(1)_IMAGE) sh -c \
+	  'rustup target add $(A_$(1)_TARGET) \
+	   && cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop --target $(A_$(1)_TARGET) --offline \
+	   && cargo test --target $(A_$(1)_TARGET) --offline'
+endef
+
 test-cargo:
-	docker run --rm --platform linux/amd64 -v $(CURDIR):/w \
-	  -v $$HOME/.cargo/registry:/usr/local/cargo/registry -w /w $(IMAGE) sh -c \
-	  'cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop --target x86_64-unknown-linux-musl --offline && cargo test --target x86_64-unknown-linux-musl --offline'
+	$(call test_cargo_recipe,x86_64)
+
+test-cargo-aarch64:
+	$(call test_cargo_recipe,aarch64)
 
 clean:
 	rm -rf build
