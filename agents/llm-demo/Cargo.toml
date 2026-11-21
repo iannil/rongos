@@ -1,0 +1,12 @@
+[package]
+name = "agent-llm-demo"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "llm-demo"
+path = "src/main.rs"
+
+[dependencies]
+abi = { workspace = true }
+librongos = { workspace = true }

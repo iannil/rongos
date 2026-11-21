@@ -46,7 +46,7 @@ image: build-image bins-in-container build/bzImage
 	cp $(RELEASE)/agentd $(RELEASE)/agsh $(RELEASE)/gateway $(RELEASE)/mock-upstream build/fs/
 # agsh 打包在根目录,bin 里放链接使场景脚本可裸调 agsh(ash PATH 含 /bin 不含 /)
 	ln -sf /agsh build/fs/bin/agsh
-	for a in echo counter longrun memhog spin parent ckpt; do \
+	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop; do \
 	  mkdir -p build/fs/agents/$$a; \
 	  cp $(RELEASE)/$$a build/fs/agents/$$a/agent; \
 	  cp agents/$$a/manifest.toml build/fs/agents/$$a/manifest.toml; \
