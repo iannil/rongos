@@ -11,7 +11,7 @@ fn main() {
     let proc_dir = std::env::var("RONGOS_PROC_DIR").unwrap_or_else(|_| "/proc/fs/agents".into());
     let cfg = Config { upstream_url, api_key, model, probe };
     if let Err(e) = gateway::run(
-        Path::new(abi::GATEWAY_SOCK_PATH),
+        Path::new(&abi::gateway_sock_path()),
         Path::new(&proc_dir),
         Path::new(gateway::ledger::LEDGER_PATH),
         cfg,
