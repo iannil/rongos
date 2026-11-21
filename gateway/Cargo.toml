@@ -1,0 +1,23 @@
+[package]
+name = "gateway"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gateway"
+path = "src/main.rs"
+
+[[bin]]
+name = "mock-upstream"
+path = "src/bin/mock-upstream.rs"
+
+[dependencies]
+abi = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ureq = { workspace = true }

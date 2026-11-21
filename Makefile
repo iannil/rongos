@@ -43,7 +43,7 @@ image: build-image bins-in-container build/bzImage
 # 场景测试脚本与宿主 harness 同名同源(Task 12):init 经 rongos_test=<name> 调用
 	cp tests/scenarios/*.sh build/fs/opt/rongos/test/
 	ln -sf busybox build/fs/bin/sh
-	cp $(RELEASE)/agentd $(RELEASE)/agsh build/fs/
+	cp $(RELEASE)/agentd $(RELEASE)/agsh $(RELEASE)/gateway $(RELEASE)/mock-upstream build/fs/
 # agsh 打包在根目录,bin 里放链接使场景脚本可裸调 agsh(ash PATH 含 /bin 不含 /)
 	ln -sf /agsh build/fs/bin/agsh
 	for a in echo counter longrun memhog spin parent ckpt; do \
@@ -53,6 +53,10 @@ image: build-image bins-in-container build/bzImage
 	done
 	cp image/init.sh build/fs/init
 	chmod +x build/fs/init
+# M3b:宿主 env 的 ANTHROPIC_API_KEY 条件进镜像(make 自动导入;缺省不落文件)
+ifneq ($(ANTHROPIC_API_KEY),)
+	printf '%s' '$(ANTHROPIC_API_KEY)' > build/fs/.anthropic_key && chmod 0600 build/fs/.anthropic_key
+endif
 # busybox 必须用 musl 静态变体(Task 2 裁定);mknod/cpio 必须在容器 overlayfs 内做
 # (macOS Docker bind mount 禁 mknod);所有 docker 命令带 --platform linux/amd64。
 # digest 钉版:本地 RepoDigests[0],防 tag 漂移改变 initramfs 内容。

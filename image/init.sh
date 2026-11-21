@@ -48,6 +48,21 @@ chmod +x /run/udhcpc-hook.sh
 udhcpc -i eth0 -q -n -t 5 -s /run/udhcpc-hook.sh >/dev/null 2>&1 \
   || echo "rongos: DHCP 失败(外网 LLM 诚实降级;mock 模式走环回不受影响)"
 
+# M3b:gateway LLM 推理网关 + mock 上游(死≠系统重启:watch 循环拉起,账本盘上恢复)
+mkdir -p /var/lib/rongos/gateway
+LLM_MODE=$(sed -n 's/.*rongos_llm=\([a-z]*\).*/\1/p' /proc/cmdline)
+GW_ENV=""
+if [ "$LLM_MODE" = mock ]; then
+  (while :; do /mock-upstream >/dev/null 2>&1; sleep 1; done) &
+  GW_ENV="RONGOS_LLM_UPSTREAM=http://127.0.0.1:8300"
+elif [ -f /.anthropic_key ]; then
+  GW_ENV="RONGOS_ANTHROPIC_KEY=$(cat /.anthropic_key)"
+fi
+grep -q rongos_llm_probe=1 /proc/cmdline && GW_ENV="$GW_ENV RONGOS_LLM_PROBE=1"
+(while :; do env $GW_ENV /gateway || echo "rongos: gateway died — restarting"; sleep 1; done) &
+i=0; while [ ! -S /run/rongos/gateway.sock ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+[ -S /run/rongos/gateway.sock ] && echo "rongos: gateway ready" || echo "rongos: gateway 未就绪(LLM 诚实降级)"
+
 # agentd/agsh 打包在 initramfs 根目录(不在 /bin),PATH 里没有,必须用绝对路径
 /agentd &
 AGENTD=$!
