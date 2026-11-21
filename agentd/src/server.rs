@@ -226,17 +226,7 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                     // 同 boot 内原 spawn 线程仍在途且到期更早,先到者生效;后到的本
                     // 线程 terminate 返回 false 自然空转,不叠杀。
                     if e.quota.wall_ms > 0 {
-                        let ctx2 = ctx.clone();
-                        let wall_ms = e.quota.wall_ms;
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(wall_ms));
-                            if terminate(&ctx2, aid, ExitReason::WallClockExceeded) {
-                                // wall 打在 DEEP 条目上同为直杀:entry.toml 同步出清(不变式同 kill 路径)
-                                crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
-                                gw_notify(GatewayRequest::Unregister { aid });
-                                publish(&ctx2);
-                            }
-                        });
+                        arm_wall_timer(ctx, aid, e.quota.wall_ms);
                     }
                     r
                 }
@@ -479,16 +469,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
     publish(ctx);
     // 6. wall 定时器(Task 8 起生效,此处先挂好线程)
     if quota.wall_ms > 0 {
-        let ctx2 = ctx.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(quota.wall_ms));
-            if terminate(&ctx2, aid, ExitReason::WallClockExceeded) {
-                // wall 打在 DEEP 条目上同为直杀:entry.toml 同步出清(不变式同 kill 路径)
-                crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
-                gw_notify(GatewayRequest::Unregister { aid });
-                publish(&ctx2);
-            }
-        });
+        arm_wall_timer(ctx, aid, quota.wall_ms);
     }
     Response::Spawned(aid)
 }
@@ -627,6 +608,20 @@ pub(crate) fn terminate(ctx: &Arc<Ctx>, aid: Aid, reason: ExitReason) -> bool {
         }
     });
     deep_killed
+}
+
+/// wall 定时器统一挂装(do_spawn 与 DEEP resume 两处共用;12 行逐字重复的收敛)。
+/// 挂装点纪律:表锁外、publish 之后;wall 打在 DEEP 条目上同为直杀,entry 同步出清。
+fn arm_wall_timer(ctx: &Arc<Ctx>, aid: Aid, wall_ms: u64) {
+    let ctx2 = ctx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(wall_ms));
+        if terminate(&ctx2, aid, ExitReason::WallClockExceeded) {
+            gw_notify(GatewayRequest::Unregister { aid });
+            crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
+            publish(&ctx2);
+        }
+    });
 }
 
 fn reaper_loop(ctx: Arc<Ctx>) {

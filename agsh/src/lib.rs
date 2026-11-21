@@ -142,13 +142,9 @@ fn parse_aid(s: &str) -> Result<u32, String> {
     s.parse::<u32>().map_err(|_| format!("aid 非法: {s}"))
 }
 
-/// state 显示口径(spec §3.5):SUSPENDED 档带 deep 标记,其余沿用 Debug 拼写
+/// state 显示口径(spec §3.5):经 abi Display 单一事实源(M3b polish 收口)
 fn state_label(s: &abi::AgentState) -> String {
-    match s {
-        abi::AgentState::Suspended { deep: true } => "SUSPENDED deep=1".into(),
-        abi::AgentState::Suspended { deep: false } => "SUSPENDED".into(),
-        other => format!("{other:?}"),
-    }
+    s.to_string()
 }
 
 /// suspend 参数:(aid, deep);"deep" 是唯一开关,多余 token 拒绝

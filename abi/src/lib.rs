@@ -87,6 +87,18 @@ pub enum AgentState {
     Dead,
 }
 
+/// 显示口径(spec M3a §3.5 字面):SUSPENDED 档带 deep 标记,其余沿用 Debug 拼写。
+/// 单一事实源——agsh 与 procexport 均经 Display,措辞漂移结构上不可能(M3b polish 收口)。
+impl std::fmt::Display for AgentState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AgentState::Suspended { deep: true } => write!(f, "SUSPENDED deep=1"),
+            AgentState::Suspended { deep: false } => write!(f, "SUSPENDED"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitReason {
     Normal,
