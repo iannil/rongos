@@ -2,7 +2,8 @@
 # 用法: run-qemu.sh <scenario> <log> [extra-grep-pattern] [restart-mark]
 # restart-mark 非空:双阶段重启续跑——阶段一 guest 打 "<mark>"(或 QEMU 自退)后,
 # 重启同场景取第二段;串口日志同文件追加,判据跨两段累积。
-# M4 双架构:env 注入 QEMU/KIMG/CONSOLE/MACHINE/BUILDDIR;x86 缺省值不变,
+# M4 双架构:env 注入 QEMU_BIN/KIMG/INITRD/CONSOLE_DEV/MACHINE_ARGS/BUILDDIR;
+# x86 缺省值不变,
 # make test-aarch64 经 A_ 变量表传入 arm64 组合,判据与场景脚本零改动。
 set -eu
 cd "$(dirname "$0")/.."

@@ -175,6 +175,7 @@ OS 不窥探 agent 内部状态(CRIU 式透明检查点),而要求 agent 自己�
 - **M1**:镜像启动 → agsh 交互;echo / counter / longrun 三个脚本 agent 完整生命周期;cpu/mem/wall 配额强制;/proc/fs/agents 可读
 - **M2**:父子 spawn 与配额继承、`--tree` 级联终止、孤儿挂靠、ZOMBIE 回收语义、轻量 suspend + agent_checkpoint
 - **M3**:DEEP suspend/resume 跨重启存活、推理网关(UDS,按 aid 记账)、LLM demo agent(Claude API)+ token 配额强制
+- **M4**:aarch64 双架构移植 + OrbStack 真机演示通路(`build/` 与 `build-aarch64/` 并存、`make test` 与 `make test-aarch64` 双架构八场景、test-cargo 双 target、`make demo` 一键演示)
 
 每阶段结尾都有可在 QEMU 中演示的可运行物。
 
@@ -192,3 +193,7 @@ OS 不窥探 agent 内部状态(CRIU 式透明检查点),而要求 agent 自己�
 - GUI / 图形界面
 - 内核补丁(仅维护 abi/ 契约)
 - CRIU 式透明检查点
+- Parallels 载体(仅 ARM64 客户机,无内核直启;OrbStack 通路为前站)
+- OrbStack 桥接 Mac 终端(演示走 VM 内 SSH)
+- x86-on-arm TCG 演示通路(仅同架构原生演示)
+- 真板卡板级驱动/引导链(→M5)
