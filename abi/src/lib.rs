@@ -12,6 +12,16 @@ pub const ESRCH: u16 = 3;
 pub const EAGAIN: u16 = 11;
 pub const EINVAL: u16 = 22;
 
+/// gateway UDS 服务地址(M3b;agentd 平级 daemon,init watch 循环拉起)
+pub const GATEWAY_SOCK_PATH: &str = "/run/rongos/gateway.sock";
+/// agent 自愿退出码 = token 预算耗尽(agentd 映射 ExitReason::QuotaExceeded)
+pub const EXIT_QUOTA: i32 = 3;
+
+/// 可被环境变量覆盖的网关地址(测试注入用,与 sock_path 同构)
+pub fn gateway_sock_path() -> String {
+    std::env::var("RONGOS_GATEWAY_SOCK").unwrap_or_else(|_| GATEWAY_SOCK_PATH.to_string())
+}
+
 /// agentd 的 UDS 服务地址
 pub const SOCK_PATH: &str = "/run/rongos/agentd.sock";
 /// spawn 时注入 agent 进程的环境变量:其 aid
@@ -32,18 +42,21 @@ pub struct Quota {
     pub mem_bytes: u64,
     /// 墙钟预算毫秒,自 spawn 起算;0 = 不限时
     pub wall_ms: u64,
+    /// token 预算(M3b):按 aid 在推理网关记账;0 = 不限
+    #[serde(default)]
+    pub tokens: u64,
 }
 
 impl Default for Quota {
     fn default() -> Self {
-        Self { cpu_ms: 1000, mem_bytes: 256 * 1024 * 1024, wall_ms: 0 }
+        Self { cpu_ms: 1000, mem_bytes: 256 * 1024 * 1024, wall_ms: 0, tokens: 0 }
     }
 }
 
 impl Quota {
     /// 全 0 哨兵:表示调用方未指定任何配额,由 agentd 与 manifest 默认合并
     pub fn unspecified() -> Self {
-        Self { cpu_ms: 0, mem_bytes: 0, wall_ms: 0 }
+        Self { cpu_ms: 0, mem_bytes: 0, wall_ms: 0, tokens: 0 }
     }
 }
 
@@ -81,6 +94,9 @@ pub enum ExitReason {
     OomKilled,
     /// 级联终止(tree kill)中的后代受害者;树根本身仍是 Other
     ParentKilled,
+    /// agent 自愿退出码 3(EXIT_QUOTA)= token 预算耗尽(spec M3b §3.3;
+    /// "agent 标记 QUOTA_EXCEEDED 终止"的 OS 化:reason 判定权在 agentd)
+    QuotaExceeded,
     Other,
 }
 
@@ -125,6 +141,28 @@ pub enum Request {
     Wait { aid: Aid },
     Info { aid: Aid },
     List,
+}
+
+/// gateway UDS 帧协议(M3b §3.1;编码复用 4 字节长度前缀 + JSON)。
+/// LlmCall 由 agent 发起(aid 经 SO_PEERCRED 核验,§3.4);Register/Unregister
+/// 由 agentd 发起(信任通道,v0 单用户 root,不做 cred 校验)。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum GatewayRequest {
+    /// spawn/adopt 后开户:declared 为解析后的声明值(0=不限);幂等(已有户头不覆盖)
+    Register { aid: Aid, parent: Aid, declared: u64 },
+    /// 直杀/树杀/wall 超时后注销(fire-and-forget;残户无害,aid 单调不复用)
+    Unregister { aid: Aid },
+    /// 单轮调用:余额≤0 拒绝(EAGAIN);响应后按 usage 扣账(末笔允许透支)
+    LlmCall { aid: Aid, system: String, prompt: String, max_tokens: u32 },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum GatewayResponse {
+    /// 成功结果(ok 恒为 true,保留字段为将来流式/部分成功留位而不改帧型;
+    /// 拒绝/上游错误一律走 Err——简化消费方匹配)
+    LlmResult { ok: bool, text: String, input_tokens: u64, output_tokens: u64 },
+    Ok,
+    Err { code: u16, message: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -244,5 +282,46 @@ mod tests {
             AgentState::Suspended { deep: false },
             "深浅两档是不同状态"
         );
+    }
+
+    #[test]
+    fn v03_gateway_contract_and_quota_tokens() {
+        // GatewayRequest/Response 帧往返
+        let req = GatewayRequest::LlmCall {
+            aid: 2, system: "s".into(), prompt: "p".into(), max_tokens: 64,
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &req).unwrap();
+        let back: GatewayRequest = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back, GatewayRequest::LlmCall { aid: 2, max_tokens: 64, .. }));
+
+        let resp = GatewayResponse::LlmResult { ok: true, text: "t".into(), input_tokens: 100, output_tokens: 20 };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &resp).unwrap();
+        let back: GatewayResponse = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back, GatewayResponse::LlmResult { ok: true, input_tokens: 100, output_tokens: 20, .. }));
+
+        // Register 帧
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &GatewayRequest::Register { aid: 3, parent: 0, declared: 130 }).unwrap();
+        let back: GatewayRequest = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back, GatewayRequest::Register { aid: 3, parent: 0, declared: 130 }));
+
+        // Quota.tokens serde default:v0.2 旧帧(无 tokens)必须仍可反序列化且缺省 0
+        let legacy = br#"{"cpu_ms":500,"mem_bytes":1024,"wall_ms":0}"#;
+        let q: Quota = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(q.tokens, 0, "旧帧 tokens 缺省 0(=不限)");
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &Quota { cpu_ms: 1, mem_bytes: 2, wall_ms: 3, tokens: 130 }).unwrap();
+        let back: Quota = read_msg(&mut buf.as_slice()).unwrap();
+        assert_eq!(back.tokens, 130);
+
+        // QuotaExceeded 变体:同镜像耦合(无 wire 兼容承诺,M3a Suspended{deep} 同性质)
+        let st = ExitStatus { code: Some(3), signal: None, reason: ExitReason::QuotaExceeded };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &st).unwrap();
+        let back: ExitStatus = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back.reason, ExitReason::QuotaExceeded));
+        assert_eq!(EXIT_QUOTA, 3);
     }
 }
