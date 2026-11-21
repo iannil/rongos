@@ -100,7 +100,7 @@ test: image
 test-cargo:
 	docker run --rm --platform linux/amd64 -v $(CURDIR):/w \
 	  -v $$HOME/.cargo/registry:/usr/local/cargo/registry -w /w $(IMAGE) sh -c \
-	  'cargo build -p agent-counter --target x86_64-unknown-linux-musl --offline && cargo test --target x86_64-unknown-linux-musl --offline'
+	  'cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop --target x86_64-unknown-linux-musl --offline && cargo test --target x86_64-unknown-linux-musl --offline'
 
 clean:
 	rm -rf build

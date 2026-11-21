@@ -53,3 +53,53 @@ pub fn write_bundle(tmp: &std::path::Path, name: &str, src_bin: &str) -> String 
     std::fs::write(b.join("manifest.toml"), format!("name = \"{name}\"\nentry = \"agent\"\n")).unwrap();
     b.to_string_lossy().into()
 }
+
+/// M3b:真 gateway 夹具(fake mock 上游,固定 usage 100/20——与 mock-upstream bin 同值)。
+/// proc_dir 必须与 agentd 共用:gateway 的 SO_PEERCRED 以 procexport 的 pid= 行为事实源。
+#[allow(dead_code)]
+pub fn boot_gateway(tmp: &std::path::Path, sock: &std::path::Path) {
+    let proc_dir = tmp.join("agents");
+    let ledger = tmp.join("gateway-ledger.json");
+    let upstream_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut s) = stream else { continue };
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let body = serde_json::json!({
+                    "id": "msg_mock", "type": "message", "role": "assistant", "model": "mock",
+                    "content": [{ "type": "text", "text": "mock-reply" }],
+                    "stop_reason": "end_turn",
+                    "usage": { "input_tokens": 100, "output_tokens": 20 }
+                })
+                .to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                );
+                let _ = s.write_all(http.as_bytes());
+            }
+        });
+        port
+    };
+    let cfg = gateway::Config {
+        upstream_url: format!("http://127.0.0.1:{upstream_port}"),
+        api_key: None,
+        model: "mock".into(),
+        probe: false,
+    };
+    let pd = proc_dir.clone();
+    let led = ledger.clone();
+    let sock2 = sock.to_path_buf();
+    std::thread::spawn(move || gateway::run(&sock2, &pd, &led, cfg).unwrap());
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(sock.exists(), "gateway socket 未就绪");
+}

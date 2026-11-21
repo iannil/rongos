@@ -10,10 +10,11 @@ const MAX_TOKENS: u32 = 64;
 
 fn main() {
     librongos::install_suspend_handler();
-    // checkpoint payload = 已完成的 tick 数;恢复后从下一 tick 继续(counter 同构)
-    let mut tick: u32 = std::fs::read_to_string(librongos::checkpoint_path())
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
+    // checkpoint payload = 已完成的 tick 数;恢复后从下一 tick 继续(counter 同构)。
+    // checkpoint_path() 返回 Option<String>(路径可能未注入),先解包再读文件
+    let mut tick: u32 = librongos::checkpoint_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
     if tick > 0 {
         println!("resumed from tick {tick}");
@@ -33,7 +34,7 @@ fn main() {
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
         if librongos::suspend_requested() {
-            if let Err(e) = librongos::checkpoint_suspend(&tick.to_string()) {
+            if let Err(e) = librongos::checkpoint_suspend(&tick.to_string().into_bytes()) {
                 eprintln!("llm-loop: checkpoint 失败: {e:?}");
             }
             librongos::clear_suspend_requested();

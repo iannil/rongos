@@ -3,7 +3,7 @@
 
 pub use abi::{ENV_AID, SOCK_PATH};
 
-use abi::{read_msg, write_msg, sock_path, Aid, AgentInfo, AgentSpec, ExitStatus, Request, Response};
+use abi::{read_msg, write_msg, sock_path, Aid, AgentInfo, AgentSpec, ExitStatus, GatewayRequest, GatewayResponse, Request, Response};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -121,8 +121,48 @@ pub fn checkpoint_path() -> Option<String> {
     std::env::var(abi::ENV_CHECKPOINT).ok().filter(|s| !s.is_empty())
 }
 
-fn check(r: Result<Response, AbiError>) -> Result<(), AbiError> {
-    match r? {
+/// LLM 单轮调用结果(spec M3b §3.1)
+#[derive(Debug, PartialEq)]
+pub struct LlmOutput {
+    pub text: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum LlmError {
+    /// EAGAIN:token 预算耗尽,网关拒绝(agent 应 exit(EXIT_QUOTA))
+    Quota,
+    /// EPERM:无户头/SO_PEERCRED 不符
+    Permission,
+    Io(String),
+}
+
+/// agent 的模型出口(spec 父文档 §5:gateway 是 LLM agent 的模型出口)。
+/// aid 由库从 RONGOS_AID 自取(与 checkpoint 同构);连接失败 = gateway 缺席
+/// (诚实降级面:脚本 agent 世界不受影响)。
+pub fn llm_call(system: &str, prompt: &str, max_tokens: u32) -> Result<LlmOutput, LlmError> {
+    install_suspend_handler();
+    let aid = self_aid().ok_or_else(|| LlmError::Io("RONGOS_AID 未注入:非 agent 进程不可 llm_call".into()))?;
+    let mut s = UnixStream::connect(abi::gateway_sock_path()).map_err(|e| LlmError::Io(e.to_string()))?;
+    write_msg(&mut s, &GatewayRequest::LlmCall {
+        aid, system: system.to_string(), prompt: prompt.to_string(), max_tokens,
+    }).map_err(|e| LlmError::Io(e.to_string()))?;
+    let resp: GatewayResponse = read_msg(&mut s).map_err(|e| LlmError::Io(e.to_string()))?;
+    match resp {
+        GatewayResponse::LlmResult { ok: true, text, input_tokens, output_tokens } => {
+            Ok(LlmOutput { text, input_tokens, output_tokens })
+        }
+        GatewayResponse::Err { code, message } => match code {
+            abi::EAGAIN => Err(LlmError::Quota),
+            abi::EPERM => Err(LlmError::Permission),
+            _ => Err(LlmError::Io(message)),
+        },
+        _ => Err(LlmError::Io("unexpected gateway response".into())),
+    }
+}
+
+fn check(r: Result<Response, AbiError>) -> Result<(), AbiError> {    match r? {
         Response::Ok => Ok(()),
         Response::Err { code, message } => Err(err_from(code, message)),
         _ => Err(unexpected()),
@@ -248,5 +288,42 @@ mod tests {
         assert_eq!(checkpoint_path().as_deref(), Some("/var/lib/rongos/agents/1/checkpoint"));
         std::env::remove_var(abi::ENV_CHECKPOINT);
         assert!(checkpoint_path().is_none());
+    }
+
+    #[test]
+    fn llm_call_wire_format_and_quota_mapping() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("librongos-llm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("gw.sock");
+        let _ = std::fs::remove_file(&sock);
+        std::env::set_var("RONGOS_GATEWAY_SOCK", &sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            // 第一连:成功调用(aid 从 RONGOS_AID 自取)
+            let (mut c, _) = l.accept().unwrap();
+            let req: abi::GatewayRequest = abi::read_msg(&mut c).unwrap();
+            assert!(matches!(req, abi::GatewayRequest::LlmCall { aid: 8, max_tokens: 32, ref system, ref prompt }
+                if system == "sys" && prompt == "hi"), "{req:?}");
+            abi::write_msg(&mut c, &abi::GatewayResponse::LlmResult {
+                ok: true, text: "reply".into(), input_tokens: 10, output_tokens: 2,
+            }).unwrap();
+            // 第二连:EAGAIN → Quota
+            let (mut c, _) = l.accept().unwrap();
+            let _ = abi::read_msg::<abi::GatewayRequest>(&mut c).unwrap();
+            abi::write_msg(&mut c, &abi::GatewayResponse::Err { code: abi::EAGAIN, message: "quota exceeded".into() }).unwrap();
+        });
+        std::env::set_var(abi::ENV_AID, "8");
+        let out = llm_call("sys", "hi", 32).unwrap();
+        assert_eq!((out.text.as_str(), out.input_tokens, out.output_tokens), ("reply", 10, 2));
+        assert_eq!(llm_call("sys", "hi", 32), Err(LlmError::Quota));
+        h.join().unwrap();
+        std::env::remove_var(abi::ENV_AID);
+        std::env::remove_var("RONGOS_GATEWAY_SOCK");
+        // 无网关诚实失败(spec §5 场景④的单元等价):连接失败必须落 Io,绝不冒充 Quota
+        std::env::set_var(abi::ENV_AID, "8");
+        assert!(matches!(llm_call("s", "p", 8), Err(LlmError::Io(_))));
+        std::env::remove_var(abi::ENV_AID);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

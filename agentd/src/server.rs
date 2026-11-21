@@ -1,7 +1,7 @@
 //! UDS 请求处理:每连接一线程;reaper 线程轮询收尸。
 
 use crate::{cgroup, manifest, procexport, state, table::{Agent, Table}};
-use abi::{read_msg, write_msg, Aid, AgentSpec, AgentState, ExitReason, ExitStatus, Request, Response};
+use abi::{read_msg, write_msg, Aid, AgentSpec, AgentState, ExitReason, ExitStatus, GatewayRequest, Request, Response};
 use std::collections::HashMap;
 use std::io::Result;
 use std::os::unix::net::UnixListener;
@@ -42,6 +42,10 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         // 目录不可读:跳过重建(诚实降级,不崩 agentd;§10 单点语义不变)
         Err(_) => Vec::new(),
     };
+    // M3b:重建条目批量开户(Register 幂等,gateway 账本在盘时原样保护)
+    for (aid, e) in &scanned {
+        gw_notify(GatewayRequest::Register { aid: *aid, parent: e.parent, declared: e.quota.tokens });
+    }
     ctx.table.lock().unwrap().adopt_suspended(scanned);
     if !ctx.table.lock().unwrap().agents.is_empty() {
         publish(&ctx);
@@ -118,6 +122,7 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                 });
             };
             // DEEP 重建(spec §3.4):bundle → cgroup → fork_exec(+RONGOS_CHECKPOINT)→ 入表
+            // M3b:不发 Register——gateway 账本盘上恢复 + Register 幂等,DEEP 链的余额接续不依赖重发
             let bundle = PathBuf::from(&e.bundle_path);
             let (_, entry) = match manifest::load_bundle(&bundle) {
                 Ok(x) => x,
@@ -228,6 +233,7 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                             if terminate(&ctx2, aid, ExitReason::WallClockExceeded) {
                                 // wall 打在 DEEP 条目上同为直杀:entry.toml 同步出清(不变式同 kill 路径)
                                 crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
+                                gw_notify(GatewayRequest::Unregister { aid });
                                 publish(&ctx2);
                             }
                         });
@@ -257,12 +263,14 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                         // DEEP 直杀:entry.toml 同步出清(不变式:entry 存在 ⇔ 表中存在 SUSPENDED(DEEP));
                         // reparent 已在 terminate 锁段内完成,此处锁外 IO + publish
                         crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), v);
+                        gw_notify(GatewayRequest::Unregister { aid: v });
                         publish(ctx);
                     }
                 }
             } else {
                 if terminate(ctx, aid, ExitReason::Other) {
                     crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
+                    gw_notify(GatewayRequest::Unregister { aid });
                     publish(ctx);
                 }
             }
@@ -401,6 +409,9 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
         (t.alloc_aid(), parent_quota)
     };
     let quota = manifest::resolve_spawn_quota(parent_quota.as_ref(), &m, &spec.quota, spec.inherit);
+    // M3b:先开户后 spawn(账户先于进程存在,消首调用竞速);同步短连接,
+    // gateway 缺席即记账缺席(ENOENT 即返),LLM 世界诚实降级
+    gw_notify(GatewayRequest::Register { aid, parent: spec.parent, declared: quota.tokens });
     // 3. cgroup(严格模式:失败即拒绝 spawn,不留半成品)
     let cg = if ctx.cgroup_enabled {
         match cgroup::create(aid, &quota) {
@@ -474,11 +485,28 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             if terminate(&ctx2, aid, ExitReason::WallClockExceeded) {
                 // wall 打在 DEEP 条目上同为直杀:entry.toml 同步出清(不变式同 kill 路径)
                 crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
+                gw_notify(GatewayRequest::Unregister { aid });
                 publish(&ctx2);
             }
         });
     }
     Response::Spawned(aid)
+}
+
+/// M3b:gateway 通知(fire-and-forget 语义:失败仅串口,不重试不阻塞生命周期判定。
+/// 同步短连接的原因见 do_spawn 调用点注释;读回执防半开连接噪音)
+fn gw_notify(msg: GatewayRequest) {
+    let sock = abi::gateway_sock_path();
+    match std::os::unix::net::UnixStream::connect(&sock) {
+        Ok(mut s) => {
+            if let Err(e) = abi::write_msg(&mut s, &msg) {
+                eprintln!("gw_notify 写失败: {e}");
+            } else {
+                let _ = abi::read_msg::<abi::GatewayResponse>(&mut s);
+            }
+        }
+        Err(_) => eprintln!("gw_notify: gateway 不在(记账缺席,LLM 诚实降级)"),
+    }
 }
 
 /// 协作式深挂起(spec §3.1/§3.2):SIGUSR1 请求 → 等待该 agent 的 suspend checkpoint
@@ -662,6 +690,14 @@ fn mark_zombie(a: &mut Agent, status: i32) {
                 reason = ExitReason::OomKilled;
             }
         }
+    }
+    // M3b(spec §3.3):自愿退出码 3 = QuotaExceeded(ABI EXIT_QUOTA 约定;
+    // 仅在无登记原因(Normal)且正常退出时映射——pending/oom 判定权不因它改变)
+    if matches!(reason, ExitReason::Normal)
+        && decode_sig(status).is_none()
+        && decode_code(status) == Some(abi::EXIT_QUOTA)
+    {
+        reason = ExitReason::QuotaExceeded;
     }
     a.exit = Some(ExitStatus { code: decode_code(status), signal: decode_sig(status), reason });
     a.state = AgentState::Zombie;

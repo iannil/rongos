@@ -11,19 +11,22 @@ pub struct Manifest {
     pub quota_cpu_ms: Option<u32>,
     pub quota_mem_bytes: Option<u64>,
     pub quota_wall_ms: Option<u64>,
+    pub quota_tokens: Option<u64>,
 }
 
 /// 合并规则:requested 字段 >0 优先;否则 manifest;否则 ABI 默认。
-/// 约定:cpu_ms/mem_bytes 为 0 表示"未指定";wall_ms 为 0 表示不限时(未指定同样不限时)。
+/// 约定:cpu_ms/mem_bytes 为 0 表示"未指定";wall_ms 为 0 表示不限时(未指定同样不限时);
+/// tokens 为 0 表示不限(ABI 语义非"未指定"),声明值即开户值——余额记账在 gateway
+/// ledger,agentd 不跟踪余额,只把解析后的声明值经 Register 直通给 gateway。
 pub fn resolve_quota(m: &Manifest, requested: &Quota) -> Quota {
     let d = Quota::default();
     Quota {
         cpu_ms: if requested.cpu_ms > 0 { requested.cpu_ms } else { m.quota_cpu_ms.unwrap_or(d.cpu_ms) },
         mem_bytes: if requested.mem_bytes > 0 { requested.mem_bytes } else { m.quota_mem_bytes.unwrap_or(d.mem_bytes) },
         wall_ms: if requested.wall_ms > 0 { requested.wall_ms } else { m.quota_wall_ms.unwrap_or(d.wall_ms) },
-        // tokens 不进 manifest 合并:余额记账在 gateway ledger(M3b"两本账各管各的"),
-        // 这里只把声明值直通给 AgentSpec.quota,Register 时原样开户(0=不限)
-        tokens: requested.tokens,
+        // tokens 不做 inherit 合并:余额记账在 gateway ledger(M3b"两本账各管各的"),
+        // tokens 继承在 gateway Register 侧做 min,agentd 只传声明值(0=不限)
+        tokens: if requested.tokens > 0 { requested.tokens } else { m.quota_tokens.unwrap_or(0) },
     }
 }
 

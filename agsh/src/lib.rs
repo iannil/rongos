@@ -130,7 +130,7 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
 
 fn print_help() {
     println!("agent spawn <bundle> [key=val ...] [-- <agent 参数...>]");
-    println!("  支持的配额键:quota_cpu_ms quota_mem_bytes quota_wall_ms");
+    println!("  支持的配额键:quota_cpu_ms quota_mem_bytes quota_wall_ms quota_tokens");
     println!("  spawn 父子键:parent=<aid> inherit=true|false");
     println!("agent kill <aid> [tree]      # tree=级联终止全部活体后代");
     println!("agent suspend <aid> [deep]   # deep=协作深挂起:checkpoint 落盘后终止进程,跨重启可 resume");
@@ -190,6 +190,7 @@ fn parse_spawn_rest(rest: &[&str]) -> Result<SpawnOpts, String> {
             "quota_cpu_ms" => quota.cpu_ms = v.parse().map_err(|_| format!("quota_cpu_ms 非法: {v}"))?,
             "quota_mem_bytes" => quota.mem_bytes = v.parse().map_err(|_| format!("quota_mem_bytes 非法: {v}"))?,
             "quota_wall_ms" => quota.wall_ms = v.parse().map_err(|_| format!("quota_wall_ms 非法: {v}"))?,
+            "quota_tokens" => quota.tokens = v.parse().map_err(|_| format!("quota_tokens 非法: {v}"))?,
             "parent" => parent = Some(v.parse().map_err(|_| format!("parent 非法: {v}"))?),
             "inherit" => inherit = v.parse().map_err(|_| format!("inherit 非法(应为 true|false): {v}"))?,
             _ => return Err(format!("未知配额键: {k}")),
@@ -215,8 +216,8 @@ fn fmt_info(i: &AgentInfo) -> String {
     let pid = i.pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into());
     let exit = i.exit.map(|e| fmt_exit(&e)).unwrap_or_else(|| "none".into());
     format!(
-        "aid={} parent={} name={} state={} pid={} quota=(cpu_ms={},mem_bytes={},wall_ms={}) exit={}",
-        i.aid, i.parent, i.name, state_label(&i.state), pid, i.quota.cpu_ms, i.quota.mem_bytes, i.quota.wall_ms, exit
+        "aid={} parent={} name={} state={} pid={} quota=(cpu_ms={},mem_bytes={},wall_ms={},tokens={}) exit={}",
+        i.aid, i.parent, i.name, state_label(&i.state), pid, i.quota.cpu_ms, i.quota.mem_bytes, i.quota.wall_ms, i.quota.tokens, exit
     )
 }
 
@@ -288,5 +289,20 @@ mod tests {
         assert_eq!(state_label(&abi::AgentState::Suspended { deep: false }), "SUSPENDED");
         assert_eq!(state_label(&abi::AgentState::Running), "Running");
         assert_eq!(state_label(&abi::AgentState::Zombie), "Zombie");
+    }
+
+    #[test]
+    fn parse_spawn_rest_quota_tokens_key() {
+        let opts = parse_spawn_rest(&["quota_tokens=130", "--", "hi"]).unwrap();
+        assert_eq!(opts.quota.tokens, 130);
+    }
+
+    #[test]
+    fn fmt_info_includes_tokens_in_quota_tuple() {
+        let info = abi::AgentInfo {
+            aid: 1, parent: 0, name: "x".into(), state: abi::AgentState::Running,
+            quota: abi::Quota { cpu_ms: 1, mem_bytes: 2, wall_ms: 3, tokens: 130 }, pid: None, exit: None,
+        };
+        assert!(fmt_info(&info).contains("tokens=130"));
     }
 }

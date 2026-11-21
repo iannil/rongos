@@ -15,10 +15,10 @@ pub fn sync(proc_dir: &Path, agents: &[AgentInfo]) {
             other => format!("{other:?}"),
         };
         let text = format!(
-            "aid={}\nparent={}\nname={}\nstate={}\npid={}\nquota=(cpu_ms={},mem_bytes={},wall_ms={})\n",
+            "aid={}\nparent={}\nname={}\nstate={}\npid={}\nquota=(cpu_ms={},mem_bytes={},wall_ms={},tokens={})\n",
             a.aid, a.parent, a.name, state_s,
             a.pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into()),
-            a.quota.cpu_ms, a.quota.mem_bytes, a.quota.wall_ms,
+            a.quota.cpu_ms, a.quota.mem_bytes, a.quota.wall_ms, a.quota.tokens,
         );
         let _ = std::fs::write(proc_dir.join(a.aid.to_string()), text);
     }
