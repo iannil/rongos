@@ -89,6 +89,8 @@ test: image
 	sh tests/run-qemu.sh agentd_crash /tmp/rongos-crash.log "agentd died"
 # M3a:deep suspend 跨 QEMU 重启(双阶段;SUSPEND-PHASE-OK 触发重启续跑)
 	sh tests/run-qemu.sh deep_suspend /tmp/rongos-deep.log "resumed from tick" SUSPEND-PHASE-OK
+# M3b:LLM 网关 mock 全链(三步:扣账/透支+QuotaExceeded/DEEP 跨重启账本接续)
+	sh tests/run-qemu.sh llm_tokens /tmp/rongos-llm.log "reason=QuotaExceeded" SUSPEND-PHASE-OK
 
 # 宿主侧 cargo 全量测试(容器;I-1 审查:cargo test 不链接无测试的纯 bin 成员,
 # counter 须先单独构建,否则 m3_suspend 的二进制存在性断言在 fresh clone 必红。

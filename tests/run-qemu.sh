@@ -14,10 +14,11 @@ if [ -f build/persist-disk.img ]; then
 fi
 rm -f "$LOG"
 boot() {
+  # M3b:测试镜像统一 mock 上游(确定性);make run 不带此键走 anthropic
   qemu-system-x86_64 -m 512M $DRIVE_ARG \
     -nic user,model=virtio-net-pci \
     -kernel build/bzImage -initrd build/initramfs.cpio.gz \
-    -append "console=ttyS0 rongos_test=$SC panic=-1" \
+    -append "console=ttyS0 rongos_test=$SC rongos_llm=mock panic=-1" \
     -display none -chardev "file,id=s0,path=$LOG,append=on" -serial chardev:s0 \
     -no-reboot &
   QPID=$!
