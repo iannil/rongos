@@ -6,3 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rustup target add x86_64-unknown-linux-musl
 # 内核构建依赖(Task 2):tinyconfig/bzImage 编译需要 make
 RUN apt-get update && apt-get install -y --no-install-recommends make
+# M4 Task 2:双架构镜像。本镜像已切换 --platform linux/arm64(rongos/build-arm64),
+# rustup 预装的 std 只覆盖宿主架构 x86_64;bins_recipe 对 arm64 目标
+# (aarch64-unknown-linux-musl)编译 std 依赖库时报 E0463,故补装 arm64 std。
+# 通用镜像做法(两 target 都 add)被否:旧镜像属 x86 专用产物,x86 链路零依赖不回改。
+RUN rustup target add aarch64-unknown-linux-musl
