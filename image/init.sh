@@ -12,9 +12,12 @@ mkdir -p /sys/fs/cgroup /run/rongos /var/lib/rongos/agents
 # 无盘(本地/降级调用)时跳过,保持 tmpfs 语义;首次挂载失败即裸盘,格式化后重挂。
 if [ -b /dev/vda ]; then
   if ! mount -t minix /dev/vda /var/lib/rongos 2>/dev/null; then
-    mkfs.minix /dev/vda >/dev/null 2>&1 && mount -t minix /dev/vda /var/lib/rongos
+    mkfs.minix /dev/vda >/dev/null 2>&1 && mount -t minix /dev/vda /var/lib/rongos \
+      || echo "rongos: persist 挂载失败,checkpoint 深挂起跨重启不可用"
   fi
   mkdir -p /var/lib/rongos/agents
+else
+  echo "rongos: persist 挂载失败,checkpoint 深挂起跨重启不可用"
 fi
 mount -t cgroup2 none /sys/fs/cgroup
 # 启用 cpu/memory 控制器供子组使用(root cgroup 豁免"内部进程"约束)

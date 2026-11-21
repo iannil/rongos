@@ -5,6 +5,7 @@
 # 已打印的最大 tick(counter 续值协议),resume 后首行 "resumed from tick N" 的 N
 # 即挂起前最后 tick,宿主侧 grep "resumed from tick" 锁定该行。
 # 记号文件以点开头,scan_suspended 的 parse::<Aid>() 拒绝非数字目录名——不干扰重建。
+# 恢复口令:阶段一偶发失败可能残留孤儿记号(记号在而 entry 不在)→ 删 build/persist-disk.img 重建裸盘。
 fail() { echo "TEST-RESULT fail deep_suspend: $1"; exit 1; }
 AID_FILE=/var/lib/rongos/agents/.deep_suspend_aid
 if [ ! -f "$AID_FILE" ]; then

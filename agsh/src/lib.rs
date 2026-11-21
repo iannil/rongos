@@ -133,7 +133,7 @@ fn print_help() {
     println!("  支持的配额键:quota_cpu_ms quota_mem_bytes quota_wall_ms quota_tokens");
     println!("  spawn 父子键:parent=<aid> inherit=true|false");
     println!("agent kill <aid> [tree]      # tree=级联终止全部活体后代");
-    println!("agent suspend <aid> [deep]   # deep=协作深挂起:checkpoint 落盘后终止进程,跨重启可 resume");
+    println!("agent suspend <aid> [deep]   # deep=协作深挂起:checkpoint 落盘后终止进程,跨重启可 resume(未协作 agent 会被请求本身终止——SIGUSR1 默认处置)");
     println!("agent ls | info <aid> | resume <aid> | wait <aid> | self");
     println!("exit | help");
 }
