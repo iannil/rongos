@@ -179,6 +179,121 @@ test-aarch64: image-aarch64
 	$(TEST_A64_ENV) sh tests/run-qemu.sh deep_suspend /tmp/rongos-deep-a64.log "resumed from tick" SUSPEND-PHASE-OK
 	$(TEST_A64_ENV) sh tests/run-qemu.sh llm_tokens /tmp/rongos-llm-a64.log "reason=QuotaExceeded" SUSPEND-PHASE-OK
 
+# ---- M5 本地智能:模型盘构建(hf 下载 + llama-server 静态构建 + ext4 打盘)----
+# Task 0 探针实证(2026-11-21):
+# ① llama.cpp master e412c6f 静态 musl 构建:BUILD_SHARED_LIBS=OFF 是硬前提——缺它
+#    会编出 libllama-server-impl.so,静态链接报 "attempted static link of dynamic
+#    object"(与 GGML_OPENMP=OFF 防 libgomp 同型,都是"默认开=静态必炸");ARMV8_2=ON
+#    在 hvf 下零 trap(x86 臂 GGML_CPU_ALL_VARIANTS=OFF+GGML_NATIVE=OFF 走通用核)
+#    [Task1 实测修正] ARMV8_2=ON 静态编出的 arm64 llama-server 段错误(SIGSEGV)——
+#    brief"零 trap"结论在 amd64 镜像复测不成立;按探针注 A7 改 x86-style 通用核
+#    (GGML_CPU_ALL_VARIANTS=OFF+GGML_NATIVE=OFF,无 -mcpu+nomidpointtbi),实测
+#    Qwen3-0.6B Q8_0 /tmp 端到端 439 tok/s 无崩溃。
+# ①-fix(master 快进):--depth 1 浅克隆只会拿到克隆时刻 HEAD(e412c6f 后 master 已
+#    前进),test HEAD=REF 必 SHA-MISMATCH;改全量 clone + git checkout $(LLAMA_REF)
+#    钉到探针验证过的 commit(master 快进属预期,checkout 而非校验失败拦人)。
+# ② mke2fs -d 打盘:e2fsprogs 1.47 支持免 loop 挂载 populate;**staging 必须是容器
+#    内路径**——bind mount 目录在 -d 下报 set_inode_xattr 失败(macOS xattr 语义差);
+#    staging 内不能放目标盘自身(自包含占满 inode 报 "Could not allocate block")
+# ②-fix(OrbStack arm64 容器 arm64 目录打盘可见性怪象):盘落在 build-aarch64/ 宿主
+#    侧不可见(made-in-container.tmp 触碰类探针复现,纯 model.gguf 目录可正常写)。
+#    绕法:打盘落 build/(可见),宿主侧 cp 到 build-aarch64/——不依赖容器写该目录。
+# ③ -O ^64bit,^metadata_csum:alpine mke2fs 默认带这两特性,6.12.8 tinyconfig 的
+#    ext4 内核不带——盘侧主动对齐,否则 guest mount 不识别
+MODEL_IMG_SIZE := 900m
+LLAMA_REF := e412c6f468b7b9e0f16f2540244236f8ad68e9ae
+ALPINE := alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+MODEL_SHA256 := 9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
+MODEL_URL := https://hf-mirror.com/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+
+.PHONY: clean-model-disk
+clean-model-disk:
+	rm -f build/model-disk.img build-aarch64/model-disk.img build/llama-server-amd64 build/llama-server-aarch64
+
+# 幂等语义:产物在即跳过(重打先 clean-model-disk);下载 sha256 失配即 FAIL 不落盘
+# (Model download 用 curl -L,302 跟进;Range 断传 YAGNI——网络抖动直接重来,
+#  610MB 在本机实测分钟级)。
+# llama-server 两臂分别构建进 build/(amd64)与 build-aarch64/(aarch64),独立产物,
+# 打盘时各自挑对应的塞——不用 define 模板:两臂 CPU 变体差异明写防抄错。
+# [Task1 实测修正] arm64 臂产物也落 build/(:/out 指向 build/,原因见
+# build/llama-server-aarch64 目标注释);两臂产物名不同(amd64/aarch64 后缀)不互撞。
+# (修订:双臂都挂 build/,见 ②-fix——两臂产物命名不同,不互撞。)
+build/llama-server-amd64:
+	mkdir -p build
+	docker run --rm --platform linux/amd64 -v $(CURDIR)/build:/out $(ALPINE) sh -c \
+	  'apk add --no-cache build-base cmake git linux-headers samurai >/dev/null 2>&1 \
+	   && git clone -q https://github.com/ggml-org/llama.cpp \
+	   && cd llama.cpp && git checkout -q $(LLAMA_REF) \
+	   && cmake -B build -DGGML_OPENMP=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_NATIVE=OFF \
+	        -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+	        -DLLAMA_BUILD_SERVER=ON -DCMAKE_EXE_LINKER_FLAGS="-static" \
+	   && cmake --build build --target llama-server -j4 \
+	   && strip build/bin/llama-server \
+	   && cp build/bin/llama-server /out/llama-server-amd64 \
+	   && echo LLAMA-AMD64-OK'
+
+build/llama-server-aarch64:
+	mkdir -p build
+# [Task1 实测修正] :/out 挂 build/ 而非 build-aarch64/——build-aarch64/model-disk.img
+# 也依赖本 target,且 make 多目标并发时 build-aarch64/model.gguf 的 cp 与本容器
+# 并发可见性竞态导致 :/out 挂载点看不见产物。产物名含 aarch64 后缀不与 amd64 撞。
+	docker run --rm --platform linux/arm64 -v $(CURDIR)/build:/out $(ALPINE) sh -c \
+	  'apk add --no-cache build-base cmake git linux-headers samurai >/dev/null 2>&1 \
+	   && git clone -q https://github.com/ggml-org/llama.cpp \
+	   && cd llama.cpp && git checkout -q $(LLAMA_REF) \
+	   && cmake -B build -DGGML_OPENMP=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_NATIVE=OFF \
+	        -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+	        -DLLAMA_BUILD_SERVER=ON -DCMAKE_EXE_LINKER_FLAGS="-static" \
+	   && cmake --build build --target llama-server -j4 \
+	   && strip build/bin/llama-server \
+	   && cp build/bin/llama-server /out/llama-server-aarch64 \
+	   && echo LLAMA-AARCH64-OK'
+
+# 下载走 hf-mirror(主站不通);curl -L 跟 302;先下临时文件,sha256 对上才改名
+# mkdir 本目标自带(fresh clone 首建时 model.gguf 先于 llama-server 目标执行,
+#  build/ 尚不存在,curl 会报 "Failure writing output" Error 23)
+build/model.gguf:
+	mkdir -p build
+	curl -L --fail -o build/model.gguf.tmp $(MODEL_URL)
+	echo "$(MODEL_SHA256)  build/model.gguf.tmp" | shasum -a 256 -c -
+	mv build/model.gguf.tmp build/model.gguf
+
+# x86 模型盘:amd64 llama-server + 模型(打盘走容器内 staging,规避 macOS xattr)
+build/model-disk.img: build/model.gguf build/llama-server-amd64
+	docker run --rm --platform linux/amd64 -v $(CURDIR)/build:/out $(ALPINE) sh -c \
+	  'apk add --no-cache e2fsprogs >/dev/null 2>&1 \
+	   && rm -rf /staging && mkdir -p /staging/bin \
+	   && cp /out/model.gguf /staging/model.gguf \
+	   && cp /out/llama-server-amd64 /staging/bin/llama-server \
+	   && mke2fs -t ext4 -O ^64bit,^metadata_csum -d /staging -L RONGOS-MODEL \
+	        /out/model-disk.img $(MODEL_IMG_SIZE) \
+	   && echo MODEL-DISK-OK'
+	@echo "model-disk: build/model-disk.img 就绪"
+
+build-aarch64/model.gguf: build/model.gguf
+	mkdir -p build-aarch64
+	cp build/model.gguf build-aarch64/model.gguf
+
+build-aarch64/model-disk.img: build-aarch64/model.gguf build/llama-server-aarch64
+# [Task1 实测修正] 打盘落 build/model-disk-aarch64.img(容器可见),宿主侧 cp 到
+# build-aarch64/——见上面"②-fix"注释。
+	docker run --rm --platform linux/arm64 -v $(CURDIR)/build:/out $(ALPINE) sh -c \
+	  'apk add --no-cache e2fsprogs >/dev/null 2>&1 \
+	   && rm -rf /staging && mkdir -p /staging/bin \
+	   && cp /out/model.gguf /staging/model.gguf \
+	   && cp /out/llama-server-aarch64 /staging/bin/llama-server \
+	   && mke2fs -t ext4 -O ^64bit,^metadata_csum -d /staging -L RONGOS-MODEL \
+	        /out/model-disk-aarch64.img $(MODEL_IMG_SIZE) \
+	   && echo MODEL-DISK-OK'
+	cp build/model-disk-aarch64.img build-aarch64/model-disk.img
+	@echo "model-disk-aarch64: build-aarch64/model-disk.img 就绪"
+
+model-disk: build/model-disk.img
+	@echo "model-disk: up to date"
+
+model-disk-aarch64: build-aarch64/model-disk.img
+	@echo "model-disk-aarch64: up to date"
+
 # ---- M4 演示通路(OrbStack)----
 MACHINE_NAME := rongos-demo
 
@@ -225,5 +340,6 @@ test-cargo-aarch64:
 	$(call test_cargo_recipe,aarch64)
 
 # M4:双架构产物目录一并清(x86 build/ 与 arm64 build-aarch64/ 同生命周期)
+# M5:model-disk 产物也在 build*/ 下,clean 天然覆盖;clean-model-disk 是"只清模型盘"的精准入口
 clean:
 	rm -rf build build-aarch64
