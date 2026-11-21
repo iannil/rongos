@@ -53,9 +53,11 @@ image: build-image bins-in-container build/bzImage
 	done
 	cp image/init.sh build/fs/init
 	chmod +x build/fs/init
-# M3b:宿主 env 的 ANTHROPIC_API_KEY 条件进镜像(make 自动导入;缺省不落文件)
+# M3b:宿主 env 的 ANTHROPIC_API_KEY 条件进镜像(make 自动导入;缺省不落文件)。
+# 安全裁定(自动安全审查 2026-11-21):key 经 $$VAR 延迟到 recipe shell 解析,
+# make 回显与子进程 argv 都不含 key 明文;@ 静默 + umask 077 保证文件一出生即 0600
 ifneq ($(ANTHROPIC_API_KEY),)
-	printf '%s' '$(ANTHROPIC_API_KEY)' > build/fs/.anthropic_key && chmod 0600 build/fs/.anthropic_key
+	@umask 077 && printf '%s' "$$ANTHROPIC_API_KEY" > build/fs/.anthropic_key
 endif
 # busybox 必须用 musl 静态变体(Task 2 裁定);mknod/cpio 必须在容器 overlayfs 内做
 # (macOS Docker bind mount 禁 mknod);所有 docker 命令带 --platform linux/amd64。
