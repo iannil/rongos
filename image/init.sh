@@ -39,14 +39,35 @@ if [ -n "$MODEL_DEVID" ] && [ -f /models/model.gguf ]; then
   # EADDRNOTAVAIL 秒退;detection 段在 M3b 网络段(ifconfig lo up)之前,此处
   # 幂等提前拉起,后续 M3b 重复 up 无害。
   ifconfig lo up
-  (while :; do
+  # watch 循环(R1 修订):server 后台起,健康探测+重建 .ready 都在循环内——
+  # .ready 是持续性协议而非一次性 boot 产物:server 死 → rm .ready → 重启 →
+  # 内层健康等待(j 计数,不与主流程及后文 gateway 段的 i 混用)→ 恢复即重建。
+  # 首轮就绪不打串口(boot 期判 ready 行归下方主流程),重启后重建才打,防刷屏。
+  (RESTARTED=0
+   while :; do
      /models/bin/llama-server -m /models/model.gguf --host 127.0.0.1 --port 8901 -t 4 \
-       >/llama.log 2>&1
+       >/llama.log 2>&1 &
+     LLPID=$!
+     j=0
+     while [ $j -lt 240 ]; do
+       wget -q -O- http://127.0.0.1:8901/health >/dev/null 2>&1 && {
+         echo ready > /models/.ready
+         [ "$RESTARTED" = 1 ] && echo "rongos: llama-server ready(重启重建)"
+         break
+       }
+       kill -0 "$LLPID" 2>/dev/null || break
+       j=$((j+1)); sleep 1
+     done
+     [ "$j" -lt 240 ] || { [ "$RESTARTED" = 1 ] \
+       && echo "rongos: llama-server 重启后未就绪(继续降级,watch 续命)"; }
+     RESTARTED=1
+     wait "$LLPID"
      rm -f /models/.ready
      echo "rongos: llama-server died — restarting"
      sleep 1
    done) &
-  # 就绪判据:/health HTTP 200(wget -q 拿到响应即 200;非 200 时 wget 非零)
+  # boot 期就绪判据(主流程一次性,240s 预算):/health HTTP 200(wget -q 拿到响应
+  # 即 200;非 200 时 wget 非零);此后存活监控与记号重建归上面的 watch 循环。
   i=0
   while [ $i -lt 240 ]; do
     if wget -q -O- http://127.0.0.1:8901/health >/dev/null 2>&1; then
