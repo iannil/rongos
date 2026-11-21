@@ -6,7 +6,7 @@
 
 **Architecture:** llama-server(静态 musl,Alpine 容器构建)+ Qwen3-0.6B Q8 GGUF 装进 900MB ext4 模型盘(`make model-disk` 幂等产物,git-ignored);init.sh 检测模型盘即拉起 llama-server(127.0.0.1:8901);系统行为路径(agsh NL / health 判定)ureq 直连不走 gateway 零记账,agent 任务路径默认远端、env 键显式 opt-in 回落 local;`rongos_nl=on|mock|off` 三档,缺省 mock(固定映射表,全场景确定性);health agent 经现有 ABI(kill_tree/suspend deep/loop spawn)处置。
 
-**Tech Stack:** llama.cpp e412c6f(静态 musl,ARMV8_2=ON)、Qwen3-0.6B-GGUF(sha256 9465e63a…bb031)、e2fsprogs 1.47 `mke2fs -d`(容器内免 loop 挂载打盘)、ureq 3.5.2(agsh 新增依赖)、OrbStack 2.2.5 / qemu-system-aarch64 hvf。
+**Tech Stack:** llama.cpp e412c6f(静态 musl,双臂通用核配方)、Qwen3-0.6B-GGUF(sha256 9465e63a…bb031)、e2fsprogs 1.47 `mke2fs -d`(容器内免 loop 挂载打盘)、ureq 3.5.2(agsh 新增依赖)、OrbStack 2.2.5 / qemu-system-aarch64 hvf。
 
 **Spec:** `docs/superpowers/specs/2026-11-21-rongos-m5-local-intelligence-design.md`
 
@@ -1417,7 +1417,7 @@ make run-hvf
 | # | 探针 | 结论 |
 |---|---|---|
 | 1 | llama-server x86_64 静态 musl | 通过(GGML_OPENMP=OFF + GGML_CPU_ALL_VARIANTS=OFF + GGML_NATIVE=OFF);stripped x86-64 静态 ELF |
-| 2 | llama.cpp master e412c6f arm64 可复现构建 | 通过;**BUILD_SHARED_LIBS=OFF 硬前提**(漏它 → libllama-server-impl.so → "attempted static link of dynamic object");GGML_CPU_ARMV8_2=ON hvf 零 trap 维持 |
+| 2 | llama.cpp master e412c6f arm64 可复现构建 | 通过;**BUILD_SHARED_LIBS=OFF 硬前提**(漏它 → libllama-server-impl.so → "attempted static link of dynamic object");[Task1 实测修正] ARMV8_2=ON 在 amd64 容器复测段错误(SIGSEGV)——探针期"零 trap"结论不成立,改双臂统一通用核配方(GGML_CPU_ALL_VARIANTS=OFF+GGML_NATIVE=OFF),该配方即探针 6 的 126.6 tok/s 端到端重验配方(盘内二进制逐字节比对一致) |
 | 3 | mke2fs 1.47 `-d` 免挂载打盘 | 通过(alpine e2fsprogs);staging 必须容器内路径(bind mount 目录 xattr 失败);staging 含目标盘自身必炸 |
 | 4 | ext4 特性对齐 | alpine mke2fs 默认 64bit+metadata_csum,6.12.8 tinyconfig ext4 内核不带 → `-O ^64bit,^metadata_csum` 主动对齐 |
 | 5 | hf-mirror 完整性 | 三档 range hash 与本地探针文件一致;URL `https://hf-mirror.com/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf`(302→206);639446688 字节;sha256 9465e63a…bb031 |
