@@ -1,3 +1,4 @@
 /target
 /build
+/build-aarch64
 /kernel/linux-*

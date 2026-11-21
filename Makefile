@@ -3,12 +3,38 @@ IMAGE := rongos/build
 KERNEL_VER := 6.12.8
 KERNEL_DIR := kernel/linux-$(KERNEL_VER)
 
-.PHONY: all build-image kernel-bzImage image run test test-cargo clean
+# ---- 双架构参数表(M4)----
+# $(1)=架构:产出该架构的全套变量。调用见下面 eval。
+define archvars
+A_$(1)_PLATFORM := $(if $(filter aarch64,$(1)),linux/arm64,linux/amd64)
+A_$(1)_IMAGE := $(if $(filter aarch64,$(1)),rongos/build-arm64,rongos/build)
+A_$(1)_BUILDDIR := $(if $(filter aarch64,$(1)),build-aarch64,build)
+A_$(1)_KIMG := $(if $(filter aarch64,$(1)),Image,bzImage)
+A_$(1)_KOUT := $(if $(filter aarch64,$(1)),arch/arm64/boot/Image,arch/x86/boot/bzImage)
+A_$(1)_QEMU := $(if $(filter aarch64,$(1)),qemu-system-aarch64,qemu-system-x86_64)
+A_$(1)_CONSOLE := $(if $(filter aarch64,$(1)),ttyAMA0,ttyS0)
+A_$(1)_MACHINE := $(if $(filter aarch64,$(1)),-M virt -cpu cortex-a72,)
+A_$(1)_CFG := $(if $(filter aarch64,$(1)),kernel/rongos-arm64.cfg,kernel/rongos.cfg)
+A_$(1)_TARGET := $(if $(filter aarch64,$(1)),aarch64-unknown-linux-musl,x86_64-unknown-linux-musl)
+endef
+$(eval $(call archvars,x86_64))
+$(eval $(call archvars,aarch64))
+
+# 内核 make 的 ARCH 值与架构名不同:x86 是 x86_64,arm64 是 arm64——不在 A_ 表里
+# 因为只有 kconfig_recipe 用它,独立定义更省眼。
+KARCH_x86_64 := x86_64
+KARCH_aarch64 := arm64
+
+.PHONY: all build-image build-image-aarch64 kernel-bzImage image image-aarch64 \
+  bins-in-container bins-aarch64 run run-aarch64 test test-cargo clean
 
 all: kernel-bzImage
 
 build-image:
 	docker build --platform linux/amd64 -t $(IMAGE) -f image/Dockerfile image/
+
+build-image-aarch64:
+	docker build --platform linux/arm64 -t rongos/build-arm64 -f image/Dockerfile image/
 
 $(KERNEL_DIR)/Makefile:
 	curl -L https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$(KERNEL_VER).tar.xz -o /tmp/linux.tar.xz
@@ -16,67 +42,111 @@ $(KERNEL_DIR)/Makefile:
 	tar -xJf /tmp/linux.tar.xz -C kernel
 	touch $@
 
-build/bzImage: $(KERNEL_DIR)/Makefile kernel/rongos.cfg
-# .config 不存在或 rongos.cfg 比 .config 新时才重新生成配置,否则跳过(依赖驱动)。
-# 固定 KBUILD_BUILD_TIMESTAMP/VERSION:macOS bind mount 的 mtime 抖动会触发多余重链,
-# 固定后内嵌构建串确定,bzImage 仅由源码+配置决定(可复现,sha 可比)。
-	docker run --rm --platform linux/amd64 -v $(CURDIR):/w -w /w/$(KERNEL_DIR) \
+# 架构指纹:.config 是内核源树单槽,x86 与 arm64 不能共享一份。指纹文件记录上次
+# 构建架构;目标架构与指纹不符时强制重走配置(mrproper 清树,秒级),防跨架构
+# 假 up-to-date。指纹在配置重走成功后更新。
+# KBUILD_BUILD_TIMESTAMP/VERSION 固定沿用原 recipe(x86 段注释:macOS bind mount 的
+# mtime 抖动会触发多余重链,固定后内嵌构建串确定,bzImage/Image 可复现,sha 可比)。
+define kconfig_recipe
+	test "$$(cat $(KERNEL_DIR)/.rongos-arch 2>/dev/null)" = "$(1)" \
+	  || rm -f $(KERNEL_DIR)/.config
+	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR):/w -w /w/$(KERNEL_DIR) \
 	  -e KBUILD_BUILD_TIMESTAMP='Jan 01 2026 00:00:00 UTC' -e KBUILD_BUILD_VERSION=1 \
-	  -e KBUILD_BUILD_USER=rongos -e KBUILD_BUILD_HOST=rongos-build $(IMAGE) sh -c \
-	  'if ! test -f .config || test /w/kernel/rongos.cfg -nt .config; then make tinyconfig && scripts/kconfig/merge_config.sh -m .config /w/kernel/rongos.cfg && make olddefconfig; fi && make -j$$(nproc) bzImage'
-	mkdir -p build
-	cp $(KERNEL_DIR)/arch/x86/boot/bzImage build/bzImage
+	  -e KBUILD_BUILD_USER=rongos -e KBUILD_BUILD_HOST=rongos-build $(A_$(1)_IMAGE) sh -c \
+	  'if ! test -f .config || test /w/$(A_$(1)_CFG) -nt .config; then \
+	     make ARCH=$(KARCH_$(1)) mrproper \
+	     && make ARCH=$(KARCH_$(1)) tinyconfig \
+	     && scripts/kconfig/merge_config.sh -m .config /w/$(A_$(1)_CFG) \
+	     && make ARCH=$(KARCH_$(1)) olddefconfig; fi \
+	   && make -j$$(nproc) $(A_$(1)_KIMG) \
+	   && echo $(1) > /w/$(KERNEL_DIR)/.rongos-arch'
+	mkdir -p $(A_$(1)_BUILDDIR)
+	cp $(KERNEL_DIR)/$(A_$(1)_KOUT) $(A_$(1)_BUILDDIR)/$(A_$(1)_KIMG)
+endef
+
+build/bzImage: $(KERNEL_DIR)/Makefile kernel/rongos.cfg
+	$(call kconfig_recipe,x86_64)
+
+build-aarch64/Image: $(KERNEL_DIR)/Makefile kernel/rongos-arm64.cfg
+	$(call kconfig_recipe,aarch64)
 
 kernel-bzImage: build/bzImage
 
-RELEASE := target/x86_64-unknown-linux-musl/release
+RELEASE_x86_64 := target/x86_64-unknown-linux-musl/release
+RELEASE_aarch64 := target/aarch64-unknown-linux-musl/release
 
-image: build-image bins-in-container build/bzImage
-	rm -rf build/fs
-	mkdir -p build/fs/bin build/fs/dev build/fs/proc build/fs/sys
-	mkdir -p build/fs/run build/fs/var/lib/rongos/agents
-	mkdir -p build/fs/opt/rongos/test
-# M3a:16MB 持久盘镜像(agentd checkpoint/entry 跨重启介质);make test 各场景共用,
-# 内容随场景累积(场景隔离靠 run-qemu.sh 判据自包含,不依赖盘初始态)
-	truncate -s 16m build/persist-disk.img
-	cp image/test/*.sh build/fs/opt/rongos/test/
-# 场景测试脚本与宿主 harness 同名同源(Task 12):init 经 rongos_test=<name> 调用
-	cp tests/scenarios/*.sh build/fs/opt/rongos/test/
-	ln -sf busybox build/fs/bin/sh
-	cp $(RELEASE)/agentd $(RELEASE)/agsh $(RELEASE)/gateway $(RELEASE)/mock-upstream build/fs/
-# agsh 打包在根目录,bin 里放链接使场景脚本可裸调 agsh(ash PATH 含 /bin 不含 /)
-	ln -sf /agsh build/fs/bin/agsh
-	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop; do \
-	  mkdir -p build/fs/agents/$$a; \
-	  cp $(RELEASE)/$$a build/fs/agents/$$a/agent; \
-	  cp agents/$$a/manifest.toml build/fs/agents/$$a/manifest.toml; \
-	done
-	cp image/init.sh build/fs/init
-	chmod +x build/fs/init
-# M3b:宿主 env 的 ANTHROPIC_API_KEY 条件进镜像(make 自动导入;缺省不落文件)。
-# 安全裁定(自动安全审查 2026-11-21):key 经 $$VAR 延迟到 recipe shell 解析,
-# make 回显与子进程 argv 都不含 key 明文;@ 静默 + umask 077 保证文件一出生即 0600
-ifneq ($(ANTHROPIC_API_KEY),)
-	@umask 077 && printf '%s' "$$ANTHROPIC_API_KEY" > build/fs/.anthropic_key
-endif
-# busybox 必须用 musl 静态变体(Task 2 裁定);mknod/cpio 必须在容器 overlayfs 内做
-# (macOS Docker bind mount 禁 mknod);所有 docker 命令带 --platform linux/amd64。
-# digest 钉版:本地 RepoDigests[0],防 tag 漂移改变 initramfs 内容。
-	id=$$(docker create --platform linux/amd64 busybox:musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6) \
-	  && docker cp $$id:/bin/busybox build/fs/bin/busybox && docker rm $$id >/dev/null
-	chmod +x build/fs/bin/busybox
-	docker run --rm --platform linux/amd64 -v $(CURDIR)/build:/out $(IMAGE) sh -c \
-	  'cp -a /out/fs /tmp/fs && cd /tmp/fs && mknod dev/console c 5 1 \
-	   && find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.cpio.gz'
+define bins_recipe
+	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR):/w -w /w $(A_$(1)_IMAGE) sh -c \
+	  'RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target $(A_$(1)_TARGET)'
+endef
 
 bins-in-container:
-	docker run --rm --platform linux/amd64 -v $(CURDIR):/w -w /w $(IMAGE) sh -c \
-	  'RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-musl'
+	$(call bins_recipe,x86_64)
+
+bins-aarch64:
+	$(call bins_recipe,aarch64)
+
+define image_recipe
+	rm -rf $(A_$(1)_BUILDDIR)/fs
+	mkdir -p $(A_$(1)_BUILDDIR)/fs/bin $(A_$(1)_BUILDDIR)/fs/dev \
+	  $(A_$(1)_BUILDDIR)/fs/proc $(A_$(1)_BUILDDIR)/fs/sys
+	mkdir -p $(A_$(1)_BUILDDIR)/fs/run $(A_$(1)_BUILDDIR)/fs/var/lib/rongos/agents
+	mkdir -p $(A_$(1)_BUILDDIR)/fs/opt/rongos/test
+# M3a:16MB 持久盘镜像(agentd checkpoint/entry 跨重启介质);make test 各场景共用,
+# 内容随场景累积(场景隔离靠 run-qemu.sh 判据自包含,不依赖盘初始态)
+	truncate -s 16m $(A_$(1)_BUILDDIR)/persist-disk.img
+	cp image/test/*.sh $(A_$(1)_BUILDDIR)/fs/opt/rongos/test/
+# 场景测试脚本与宿主 harness 同名同源(Task 12):init 经 rongos_test=<name> 调用
+	cp tests/scenarios/*.sh $(A_$(1)_BUILDDIR)/fs/opt/rongos/test/
+	ln -sf busybox $(A_$(1)_BUILDDIR)/fs/bin/sh
+	cp $(RELEASE_$(1))/agentd $(RELEASE_$(1))/agsh $(RELEASE_$(1))/gateway \
+	  $(RELEASE_$(1))/mock-upstream $(A_$(1)_BUILDDIR)/fs/
+# agsh 打包在根目录,bin 里放链接使场景脚本可裸调 agsh(ash PATH 含 /bin 不含 /)
+	ln -sf /agsh $(A_$(1)_BUILDDIR)/fs/bin/agsh
+	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop; do \
+	  mkdir -p $(A_$(1)_BUILDDIR)/fs/agents/$$a; \
+	  cp $(RELEASE_$(1))/$$a $(A_$(1)_BUILDDIR)/fs/agents/$$a/agent; \
+	  cp agents/$$a/manifest.toml $(A_$(1)_BUILDDIR)/fs/agents/$$a/manifest.toml; \
+	done
+	cp image/init.sh $(A_$(1)_BUILDDIR)/fs/init
+	chmod +x $(A_$(1)_BUILDDIR)/fs/init
+# M3b:宿主 env 的 ANTHROPIC_API_KEY 条件进镜像(缺省不落文件)。
+# 安全裁定(自动安全审查 2026-11-21):key 经 $$VAR 延迟到 recipe shell 解析,
+# make 回显与子进程 argv 都不含 key 明文;@ 静默 + umask 077 保证文件一出生即 0600。
+# M4 注:原 ifneq 编译期条件搬进 define 模板后失效(探针实证:call 展开文本不回解析
+# make 指令,ifneq 行会原样落 shell 报语法错),改为等价的 shell 侧 test -n 门。
+	@if test -n "$$ANTHROPIC_API_KEY"; then \
+	   umask 077 && printf '%s' "$$ANTHROPIC_API_KEY" > $(A_$(1)_BUILDDIR)/fs/.anthropic_key; fi
+# busybox 必须用 musl 静态变体(Task 2 裁定);mknod/cpio 必须在容器 overlayfs 内做
+# (macOS Docker bind mount 禁 mknod);所有 docker 命令带 --platform。
+# digest 钉版:本地 RepoDigests[0],防 tag 漂移改变 initramfs 内容。M4 探针⑦:
+# busybox:musl 是多架构 manifest,arm64 变体与 x86 共用同一 digest,不必分叉。
+	id=$$(docker create --platform $(A_$(1)_PLATFORM) \
+	  busybox:musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6) \
+	  && docker cp $$id:/bin/busybox $(A_$(1)_BUILDDIR)/fs/bin/busybox && docker rm $$id >/dev/null
+	chmod +x $(A_$(1)_BUILDDIR)/fs/bin/busybox
+	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR)/$(A_$(1)_BUILDDIR):/out $(A_$(1)_IMAGE) sh -c \
+	  'cp -a /out/fs /tmp/fs && cd /tmp/fs && mknod dev/console c 5 1 \
+	   && find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.cpio.gz'
+endef
+
+image: build-image bins-in-container build/bzImage
+	$(call image_recipe,x86_64)
+
+image-aarch64: build-image-aarch64 bins-aarch64 build-aarch64/Image
+	$(call image_recipe,aarch64)
+
+define run_recipe
+	$(A_$(1)_QEMU) -m 512M $(A_$(1)_MACHINE) \
+	  -kernel $(A_$(1)_BUILDDIR)/$(A_$(1)_KIMG) -initrd $(A_$(1)_BUILDDIR)/initramfs.cpio.gz \
+	  -append "console=$(A_$(1)_CONSOLE) panic=-1" -nographic -no-reboot
+endef
 
 run: image
-	qemu-system-x86_64 -m 512M \
-	  -kernel build/bzImage -initrd build/initramfs.cpio.gz \
-	  -append "console=ttyS0 panic=-1" -nographic -no-reboot
+	$(call run_recipe,x86_64)
+
+run-aarch64: image-aarch64
+	$(call run_recipe,aarch64)
 
 # M1 三场景 QEMU 自动化;每场景 fresh boot(rongos_test= 单值),串口日志留 /tmp
 test: image
