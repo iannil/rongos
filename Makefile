@@ -26,7 +26,7 @@ KARCH_x86_64 := x86_64
 KARCH_aarch64 := arm64
 
 .PHONY: all build-image build-image-aarch64 kernel-bzImage image image-aarch64 \
-  bins-in-container bins-aarch64 run run-aarch64 test test-cargo clean
+  bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 test-cargo clean
 
 all: kernel-bzImage
 
@@ -161,6 +161,22 @@ test: image
 	sh tests/run-qemu.sh deep_suspend /tmp/rongos-deep.log "resumed from tick" SUSPEND-PHASE-OK
 # M3b:LLM 网关 mock 全链(三步:扣账/透支+QuotaExceeded/DEEP 跨重启账本接续)
 	sh tests/run-qemu.sh llm_tokens /tmp/rongos-llm.log "reason=QuotaExceeded" SUSPEND-PHASE-OK
+
+# arm64 八场景:与 x86 make test 同判据逐字复用,仅架构变量注入(spec §3.3)
+# env 前缀经 A_ 变量表折叠(MACHINE_ARGS 单引号保整词,run-qemu.sh 内再分词)
+TEST_A64_ENV := QEMU_BIN=$(A_aarch64_QEMU) KIMG=$(A_aarch64_BUILDDIR)/$(A_aarch64_KIMG) \
+  INITRD=$(A_aarch64_BUILDDIR)/initramfs.cpio.gz CONSOLE_DEV=$(A_aarch64_CONSOLE) \
+  MACHINE_ARGS='$(A_aarch64_MACHINE)' BUILDDIR=$(A_aarch64_BUILDDIR)
+
+test-aarch64: image-aarch64
+	$(TEST_A64_ENV) sh tests/run-qemu.sh lifecycle /tmp/rongos-lifecycle-a64.log "hello-rongos"
+	$(TEST_A64_ENV) sh tests/run-qemu.sh suspend_resume /tmp/rongos-suspend-a64.log "[aid=1 counter] tick 6"
+	$(TEST_A64_ENV) sh tests/run-qemu.sh quotas /tmp/rongos-quotas-a64.log
+	$(TEST_A64_ENV) sh tests/run-qemu.sh family /tmp/rongos-family-a64.log "reason=ParentKilled"
+	$(TEST_A64_ENV) sh tests/run-qemu.sh checkpoint /tmp/rongos-checkpoint-a64.log "tick=2"
+	$(TEST_A64_ENV) sh tests/run-qemu.sh agentd_crash /tmp/rongos-crash-a64.log "agentd died"
+	$(TEST_A64_ENV) sh tests/run-qemu.sh deep_suspend /tmp/rongos-deep-a64.log "resumed from tick" SUSPEND-PHASE-OK
+	$(TEST_A64_ENV) sh tests/run-qemu.sh llm_tokens /tmp/rongos-llm-a64.log "reason=QuotaExceeded" SUSPEND-PHASE-OK
 
 # 宿主侧 cargo 全量测试(容器;I-1 审查:cargo test 不链接无测试的纯 bin 成员,
 # counter 须先单独构建,否则 m3_suspend 的二进制存在性断言在 fresh clone 必红。

@@ -2,23 +2,29 @@
 # 用法: run-qemu.sh <scenario> <log> [extra-grep-pattern] [restart-mark]
 # restart-mark 非空:双阶段重启续跑——阶段一 guest 打 "<mark>"(或 QEMU 自退)后,
 # 重启同场景取第二段;串口日志同文件追加,判据跨两段累积。
+# M4 双架构:env 注入 QEMU/KIMG/CONSOLE/MACHINE/BUILDDIR;x86 缺省值不变,
+# make test-aarch64 经 A_ 变量表传入 arm64 组合,判据与场景脚本零改动。
 set -eu
-# 脱离仓库根调用也能找到 build/(内核与 initramfs 的相对路径基于仓库根)
 cd "$(dirname "$0")/.."
 SC="$1"; LOG="$2"; PATTERN="${3:-}"
 RESTART_MARK="${4:-}"
-# M3a:持久盘透传(存在才挂;deep_suspend 场景需要,其余场景无盘自动走 tmpfs)
+QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
+KIMG="${KIMG:-build/bzImage}"
+INITRD="${INITRD:-build/initramfs.cpio.gz}"
+CONSOLE_DEV="${CONSOLE_DEV:-ttyS0}"
+MACHINE_ARGS="${MACHINE_ARGS:-}"
+BUILDDIR="${BUILDDIR:-build}"
 DRIVE_ARG=""
-if [ -f build/persist-disk.img ]; then
-  DRIVE_ARG="-drive file=build/persist-disk.img,format=raw,if=virtio"
+if [ -f "$BUILDDIR/persist-disk.img" ]; then
+  DRIVE_ARG="-drive file=$BUILDDIR/persist-disk.img,format=raw,if=virtio"
 fi
 rm -f "$LOG"
 boot() {
   # M3b:测试镜像统一 mock 上游(确定性);make run 不带此键走 anthropic
-  qemu-system-x86_64 -m 512M $DRIVE_ARG \
+  $QEMU_BIN -m 512M $MACHINE_ARGS $DRIVE_ARG \
     -nic user,model=virtio-net-pci \
-    -kernel build/bzImage -initrd build/initramfs.cpio.gz \
-    -append "console=ttyS0 rongos_test=$SC rongos_llm=mock panic=-1" \
+    -kernel "$KIMG" -initrd "$INITRD" \
+    -append "console=$CONSOLE_DEV rongos_test=$SC rongos_llm=mock panic=-1" \
     -display none -chardev "file,id=s0,path=$LOG,append=on" -serial chardev:s0 \
     -no-reboot &
   QPID=$!
