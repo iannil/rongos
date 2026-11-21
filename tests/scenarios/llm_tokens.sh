@@ -25,13 +25,18 @@ if [ ! -f "$AID_FILE" ]; then
   kill $(pidof gateway) 2>/dev/null
   rm -f "$LEDGER"
   rm -rf /var/lib/rongos/agents
+  rm -f /run/rongos/gateway.sock   # 陈旧 socket 一并出清(watch 拉起前完成,无竞态):后续 -S 轮询只见新 bind
   sync; mkdir -p /var/lib/rongos/agents
   while pidof gateway >/dev/null 2>&1; do sleep 0.1; done
   i=0; while ! pidof gateway >/dev/null 2>&1; do
     i=$((i+1)); [ "$i" -gt 100 ] && fail "gateway 未被 watch 拉起"
     sleep 0.1
   done
-  sleep 0.3   # bind→ready 完成窗口
+  # fix-now T6-15:bind→ready 固定窗改 sock 轮询(消最后一处固定窗;init.sh 同款 -S 判据)
+  i=0; while [ ! -S /run/rongos/gateway.sock ]; do
+    i=$((i+1)); [ "$i" -gt 100 ] && fail "gateway sock 未就绪"
+    sleep 0.1
+  done
   out=$(agsh -c "agent spawn /agents/llm-demo quota_tokens=130 -- hello")
   echo "$out" | grep -q "spawned aid=1" || fail "spawn: $out"
   w=$(agsh -c "agent wait 1"); echo "$w"

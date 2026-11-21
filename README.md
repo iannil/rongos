@@ -70,7 +70,7 @@ agent 经 `librongos::llm_call()` 使用模型,gateway 按 aid 记账 token 配�
 | `librongos/` | ABI shim:签名不变,UDS 实现 |
 | `agentd/` | agent 的内核参考实现:表、状态机、配额、收尸 |
 | `agsh/` | agent shell |
-| `agents/` | 内置脚本 agent(echo/counter/longrun/memhog/spin/parent/ckpt/llm-demo/llm-loop) |
+| `agents/` | 内置演示 agent,均 Rust 实现(echo/counter/longrun/memhog/spin/parent/ckpt/llm-demo/llm-loop) |
 | `image/` | init 脚本与构建容器 |
 | `tests/` | QEMU 场景测试 |
 | `kernel/` | 内核构建输入:`rongos.cfg` 配置片段 + 内核源码树(构建时下载,不入库) |

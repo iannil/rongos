@@ -480,10 +480,15 @@ fn gw_notify(msg: GatewayRequest) {
     let sock = abi::gateway_sock_path();
     match std::os::unix::net::UnixStream::connect(&sock) {
         Ok(mut s) => {
+            // fix-now I-1:读回执须有超时——gateway 单线程且上游调用期间不 accept,
+            // 无超时则上游停摆(TCP 建连后静默)会把全部 spawn 拖死(Register 在
+            // cgroup/fork 之前同步阻塞在此)。超时按失败降级 eprintln,
+            // 与 fire-and-forget 契约自洽。
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
             if let Err(e) = abi::write_msg(&mut s, &msg) {
                 eprintln!("gw_notify 写失败: {e}");
-            } else {
-                let _ = abi::read_msg::<abi::GatewayResponse>(&mut s);
+            } else if let Err(e) = abi::read_msg::<abi::GatewayResponse>(&mut s) {
+                eprintln!("gw_notify 读回执失败(按 gateway 缺席降级): {e}");
             }
         }
         Err(_) => eprintln!("gw_notify: gateway 不在(记账缺席,LLM 诚实降级)"),
@@ -617,8 +622,9 @@ fn arm_wall_timer(ctx: &Arc<Ctx>, aid: Aid, wall_ms: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(wall_ms));
         if terminate(&ctx2, aid, ExitReason::WallClockExceeded) {
-            gw_notify(GatewayRequest::Unregister { aid });
+            // 出清三元组顺序与 kill 路径一致(终审 T7-18,语义等价纯一致性)
             crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
+            gw_notify(GatewayRequest::Unregister { aid });
             publish(&ctx2);
         }
     });

@@ -2,6 +2,7 @@
 //! 统一 Anthropic Messages 请求/响应形状——mock-upstream 产同形 JSON,解析单轨。
 
 use crate::Config;
+use std::time::Duration;
 
 /// 发起调用,返回 (text, input_tokens, output_tokens)。错误一律 String(含状态码),
 /// 由 handle 包成 GatewayResponse::Err{code:0}。
@@ -51,8 +52,13 @@ pub fn probe(cfg: &Config) -> i32 {
 }
 
 fn build_agent() -> ureq::Agent {
-    // WebPki(Mozilla 根)是 RootCerts 默认值——静态内嵌,不依赖 guest 证书文件
-    ureq::Agent::new_with_config(ureq::Agent::config_builder().build())
+    // WebPki(Mozilla 根)是 RootCerts 默认值——静态内嵌,不依赖 guest 证书文件。
+    // fix-now I-1:ureq 3.5.2 各超时默认全 None,上游停摆(TCP 建连后静默)会永久
+    // 卡死 gateway 的单线程 accept 循环——per_call 60s 量级兜底(覆盖 DNS+建连+
+    // 请求+响应全程);mock 上游毫秒级应答不受影响。
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder().timeout_per_call(Some(Duration::from_secs(60))).build(),
+    )
 }
 
 /// Anthropic Messages 响应 → (content[0].text, usage.input_tokens, usage.output_tokens)

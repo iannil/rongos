@@ -162,7 +162,8 @@ pub fn llm_call(system: &str, prompt: &str, max_tokens: u32) -> Result<LlmOutput
     }
 }
 
-fn check(r: Result<Response, AbiError>) -> Result<(), AbiError> {    match r? {
+fn check(r: Result<Response, AbiError>) -> Result<(), AbiError> {
+    match r? {
         Response::Ok => Ok(()),
         Response::Err { code, message } => Err(err_from(code, message)),
         _ => Err(unexpected()),

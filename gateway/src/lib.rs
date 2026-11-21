@@ -23,7 +23,9 @@ pub struct Config {
 pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -> Result<()> {
     // 探针在 bind 之前:探针进程退出后 watch 循环会再拉起,不留半开 socket
     if cfg.probe {
-        std::process::exit(upstream::probe(&cfg));
+        // fix-now I-2:探针=无凭据是不变式,须强制剥离——否则带 key 时 200 → 判 FAIL
+        // → exit 1 → init.sh watch 秒级拉起再探,真实 API 无限计费循环。
+        std::process::exit(upstream::probe(&Config { api_key: None, ..cfg }));
     }
     if let Some(parent) = sock_path.parent() {
         std::fs::create_dir_all(parent)?;

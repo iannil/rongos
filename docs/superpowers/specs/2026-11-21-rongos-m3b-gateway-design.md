@@ -49,7 +49,7 @@ agentd ──(fire-and-forget:Register/Unregister)──────────
 
 gateway 启动模式经内核 cmdline `rongos_llm=` 传递(init.sh 解析,缺省 `anthropic`):
 
-- **anthropic 模式**:rustls + 同步 HTTP 客户端(ureq 栈,webpki-roots 内嵌 CA——不依赖 guest 侧证书文件),直连 `https://api.anthropic.com/v1/messages`;模型名经 env `RONGOS_LLM_MODEL`(缺省 `claude-sonnet-5-5`);凭据 env `RONGOS_ANTHROPIC_KEY`——init.sh 若 `/.anthropic_key` 文件存在(make run 时 Makefile 从宿主 `ANTHROPIC_API_KEY` 拷入,0600,git-ignored)则读入 export;**无 key 时一切调用返回"未配置凭据"诚实错误(本地拒绝,不出网),不 crash**(探针模式例外,见 §3.7);
+- **anthropic 模式**:rustls + 同步 HTTP 客户端(ureq 栈,webpki-roots 内嵌 CA——不依赖 guest 侧证书文件),直连 `https://api.anthropic.com/v1/messages`;模型名经 env `RONGOS_LLM_MODEL`(缺省 `claude-sonnet-5-5`);凭据 env `RONGOS_ANTHROPIC_KEY`——init.sh 若 `/.anthropic_key` 文件存在(make run 时 Makefile 从宿主 `ANTHROPIC_API_KEY` 拷入,0600,git-ignored)则读入 export;**无 key 时仍外发无凭据请求,上游 401 即诚实错误向上(gateway 启动打印降级警告;探针模式剥离凭据为不变式,见 §3.7),不 crash**(fix-now M-1 回写:原文本地拒绝不出网,实现语义经终审裁定等价且更简单,spec 归实现);
 - **mock 模式**:明文 HTTP 指向 `127.0.0.1:8300`;mock-upstream 由 init.sh 同步拉起,响应文本与 usage 经 env 固定(缺省文本 `mock-reply`、usage input=100/output=20),**完全确定性**——make test 走此模式,测试镜像永不携带 key。
 
 ### 3.3 记账与配额
@@ -78,7 +78,7 @@ gateway 死 ≠ 系统重启(与 agentd 的系统级单点区分):init 以简单
 - Kconfig 增补:M3a 教训——**菜单闸符号必须显式列出**,否则整链静默丢弃。预判需增 `CONFIG_NETDEVICES=y`(菜单闸)与 `CONFIG_VIRTIO_NET=y`;计划阶段以探针实证为准(同 M3a Task 1 探针先例,缺什么补什么,记录在案);
 - QEMU:run-qemu.sh 增 `-nic user,model=virtio-net-pci`(slirp,DNS 10.0.2.3);make test 全场景无差别携带(无网场景零回归风险,mock 走 guest 内环回);
 - guest 侧配置:init.sh 增 busybox `udhcpc`(slirp DHCP:10.0.2.15/网关/DNS),配套极简 hook 脚本(ifconfig + resolv.conf);
-- **网络探针(Task 0,同 M3a 先例)**:两阶段实证——①guest 内 mock HTTP 环回 round-trip;②真实链路以 **HTTP 401 为判据**(DNS+TCP+TLS 全通的最小证明,无需有效 key)。因 anthropic 模式无 key 时本地拒绝不出网(§3.2),探针经 gateway 专用探针模式(cmdline `rongos_llm_probe=1`:无凭据仍外发请求),预期上游回 401。探针结论回填本节与计划。
+- **网络探针(Task 0,同 M3a 先例)**:两阶段实证——①guest 内 mock HTTP 环回 round-trip;②真实链路以 **HTTP 401 为判据**(DNS+TCP+TLS 全通的最小证明,无需有效 key)。探针经 gateway 专用探针模式(cmdline `rongos_llm_probe=1`:强制剥离凭据外发请求——fix-now I-2 定为不变式,带 key 也不附凭据),预期上游回 401。探针结论回填本节与计划。
 
 ## 4. defer 归并清单(M3a spec §4 与 M2 台账的分派兑现)
 
