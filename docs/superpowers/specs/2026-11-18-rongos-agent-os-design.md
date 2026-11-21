@@ -176,6 +176,7 @@ OS 不窥探 agent 内部状态(CRIU 式透明检查点),而要求 agent 自己�
 - **M2**:父子 spawn 与配额继承、`--tree` 级联终止、孤儿挂靠、ZOMBIE 回收语义、轻量 suspend + agent_checkpoint
 - **M3**:DEEP suspend/resume 跨重启存活、推理网关(UDS,按 aid 记账)、LLM demo agent(Claude API)+ token 配额强制
 - **M4**:aarch64 双架构移植 + OrbStack 真机演示通路(`build/` 与 `build-aarch64/` 并存、`make test` 与 `make test-aarch64` 双架构八场景、test-cargo 双 target、`make demo` 一键演示)
+- **M5**:本地智能层——OS 自带模型(ext4 模型盘 + llama-server guest 内推理,hvf 直通 ~118 tok/s)、agsh 自然语言入口(rongos_nl 三档,缺省 mock 确定性)、health 特权 service agent(mock 固定规则处置)、gateway local 第三上游(opt-in 回落);硬分层路由:系统行为只走本地,agent 任务默认远端
 
 每阶段结尾都有可在 QEMU 中演示的可运行物。
 
@@ -196,4 +197,10 @@ OS 不窥探 agent 内部状态(CRIU 式透明检查点),而要求 agent 自己�
 - Parallels 载体(仅 ARM64 客户机,无内核直启;OrbStack 通路为前站)
 - OrbStack 桥接 Mac 终端(演示走 VM 内 SSH)
 - x86-on-arm TCG 演示通路(仅同架构原生演示)
-- 真板卡板级驱动/引导链(→M5)
+- 真板卡板级驱动/引导链(→M5 板卡线)
+- 多上游自动 fallback 路由(单本地+单远端;回落是显式 opt-in env 键)
+- 模型权重进 initramfs(落盘原则:模型是数据不是系统镜像)
+- kernel 内推理(llama-server 跑用户态)
+- hint 文件协议 / agentd 内嵌智能(智能是调用者,agentd 是唯一裁决者)
+- agsh 对话式多轮交互(单轮解析,不保持上下文)
+- 模型选择自动化(钉死 Qwen3-0.6B Q8)

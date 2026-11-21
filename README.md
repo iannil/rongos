@@ -74,6 +74,9 @@ agent 经 `librongos::llm_call()` 使用模型,gateway 按 aid 记账 token 配�
 
 真机演示通路(macOS + OrbStack):VM 内跑同架构 QEMU(tiny 内核 boot 秒级;TCG 性能立场:agent 操作毫秒级,真实 LLM 瓶颈在上游网络)。
 
+> 注(M5 起):OrbStack machine 通路为**无模型 mock 兜底**形态——模型盘/hvf/本地推理
+> 走宿主直跑 `make run-hvf`(见"本地智能"段);VM 内 TCG 形态 NL 恒 mock。
+
     make build-image-aarch64                             # 首次:arm64 构建容器(make demo 本身不构建产物)
     ANTHROPIC_API_KEY=sk-ant-... make image-aarch64      # 产出 build-aarch64/{Image,initramfs.cpio.gz}
     # 演示盘用全新文件:累积了旧账本的盘,旧余额会顶掉本次 quota_tokens 声明
@@ -102,6 +105,24 @@ agent 经 `librongos::llm_call()` 使用模型,gateway 按 aid 记账 token 配�
 账本数值核对在 VM 外做(交互 guest 只有 agsh、无 shell):宿主侧 `strings build-aarch64/demo-persist-disk.img` 可提取 ledger.json,实测 `{"accounts":{"1":{"parent":0,"remaining":880},"2":{"parent":0,"remaining":null}}}`。
 key 经 build-aarch64/fs/.anthropic_key(0600)进 initramfs,VM 端零 key 明文;build-aarch64/ 已 git-ignore,key 不入仓库。
 
+## 本地智能(M5)
+
+系统自带本地模型(Qwen3-0.6B,落 ext4 模型盘),`rongos_nl=on` 时 agsh 自然语言入口直连 guest 内 llama-server,零远端依赖;agent LLM 任务默认远端,`rongos_fallback_local=1` 显式 opt-in 回落本地(硬分层路由)。缺省 `rongos_nl=mock`:固定映射表,全确定性。
+
+```sh
+# 1. 构建模型盘(幂等;HF 下载走 hf-mirror,~610MB)
+make model-disk-aarch64
+
+# 2. 双盘启动(hvf 直通 + 4 vCPU + 2G 内存,实测 generation ~120 tok/s)
+make run-hvf
+# 系统内:
+#   起一个计数器          → nl: agent spawn /agents/counter(真实本地解析,自动执行)
+#   列出所有 agent        → nl: agent ls
+#   agent ls             → 保留字照常(NL 入口不劫持确定性命令)
+```
+
+无模型盘(或 llama-server 未就绪)时:`nl: 智能功能不可用,确定性命令仍可用`——系统其余能力面零变化(诚实降级)。health service agent(cmdline `rongos_health=1` 启用,make run-hvf 已带)循环扫描:RSS 连涨超阈值 → kill_tree;低 CPU 长运行 → suspend deep。处置经现有 ABI,与用户敲命令同权同责(零特权后门)。
+
 ## 布局
 
 | 目录 | 职责 |
@@ -110,7 +131,7 @@ key 经 build-aarch64/fs/.anthropic_key(0600)进 initramfs,VM 端零 key 明文;
 | `librongos/` | ABI shim:签名不变,UDS 实现 |
 | `agentd/` | agent 的内核参考实现:表、状态机、配额、收尸 |
 | `agsh/` | agent shell |
-| `agents/` | 内置演示 agent,均 Rust 实现(echo/counter/longrun/memhog/spin/parent/ckpt/llm-demo/llm-loop) |
+| `agents/` | 内置演示 agent,均 Rust 实现(echo/counter/longrun/memhog/spin/parent/ckpt/llm-demo/llm-loop/health) |
 | `image/` | init 脚本与构建容器 |
 | `tests/` | QEMU 场景测试 |
 | `kernel/` | 内核构建输入:`rongos.cfg` 配置片段 + 内核源码树(构建时下载,不入库) |
@@ -122,3 +143,4 @@ key 经 build-aarch64/fs/.anthropic_key(0600)进 initramfs,VM 端零 key 明文;
 - [x] M2 父子 agent 与配额继承(min)、tree 级联终止、孤儿挂靠 init、ZOMBIE 兜底回收(10s)、agent_checkpoint 协作式检查点
 - [x] M3 深度挂起跨重启存活、推理网关、LLM agent + token 配额(M3a/M3b 均已交付:`agent suspend deep` 协作式深挂起——agent checkpoint 后进程终止,重启经 checkpoint 目录 entry.toml 扫描重建 SUSPENDED(DEEP),`agent resume` 跨重启从 checkpoint 续值)
 - [x] M4 aarch64 移植 + OrbStack 真机演示通路
+- [x] M5 本地智能层:模型盘 + llama-server guest 内推理 + agsh NL 入口(rongos_nl 三档)+ health service agent + gateway local opt-in 回落
