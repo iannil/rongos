@@ -28,6 +28,26 @@ echo "+cpu +memory" > /sys/fs/cgroup/agents/cgroup.subtree_control
 mount -t tmpfs none /proc/fs
 mkdir -p /proc/fs/agents
 
+# M3b 网络栈:slirp + DHCP(探针实证:eth0 须显式 admin-up,udhcpc 不代拉;
+# initramfs 无 /etc,resolv.conf 落点须先建;mock 上游走 lo,lo 同样须 up)
+mkdir -p /etc
+ifconfig lo up
+ifconfig eth0 up
+cat > /run/udhcpc-hook.sh <<'EOF'
+#!/bin/sh
+case "$1" in
+  bound|renew)
+    ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}"
+    [ -n "$router" ] && route add default gw "$router" 2>/dev/null
+    echo "nameserver ${dns:-10.0.2.3}" > /etc/resolv.conf
+    ;;
+  deconfig) ifconfig "$interface" 0.0.0.0 ;;
+esac
+EOF
+chmod +x /run/udhcpc-hook.sh
+udhcpc -i eth0 -q -n -t 5 -s /run/udhcpc-hook.sh >/dev/null 2>&1 \
+  || echo "rongos: DHCP 失败(外网 LLM 诚实降级;mock 模式走环回不受影响)"
+
 # agentd/agsh 打包在 initramfs 根目录(不在 /bin),PATH 里没有,必须用绝对路径
 /agentd &
 AGENTD=$!

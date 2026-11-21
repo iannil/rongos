@@ -15,6 +15,7 @@ fi
 rm -f "$LOG"
 boot() {
   qemu-system-x86_64 -m 512M $DRIVE_ARG \
+    -nic user,model=virtio-net-pci \
     -kernel build/bzImage -initrd build/initramfs.cpio.gz \
     -append "console=ttyS0 rongos_test=$SC panic=-1" \
     -display none -chardev "file,id=s0,path=$LOG,append=on" -serial chardev:s0 \
