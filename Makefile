@@ -149,6 +149,42 @@ run: image
 run-aarch64: image-aarch64
 	$(call run_recipe,aarch64)
 
+# M5 演示形态:hvf 直通 + 4 vCPU + 模型盘 + rongos_nl=on(自然语言入口真本地解析)
+# + rongos_health=1(演示 health 现场处置)。
+# 测试形态零回归:make test 沿 M4 缺省(512M/单 smp/hvf 不入测试路径)。
+# x86 臂 TCG 慢但仍可跑(推理 5-10 tok/s 量级,演示价值有限;run-hvf 主推 arm64)
+run-hvf: image-aarch64 model-disk-aarch64
+	qemu-system-aarch64 -accel hvf -cpu host -smp 4 -m 2048M -M virt \
+	  -kernel build-aarch64/Image -initrd build-aarch64/initramfs.cpio.gz \
+	  -drive file=build-aarch64/persist-disk.img,format=raw,if=virtio \
+	  -drive file=build-aarch64/model-disk.img,format=raw,if=virtio \
+	  -append "console=ttyAMA0 rongos_nl=on rongos_health=1 panic=-1" -nographic -no-reboot
+
+# [Task2 实测] 带模型盘的 x86 QEMU 必须 -cpu max:缺省 qemu64 无 AVX,
+# llama-server 静态二进制 SIGILL 秒死(反汇编坐实);测试形态不带模型盘
+# 不受影响,故 -cpu max 只进本演示形态,不动 make test 缺省通路。
+run-hvf-x86: image model-disk
+	qemu-system-x86_64 -accel tcg -cpu max -smp 4 -m 2048M \
+	  -kernel build/bzImage -initrd build/initramfs.cpio.gz \
+	  -drive file=build/persist-disk.img,format=raw,if=virtio \
+	  -drive file=build/model-disk.img,format=raw,if=virtio \
+	  -append "console=ttyS0 rongos_nl=on rongos_health=1 panic=-1" -nographic -no-reboot
+
+# 演示形态冒烟(自动判据,双臂各跑一轮;demo 预演用,非测试闸)
+test-hvf: image-aarch64 model-disk-aarch64
+	MODEL_DISK=$(CURDIR)/build-aarch64/model-disk.img \
+	QEMU_BIN=qemu-system-aarch64 KIMG=build-aarch64/Image \
+	INITRD=build-aarch64/initramfs.cpio.gz CONSOLE_DEV=ttyAMA0 \
+	MACHINE_ARGS='-accel hvf -cpu host -smp 4 -m 2048M -M virt' \
+	BUILDDIR=build-aarch64 \
+	sh tests/run-qemu.sh lifecycle /tmp/rongos-lifecycle-hvf.log "hello-rongos"
+	MODEL_DISK=$(CURDIR)/build-aarch64/model-disk.img \
+	QEMU_BIN=qemu-system-aarch64 KIMG=build-aarch64/Image \
+	INITRD=build-aarch64/initramfs.cpio.gz CONSOLE_DEV=ttyAMA0 \
+	MACHINE_ARGS='-accel hvf -cpu host -smp 4 -m 2048M -M virt' \
+	BUILDDIR=build-aarch64 \
+	sh tests/run-qemu.sh nl_demo /tmp/rongos-nl-hvf.log "nl:"
+
 # M1 三场景 QEMU 自动化;每场景 fresh boot(rongos_test= 单值),串口日志留 /tmp
 test: image
 	sh tests/run-qemu.sh lifecycle /tmp/rongos-lifecycle.log "hello-rongos"

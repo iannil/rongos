@@ -20,10 +20,17 @@ DRIVE_ARG=""
 if [ -f "$BUILDDIR/persist-disk.img" ]; then
   DRIVE_ARG="-drive file=$BUILDDIR/persist-disk.img,format=raw,if=virtio"
 fi
+# M5:模型盘透传(存在才挂;nl_demo/health_demo 场景需要,其余场景无盘自动走
+# 无模型形态——与 persist-disk 同语义)。MODEL_DISK 缺省空,x86 零回归。
+MODEL_DISK="${MODEL_DISK:-}"
+MODEL_DRIVE_ARG=""
+if [ -f "$MODEL_DISK" ]; then
+  MODEL_DRIVE_ARG="-drive file=$MODEL_DISK,format=raw,if=virtio"
+fi
 rm -f "$LOG"
 boot() {
   # M3b:测试镜像统一 mock 上游(确定性);make run 不带此键走 anthropic
-  $QEMU_BIN -m 512M $MACHINE_ARGS $DRIVE_ARG \
+  $QEMU_BIN -m 512M $MACHINE_ARGS $DRIVE_ARG $MODEL_DRIVE_ARG \
     -nic user,model=virtio-net-pci \
     -kernel "$KIMG" -initrd "$INITRD" \
     -append "console=$CONSOLE_DEV rongos_test=$SC rongos_llm=mock panic=-1" \
