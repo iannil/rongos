@@ -119,6 +119,9 @@ pub fn store(path: &Path, ledger: &Ledger) -> std::io::Result<()> {
 /// LlmCall 流程:① 身份(消息 aid 不可谎报,spec §3.4)→ ② 预算(无户头 EPERM、
 /// 余额≤0 EAGAIN)→ ③ 上游调用 → ④ 扣账+落盘。Register/Unregister 是 agentd
 /// 信任通道,不做 cred 校验。
+///
+/// M5:`handle_with_fallback` 是本体(remote/local 双上游注入,便于测试);
+/// `handle` 是薄委托,local=upstream(不回落——cfg.local_url 为 None 时等价)。
 pub fn handle(
     ledger: &mut Ledger,
     proc_dir: &Path,
@@ -126,6 +129,19 @@ pub fn handle(
     ledger_path: &Path,
     cfg: &crate::Config,
     upstream: &dyn Fn(&crate::Config, &str, &str, u32) -> Result<(String, u64, u64), String>,
+    req: GatewayRequest,
+) -> GatewayResponse {
+    handle_with_fallback(ledger, proc_dir, peer_pid, ledger_path, cfg, upstream, upstream, req)
+}
+
+pub fn handle_with_fallback(
+    ledger: &mut Ledger,
+    proc_dir: &Path,
+    peer_pid: Option<u32>,
+    ledger_path: &Path,
+    cfg: &crate::Config,
+    upstream: &dyn Fn(&crate::Config, &str, &str, u32) -> Result<(String, u64, u64), String>,
+    local: &dyn Fn(&crate::Config, &str, &str, u32) -> Result<(String, u64, u64), String>,
     req: GatewayRequest,
 ) -> GatewayResponse {
     match req {
@@ -161,7 +177,24 @@ pub fn handle(
                     GatewayResponse::Err { code: abi::EAGAIN, message: "quota exceeded".into() }
                 }
                 _ => match upstream(cfg, &system, &prompt, max_tokens) {
-                    Err(e) => GatewayResponse::Err { code: 0, message: format!("upstream: {e}") },
+                    Err(e) => {
+                        // M5:远端失败 opt-in 回落 local(spec §3.2)——cfg.local_url
+                        // 为 None 时不回落(诚实降级:失败就是失败);回落成功同样扣账
+                        if let Some(_) = &cfg.local_url {
+                            match local(cfg, &system, &prompt, max_tokens) {
+                                Err(e2) => GatewayResponse::Err { code: 0, message: format!("upstream: {e} / local: {e2}") },
+                                Ok((text, it, ot)) => {
+                                    ledger.debit(aid, it + ot);
+                                    if let Err(e) = store(ledger_path, ledger) {
+                                        eprintln!("gateway: 账本落盘失败: {e}");
+                                    }
+                                    GatewayResponse::LlmResult { ok: true, text, input_tokens: it, output_tokens: ot }
+                                }
+                            }
+                        } else {
+                            GatewayResponse::Err { code: 0, message: format!("upstream: {e}") }
+                        }
+                    }
                     Ok((text, it, ot)) => {
                         ledger.debit(aid, it + ot);
                         if let Err(e) = store(ledger_path, ledger) {
@@ -181,7 +214,7 @@ mod tests {
     use crate::Config;
 
     fn cfg() -> Config {
-        Config { upstream_url: "http://x".into(), api_key: None, model: "m".into(), probe: false }
+        Config { upstream_url: "http://x".into(), api_key: None, model: "m".into(), probe: false, local_url: None }
     }
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("gw-{tag}-{}", std::process::id()));
@@ -254,6 +287,42 @@ mod tests {
         assert!(matches!(resp, GatewayResponse::LlmResult { ok: true, ref text, input_tokens: 100, output_tokens: 20 } if text == "ok"));
         assert_eq!(l2.balance(6), Some(Some(10)));
         assert!(std::fs::read_to_string(&led).unwrap().contains(r#""remaining":10"#), "成功后落盘");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    // M5:local 第三上游——远端 Err 时 opt-in 回落(spec M5 §3.2 硬分层)。
+    // handle_with_fallback 双上游注入:remote/local 各一,断言"两上游独立"。
+    #[test]
+    fn handle_falls_back_to_local_only_when_enabled() {
+        let d = tmp_dir("fallback");
+        let agents = d.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("5"), "aid=5\nparent=0\nname=x\nstate=Running\npid=4242\n").unwrap();
+        let led = d.join("ledger.json");
+        let mut l = Ledger::default();
+        l.register(5, 0, 130);
+        let fail = |_c: &Config, _s: &str, _p: &str, _m: u32| -> Result<(String, u64, u64), String> {
+            Err("http 500".into())
+        };
+        let ok = |_c: &Config, _s: &str, _p: &str, _m: u32| -> Result<(String, u64, u64), String> {
+            Ok(("local-ok".into(), 10, 5))
+        };
+        // 未启用回落(local_url=None):remote 失败 → Err 原样向上(诚实降级,spec 裁定)
+        let cfg_off = Config { local_url: None, ..cfg() };
+        let resp = handle_with_fallback(&mut l, &agents, Some(4242), &led, &cfg_off, &fail, &ok,
+            GatewayRequest::LlmCall { aid: 5, system: "s".into(), prompt: "p".into(), max_tokens: 8 });
+        assert!(matches!(resp, GatewayResponse::Err { code: 0, .. }));
+        assert_eq!(l.balance(5), Some(Some(130)), "未启用回落不扣账");
+        // 启用回落(local_url=Some):remote 失败 → local 兜住 → LlmResult + 扣账 15
+        let cfg_on = Config { local_url: Some("http://127.0.0.1:8901".into()), ..cfg() };
+        let resp = handle_with_fallback(&mut l, &agents, Some(4242), &led, &cfg_on, &fail, &ok,
+            GatewayRequest::LlmCall { aid: 5, system: "s".into(), prompt: "p".into(), max_tokens: 8 });
+        assert!(matches!(resp, GatewayResponse::LlmResult { ok: true, ref text, input_tokens: 10, output_tokens: 5 } if text == "local-ok"));
+        assert_eq!(l.balance(5), Some(Some(115)), "回落成功同样扣账");
+        // 启用回落但 local 也失败:双错误拼合向上(不静默吞)
+        let resp = handle_with_fallback(&mut l, &agents, Some(4242), &led, &cfg_on, &fail, &fail,
+            GatewayRequest::LlmCall { aid: 5, system: "s".into(), prompt: "p".into(), max_tokens: 8 });
+        assert!(matches!(resp, GatewayResponse::Err { code: 0, ref message } if message.contains("local")));
         std::fs::remove_dir_all(&d).ok();
     }
 }

@@ -18,6 +18,8 @@ pub struct Config {
     pub model: String,
     /// 探针自检:启动即无凭据外发一次,401/403=链路通,打印后退出(spec §3.7)
     pub probe: bool,
+    /// M5:local 第三上游(OpenAI 兼容;Some 才启用回落——显式 opt-in,spec §3.2)
+    pub local_url: Option<String>,
 }
 
 pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -> Result<()> {
@@ -45,7 +47,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         let peer_pid = cred::peer_pid(&s);
         let Ok(req) = read_msg::<GatewayRequest>(&mut s) else { continue };
         eprintln!("gateway: {req:?}");
-        let resp = ledger::handle(&mut ledger, proc_dir, peer_pid, ledger_path, &cfg, &upstream::call_messages, req);
+        let resp = ledger::handle_with_fallback(&mut ledger, proc_dir, peer_pid, ledger_path, &cfg, &upstream::call_messages, &upstream::call_openai, req);
         let _ = write_msg(&mut s, &resp);
     }
     Ok(())

@@ -36,6 +36,35 @@ pub fn call_messages(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) 
     }
 }
 
+/// M5:OpenAI 兼容调用(llama-server /v1/chat/completions;local 上游专用)。
+/// usage 字段名与 anthropic 不同(prompt_tokens/completion_tokens),双协议并存
+/// 不合并——mock 形状(x.x 内环固定 usage)继续走 call_messages。
+pub fn call_openai(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) -> Result<(String, u64, u64), String> {
+    let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
+    let agent = build_agent();
+    let body = serde_json::json!({
+        "model": "local",
+        "max_tokens": max_tokens,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": prompt }
+        ]
+    })
+    .to_string();
+    match agent.post(url).header("content-type", "application/json").send(&body) {
+        Ok(mut resp) => {
+            let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+            let it = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+            let ot = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            Ok((content, it, ot))
+        }
+        Err(ureq::Error::StatusCode(code)) => Err(format!("http {code}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// 探针自检(spec §3.7):无凭据外发,401/403 = DNS+TCP+TLS+HTTP 全通。
 /// 返回进程退出码(0=通)。
 pub fn probe(cfg: &Config) -> i32 {

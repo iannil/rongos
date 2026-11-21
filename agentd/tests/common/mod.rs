@@ -90,6 +90,7 @@ pub fn boot_gateway(tmp: &std::path::Path, sock: &std::path::Path) {
         api_key: None,
         model: "mock".into(),
         probe: false,
+        local_url: None,
     };
     let pd = proc_dir.clone();
     let led = ledger.clone();

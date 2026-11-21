@@ -129,6 +129,9 @@ elif [ -f /.anthropic_key ]; then
   GW_ENV="RONGOS_ANTHROPIC_KEY=$(cat /.anthropic_key)"
 fi
 grep -q rongos_llm_probe=1 /proc/cmdline && GW_ENV="$GW_ENV RONGOS_LLM_PROBE=1"
+# M5:opt-in local 回落——RONGOS_LLM_LOCAL_UPSTREAM 是回落开关(gateway 认其存在性);
+# RONGOS_LLM_FALLBACK_LOCAL=1 仅作观测面(env 可见回落已启用),gateway 不消费。
+grep -q rongos_fallback_local=1 /proc/cmdline && GW_ENV="$GW_ENV RONGOS_LLM_LOCAL_UPSTREAM=http://127.0.0.1:8901/v1/chat/completions RONGOS_LLM_FALLBACK_LOCAL=1"
 (while :; do env $GW_ENV /gateway || echo "rongos: gateway died — restarting"; sleep 1; done) &
 i=0; while [ ! -S /run/rongos/gateway.sock ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done
 [ -S /run/rongos/gateway.sock ] && echo "rongos: gateway ready" || echo "rongos: gateway 未就绪(LLM 诚实降级)"
