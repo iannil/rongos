@@ -62,6 +62,46 @@ agent 经 `librongos::llm_call()` 使用模型,gateway 按 aid 记账 token 配�
     ANTHROPIC_API_KEY=sk-ant-... make run
     # key 经 build/fs/.anthropic_key(0600)进镜像;build/ 已 git-ignore,key 不入仓库、不进测试镜像
 
+## aarch64(M4)
+
+同一份代码构建双架构产物:`build/`(x86_64)与 `build-aarch64/`(aarch64)。
+
+    make image-aarch64   # linux/arm64 容器原生构建(不经 Rosetta)
+    make test-aarch64    # 八场景同判据(qemu-system-aarch64 -M virt)
+    make test-cargo-aarch64
+
+## OrbStack 演示
+
+真机演示通路(macOS + OrbStack):VM 内跑同架构 QEMU(tiny 内核 boot 秒级;TCG 性能立场:agent 操作毫秒级,真实 LLM 瓶颈在上游网络)。
+
+    make build-image-aarch64                             # 首次:arm64 构建容器(make demo 本身不构建产物)
+    ANTHROPIC_API_KEY=sk-ant-... make image-aarch64      # 产出 build-aarch64/{Image,initramfs.cpio.gz}
+    # 演示盘用全新文件:累积了旧账本的盘,旧余额会顶掉本次 quota_tokens 声明
+    rm -f build-aarch64/demo-persist-disk.img && truncate -s 16m build-aarch64/demo-persist-disk.img
+    make demo                                            # 确保 OrbStack 机器/工具链就绪,打印 VM 内启动命令
+    orb -m rongos-demo ssh
+    # VM 内启动(<repo> = 宿主仓库绝对路径,/mnt/mac 直读免拷贝;make demo 打印的命令已带全路径,
+    # 跨重启链须带 -drive 挂持久盘,不挂则仅当次会话):
+    qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M \
+      -kernel /mnt/mac/<repo>/build-aarch64/Image \
+      -initrd /mnt/mac/<repo>/build-aarch64/initramfs.cpio.gz \
+      -drive file=/mnt/mac/<repo>/build-aarch64/demo-persist-disk.img,format=raw,if=virtio \
+      -append "console=ttyAMA0 panic=-1" -nographic -no-reboot
+
+交互(串口即终端;数值为 mock 上游实测,真实回复与 usage 随上游):
+
+    agent spawn /agents/llm-demo quota_tokens=1000 -- 用一句话解释什么是 agent OS
+    → 回复全文 + [tokens] input=100 output=20    # 记账:1000-120,余额 880
+    agent spawn /agents/counter                  # aid=2;DEEP 链用 counter(llm-demo 一笔调用后即退出)
+    agent suspend 2 deep
+    # 等 checkpoint 落盘(约 30 秒)再退 QEMU(Ctrl-a x),同盘重跑上面的启动命令:
+    agent info 2     # state=SUSPENDED deep=1(persist 盘扫描重建)
+    agent resume 2   # counter 从 checkpoint 续值;账本跨重启接续
+
+无 key 也可演示:`-append` 追加 `rongos_llm=mock` 走 mock 上游,回复为固定文案,记账/账本/检查点链路全真。
+账本数值核对在 VM 外做(交互 guest 只有 agsh、无 shell):宿主侧 `strings build-aarch64/demo-persist-disk.img` 可提取 ledger.json,实测 `{"accounts":{"1":{"parent":0,"remaining":880},"2":{"parent":0,"remaining":null}}}`。
+key 经 build-aarch64/fs/.anthropic_key(0600)进 initramfs,VM 端零 key 明文;build-aarch64/ 已 git-ignore,key 不入仓库。
+
 ## 布局
 
 | 目录 | 职责 |
@@ -80,4 +120,5 @@ agent 经 `librongos::llm_call()` 使用模型,gateway 按 aid 记账 token 配�
 
 - [x] M1 单 agent 生命周期 + cpu/mem/wall 配额 + /proc/fs/agents
 - [x] M2 父子 agent 与配额继承(min)、tree 级联终止、孤儿挂靠 init、ZOMBIE 兜底回收(10s)、agent_checkpoint 协作式检查点
-- [ ] M3 深度挂起跨重启存活、推理网关、LLM agent + token 配额(M3a 已交付:`agent suspend deep` 协作式深挂起——agent checkpoint 后进程终止,重启经 checkpoint 目录 entry.toml 扫描重建 SUSPENDED(DEEP),`agent resume` 跨重启从 checkpoint 续值)
+- [x] M3 深度挂起跨重启存活、推理网关、LLM agent + token 配额(M3a 已交付:`agent suspend deep` 协作式深挂起——agent checkpoint 后进程终止,重启经 checkpoint 目录 entry.toml 扫描重建 SUSPENDED(DEEP),`agent resume` 跨重启从 checkpoint 续值)
+- [x] M4 aarch64 移植 + OrbStack 真机演示通路
