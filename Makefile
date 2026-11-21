@@ -197,7 +197,8 @@ test-aarch64: image-aarch64
 #    staging 内不能放目标盘自身(自包含占满 inode 报 "Could not allocate block")
 # ②-fix(OrbStack arm64 容器 arm64 目录打盘可见性怪象):盘落在 build-aarch64/ 宿主
 #    侧不可见(made-in-container.tmp 触碰类探针复现,纯 model.gguf 目录可正常写)。
-#    绕法:打盘落 build/(可见),宿主侧 cp 到 build-aarch64/——不依赖容器写该目录。
+#    绕法:打盘落 build/(可见),宿主侧 mv 到 build-aarch64/——不依赖容器写该目录;
+#    mv 是同卷 rename 零拷贝,build/ 不留中间盘(glob build/model-disk* 只见真盘)。
 # ③ -O ^64bit,^metadata_csum:alpine mke2fs 默认带这两特性,6.12.8 tinyconfig 的
 #    ext4 内核不带——盘侧主动对齐,否则 guest mount 不识别
 MODEL_IMG_SIZE := 900m
@@ -275,8 +276,8 @@ build-aarch64/model.gguf: build/model.gguf
 	cp build/model.gguf build-aarch64/model.gguf
 
 build-aarch64/model-disk.img: build-aarch64/model.gguf build/llama-server-aarch64
-# [Task1 实测修正] 打盘落 build/model-disk-aarch64.img(容器可见),宿主侧 cp 到
-# build-aarch64/——见上面"②-fix"注释。
+# [Task1 实测修正] 打盘落 build/model-disk-aarch64.img(容器可见),宿主侧 mv 到
+# build-aarch64/——见上面"②-fix"注释;mv 同卷零拷贝,不留中间盘。
 	docker run --rm --platform linux/arm64 -v $(CURDIR)/build:/out $(ALPINE) sh -c \
 	  'apk add --no-cache e2fsprogs >/dev/null 2>&1 \
 	   && rm -rf /staging && mkdir -p /staging/bin \
@@ -285,7 +286,7 @@ build-aarch64/model-disk.img: build-aarch64/model.gguf build/llama-server-aarch6
 	   && mke2fs -t ext4 -O ^64bit,^metadata_csum -d /staging -L RONGOS-MODEL \
 	        /out/model-disk-aarch64.img $(MODEL_IMG_SIZE) \
 	   && echo MODEL-DISK-OK'
-	cp build/model-disk-aarch64.img build-aarch64/model-disk.img
+	mv build/model-disk-aarch64.img build-aarch64/model-disk.img
 	@echo "model-disk-aarch64: build-aarch64/model-disk.img 就绪"
 
 model-disk: build/model-disk.img
