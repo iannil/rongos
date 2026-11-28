@@ -99,13 +99,15 @@ NL_VAL=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rongos_nl=\([a-z]*\)$/\1/p' | 
 case "$NL_VAL" in on|off|mock) export RONGOS_NL=$NL_VAL ;; esac
 
 mount -t cgroup2 none /sys/fs/cgroup
-# 启用 cpu/memory 控制器供子组使用(root cgroup 豁免"内部进程"约束)
-echo "+cpu +memory" > /sys/fs/cgroup/cgroup.subtree_control
-# v2 控制器逐级下放:agentd 在 /sys/fs/cgroup/agents/<aid> 写 cpu.max/memory.max,
+# 启用 cpu/memory/(可选)pids 控制器供子组使用(root cgroup 豁免"内部进程"约束)
+echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null \
+  || echo "+cpu +memory" > /sys/fs/cgroup/cgroup.subtree_control
+# v2 控制器逐级下放:agentd 在 /sys/fs/cgroup/agents/<aid> 写 cpu.max/memory.max/pids.max,
 # 这些文件只在 agents 自己的 subtree_control 也启用控制器后才存在。
 # agents 目录不直接住进程(agentd 子进程都进 <aid>),不触发 no-internal-process 约束。
 mkdir -p /sys/fs/cgroup/agents
-echo "+cpu +memory" > /sys/fs/cgroup/agents/cgroup.subtree_control
+echo "+cpu +memory +pids" > /sys/fs/cgroup/agents/cgroup.subtree_control 2>/dev/null \
+  || echo "+cpu +memory" > /sys/fs/cgroup/agents/cgroup.subtree_control
 # agent 导出目录:procfs 不允许用户态 mkdir,overmount 到 procfs 自带的 /proc/fs
 mount -t tmpfs none /proc/fs
 mkdir -p /proc/fs/agents

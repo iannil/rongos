@@ -11,6 +11,7 @@ ExecStart=/usr/local/bin/rongos-gateway
 Restart=always
 RestartSec=2
 RuntimeDirectory=rongos
+RuntimeDirectoryPreserve=yes
 StateDirectory=rongos/gateway
 LogsDirectory=rongos
 NoNewPrivileges=yes

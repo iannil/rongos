@@ -38,8 +38,30 @@ pub fn apply_pids_max(dir: &Path, pids_max: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 确保 /sys/fs/cgroup/agents 父目录存在且启用了 cpu/memory/(可选)pids 子树控制器。
+/// 标准 Linux 宿主(无 init.sh 预配置)上必须由 agentd 自主下放控制器,否则子目录缺 cpu.max/memory.max。
+pub fn ensure_agents_subtree() -> std::io::Result<PathBuf> {
+    let base = Path::new(CGROUP_BASE);
+    let agents = base.join("agents");
+    std::fs::create_dir_all(&agents)?;
+    // 尽量下放 +cpu +memory +pids;若内核未开 pids controller 则退回 +cpu +memory
+    for dir in [base, agents.as_path()] {
+        let ctrl = dir.join("cgroup.subtree_control");
+        if ctrl.exists() {
+            let cur = std::fs::read_to_string(&ctrl).unwrap_or_default();
+            if !cur.contains("cpu") || !cur.contains("memory") || !cur.contains("pids") {
+                if std::fs::write(&ctrl, "+cpu +memory +pids").is_err() {
+                    let _ = std::fs::write(&ctrl, "+cpu +memory");
+                }
+            }
+        }
+    }
+    Ok(agents)
+}
+
 pub fn create(aid: Aid, q: &Quota) -> std::io::Result<PathBuf> {
-    let dir = Path::new(CGROUP_BASE).join("agents").join(aid.to_string());
+    let agents = ensure_agents_subtree()?;
+    let dir = agents.join(aid.to_string());
     std::fs::create_dir_all(&dir)?;
     if let Err(e) = std::fs::write(dir.join("cpu.max"), cpu_max_line(q.cpu_ms))
         .and_then(|_| std::fs::write(dir.join("memory.max"), q.mem_bytes.to_string()))
