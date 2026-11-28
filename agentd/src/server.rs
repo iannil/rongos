@@ -22,6 +22,9 @@ pub struct Ctx {
     pub cgroup_enabled: bool,
     /// 深挂起协作等待上限(spec §3.2:生产 5s;集成测试注入短超时),到期诚实降级 SIGSTOP
     pub suspend_timeout: Duration,
+    /// M8:Prometheus 指标与可选审计日志
+    pub metrics: Arc<crate::telemetry::AgentdMetrics>,
+    pub audit: Option<crate::telemetry::AuditLogger>,
 }
 
 pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: Duration) -> Result<()> {
@@ -31,6 +34,7 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     let _ = std::fs::remove_file(sock);
     let listener = UnixListener::bind(sock)?;
     let runtime_path = crate::runtime::runtime_path_for(proc_dir);
+    let metrics = Arc::new(crate::telemetry::AgentdMetrics::default());
     let ctx = Arc::new(Ctx {
         table: Mutex::new(Table::new()),
         pending_exits: Mutex::new(HashMap::new()),
@@ -39,7 +43,22 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         runtime_path: runtime_path.clone(),
         cgroup_enabled,
         suspend_timeout,
+        metrics: metrics.clone(),
+        audit: crate::telemetry::AuditLogger::from_env(),
     });
+    if let Ok(addr) = std::env::var("RONGOS_METRICS_ADDR") {
+        if !addr.is_empty() {
+            let ctx_m = ctx.clone();
+            crate::telemetry::spawn_http_server(
+                addr,
+                move || {
+                    let t = ctx_m.table.lock().unwrap();
+                    crate::telemetry::StateCounts::from_states(t.agents.values().map(|a| &a.state))
+                },
+                metrics,
+            );
+        }
+    }
     // 启动扫描重建(spec §3.3):checkpoint 目录内有效 deep entry → SUSPENDED(DEEP)
     let scanned = match crate::checkpoint::scan_suspended(Path::new(crate::checkpoint::CHECKPOINT_ROOT)) {
         Ok(v) => v,
@@ -82,6 +101,22 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
             let cred = crate::auth::peer_cred(&s);
             let Ok(req) = read_msg::<Request>(&mut s) else { return };
             let resp = handle(&ctx, cred, req);
+            // M8:记录指标与审计(按响应类型轻量计数)
+            match &resp {
+                Response::Spawned(aid) => {
+                    ctx.metrics.spawns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(a) = &ctx.audit {
+                        a.record("spawn", *aid, cred.map(|c| c.pid), "ok");
+                    }
+                }
+                Response::Err { code, message } if *code == abi::EPERM => {
+                    ctx.metrics.auth_denied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(a) = &ctx.audit {
+                        a.record("auth_denied", 0, cred.map(|c| c.pid), message);
+                    }
+                }
+                _ => {}
+            }
             let _ = write_msg(&mut s, &resp);
         });
     }

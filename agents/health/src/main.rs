@@ -1,12 +1,17 @@
-//! health:特权 service agent(spec M5 §3.4)——OS 的智能本身是被治理的 agent。
-//! 循环:list 全量 → 采集 RSS/运行时长 → 判定(mock 档固定规则)→ 现有 ABI 处置
-//! → sleep。判定规则 v0:RSS 连涨超阈值 → kill_tree;运行久 CPU 低 → suspend deep。
-//! 处置与用户敲命令同权同责:自动过 agentd 状态机/配额/SO_PEERCRED,零特权后门。
+//! health:特权 service agent(M5 + M8 生产加固)——OS 的智能本身是被治理的 agent。
+//! M8 升级:
+//! - 精确墙钟时长:优先从 Linux /proc/<pid>/stat(starttime) + /proc/uptime 计算真实运行毫秒数,
+//!   不可用时回退首见轮估算;
+//! - 防误杀护栏:支持 RONGOS_HEALTH_WHITELIST 名称白名单与单 aid 处置冷却期(COOLDOWN_SECS=30s)。
 
 use abi::AgentInfo;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// 单 aid 处置冷却期(防连续轮次重复处置同一目标)
+pub(crate) const COOLDOWN_SECS: u64 = 30;
 
 /// RSS 采集:读 /proc/<pid>/status 的 VmRSS 行(kB)→ 字节;pid 无/读失败 → None
-/// (None 不入采样窗,防假单调——短命 agent 的 pid 会在两轮采样间消失)
 fn rss_bytes(a: &AgentInfo) -> Option<u64> {
     let pid = a.pid?;
     let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
@@ -19,7 +24,7 @@ fn rss_bytes(a: &AgentInfo) -> Option<u64> {
     None
 }
 
-/// cpu_ms 采集:读 cgroup cpu.stat 的 usage_usec(同 M1 场景 quotas.sh 同源口径)
+/// cpu_ms 采集:读 cgroup cpu.stat 的 usage_usec
 fn cpu_ms(a: &AgentInfo) -> u64 {
     let dir = format!("/sys/fs/cgroup/agents/{}", a.aid);
     std::fs::read_to_string(format!("{dir}/cpu.stat"))
@@ -33,24 +38,63 @@ fn cpu_ms(a: &AgentInfo) -> u64 {
         .unwrap_or(0)
 }
 
+/// M8:解析 /proc/<pid>/stat(字段 22 = starttime,单位 ticks)与 /proc/uptime(系统启动秒数)
+/// 计算进程真实运行毫秒数(纯函数,便于单测)。
+pub(crate) fn parse_proc_wall_ms(stat_text: &str, uptime_text: &str, clk_tck: u64) -> Option<u64> {
+    if clk_tck == 0 {
+        return None;
+    }
+    let rparen = stat_text.rfind(')')?;
+    let fields: Vec<&str> = stat_text[rparen + 1..].split_whitespace().collect();
+    // fields[0] 是第 3 字段(state),故第 22 字段(starttime)在索引 19
+    let start_ticks: u64 = fields.get(19)?.parse().ok()?;
+    let uptime_secs: f64 = uptime_text.split_whitespace().next()?.parse().ok()?;
+    let uptime_ms = (uptime_secs * 1000.0) as u64;
+    let start_ms = start_ticks.saturating_mul(1000) / clk_tck;
+    Some(uptime_ms.saturating_sub(start_ms))
+}
+
+fn real_wall_ms(a: &AgentInfo) -> Option<u64> {
+    let pid = a.pid?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let clk_tck = if ticks > 0 { ticks as u64 } else { 100 };
+    parse_proc_wall_ms(&stat, &uptime, clk_tck)
+}
+
+pub(crate) fn parse_whitelist(raw: &str) -> HashSet<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn in_cooldown(last_action: Option<Instant>, now: Instant) -> bool {
+    last_action
+        .map(|t| now.saturating_duration_since(t) < Duration::from_secs(COOLDOWN_SECS))
+        .unwrap_or(false)
+}
+
 fn main() {
     librongos::install_suspend_handler();
     let self_aid = librongos::self_aid().unwrap_or(0);
-    println!("[aid={self_aid} health] service agent 启动");
-    // 采样窗:aid → 最近 RSS_RISE_N 条 RSS(轮换窗口,VecDeque 语义但 yagni 固定长 Vec)
-    let mut windows: std::collections::HashMap<u32, Vec<u64>> = std::collections::HashMap::new();
-    // wall 首见轮:aid → 全局轮计数中首次采到该 agent 的轮号。wall_ms 用
-    // (当前轮 - 首见轮) × 间隔:agent 从表中消失(None 出窗)时两处一并清除。
-    let mut first_seen_round: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let whitelist = parse_whitelist(&std::env::var("RONGOS_HEALTH_WHITELIST").unwrap_or_default());
+    println!("[aid={self_aid} health] service agent 启动 (whitelist={})", whitelist.len());
+
+    let mut windows: HashMap<u32, Vec<u64>> = HashMap::new();
+    let mut first_seen_round: HashMap<u32, u64> = HashMap::new();
+    let mut last_action: HashMap<u32, Instant> = HashMap::new();
     let mut round: u64 = 0;
+
     loop {
+        let now = Instant::now();
         match librongos::list() {
             Ok(agents) => {
                 for a in &agents {
-                    if a.aid == self_aid {
-                        continue; // 自身不判(自 kill 即自杀,规则外)
+                    if a.aid == self_aid || whitelist.contains(&a.name) {
+                        continue;
                     }
-                    // RSS 采样入窗(采得到才入窗;None 出窗——短命 agent 清零防假单调)
                     match rss_bytes(a) {
                         Some(rss) => {
                             let w = windows.entry(a.aid).or_default();
@@ -63,28 +107,33 @@ fn main() {
                         None => {
                             windows.remove(&a.aid);
                             first_seen_round.remove(&a.aid);
+                            last_action.remove(&a.aid);
                         }
                     }
-                    // wall 近似:spawn 时刻无登记,取 quota_wall_ms 不可用;
-                    // v0 用"本进程自启动以来见过的轮数 × 间隔"近似不可行(agent 起点不一),
-                    // 改取 /proc/<pid>/stat 的 starttime?——YAGNI:v0 以 RSS 规则为主判,
-                    // idle 规则只对" RSS 采样窗已满"的 agent 生效(窗满 = 至少 3 轮 ≈ 15s),
-                    // wall_ms 用 (当前轮 - 首见轮) × 轮询间隔 估算(首见轮起算的诚实近似,
-                    // 晚于 health 启动的 agent 也会随时间增长命中 idle 规则;注释写明)
-                    let wall_ms = (round - *first_seen_round.entry(a.aid).or_insert(round)) * 5000; // 轮询间隔 5s
+                    let fallback_wall = (round - *first_seen_round.entry(a.aid).or_insert(round)) * 5000;
+                    let wall_ms = real_wall_ms(a).unwrap_or(fallback_wall);
                     let cm = cpu_ms(a);
                     match judge(a, windows.get(&a.aid).map(|w| w.as_slice()).unwrap_or(&[]), cm, wall_ms) {
                         Verdict::Ok(why) => {
-                            // 待机判据可见性(health_demo 场景 grep 用)
                             println!("health: aid={} ok({why})", a.aid);
                         }
                         Verdict::Kill { aid, .. } => {
-                            println!("health: aid={aid} RSS 连涨超阈值 → kill_tree");
-                            let _ = librongos::kill_tree(aid); // 失败随下轮重判(幂等)
+                            if in_cooldown(last_action.get(&aid).copied(), now) {
+                                println!("health: aid={aid} 处于冷却期,跳过重复 kill_tree");
+                            } else {
+                                println!("health: aid={aid} RSS 连涨超阈值 → kill_tree");
+                                last_action.insert(aid, now);
+                                let _ = librongos::kill_tree(aid);
+                            }
                         }
                         Verdict::SuspendDeep { aid, .. } => {
-                            println!("health: aid={aid} 低 CPU 长运行 → suspend deep");
-                            let _ = librongos::suspend(aid, true);
+                            if in_cooldown(last_action.get(&aid).copied(), now) {
+                                println!("health: aid={aid} 处于冷却期,跳过重复 suspend deep");
+                            } else {
+                                println!("health: aid={aid} 低 CPU 长运行 → suspend deep");
+                                last_action.insert(aid, now);
+                                let _ = librongos::suspend(aid, true);
+                            }
                         }
                     }
                 }
@@ -92,14 +141,13 @@ fn main() {
             }
             Err(e) => println!("health: list 失败: {e:?}"),
         }
-        // SUSPEND_FLAG 置位:checkpoint(轮数)深挂起——health 也受治理(spec M5 §3.4)
         if librongos::suspend_requested() {
             if let Err(e) = librongos::checkpoint_suspend(b"health-v0") {
                 eprintln!("health: checkpoint 失败: {e:?}");
             }
             librongos::clear_suspend_requested();
         }
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(5));
         round += 1;
     }
 }
@@ -109,22 +157,17 @@ pub(crate) const RSS_RISE_N: usize = 3;
 pub(crate) const RSS_RISE_BYTES: u64 = 8 * 1024 * 1024; // 8MiB
 /// 运行超 wall_seconds 且 CPU 低(暂按 cpu_ms 占 wall 不足 10%)→ suspend deep
 pub(crate) const IDLE_WALL_SECS: u64 = 10;
-pub(crate) const IDLE_CPU_RATIO_NUM: u64 = 1; // cpu_ms / wall_ms < 1/10
+pub(crate) const IDLE_CPU_RATIO_NUM: u64 = 1;
 pub(crate) const IDLE_CPU_RATIO_DEN: u64 = 10;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Verdict {
-    /// 无异常;String 是待机理由(判据可见性)
     Ok(String),
     Kill { aid: u32, why: String },
     SuspendDeep { aid: u32, why: String },
 }
 
-/// 判定 v0(mock 档固定规则,spec M5 §3.4)——纯函数,单测面。
-/// samples:该 agent 最近 RSS_RISE_N 次的 RSS 字节数(外层循环采集注入);
-/// cpu_ms/wall_ms:聚合预算消耗(cgroup cpu.stat + spawn 时点的近似 wall)。
 pub(crate) fn judge(a: &AgentInfo, rss_samples: &[u64], cpu_ms: u64, wall_ms: u64) -> Verdict {
-    // 规则①:RSS 连涨超阈值(仅对 Running 判;DEEP/Suspended 条目进程已冻结,无泄漏面)
     if !matches!(a.state, abi::AgentState::Running) {
         return Verdict::Ok("非 Running,不判".into());
     }
@@ -135,12 +178,6 @@ pub(crate) fn judge(a: &AgentInfo, rss_samples: &[u64], cpu_ms: u64, wall_ms: u6
             return Verdict::Kill { aid: a.aid, why: "RSS 连涨超阈值".into() };
         }
     }
-    // 规则②:运行超 wall 且 CPU 低(计数器/echo 类短命 agent 不进此规则:
-    //   wall_ms 不足 IDLE_WALL_SECS*1000 直接 Ok)。且仅对采样窗已满的 agent 生效——
-    //   窗未满(≤2 轮)时 RSS 规则尚未拿到完整证据,泄漏型 agent(memhog 类低占用
-    //   慢泄漏,占用 <10%)不得被 idle 规则抢先深挂:规则①证据优先于规则②。
-    //   (实测教训 health_demo 首跑:wall=rounds*5000 在 2 轮即 10s 达标,memhog
-    //   被深挂而非 kill——判据反证规则①从未执行。)
     if rss_samples.len() >= RSS_RISE_N
         && wall_ms >= IDLE_WALL_SECS * 1000
         && cpu_ms * IDLE_CPU_RATIO_DEN < wall_ms * IDLE_CPU_RATIO_NUM
@@ -164,31 +201,26 @@ mod tests {
 
     #[test]
     fn rss_monotonic_rise_beyond_threshold_kills() {
-        // 8MiB 阈值:三连涨且末值 > 8MiB → Kill
         let v = judge(&running(7), &[1 << 20, 5 << 20, 9 << 20], 0, 0);
         assert!(matches!(v, Verdict::Kill { aid: 7, .. }));
     }
 
     #[test]
     fn rss_flat_or_below_threshold_is_ok() {
-        // 平稳(有涨有跌)→ Ok
         let v = judge(&running(7), &[1 << 20, 5 << 20, 2 << 20], 0, 0);
         assert!(matches!(v, Verdict::Ok(_)));
-        // 连涨但末值不超阈值 → Ok
         let v = judge(&running(7), &[1 << 20, 2 << 20, 3 << 20], 0, 0);
         assert!(matches!(v, Verdict::Ok(_)));
     }
 
     #[test]
     fn idle_low_cpu_long_run_suspends_deep() {
-        // wall 20s,cpu 1s(<10%)→ SuspendDeep
         let v = judge(&running(9), &[1 << 20, 1 << 20, 1 << 20], 1000, 20000);
         assert!(matches!(v, Verdict::SuspendDeep { aid: 9, .. }));
     }
 
     #[test]
     fn busy_agent_not_idle() {
-        // cpu 5s / wall 20s = 25% ≥ 10% → Ok
         let v = judge(&running(9), &[1 << 20, 1 << 20, 1 << 20], 5000, 20000);
         assert!(matches!(v, Verdict::Ok(_)));
     }
@@ -202,8 +234,24 @@ mod tests {
 
     #[test]
     fn idle_rule_gated_on_full_rss_window() {
-        // 窗空(短命刚 spawn)+ wall 已超 10s → idle 规则不判(RSS 窗满门)
         let v = judge(&running(9), &[], 0, 15000);
         assert!(matches!(v, Verdict::Ok(_)));
+    }
+
+    #[test]
+    fn proc_wall_ms_whitelist_and_cooldown() {
+        // uptime=120.5s, starttime=10050 ticks @ 100Hz (=100.5s) → 运行 20000ms
+        let stat = "123 (my agent) S 1 1 1 0 -1 4194304 10 0 0 0 5 2 0 0 20 0 1 0 10050 1000 50";
+        assert_eq!(parse_proc_wall_ms(stat, "120.50 400.00", 100), Some(20_000));
+
+        let wl = parse_whitelist("health, critical-worker , ");
+        assert!(wl.contains("health"));
+        assert!(wl.contains("critical-worker"));
+        assert!(!wl.contains("memhog"));
+
+        let now = Instant::now();
+        assert!(in_cooldown(Some(now - Duration::from_secs(5)), now));
+        assert!(!in_cooldown(Some(now - Duration::from_secs(COOLDOWN_SECS + 1)), now));
+        assert!(!in_cooldown(None, now));
     }
 }

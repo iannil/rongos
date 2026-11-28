@@ -1,0 +1,22 @@
+[Unit]
+Description=rongos LLM Inference Gateway (gateway)
+Documentation=https://github.com/zhurong/rongos
+After=network-online.target rongos-agentd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/rongos/gateway.env
+ExecStart=/usr/local/bin/rongos-gateway
+Restart=always
+RestartSec=2
+RuntimeDirectory=rongos
+StateDirectory=rongos/gateway
+LogsDirectory=rongos
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/rongos /var/lib/rongos/gateway /var/log/rongos
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

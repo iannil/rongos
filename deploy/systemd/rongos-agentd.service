@@ -1,0 +1,20 @@
+[Unit]
+Description=rongos Agent Lifecycle Supervisor (agentd)
+Documentation=https://github.com/zhurong/rongos
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/rongos/agentd.env
+ExecStart=/usr/local/bin/rongos-agentd
+Restart=always
+RestartSec=2
+Delegate=yes
+RuntimeDirectory=rongos
+StateDirectory=rongos/agents
+LogsDirectory=rongos
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

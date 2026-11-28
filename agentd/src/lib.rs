@@ -10,6 +10,7 @@ pub mod sandbox;
 pub mod spawn;
 pub mod state;
 pub mod table;
+pub mod telemetry;
 
 use std::io::Result;
 use std::time::Duration;

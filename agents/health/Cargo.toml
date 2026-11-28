@@ -10,3 +10,4 @@ path = "src/main.rs"
 [dependencies]
 abi = { workspace = true }
 librongos = { workspace = true }
+libc = { workspace = true }

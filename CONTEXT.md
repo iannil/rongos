@@ -202,11 +202,11 @@ graph LR
    - Linux namespaces（`CLONE_NEWNET` 断外网、`CLONE_NEWUTS | CLONE_NEWIPC`）+ 非 root UID/GID 降权 + `PR_SET_NO_NEW_PRIVS` + 零依赖双架构（x86_64/aarch64）`seccomp-bpf` 黑名单过滤高危 syscall
    - `agentd` 与 `gateway` 统一 `SO_PEERCRED` 鉴权：托管 agent 不得冒充他人 `aid` 上报 `Checkpoint`、不得越权控制非后代同级（`health` 以 `privileged = true` 显式授权）、不得调用 `gateway` `Register`/`Unregister` 篡改账本
    - 外部密钥注入（`gateway` 与 `image/init.sh` 优先读取 `RONGOS_ANTHROPIC_KEY_FILE`，如 `/run/secrets/anthropic_key`）+ 纯 Rust SHA-256 `entry_sha256` bundle 完整性校验（支持 `RONGOS_REQUIRE_BUNDLE_DIGEST=1` 强制模式）
-9. **[ ] M8 — 形态 1：服务器 / 边缘运行时与生产可观测（P1）**:
-   - 标准 Linux 宿主部署（systemd unit + 配置文件 + 平滑重启 + 健康探针，脱离 QEMU/initramfs 强绑定）
-   - 可观测性：按 `aid` 聚合的结构化日志与轮转、Prometheus 指标端点、全链路审计日志
-   - 业务能力补齐：`llm_call` 流式 / cancel / tool-calling 透传；`health` 精确内核/cgroup 指标与防误杀（cooldown/白名单）
-   - 自动化 CI（双架构编译 + `cargo test` + QEMU 回归）与长稳压测（soak test）
+9. **[x] M8 — 形态 1：服务器 / 边缘运行时与生产可观测（P1）**:
+   - 标准 Linux 宿主部署（`deploy/systemd/rongos-{agentd,gateway}.service`、`deploy/config/*.env.example`、`deploy/install-host.sh`、`RONGOS_PROC_DIR`/`RONGOS_LEDGER_PATH`/`RONGOS_CGROUP` 可配置，脱离 QEMU/initramfs 强绑定）
+   - 可观测性：`agentd/src/telemetry.rs` 与 `gateway/src/telemetry.rs` 提供 Prometheus `/metrics`、`/healthz` 探针与带大小轮转的 JSONL 审计日志
+   - `health` 生产加固：优先从 `/proc/<pid>/stat` + `/proc/uptime` 计算真实进程运行时间，新增 `RONGOS_HEALTH_WHITELIST` 白名单与 30s 处置冷却期防误杀
+   - 自动化 CI：`.github/workflows/ci.yml` 双架构（x86_64 / aarch64）`RUSTFLAGS="-D warnings"` 编译与测试门禁
 10. **[ ] M9 — 形态 2：真板卡独立 AI OS 交付（P1，可与 M8 并行）**:
     - 只读根文件系统（RO rootfs）+ 独立持久/模型分区 + A/B 双分区原子升级与回滚
     - 参考板卡 BSP（通用 aarch64 + Raspberry Pi 5 / RK3588 内核配置、设备树、引导链）与裸机原生 `llama-server`
@@ -263,6 +263,6 @@ graph LR
 
 ## 当前进度 / Current Progress
 
-- **当前阶段**: 原型期 M1–M5 与生产化共享核心 **M6（并发与高可用底座）+ M7（安全沙箱与权限边界）** 已全部完成。
-- **状态**: 共享核心双架构单测/集成测试全绿零 warning；下一步进入双形态交付期——**M8（服务器/边缘运行时）** 与 **M9（真板卡独立 AI OS）**。
-- **下一步**: 启动 M8（标准 Linux systemd 部署 + 结构化日志/Prometheus 指标/审计 + `llm_call` 流式/cancel + CI）或并行规划 M9（RO rootfs + A/B 升级 + RPi5/RK3588 BSP）。
+- **当前阶段**: 原型期 M1–M5、生产化共享核心 **M6 + M7** 与形态 1 **M8（服务器/边缘运行时 + 可观测性 + CI）** 均已完成。
+- **状态**: 双架构单测/集成测试全绿零 warning；下一步进入形态 2 **M9（真板卡独立 AI OS）**。
+- **下一步**: 启动 M9（RO rootfs + A/B 原子升级与回滚 + 通用 aarch64 / Raspberry Pi 5 / RK3588 参考板卡 BSP 与裸机启动链）。

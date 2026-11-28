@@ -4,6 +4,7 @@
 
 pub mod cred;
 pub mod ledger;
+pub mod telemetry;
 pub mod upstream;
 
 use abi::{read_msg, write_msg, GatewayRequest};
@@ -70,6 +71,13 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
 
     let ledger = Arc::new(Mutex::new(ledger::load(ledger_path)));
     let breaker = Arc::new(upstream::CircuitBreaker::default_production());
+    let metrics = Arc::new(telemetry::GatewayMetrics::default());
+    let audit = Arc::new(telemetry::AuditLogger::from_env());
+    if let Ok(addr) = std::env::var("RONGOS_GATEWAY_METRICS_ADDR") {
+        if !addr.is_empty() {
+            telemetry::spawn_http_server(addr, metrics.clone());
+        }
+    }
     let sem = Arc::new((Mutex::new(0usize), Condvar::new()));
     let proc_dir = proc_dir.to_path_buf();
     let ledger_path = ledger_path.to_path_buf();
@@ -80,6 +88,8 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         let permit = ConnPermit::acquire(sem.clone());
         let ledger = ledger.clone();
         let breaker = breaker.clone();
+        let metrics = metrics.clone();
+        let audit = audit.clone();
         let proc_dir = proc_dir.clone();
         let ledger_path = ledger_path.clone();
         let cfg = cfg.clone();
@@ -88,6 +98,12 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
             let _permit = permit;
             let peer_pid = cred::peer_pid(&s);
             let Ok(req) = read_msg::<GatewayRequest>(&mut s) else { return };
+            let req_aid = match &req {
+                GatewayRequest::LlmCall { aid, .. }
+                | GatewayRequest::Register { aid, .. }
+                | GatewayRequest::Unregister { aid } => *aid,
+            };
+            let is_llm = matches!(req, GatewayRequest::LlmCall { .. });
             eprintln!("gateway: {req:?}");
             let resp = ledger::handle_concurrent(
                 &ledger,
@@ -101,6 +117,38 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                 req,
                 1,
             );
+            if is_llm {
+                use std::sync::atomic::Ordering::Relaxed;
+                match &resp {
+                    abi::GatewayResponse::LlmResult { input_tokens, output_tokens, .. } => {
+                        metrics.llm_calls.fetch_add(1, Relaxed);
+                        metrics.tokens_in.fetch_add(*input_tokens, Relaxed);
+                        metrics.tokens_out.fetch_add(*output_tokens, Relaxed);
+                        if let Some(a) = audit.as_ref() {
+                            a.record(req_aid, "ok", *input_tokens, *output_tokens);
+                        }
+                    }
+                    abi::GatewayResponse::Err { code, .. } if *code == abi::EAGAIN => {
+                        metrics.quota_denied.fetch_add(1, Relaxed);
+                        if let Some(a) = audit.as_ref() {
+                            a.record(req_aid, "quota_denied", 0, 0);
+                        }
+                    }
+                    abi::GatewayResponse::Err { code, .. } if *code == abi::EPERM => {
+                        metrics.auth_denied.fetch_add(1, Relaxed);
+                        if let Some(a) = audit.as_ref() {
+                            a.record(req_aid, "auth_denied", 0, 0);
+                        }
+                    }
+                    abi::GatewayResponse::Err { .. } => {
+                        metrics.llm_errors.fetch_add(1, Relaxed);
+                        if let Some(a) = audit.as_ref() {
+                            a.record(req_aid, "error", 0, 0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let _ = write_msg(&mut s, &resp);
         });
     }

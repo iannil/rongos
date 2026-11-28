@@ -1,8 +1,13 @@
 fn main() -> std::io::Result<()> {
-    let cgroup_enabled = std::env::var("RONGOS_DISABLE_CGROUP").map(|v| v != "1").unwrap_or(true);
+    let cgroup_enabled = match std::env::var("RONGOS_CGROUP").ok().as_deref() {
+        Some("off") | Some("0") => false,
+        Some("on") | Some("1") => true,
+        _ => std::env::var("RONGOS_DISABLE_CGROUP").map(|v| v != "1").unwrap_or_else(|_| agentd::cgroup::available()),
+    };
+    let proc_dir = std::env::var("RONGOS_PROC_DIR").unwrap_or_else(|_| "/proc/fs/agents".into());
     agentd::serve(
         std::path::Path::new(&abi::sock_path()),
-        std::path::Path::new("/proc/fs/agents"),
+        std::path::Path::new(&proc_dir),
         cgroup_enabled,
     )
 }

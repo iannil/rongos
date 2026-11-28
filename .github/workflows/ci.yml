@@ -1,0 +1,38 @@
+name: rongos-ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  test-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build test agents (x86_64-musl)
+        run: cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health --target x86_64-unknown-linux-musl
+      - name: Run workspace unit & integration tests (x86_64-musl)
+        run: cargo test --target x86_64-unknown-linux-musl
+
+  test-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build test agents (aarch64-musl)
+        run: cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health --target aarch64-unknown-linux-musl
+      - name: Run workspace unit & integration tests (aarch64-musl)
+        run: cargo test --target aarch64-unknown-linux-musl
