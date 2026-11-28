@@ -93,22 +93,35 @@ stateDiagram-v2
 
 ---
 
-## 5. 明确不做（YAGNI 边界）`[observed]`
+## 5. 明确不做（v0 / M1–M5 历史 YAGNI 边界，M6+ 按里程碑演进）`[observed]`
 
-以下内容在父设计与 M5 spec 中明确排除：
-- 多用户与完整安全隔离模型（`EPERM` 仅保留语义）
+以下内容在 M1–M5 原型期明确排除；其中**安全隔离、并发/高可用、真板卡引导链**已纳入 M6–M9 生产化路线，以下各项在当前阶段仍保持排除：
 - Agent 感知内核调度器（`priority` 仅记账）
-- 分布式 / 多机 agent 迁移、GUI 图形界面、真内核补丁（当前仅维护 `abi/` 契约）
+- 分布式 / 多机 agent 迁移、GUI 图形界面、真 Linux 内核 syscall 补丁（继续保持用户态 ABI 模拟 + Linux 原生隔离机制）
 - CRIU 式透明检查点（坚持协作式）
-- 多上游自动 fallback 路由、模型权重进 initramfs、kernel 内推理、hint 文件协议、`agentd` 内嵌智能、`agsh` 多轮对话、自动模型选择
+- 模型权重进 initramfs、kernel 内推理、hint 文件协议、`agentd` 内嵌智能、`agsh` 多轮对话、自动模型选择
 
 ---
 
-## 6. 已知缺口与待决项 `[gap]`
+## 6. 生产化演进需求（M6–M9，双形态支持）`[observed / confirmed]`
+
+生产目标同时支持两种交付形态，共享同一套核心引擎（`abi` / `librongos` / `agentd` / `gateway` / `agsh` / `agents/health`）：
+- **形态 1 — 服务器 / 边缘 Agent 运行时**：可直接运行在标准 Linux 发行版（systemd / 宿主进程），无需 QEMU / 定制 initramfs。
+- **形态 2 — 真板卡独立 AI OS**：可烧录至 aarch64 真板卡（首个参考平台：通用 aarch64 + Raspberry Pi 5 / RK3588）的独立系统镜像（RO rootfs + A/B 升级 + 裸机原生 `llama-server`）。
+
+| 里程碑 | 范围 | 核心需求 |
+|---|---|---|
+| **M6** | 并发与高可用底座（共享核心） | `gateway` 并发化（多线程/异步、超时、重试、熔断）；纯 Rust append-only JSONL journal + 定期快照账本（预扣/结算防并发超刷）；`agentd` 崩溃后运行时表持久化与 cgroup re-adopt；补齐 `pids.max` 与磁盘配额 |
+| **M7** | 安全沙箱与权限边界（共享核心） | Linux namespaces（pid/mnt/net/user）+ 非 root 降权 + seccomp-bpf；agent 默认无外网（强制经 `gateway` 出站）；`agentd`/`gateway` 统一 `SO_PEERCRED`/`pidfd` 鉴权；外部密钥注入（移出 initramfs）+ bundle 完整性校验 |
+| **M8** | 服务器 / 边缘运行时（形态 1） | 标准 Linux 宿主部署（systemd unit + 配置文件 + 平滑重启）；按 `aid` 结构化日志轮转、Prometheus 指标与审计日志；`llm_call` 流式 / cancel / tool-calling 透传；`health` 精确内核指标 + 防误杀；自动化 CI + 长稳压测 |
+| **M9** | 真板卡独立 AI OS（形态 2） | 只读根文件系统（RO rootfs）+ 独立持久/模型分区 + A/B 原子升级与回滚；参考板卡 BSP（内核配置、设备树、引导链）与裸机原生 `llama-server`；真机冷启/断电恢复/本地推理端到端验收 |
+
+---
+
+## 7. 已知缺口与待决项 `[gap]`
 
 | # | 类别 | 描述 | 来源 / 建议 |
 |---|---|---|---|
-| G1 | 路线缺口 | M1–M5 已全部交付，仓库内尚无 **M6 或下一阶段目标**（如真板卡板级引导线、真内核 syscall 补丁、或新原语） | 需用户明确下一期目标 |
-| G2 | 人工验收缺口 | M4/M5 真实 API Key 三连（真实 Anthropic 上游 + DEEP 跨重启账本）及 `make run-hvf` 现场 NL/health 质量验收属人工项，无自动化归档记录 | 可经 `fde-qa` 建立验收记录 |
-| G3 | 已知设计近似 | `health` 的 `wall_ms` 以 `(当前轮 - 首见轮) × 5000ms` 估算，未读 `/proc/<pid>/stat` starttime；`gateway` 账本崩溃窗口可能丢最后一笔记账 | 代码注释已明示为 v0 接受项 |
-| G4 | 工具链 / 流程缺口 | 尚无 `CHANGELOG.md`、无 `docs/adr/` 独立 ADR 目录、无 CI 配置（GitHub Actions） | `[inferred]` 可按需补齐 |
+| G1 | 人工验收缺口 | M4/M5 真实 API Key 三连（真实 Anthropic 上游 + DEEP 跨重启账本）及 `make run-hvf` 现场 NL/health 质量验收属人工项，无自动化归档记录 | 可经 `fde-qa` 建立验收记录 |
+| G2 | 已知设计近似（M8 收口） | `health` 的 `wall_ms` 目前以 `(当前轮 - 首见轮) × 5000ms` 估算，将在 M8 替换为真实内核/cgroup 指标 | M8 里程碑覆盖 |
+| G3 | 工程化缺口（M8 收口） | 尚无 `CHANGELOG.md` 与 GitHub Actions CI 配置 | M8 里程碑覆盖 |

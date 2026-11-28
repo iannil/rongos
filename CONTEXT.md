@@ -174,7 +174,7 @@ graph TD
 
 ## 已固化的结构里程碑 / Solidified Milestones `[observed]`
 
-以下 M1–M5 均已落地并合入 `master`（HEAD `a610f3a`），构成当前蓝图地基：
+### 原型地基（M1–M5，已完成并合入 `master`）
 
 1. **[x] M1 — 单 Agent 生命周期与基础配额**: QEMU 启动 → `agsh` 交互；`echo`/`counter`/`longrun`；`cpu`/`mem`/`wall` 配额强制；`/proc/fs/agents` 导出。
 2. **[x] M2 — 父子编排与协作检查点**: 父子 spawn + 0 感知 `min` 配额继承、`kill tree` 级联终止、孤儿挂靠 init、`10s` 僵尸兜底回收、`agent_checkpoint` 原子落盘。
@@ -182,17 +182,49 @@ graph TD
 4. **[x] M3b — 推理网关与 Token 配额**: `gateway` UDS 服务、`SO_PEERCRED` PID→AID 防伪、`ledger.json` 持久化账本、`llm-demo`/`llm-loop` + `QuotaExceeded`（exit 3）。
 5. **[x] M4 — aarch64 双架构与真机演示通路**: `build/` 与 `build-aarch64/` 并存、双架构单测与八场景回归、OrbStack 演示通路。
 6. **[x] M5 — 本地智能层**: ext4 模型盘 + 静态 `llama-server` + `Qwen3-0.6B`、`agsh` 三档 NL 入口、`health` 服务 agent、`gateway` local 第三上游 opt-in 回落、macOS `hvf` 加速演示通路。
-7. **[ ] 后续里程碑（M6+）** `[gap]`: 待用户确定下一阶段方向（例如真板卡引导线、内核补丁原型、或新原语扩展）。
+
+### 生产化路线（M6–M9，双形态支持，已确认）
+
+```mermaid
+graph LR
+    M5["M5: 本地智能层 ✅"] --> M6["M6: 并发与高可用底座"]
+    M6 --> M7["M7: 安全沙箱与权限边界"]
+    M7 --> M8["M8: 服务器/边缘运行时"]
+    M7 --> M9["M9: 真板卡独立 AI OS"]
+```
+
+7. **[ ] M6 — 并发与高可用底座（共享核心，P0）**:
+   - `gateway` 并发化（多线程/异步连接处理 + 超时/重试/熔断，解除单线程阻塞）
+   - 账本升级为**纯 Rust append-only JSONL journal + 定期快照**，引入预扣（reserve）/ 结算（settle）防并发超刷
+   - `agentd` 崩溃接管（运行时表持久化 + cgroup/进程 re-adopt）
+   - 配额补全：`pids.max`（防 fork bomb）与磁盘空间配额
+8. **[ ] M7 — 安全沙箱与权限边界（共享核心，P0）**:
+   - Linux namespaces（`pid` / `mnt` / `net` / `user`）+ 非 root UID 降权 + seccomp-bpf 默认策略
+   - 网络隔离（agent 默认无外网直连，强制经 `gateway` UDS 出站）
+   - `agentd` 与 `gateway` 统一 `SO_PEERCRED` / `pidfd` 验身，收紧 `Checkpoint`/`Kill`/`Suspend`/`Register` 越权边界
+   - 外部密钥注入（移出 initramfs）+ bundle 完整性校验（防 TOCTOU）
+9. **[ ] M8 — 形态 1：服务器 / 边缘运行时与生产可观测（P1）**:
+   - 标准 Linux 宿主部署（systemd unit + 配置文件 + 平滑重启 + 健康探针，脱离 QEMU/initramfs 强绑定）
+   - 可观测性：按 `aid` 聚合的结构化日志与轮转、Prometheus 指标端点、全链路审计日志
+   - 业务能力补齐：`llm_call` 流式 / cancel / tool-calling 透传；`health` 精确内核/cgroup 指标与防误杀（cooldown/白名单）
+   - 自动化 CI（双架构编译 + `cargo test` + QEMU 回归）与长稳压测（soak test）
+10. **[ ] M9 — 形态 2：真板卡独立 AI OS 交付（P1，可与 M8 并行）**:
+    - 只读根文件系统（RO rootfs）+ 独立持久/模型分区 + A/B 双分区原子升级与回滚
+    - 参考板卡 BSP（通用 aarch64 + Raspberry Pi 5 / RK3588 内核配置、设备树、引导链）与裸机原生 `llama-server`
+    - 真机端到端验收（冷启、断电恢复、本地推理、远端回落）
 
 ---
 
 ## 决策记录 / Decision Log `[observed]`
 
-> 以下核心决策均已记录于 `docs/superpowers/specs/`；若后续需要独立 `docs/adr/`，可按此表提炼。
+> 以下核心决策均已记录于 `docs/superpowers/specs/` 及生产化规划；若后续需要独立 `docs/adr/`，可按此表提炼。
 
 | 决策 | 选项 | 选择 | 理由 |
 |---|---|:-:|---|
 | 系统形态 | 直接改 Linux 内核 vs ABI 先行用户态模拟 | **ABI 先行用户态 shim** | 快速验证 agent 原语语义，未来内核化时调用方零改动 |
+| 生产交付形态 | 仅服务器运行时 vs 仅真板卡 OS vs 双形态共享核心 | **双形态共享核心（M6–M9）** | 核心引擎一致，先夯实并发与沙箱（M6–M7），再分别封装运行时（M8）与板卡 OS（M9） |
+| 账本存储（M6） | SQLite WAL vs 纯 Rust append-only JSONL journal + 快照 | **纯 Rust JSONL journal + 快照** | 零 C 依赖，保持双架构 musl 全静态编译简洁，同时支持预扣/结算与崩溃恢复 |
+| 参考板卡（M9） | 定制 SoC vs 通用 aarch64 + RPi5 / RK3588 | **通用 aarch64 + RPi5 / RK3588** | 主线 Linux 生态成熟、内存 ≥ 8GB 可流畅运行本地模型 |
 | 检查点机制 | CRIU 透明检查点 vs 协作式检查点 | **协作式检查点** | Agent 语义状态由自身最清楚，避免内核/用户态复杂状态捕获 |
 | 记账归属 | `agentd` 统一管账 vs `gateway` 独立账本 | **`gateway` 独立账本** | 两本账解耦，避免推理网络 IO 阻塞生命周期守护进程 |
 | 本地推理载体 | 模型打入 initramfs vs 独立 ext4 模型盘 | **独立 ext4 模型盘** | 模型是数据非镜像；ext4 全平台容器与内核皆支持（minix 已淘汰） |
@@ -232,8 +264,6 @@ graph TD
 
 ## 当前进度 / Current Progress
 
-- **当前阶段**: M1–M5 均已完成并收口（`master` HEAD `a610f3a`），已完成 FDE 逆向建模。
-- **状态**: `REQUIREMENTS.md` 与 `CONTEXT.md` 蓝图已就绪，待用户审核确认；尚未规划 M6 或新需求。
-- **下一步**:
-  1. 用户审核本蓝图与 `REQUIREMENTS.md` 中的推断与缺口标注；
-  2. 确认无误后，可选提交蓝图，或直接补充下一阶段需求（M6 / 新功能）交由 `fde-architect` 增量规划并转 `fde-orchestrator` / `fde-workflow` 执行。
+- **当前阶段**: 原型期 M1–M5 已完成；生产化路线 M6–M9（服务器/边缘运行时 + 真板卡独立 AI OS 双形态）已固化入蓝图。
+- **状态**: 蓝图已就绪，待启动 **M6（并发与高可用底座）**。
+- **下一步**: 转入 `fde-orchestrator` / `fde-workflow` 启动 M6（`gateway` 并发化 + JSONL journal 预扣/结算账本 + `agentd` 崩溃接管 + `pids.max`/磁盘配额）。
