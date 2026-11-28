@@ -1,0 +1,15 @@
+# rongos M9 — U-Boot / UEFI 通用 extlinux.conf 双槽模板
+TIMEOUT 30
+DEFAULT rongos-slot-a
+
+LABEL rongos-slot-a
+  MENU LABEL rongos (Slot A - RO rootfs)
+  LINUX /Image
+  FDTDIR /dtbs
+  APPEND console=ttyAMA0,115200 root=PARTLABEL=ROOT_A ro rootwait rongos_nl=on rongos_health=1
+
+LABEL rongos-slot-b
+  MENU LABEL rongos (Slot B - RO rootfs)
+  LINUX /Image
+  FDTDIR /dtbs
+  APPEND console=ttyAMA0,115200 root=PARTLABEL=ROOT_B ro rootwait rongos_nl=on rongos_health=1

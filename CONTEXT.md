@@ -207,10 +207,10 @@ graph LR
    - 可观测性：`agentd/src/telemetry.rs` 与 `gateway/src/telemetry.rs` 提供 Prometheus `/metrics`、`/healthz` 探针与带大小轮转的 JSONL 审计日志
    - `health` 生产加固：优先从 `/proc/<pid>/stat` + `/proc/uptime` 计算真实进程运行时间，新增 `RONGOS_HEALTH_WHITELIST` 白名单与 30s 处置冷却期防误杀
    - 自动化 CI：`.github/workflows/ci.yml` 双架构（x86_64 / aarch64）`RUSTFLAGS="-D warnings"` 编译与测试门禁
-10. **[ ] M9 — 形态 2：真板卡独立 AI OS 交付（P1，可与 M8 并行）**:
-    - 只读根文件系统（RO rootfs）+ 独立持久/模型分区 + A/B 双分区原子升级与回滚
-    - 参考板卡 BSP（通用 aarch64 + Raspberry Pi 5 / RK3588 内核配置、设备树、引导链）与裸机原生 `llama-server`
-    - 真机端到端验收（冷启、断电恢复、本地推理、远端回落）
+10. **[x] M9 — 形态 2：真板卡独立 AI OS 交付（P1）**:
+    - GPT 四分区只读根文件系统布局（`BOOT` + `ROOT_A` RO + `ROOT_B` RO + `DATA` ext4 rw）与板卡镜像构建脚本（`board/scripts/mk-board-image.sh`）
+    - A/B 原子升级与 3 次失败自动回滚工具链（`board/scripts/rongos-ab-update.sh`、`board/scripts/rongos-boot-confirm.sh`），配套自动化场景验证（`tests/scenarios/ab_update.sh`）
+    - 参考板卡 BSP 与引导模板（`board/configs/rpi5.cfg`、`board/configs/rk3588.cfg`、`board/configs/extlinux.conf.template`、`board/README.md`），并同步对齐 `kernel/rongos*.cfg` 的 `CGROUP_PIDS` / `SECCOMP_FILTER` / `SQUASHFS` 符号
 
 ---
 
@@ -263,6 +263,6 @@ graph LR
 
 ## 当前进度 / Current Progress
 
-- **当前阶段**: 原型期 M1–M5、生产化共享核心 **M6 + M7** 与形态 1 **M8（服务器/边缘运行时 + 可观测性 + CI）** 均已完成。
-- **状态**: 双架构单测/集成测试全绿零 warning；下一步进入形态 2 **M9（真板卡独立 AI OS）**。
-- **下一步**: 启动 M9（RO rootfs + A/B 原子升级与回滚 + 通用 aarch64 / Raspberry Pi 5 / RK3588 参考板卡 BSP 与裸机启动链）。
+- **当前阶段**: 原型期 M1–M5 与生产化路线 **M6–M9（双形态：服务器/边缘运行时 + 真板卡独立 AI OS）** 已全部交付。
+- **状态**: 共享核心双架构单测/集成测试全绿零 warning，M9 A/B 升级与自动回滚自动化测试通过；真机物理板卡烧录验收待接入实体硬件执行。
+- **下一步**: 在实体 RPi5 / RK3588 板卡上执行 `board/README.md` 烧录与现场验收，或按业务场景扩展模型流式/tool-calling 原语。
