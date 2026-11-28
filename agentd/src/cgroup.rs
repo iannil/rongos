@@ -74,9 +74,15 @@ pub fn create(aid: Aid, q: &Quota) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// 回收 cgroup(进程退出后才可成功)
+/// 回收 cgroup(进程退出后才可成功;内核异步释放进程引用时短暂 EBUSY 重试 5 次防目录泄漏)
 pub fn destroy(dir: &Path) {
-    let _ = std::fs::remove_dir(dir);
+    for _ in 0..5 {
+        match std::fs::remove_dir(dir) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
 }
 
 /// 从 memory.events 判断是否发生 oom_kill

@@ -301,10 +301,9 @@ pub fn handle_concurrent(
             GatewayResponse::Ok
         }
         GatewayRequest::LlmCall { aid, system, prompt, max_tokens } => {
-            // ① 身份:锁外反查 procexport
+            // ① 身份:锁外反查 procexport(带 50ms 启动竞态退避重试)
             let verified = peer_pid
-                .and_then(|p| crate::cred::aid_for_pid(proc_dir, p))
-                .is_some_and(|a| a == aid);
+                .is_some_and(|p| crate::cred::aid_for_pid_retry(proc_dir, p, aid));
             if !verified {
                 return GatewayResponse::Err {
                     code: abi::EPERM,

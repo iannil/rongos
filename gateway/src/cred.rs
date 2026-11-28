@@ -29,19 +29,40 @@ pub fn peer_pid(s: &UnixStream) -> Option<u32> {
 }
 
 /// pid → aid;找不到返回 None(调用方拒绝)。aid 取目录名,匹配取 pid= 行值。
+/// 忽略 .tmp 临时文件(配合 procexport 原子 rename)。
 pub fn aid_for_pid(proc_dir: &Path, pid: u32) -> Option<Aid> {
+    let pid_s = pid.to_string();
     for e in std::fs::read_dir(proc_dir).ok()?.flatten() {
-        let aid = e.file_name().to_string_lossy().parse::<Aid>().ok();
+        let name = e.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with('.') {
+            continue;
+        }
+        let aid = name_s.parse::<Aid>().ok();
         let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
         for line in text.lines() {
             if let Some(p) = line.strip_prefix("pid=") {
-                if p == pid.to_string() {
+                if p == pid_s {
                     return aid;
                 }
             }
         }
     }
     None
+}
+
+/// 带短暂退避重试的 pid→aid 反查:消除子进程 fork_exec 后抢先于 agentd publish() 到达
+/// gateway 的微秒级启动竞态(最多等 50ms;伪造 aid 仍会在超时后被 EPERM 拒绝)。
+pub fn aid_for_pid_retry(proc_dir: &Path, pid: u32, expected_aid: Aid) -> bool {
+    for attempt in 0..6 {
+        if aid_for_pid(proc_dir, pid) == Some(expected_aid) {
+            return true;
+        }
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    false
 }
 
 #[cfg(test)]
