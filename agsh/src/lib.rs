@@ -282,7 +282,7 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
 
 fn print_help() {
     println!("agent spawn <bundle> [key=val ...] [-- <agent 参数...>]");
-    println!("  支持的配额键:quota_cpu_ms quota_mem_bytes quota_wall_ms quota_tokens");
+    println!("  支持的配额键:quota_cpu_ms quota_mem_bytes quota_wall_ms quota_tokens quota_pids_max quota_disk_bytes");
     println!("  spawn 父子键:parent=<aid> inherit=true|false");
     println!("agent kill <aid> [tree]      # tree=级联终止全部活体后代");
     println!("agent suspend <aid> [deep]   # deep=协作深挂起:checkpoint 落盘后终止进程,跨重启可 resume(未协作 agent 会被请求本身终止——SIGUSR1 默认处置)");
@@ -339,6 +339,8 @@ fn parse_spawn_rest(rest: &[&str]) -> Result<SpawnOpts, String> {
             "quota_mem_bytes" => quota.mem_bytes = v.parse().map_err(|_| format!("quota_mem_bytes 非法: {v}"))?,
             "quota_wall_ms" => quota.wall_ms = v.parse().map_err(|_| format!("quota_wall_ms 非法: {v}"))?,
             "quota_tokens" => quota.tokens = v.parse().map_err(|_| format!("quota_tokens 非法: {v}"))?,
+            "quota_pids_max" => quota.pids_max = v.parse().map_err(|_| format!("quota_pids_max 非法: {v}"))?,
+            "quota_disk_bytes" => quota.disk_bytes = v.parse().map_err(|_| format!("quota_disk_bytes 非法: {v}"))?,
             "parent" => parent = Some(v.parse().map_err(|_| format!("parent 非法: {v}"))?),
             "inherit" => inherit = v.parse().map_err(|_| format!("inherit 非法(应为 true|false): {v}"))?,
             _ => return Err(format!("未知配额键: {k}")),
@@ -375,8 +377,8 @@ mod tests {
 
     #[test]
     fn parse_quota_overrides_and_args() {
-        let o = parse_spawn_rest(&["quota_wall_ms=3000", "quota_cpu_ms=50", "--", "hello", "world"]).unwrap();
-        assert_eq!((o.quota.cpu_ms, o.quota.mem_bytes, o.quota.wall_ms), (50, 0, 3000));
+        let o = parse_spawn_rest(&["quota_wall_ms=3000", "quota_cpu_ms=50", "quota_pids_max=32", "quota_disk_bytes=4096", "--", "hello", "world"]).unwrap();
+        assert_eq!((o.quota.cpu_ms, o.quota.mem_bytes, o.quota.wall_ms, o.quota.pids_max, o.quota.disk_bytes), (50, 0, 3000, 32, 4096));
         assert_eq!(o.args, vec!["hello".to_string(), "world".to_string()]);
     }
 
@@ -449,7 +451,7 @@ mod tests {
     fn fmt_info_includes_tokens_in_quota_tuple() {
         let info = abi::AgentInfo {
             aid: 1, parent: 0, name: "x".into(), state: abi::AgentState::Running,
-            quota: abi::Quota { cpu_ms: 1, mem_bytes: 2, wall_ms: 3, tokens: 130 }, pid: None, exit: None,
+            quota: abi::Quota { cpu_ms: 1, mem_bytes: 2, wall_ms: 3, tokens: 130, ..abi::Quota::unspecified() }, pid: None, exit: None,
         };
         assert!(fmt_info(&info).contains("tokens=130"));
     }

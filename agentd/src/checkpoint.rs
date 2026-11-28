@@ -69,6 +69,37 @@ fn atomic_write(dir: &Path, base: &str, final_name: &str, bytes: &[u8]) -> std::
     }
 }
 
+/// 计算某 agent 状态目录下非 checkpoint 文件已占用的字节数(用于磁盘配额校验)
+pub fn other_files_bytes(root: &Path, aid: Aid) -> u64 {
+    let dir = root.join(aid.to_string());
+    let Ok(rd) = std::fs::read_dir(&dir) else { return 0 };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if name == "checkpoint" || name.to_string_lossy().ends_with(".tmp") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// 磁盘配额检查(M6):disk_bytes==0 表示不限;否则校验"其余文件 + 新 checkpoint" <= disk_bytes
+pub fn check_disk_quota(root: &Path, aid: Aid, payload_len: usize, disk_bytes: u64) -> Result<(), String> {
+    if disk_bytes == 0 {
+        return Ok(());
+    }
+    let projected = other_files_bytes(root, aid).saturating_add(payload_len as u64);
+    if projected > disk_bytes {
+        return Err(format!("磁盘配额超限: 预计 {projected} 字节 > 上限 {disk_bytes} 字节"));
+    }
+    Ok(())
+}
+
 /// 原子写 checkpoint;返回落盘路径。超上限由调用方(server 帧/负载校验)先行拒绝。
 /// 权限收紧(终审 fix-now #1):目录 0o700、文件 0o600——checkpoint 是 agent 私有状态。
 pub fn store_under(root: &Path, aid: Aid, payload: &[u8]) -> std::io::Result<PathBuf> {
@@ -265,5 +296,21 @@ mod tests {
             .collect();
         assert!(tmps.is_empty(), "tmp 不得残留: {tmps:?}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn check_disk_quota_enforces_limit_and_allows_overwrite() {
+        let root = std::env::temp_dir().join(format!("rongos-dq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // disk_bytes=0 不限
+        assert!(check_disk_quota(&root, 1, 1024, 0).is_ok());
+        // 首次写入 100 字节,上限 128 字节 → 允许
+        assert!(check_disk_quota(&root, 1, 100, 128).is_ok());
+        store_under(&root, 1, &vec![b'x'; 100]).unwrap();
+        // 覆盖写 120 字节(不累加旧 checkpoint 大小) → 仍允许
+        assert!(check_disk_quota(&root, 1, 120, 128).is_ok());
+        // 超出上限 129 字节 → 拒绝
+        assert!(check_disk_quota(&root, 1, 129, 128).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

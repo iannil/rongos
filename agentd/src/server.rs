@@ -17,6 +17,8 @@ pub struct Ctx {
     pub pending_exits: Mutex<HashMap<u32, (i32, i32)>>,
     pub cv: Condvar,
     pub proc_dir: PathBuf,
+    /// M6:运行时快照路径(崩溃重启 re-adopt 依据)
+    pub runtime_path: PathBuf,
     pub cgroup_enabled: bool,
     /// 深挂起协作等待上限(spec §3.2:生产 5s;集成测试注入短超时),到期诚实降级 SIGSTOP
     pub suspend_timeout: Duration,
@@ -28,11 +30,13 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     }
     let _ = std::fs::remove_file(sock);
     let listener = UnixListener::bind(sock)?;
+    let runtime_path = crate::runtime::runtime_path_for(proc_dir);
     let ctx = Arc::new(Ctx {
         table: Mutex::new(Table::new()),
         pending_exits: Mutex::new(HashMap::new()),
         cv: Condvar::new(),
         proc_dir: proc_dir.to_path_buf(),
+        runtime_path: runtime_path.clone(),
         cgroup_enabled,
         suspend_timeout,
     });
@@ -47,6 +51,24 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         gw_notify(GatewayRequest::Register { aid: *aid, parent: e.parent, declared: e.quota.tokens });
     }
     ctx.table.lock().unwrap().adopt_suspended(scanned);
+
+    // M6:崩溃重启接管仍在运行的活体进程(runtime.json)
+    let rt_snap = crate::runtime::load_runtime(&runtime_path);
+    let (adopted_live, dead_cgroups) = ctx
+        .table
+        .lock()
+        .unwrap()
+        .adopt_live(rt_snap, crate::runtime::pid_alive);
+    for cg in dead_cgroups {
+        cgroup::destroy(&cg);
+    }
+    for (aid, parent, quota) in &adopted_live {
+        gw_notify(GatewayRequest::Register { aid: *aid, parent: *parent, declared: quota.tokens });
+        if quota.wall_ms > 0 {
+            arm_wall_timer(&ctx, *aid, quota.wall_ms);
+        }
+    }
+
     if !ctx.table.lock().unwrap().agents.is_empty() {
         publish(&ctx);
     }
@@ -186,6 +208,7 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                                 a.zombied_at = None;
                                 a.escalating = false;
                                 a.exit = None;
+                                a.adopted = false;
                                 // fix-now I-2:wall_deadline 同步重置——裁定 resume 起算新预算
                                 // (镜像 do_spawn 的 now+wall_ms 形态;线程在锁外 Ok 臂重挂)
                                 a.wall_deadline = (e.quota.wall_ms > 0)
@@ -290,6 +313,14 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                     },
                 }
             };
+            if let Err(msg) = crate::checkpoint::check_disk_quota(
+                Path::new(crate::checkpoint::CHECKPOINT_ROOT),
+                aid,
+                payload.len(),
+                snapshot.quota.disk_bytes,
+            ) {
+                return Response::Err { code: abi::EAGAIN, message: msg };
+            }
             if let Err(e) = crate::checkpoint::store(aid, &payload) {
                 return Response::Err { code: abi::EINVAL, message: format!("checkpoint 落盘失败: {e}") };
             }
@@ -455,6 +486,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             exit: None,
             args: spec.args.clone(),
             bundle_path: spec.bundle_path.clone(),
+            adopted: false,
         });
         if let Some((status, _)) = ctx.pending_exits.lock().unwrap().remove(&pid) {
             // 早退对账:按暂存 status 直接收尸(reaper 不会再见到该 pid)
@@ -666,6 +698,42 @@ fn reaper_loop(ctx: Arc<Ctx>) {
             drop(t);
             publish(&ctx);
         }
+        // M6:检测崩溃接管的进程(非本进程子进程,waitpid 收不到)是否已退出
+        let mut adopted_died = false;
+        {
+            let mut t = ctx.table.lock().unwrap();
+            let dead_aids: Vec<Aid> = t
+                .agents
+                .values()
+                .filter(|a| a.adopted && matches!(a.state, AgentState::Running | AgentState::Suspended { deep: false }))
+                .filter(|a| a.pid.map(|p| !crate::runtime::pid_alive(p)).unwrap_or(true))
+                .map(|a| a.aid)
+                .collect();
+            for aid in dead_aids {
+                if let Some(a) = t.get_mut(aid) {
+                    if state::transition(a.state, state::Event::Terminate).is_ok() {
+                        let mut reason = a.pending_reason.take().unwrap_or(ExitReason::Normal);
+                        if matches!(reason, ExitReason::Normal) {
+                            if let Some(d) = &a.cgroup {
+                                if cgroup::oom_killed(d) {
+                                    reason = ExitReason::OomKilled;
+                                }
+                            }
+                        }
+                        a.exit = Some(ExitStatus { code: None, signal: None, reason });
+                        a.state = AgentState::Zombie;
+                        a.pid = None;
+                        a.zombied_at = Some(std::time::Instant::now());
+                        a.escalating = false;
+                        t.reparent_children(aid);
+                        adopted_died = true;
+                    }
+                }
+            }
+        }
+        if adopted_died {
+            publish(&ctx);
+        }
         // 兜底回收(spec §10):僵尸超过宽限无人认领,agentd 代收(wait 等价语义)
         let expired = {
             let mut t = ctx.table.lock().unwrap();
@@ -716,7 +784,11 @@ fn decode_sig(status: i32) -> Option<i32> {
 }
 
 fn publish(ctx: &Arc<Ctx>) {
-    let snap = ctx.table.lock().unwrap().snapshot();
+    let (snap, rt_snap) = {
+        let t = ctx.table.lock().unwrap();
+        (t.snapshot(), t.runtime_snapshot())
+    };
     procexport::sync(&ctx.proc_dir, &snap);
+    let _ = crate::runtime::save_runtime(&ctx.runtime_path, &rt_snap);
     ctx.cv.notify_all();
 }

@@ -23,7 +23,7 @@ fn full_m2_family() {
     };
 
     // —— 父子 spawn + 继承 min(spec §6)——
-    let pa = librongos::spawn(&mk(0, false, abi::Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, wall_ms: 0, tokens: 0 }, vec!["30".into()])).unwrap();
+    let pa = librongos::spawn(&mk(0, false, abi::Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, ..abi::Quota::unspecified() }, vec!["30".into()])).unwrap();
     let kid = librongos::spawn(&mk(pa, true, abi::Quota::unspecified(), vec!["30".into()])).unwrap();
     let ki = librongos::info(kid).unwrap();
     assert_eq!(ki.parent, pa, "子应挂靠声明的父");

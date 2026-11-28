@@ -1,4 +1,5 @@
-//! cgroup v2 配额落地。cgroup 根不可用或被禁用时进入降级模式(仅本地测试;镜像内恒可用)。
+//! cgroup v2 配额落地(cpu.max / memory.max / pids.max)。
+//! cgroup 根不可用或被禁用时进入降级模式(仅本地测试;镜像内恒可用)。
 
 use abi::{Aid, Quota};
 use std::path::{Path, PathBuf};
@@ -10,8 +11,31 @@ pub fn cpu_max_line(cpu_ms: u32) -> String {
     format!("{} 100000", cpu_ms as u64 * 100)
 }
 
+/// pids.max 行格式:0 表示 "max"(不限),正数写十进制上限(M6 防 fork bomb)
+pub fn pids_max_line(pids_max: u32) -> String {
+    if pids_max == 0 {
+        "max".into()
+    } else {
+        pids_max.to_string()
+    }
+}
+
 pub fn available() -> bool {
     Path::new(CGROUP_BASE).join("cgroup.controllers").exists()
+}
+
+/// 将 pids.max 写入指定 cgroup 目录:
+/// 仅当 pids_max > 0 且内核启用了 pids controller(存在 pids.max 文件)时写入,
+/// 兼容未开启 CONFIG_CGROUP_PIDS 的极简测试内核。
+pub fn apply_pids_max(dir: &Path, pids_max: u32) -> std::io::Result<()> {
+    if pids_max == 0 {
+        return Ok(());
+    }
+    let p = dir.join("pids.max");
+    if p.exists() {
+        std::fs::write(p, pids_max_line(pids_max))?;
+    }
+    Ok(())
 }
 
 pub fn create(aid: Aid, q: &Quota) -> std::io::Result<PathBuf> {
@@ -19,6 +43,7 @@ pub fn create(aid: Aid, q: &Quota) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     if let Err(e) = std::fs::write(dir.join("cpu.max"), cpu_max_line(q.cpu_ms))
         .and_then(|_| std::fs::write(dir.join("memory.max"), q.mem_bytes.to_string()))
+        .and_then(|_| apply_pids_max(&dir, q.pids_max))
     {
         // 回滚半成品:失败路径不得留目录(否则 do_spawn 拿不到路径,泄漏 cgroup)
         let _ = std::fs::remove_dir(&dir);
@@ -37,4 +62,27 @@ pub fn oom_killed(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("memory.events"))
         .map(|t| t.lines().any(|l| l.starts_with("oom_kill ") && !l.ends_with(" 0")))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pids_max_format_and_apply() {
+        assert_eq!(pids_max_line(0), "max");
+        assert_eq!(pids_max_line(64), "64");
+
+        let dir = std::env::temp_dir().join(format!("rongos-cg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // pids.max 不存在时静默跳过(兼容无 CONFIG_CGROUP_PIDS 内核)
+        apply_pids_max(&dir, 32).unwrap();
+        // 存在时写入上限
+        let p = dir.join("pids.max");
+        std::fs::write(&p, "max").unwrap();
+        apply_pids_max(&dir, 32).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "32");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

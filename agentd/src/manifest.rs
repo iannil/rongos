@@ -12,27 +12,28 @@ pub struct Manifest {
     pub quota_mem_bytes: Option<u64>,
     pub quota_wall_ms: Option<u64>,
     pub quota_tokens: Option<u64>,
+    pub quota_pids_max: Option<u32>,
+    pub quota_disk_bytes: Option<u64>,
 }
 
 /// 合并规则:requested 字段 >0 优先;否则 manifest;否则 ABI 默认。
 /// 约定:cpu_ms/mem_bytes 为 0 表示"未指定";wall_ms 为 0 表示不限时(未指定同样不限时);
-/// tokens 为 0 表示不限(ABI 语义非"未指定"),声明值即开户值——余额记账在 gateway
-/// ledger,agentd 不跟踪余额,只把解析后的声明值经 Register 直通给 gateway。
+/// tokens/pids_max/disk_bytes 为 0 表示不限。
 pub fn resolve_quota(m: &Manifest, requested: &Quota) -> Quota {
     let d = Quota::default();
     Quota {
         cpu_ms: if requested.cpu_ms > 0 { requested.cpu_ms } else { m.quota_cpu_ms.unwrap_or(d.cpu_ms) },
         mem_bytes: if requested.mem_bytes > 0 { requested.mem_bytes } else { m.quota_mem_bytes.unwrap_or(d.mem_bytes) },
         wall_ms: if requested.wall_ms > 0 { requested.wall_ms } else { m.quota_wall_ms.unwrap_or(d.wall_ms) },
-        // tokens 不做 inherit 合并:余额记账在 gateway ledger(M3b"两本账各管各的"),
-        // tokens 继承在 gateway Register 侧做 min,agentd 只传声明值(0=不限)
         tokens: if requested.tokens > 0 { requested.tokens } else { m.quota_tokens.unwrap_or(0) },
+        pids_max: if requested.pids_max > 0 { requested.pids_max } else { m.quota_pids_max.unwrap_or(0) },
+        disk_bytes: if requested.disk_bytes > 0 { requested.disk_bytes } else { m.quota_disk_bytes.unwrap_or(0) },
     }
 }
 
-/// spawn 配额解析(spec §6):先按 M1 规则(requested>manifest>默认)得出子声明值;
-/// inherit=true 且父存在时,cpu_ms/mem_bytes 做 0 感知 min——0=该维度不限,不构成上限:
-/// 任一侧为 0 取另一侧,两侧非 0 取 min,两侧 0 得 0。不变量:子有效配额不得超父(fail-closed)。
+/// spawn 配额解析(spec §6 + M6):先按 M1 规则(requested>manifest>默认)得出子声明值;
+/// inherit=true 且父存在时,cpu_ms/mem_bytes/pids_max/disk_bytes 做 0 感知 min——
+/// 0=该维度不限,不构成上限:任一侧为 0 取另一侧,两侧非 0 取 min,两侧 0 得 0。
 /// wall_ms 是各 agent 自己的墙钟预算,不继承;parent=None(挂靠 init)时 inherit 为 no-op。
 pub fn resolve_spawn_quota(parent: Option<&Quota>, m: &Manifest, requested: &Quota, inherit: bool) -> Quota {
     let mut q = resolve_quota(m, requested);
@@ -43,6 +44,14 @@ pub fn resolve_spawn_quota(parent: Option<&Quota>, m: &Manifest, requested: &Quo
             (a, b) => a.min(b),
         };
         q.mem_bytes = match (q.mem_bytes, p.mem_bytes) {
+            (0, x) | (x, 0) => x,
+            (a, b) => a.min(b),
+        };
+        q.pids_max = match (q.pids_max, p.pids_max) {
+            (0, x) | (x, 0) => x,
+            (a, b) => a.min(b),
+        };
+        q.disk_bytes = match (q.disk_bytes, p.disk_bytes) {
             (0, x) | (x, 0) => x,
             (a, b) => a.min(b),
         };
@@ -106,7 +115,7 @@ mod tests {
         assert_eq!(q.mem_bytes, 256 * 1024 * 1024);
         assert_eq!(q.wall_ms, 5000);
         // requested 覆盖 manifest
-        let req = Quota { cpu_ms: 0, mem_bytes: 4096, wall_ms: 999, tokens: 0 };
+        let req = Quota { cpu_ms: 0, mem_bytes: 4096, wall_ms: 999, ..Quota::unspecified() };
         let q = resolve_quota(&m, &req);
         assert_eq!(q.cpu_ms, 500);
         assert_eq!(q.mem_bytes, 4096);
@@ -124,22 +133,28 @@ mod tests {
 
     #[test]
     fn inherited_quota_takes_min_with_parent() {
-        let parent = Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, wall_ms: 0, tokens: 0 };
+        let parent = Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, pids_max: 32, disk_bytes: 4096, ..Quota::unspecified() };
         let m = manifest(); // manifest 声明 cpu_ms=500, wall=5000,mem 未声明
-        // inherit=true:cpu=min(500,500)=500;mem=min(8MiB,默认256MiB)=8MiB;wall 不继承
+        // inherit=true:cpu=min(500,500)=500;mem=min(8MiB,默认256MiB)=8MiB;wall 不继承;pids/disk 继承父封顶
         let q = resolve_spawn_quota(Some(&parent), &m, &Quota::unspecified(), true);
         assert_eq!(q.cpu_ms, 500);
         assert_eq!(q.mem_bytes, 8 * 1024 * 1024);
         assert_eq!(q.wall_ms, 5000);
+        assert_eq!(q.pids_max, 32);
+        assert_eq!(q.disk_bytes, 4096);
         // 子声明小于父 → 取子声明(min 生效)
-        let req = Quota { cpu_ms: 100, mem_bytes: 0, wall_ms: 0, tokens: 0 };
+        let req = Quota { cpu_ms: 100, pids_max: 16, disk_bytes: 1024, ..Quota::unspecified() };
         let q = resolve_spawn_quota(Some(&parent), &m, &req, true);
         assert_eq!(q.cpu_ms, 100);
         assert_eq!(q.mem_bytes, 8 * 1024 * 1024);
+        assert_eq!(q.pids_max, 16);
+        assert_eq!(q.disk_bytes, 1024);
         // inherit=false:完全走 resolve_quota 原语义,不受父约束
         let q = resolve_spawn_quota(Some(&parent), &m, &Quota::unspecified(), false);
         assert_eq!(q.cpu_ms, 500);
         assert_eq!(q.mem_bytes, 256 * 1024 * 1024);
+        assert_eq!(q.pids_max, 0);
+        assert_eq!(q.disk_bytes, 0);
         // parent=0(挂靠 init):无父配额可继承,inherit 为 no-op
         let q = resolve_spawn_quota(None, &m, &Quota::unspecified(), true);
         assert_eq!(q.cpu_ms, 500);
@@ -158,8 +173,8 @@ mod tests {
     #[test]
     fn inherit_zero_parent_quota_is_not_a_cap() {
         // 父 cpu_ms=0 = 该维度不限,不构成上限:子声明 100 应生效,不得被父的 0 钳成 0(fail-closed)
-        let parent = Quota { cpu_ms: 0, mem_bytes: 8 * 1024 * 1024, wall_ms: 0, tokens: 0 };
-        let req = Quota { cpu_ms: 100, mem_bytes: 0, wall_ms: 0, tokens: 0 };
+        let parent = Quota { cpu_ms: 0, mem_bytes: 8 * 1024 * 1024, ..Quota::unspecified() };
+        let req = Quota { cpu_ms: 100, ..Quota::unspecified() };
         let m = manifest();
         let q = resolve_spawn_quota(Some(&parent), &m, &req, true);
         assert_eq!(q.cpu_ms, 100);
@@ -169,7 +184,7 @@ mod tests {
     #[test]
     fn inherit_child_explicit_zero_capped_by_parent() {
         // 子 manifest 显式 0(不限带宽)在 inherit=true 时不得穿透父封顶(fail-open 阻断)
-        let parent = Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, wall_ms: 0, tokens: 0 };
+        let parent = Quota { cpu_ms: 500, mem_bytes: 8 * 1024 * 1024, ..Quota::unspecified() };
         let m: Manifest = toml::from_str("name = \"z\"\nentry = \"agent\"\nquota_cpu_ms = 0\n").unwrap();
         let q = resolve_spawn_quota(Some(&parent), &m, &Quota::unspecified(), true);
         assert_eq!(q.cpu_ms, 500);

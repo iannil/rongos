@@ -1,6 +1,6 @@
-//! gateway:LLM 推理网关(UDS,按 aid 记账;spec M3b §3.1-§3.5)。
+//! gateway:LLM 推理网关(UDS,按 aid 记账;spec M3b + M6 并发/WAL/熔断)。
 //! 与 agentd 平级:agentd 仅 Register/Unregister fire-and-forget;agent 经
-//! librongos::llm_call 连入。单线程 accept 循环(YAGNI,上游调用期间串行化)。
+//! librongos::llm_call 连入。M6 升级为有界并发连接池 + 上游熔断器。
 
 pub mod cred;
 pub mod ledger;
@@ -10,6 +10,10 @@ use abi::{read_msg, write_msg, GatewayRequest};
 use std::io::Result;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+
+/// 最大并发在途连接数(防恶意连接风暴耗尽线程)
+const MAX_CONCURRENT_CONNS: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -22,11 +26,36 @@ pub struct Config {
     pub local_url: Option<String>,
 }
 
+struct ConnPermit {
+    sem: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl ConnPermit {
+    fn acquire(sem: Arc<(Mutex<usize>, Condvar)>) -> Self {
+        let (lock, cv) = &*sem;
+        let mut active = lock.lock().unwrap();
+        while *active >= MAX_CONCURRENT_CONNS {
+            active = cv.wait(active).unwrap();
+        }
+        *active += 1;
+        drop(active);
+        Self { sem }
+    }
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.sem;
+        let mut active = lock.lock().unwrap();
+        *active = active.saturating_sub(1);
+        cv.notify_one();
+    }
+}
+
 pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -> Result<()> {
     // 探针在 bind 之前:探针进程退出后 watch 循环会再拉起,不留半开 socket
     if cfg.probe {
-        // fix-now I-2:探针=无凭据是不变式,须强制剥离——否则带 key 时 200 → 判 FAIL
-        // → exit 1 → init.sh watch 秒级拉起再探,真实 API 无限计费循环。
+        // fix-now I-2:探针=无凭据是不变式,须强制剥离
         std::process::exit(upstream::probe(&Config { api_key: None, ..cfg }));
     }
     if let Some(parent) = sock_path.parent() {
@@ -35,20 +64,45 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
     let _ = std::fs::remove_file(sock_path);
     let listener = UnixListener::bind(sock_path)?;
     if cfg.upstream_url.starts_with("https://") && cfg.api_key.is_none() {
-        // anthropic 无 key:诚实降级——不退出(记账/注册照常),调用时上游 401 向上
         eprintln!("gateway: RONGOS_ANTHROPIC_KEY 未配置,LLM 调用将以 401 诚实失败");
     }
-    println!("gateway ready (upstream={})", cfg.upstream_url);
-    let mut ledger = ledger::load(ledger_path);
+    println!("gateway ready (upstream={}, max_conns={MAX_CONCURRENT_CONNS})", cfg.upstream_url);
+
+    let ledger = Arc::new(Mutex::new(ledger::load(ledger_path)));
+    let breaker = Arc::new(upstream::CircuitBreaker::default_production());
+    let sem = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let proc_dir = proc_dir.to_path_buf();
+    let ledger_path = ledger_path.to_path_buf();
+    let cfg = Arc::new(cfg);
+
     for stream in listener.incoming() {
         let Ok(mut s) = stream else { continue };
-        // SO_PEERCRED 在 accept 层取(peer_cred 属于连接,handle 只收 pid;
-        // musl 无 stable std API,经 cred::peer_pid 的 getsockopt 直取)
-        let peer_pid = cred::peer_pid(&s);
-        let Ok(req) = read_msg::<GatewayRequest>(&mut s) else { continue };
-        eprintln!("gateway: {req:?}");
-        let resp = ledger::handle_with_fallback(&mut ledger, proc_dir, peer_pid, ledger_path, &cfg, &upstream::call_messages, &upstream::call_openai, req);
-        let _ = write_msg(&mut s, &resp);
+        let permit = ConnPermit::acquire(sem.clone());
+        let ledger = ledger.clone();
+        let breaker = breaker.clone();
+        let proc_dir = proc_dir.clone();
+        let ledger_path = ledger_path.clone();
+        let cfg = cfg.clone();
+
+        std::thread::spawn(move || {
+            let _permit = permit;
+            let peer_pid = cred::peer_pid(&s);
+            let Ok(req) = read_msg::<GatewayRequest>(&mut s) else { return };
+            eprintln!("gateway: {req:?}");
+            let resp = ledger::handle_concurrent(
+                &ledger,
+                &proc_dir,
+                peer_pid,
+                &ledger_path,
+                &cfg,
+                &breaker,
+                &upstream::call_messages,
+                &upstream::call_openai,
+                req,
+                1,
+            );
+            let _ = write_msg(&mut s, &resp);
+        });
     }
     Ok(())
 }

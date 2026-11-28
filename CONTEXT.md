@@ -193,11 +193,11 @@ graph LR
     M7 --> M9["M9: 真板卡独立 AI OS"]
 ```
 
-7. **[ ] M6 — 并发与高可用底座（共享核心，P0）**:
-   - `gateway` 并发化（多线程/异步连接处理 + 超时/重试/熔断，解除单线程阻塞）
-   - 账本升级为**纯 Rust append-only JSONL journal + 定期快照**，引入预扣（reserve）/ 结算（settle）防并发超刷
-   - `agentd` 崩溃接管（运行时表持久化 + cgroup/进程 re-adopt）
-   - 配额补全：`pids.max`（防 fork bomb）与磁盘空间配额
+7. **[x] M6 — 并发与高可用底座（共享核心，P0）**:
+   - `gateway` 并发化（有界并发连接池 `MAX_CONCURRENT_CONNS=64` + 瞬态指数退避重试 + 熔断器 `CircuitBreaker`，上游 I/O 期间不持账本锁）
+   - 账本升级为**纯 Rust append-only JSONL journal（`ledger.jsonl`）+ 原子快照（`ledger.json`）**，引入预扣（`reserve`）/ 结算（`settle`）/ 释放（`release`）防并发超刷
+   - `agentd` 崩溃接管（`agentd-runtime.json` 原子运行时快照 + 启动 `adopt_live` 接管活体进程 + `reaper_loop` 经 `pid_alive` 探测接管进程退出）
+   - 配额补全：`abi::Quota` 增 `pids_max` 与 `disk_bytes`（含 `inherit` 继承与 `agsh` 解析），`cgroup` 写入 `pids.max`，`checkpoint` 强制 `disk_bytes`（超限返 `EAGAIN`）
 8. **[ ] M7 — 安全沙箱与权限边界（共享核心，P0）**:
    - Linux namespaces（`pid` / `mnt` / `net` / `user`）+ 非 root UID 降权 + seccomp-bpf 默认策略
    - 网络隔离（agent 默认无外网直连，强制经 `gateway` UDS 出站）
@@ -264,6 +264,6 @@ graph LR
 
 ## 当前进度 / Current Progress
 
-- **当前阶段**: 原型期 M1–M5 已完成；生产化路线 M6–M9（服务器/边缘运行时 + 真板卡独立 AI OS 双形态）已固化入蓝图。
-- **状态**: 蓝图已就绪，待启动 **M6（并发与高可用底座）**。
-- **下一步**: 转入 `fde-orchestrator` / `fde-workflow` 启动 M6（`gateway` 并发化 + JSONL journal 预扣/结算账本 + `agentd` 崩溃接管 + `pids.max`/磁盘配额）。
+- **当前阶段**: 原型期 M1–M5 与生产化 **M6（并发与高可用底座）** 已完成。
+- **状态**: M6 代码与双架构单测/集成测试已通过；下一步进入 **M7（安全沙箱与权限边界）**。
+- **下一步**: 启动 M7（Linux namespaces + 非 root 降权 + seccomp-bpf + 网络隔离 + `agentd`/`gateway` 统一 `SO_PEERCRED`/`pidfd` 鉴权 + 外部密钥注入与 bundle 完整性校验）。

@@ -1,12 +1,122 @@
-//! 上游调用(spec M3b §3.2):anthropic(rustls,WebPki 内嵌根)与 mock(明文)
-//! 统一 Anthropic Messages 请求/响应形状——mock-upstream 产同形 JSON,解析单轨。
+//! 上游调用(spec M3b §3.2;M6 增加瞬态重试与熔断器):
+//! anthropic(rustls,WebPki 内嵌根)与 mock(明文)统一 Anthropic Messages 形状,
+//! local 上游走 OpenAI 兼容协议(/v1/chat/completions)。
 
 use crate::Config;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-/// 发起调用,返回 (text, input_tokens, output_tokens)。错误一律 String(含状态码),
-/// 由 handle 包成 GatewayResponse::Err{code:0}。
+/// 熔断器(M6):连续瞬态失败达到阈值后短路上游,避免慢失败拖垮并发连接池;
+/// 冷却期满放行单次探测(HalfOpen),成功即恢复 Closed。
+#[derive(Debug)]
+enum BreakerPhase {
+    Closed { failures: u32 },
+    Open { opened_at: Instant },
+    HalfOpen,
+}
+
+pub struct CircuitBreaker {
+    phase: Mutex<BreakerPhase>,
+    failure_threshold: u32,
+    cooldown: Duration,
+}
+
+impl CircuitBreaker {
+    pub fn new(failure_threshold: u32, cooldown: Duration) -> Self {
+        Self {
+            phase: Mutex::new(BreakerPhase::Closed { failures: 0 }),
+            failure_threshold: failure_threshold.max(1),
+            cooldown,
+        }
+    }
+
+    pub fn default_production() -> Self {
+        Self::new(5, Duration::from_secs(30))
+    }
+
+    /// 是否允许本次请求穿透到远端上游
+    pub fn allow(&self) -> bool {
+        let mut p = self.phase.lock().unwrap();
+        match *p {
+            BreakerPhase::Closed { .. } => true,
+            BreakerPhase::Open { opened_at } => {
+                if opened_at.elapsed() >= self.cooldown {
+                    *p = BreakerPhase::HalfOpen;
+                    true
+                } else {
+                    false
+                }
+            }
+            BreakerPhase::HalfOpen => false,
+        }
+    }
+
+    pub fn record_success(&self) {
+        let mut p = self.phase.lock().unwrap();
+        *p = BreakerPhase::Closed { failures: 0 };
+    }
+
+    pub fn record_failure(&self) {
+        let mut p = self.phase.lock().unwrap();
+        match *p {
+            BreakerPhase::Closed { failures } => {
+                let next = failures + 1;
+                if next >= self.failure_threshold {
+                    *p = BreakerPhase::Open { opened_at: Instant::now() };
+                } else {
+                    *p = BreakerPhase::Closed { failures: next };
+                }
+            }
+            BreakerPhase::HalfOpen => {
+                *p = BreakerPhase::Open { opened_at: Instant::now() };
+            }
+            BreakerPhase::Open { .. } => {}
+        }
+    }
+}
+
+/// 判定上游错误是否属于可重试的瞬态错误(429/5xx/网络超时);
+/// 400/401/403/404 为确定性错误,立即返回不重试。
+pub fn is_transient_error(err: &str) -> bool {
+    if let Some(rest) = err.strip_prefix("http ") {
+        if let Ok(code) = rest.trim().parse::<u16>() {
+            return code == 429 || (500..=599).contains(&code);
+        }
+    }
+    // 响应解析失败不重试;其余 I/O/连接/超时视为瞬态
+    !err.starts_with("响应")
+}
+
+/// 带指数退避的瞬态重试包装(默认最多重试 2 次,共 3 次尝试)
+pub fn with_retry<F>(max_retries: u32, base_backoff: Duration, mut f: F) -> Result<(String, u64, u64), String>
+where
+    F: FnMut() -> Result<(String, u64, u64), String>,
+{
+    let mut attempt = 0;
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < max_retries && is_transient_error(&e) => {
+                let sleep_ms = base_backoff.as_millis() as u64 * (1u64 << attempt);
+                if sleep_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                }
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 发起调用(带瞬态重试),返回 (text, input_tokens, output_tokens)。
 pub fn call_messages(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) -> Result<(String, u64, u64), String> {
+    with_retry(2, Duration::from_millis(200), || {
+        call_messages_once(cfg, system, prompt, max_tokens)
+    })
+}
+
+/// 单次调用(无重试,供探针与重试包装调用)
+pub fn call_messages_once(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) -> Result<(String, u64, u64), String> {
     let agent = build_agent();
     let body = serde_json::json!({
         "model": cfg.model,
@@ -29,16 +139,12 @@ pub fn call_messages(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) 
             let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
             parse_message_response(&text)
         }
-        // ureq v3.5.2:非 2xx → Err(StatusCode(code))——401/403 是上游诚实回绝
-        // (3.5.2 变体不携带 Response,body 不可读;偏离 brief 的 StatusCode(code, resp) 形态)
         Err(ureq::Error::StatusCode(code)) => Err(format!("http {code}")),
         Err(e) => Err(e.to_string()),
     }
 }
 
 /// M5:OpenAI 兼容调用(llama-server /v1/chat/completions;local 上游专用)。
-/// usage 字段名与 anthropic 不同(prompt_tokens/completion_tokens),双协议并存
-/// 不合并——mock 形状(x.x 内环固定 usage)继续走 call_messages。
 pub fn call_openai(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) -> Result<(String, u64, u64), String> {
     let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
     let agent = build_agent();
@@ -65,10 +171,9 @@ pub fn call_openai(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) ->
     }
 }
 
-/// 探针自检(spec §3.7):无凭据外发,401/403 = DNS+TCP+TLS+HTTP 全通。
-/// 返回进程退出码(0=通)。
+/// 探针自检(spec §3.7):无凭据外发(单次无重试),401/403 = DNS+TCP+TLS+HTTP 全通。
 pub fn probe(cfg: &Config) -> i32 {
-    match call_messages(cfg, "probe", "probe", 8) {
+    match call_messages_once(cfg, "probe", "probe", 8) {
         Err(e) if e.contains("http 401") || e.contains("http 403") => {
             println!("PROBE-OK {e}");
             0
@@ -81,10 +186,6 @@ pub fn probe(cfg: &Config) -> i32 {
 }
 
 fn build_agent() -> ureq::Agent {
-    // WebPki(Mozilla 根)是 RootCerts 默认值——静态内嵌,不依赖 guest 证书文件。
-    // fix-now I-1:ureq 3.5.2 各超时默认全 None,上游停摆(TCP 建连后静默)会永久
-    // 卡死 gateway 的单线程 accept 循环——per_call 60s 量级兜底(覆盖 DNS+建连+
-    // 请求+响应全程);mock 上游毫秒级应答不受影响。
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder().timeout_per_call(Some(Duration::from_secs(60))).build(),
     )
@@ -112,7 +213,6 @@ mod tests {
 
     #[test]
     fn parses_anthropic_and_mock_response_shape() {
-        // mock-upstream 产的同形 JSON(mock 模式确定性判据的解析单轨)
         let body = serde_json::json!({
             "id": "msg_mock", "type": "message", "role": "assistant", "model": "mock",
             "content": [{ "type": "text", "text": "mock-reply" }],
@@ -123,5 +223,49 @@ mod tests {
         let (text, it, ot) = parse_message_response(&body).unwrap();
         assert_eq!((text.as_str(), it, ot), ("mock-reply", 100, 20));
         assert!(parse_message_response("{\"bad\":1}").is_err());
+    }
+
+    #[test]
+    fn retry_only_on_transient_errors() {
+        assert!(is_transient_error("http 503"));
+        assert!(is_transient_error("http 429"));
+        assert!(is_transient_error("connection reset"));
+        assert!(!is_transient_error("http 401"));
+        assert!(!is_transient_error("http 403"));
+        assert!(!is_transient_error("http 400"));
+        assert!(!is_transient_error("响应缺 content[0].text"));
+
+        // 瞬态失败 2 次后第 3 次成功
+        let mut calls = 0;
+        let r = with_retry(2, Duration::from_millis(0), || {
+            calls += 1;
+            if calls < 3 { Err("http 503".into()) } else { Ok(("ok".into(), 10, 5)) }
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(r.unwrap().0, "ok");
+
+        // 401 确定性失败立即返回,不重试
+        let mut auth_calls = 0;
+        let r = with_retry(2, Duration::from_millis(0), || {
+            auth_calls += 1;
+            Err("http 401".into())
+        });
+        assert_eq!(auth_calls, 1);
+        assert_eq!(r.unwrap_err(), "http 401");
+    }
+
+    #[test]
+    fn circuit_breaker_opens_and_recovers() {
+        let cb = CircuitBreaker::new(2, Duration::from_millis(30));
+        assert!(cb.allow());
+        cb.record_failure();
+        assert!(cb.allow(), "1 次失败未达阈值");
+        cb.record_failure();
+        assert!(!cb.allow(), "2 次失败应熔断");
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(cb.allow(), "冷却后进入 HalfOpen 放行单次探测");
+        assert!(!cb.allow(), "HalfOpen 期间拒绝并发探测");
+        cb.record_success();
+        assert!(cb.allow(), "探测成功恢复 Closed");
     }
 }

@@ -32,6 +32,8 @@ pub struct Agent {
     /// spawn 时的参数与 bundle 路径(DEEP entry 快照源;不进 AgentInfo)
     pub args: Vec<String>,
     pub bundle_path: String,
+    /// M6:是否由崩溃重启接管(非当前 agentd 直接子进程,需经 pid_alive 轮询探测退出)
+    pub adopted: bool,
 }
 
 pub struct Table {
@@ -151,6 +153,7 @@ impl Table {
                 exit: None,
                 args: e.args,
                 bundle_path: e.bundle_path,
+                adopted: false,
             });
         }
         let aids: std::collections::HashSet<Aid> = self.agents.keys().copied().collect();
@@ -159,6 +162,87 @@ impl Table {
                 a.parent = 0;
             }
         }
+    }
+
+    /// 导出当前活体进程运行时快照(M6:供 agentd 崩溃重启后 re-adopt)
+    pub fn runtime_snapshot(&self) -> crate::runtime::RuntimeSnapshot {
+        let mut entries: Vec<crate::runtime::RuntimeEntry> = self
+            .agents
+            .values()
+            .filter(|a| matches!(a.state, AgentState::Running | AgentState::Suspended { deep: false }))
+            .filter_map(|a| {
+                let pid = a.pid?;
+                Some(crate::runtime::RuntimeEntry {
+                    aid: a.aid,
+                    parent: a.parent,
+                    name: a.name.clone(),
+                    state: a.state,
+                    quota: a.quota,
+                    pid,
+                    cgroup: a.cgroup.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    args: a.args.clone(),
+                    bundle_path: a.bundle_path.clone(),
+                })
+            })
+            .collect();
+        entries.sort_by_key(|e| e.aid);
+        crate::runtime::RuntimeSnapshot {
+            next_aid: self.next_aid,
+            entries,
+        }
+    }
+
+    /// 崩溃重启接管(M6):遍历 runtime 快照,存活进程接管为 adopted=true;
+    /// 已在表中的(如 DEEP)跳过;已死进程的 cgroup 返回供锁外清理。
+    /// 返回 (接管列表(aid, parent, quota), 待清理的死进程 cgroup 列表)。
+    pub fn adopt_live(
+        &mut self,
+        snap: crate::runtime::RuntimeSnapshot,
+        is_alive: impl Fn(u32) -> bool,
+    ) -> (Vec<(Aid, Aid, Quota)>, Vec<PathBuf>) {
+        self.next_aid = self.next_aid.max(snap.next_aid);
+        let mut adopted = Vec::new();
+        let mut dead_cgroups = Vec::new();
+        for e in snap.entries {
+            self.next_aid = self.next_aid.max(e.aid + 1);
+            if self.agents.contains_key(&e.aid) {
+                continue;
+            }
+            if is_alive(e.pid) {
+                let wall_deadline = (e.quota.wall_ms > 0)
+                    .then(|| Instant::now() + Duration::from_millis(e.quota.wall_ms));
+                self.agents.insert(
+                    e.aid,
+                    Agent {
+                        aid: e.aid,
+                        parent: e.parent,
+                        name: e.name,
+                        state: e.state,
+                        quota: e.quota,
+                        pid: Some(e.pid),
+                        cgroup: e.cgroup.map(PathBuf::from),
+                        wall_deadline,
+                        pending_reason: None,
+                        zombied_at: None,
+                        escalating: false,
+                        exit: None,
+                        args: e.args,
+                        bundle_path: e.bundle_path,
+                        adopted: true,
+                    },
+                );
+                adopted.push((e.aid, e.parent, e.quota));
+            } else if let Some(cg) = e.cgroup {
+                dead_cgroups.push(PathBuf::from(cg));
+            }
+        }
+        let aids: std::collections::HashSet<Aid> = self.agents.keys().copied().collect();
+        for a in self.agents.values_mut() {
+            if a.parent != 0 && !aids.contains(&a.parent) {
+                a.parent = 0;
+            }
+        }
+        (adopted, dead_cgroups)
     }
 }
 
@@ -184,6 +268,7 @@ mod tests {
             exit: None,
             args: vec![],
             bundle_path: String::new(),
+            adopted: false,
         }
     }
     #[test]
@@ -246,7 +331,7 @@ mod tests {
         let mut t = Table::new();
         // e1→aid 7 挂靠 3(3 被一并采纳,保持挂靠);e2→aid 3 挂靠 9(不在表,挂靠 init)
         let e1 = crate::checkpoint::Entry {
-            name: "c1".into(), parent: 3, quota: Quota { cpu_ms: 100, mem_bytes: 1, wall_ms: 0, tokens: 0 },
+            name: "c1".into(), parent: 3, quota: Quota { cpu_ms: 100, mem_bytes: 1, wall_ms: 0, tokens: 0, pids_max: 0, disk_bytes: 0 },
             args: vec!["x".into()], bundle_path: "/agents/c".into(), suspend_deep: true,
         };
         let e2 = crate::checkpoint::Entry { name: "c2".into(), parent: 9, ..e1.clone() };
@@ -258,5 +343,45 @@ mod tests {
         assert_eq!(t.agents[&7].parent, 3, "父 3 在表 → 保持挂靠");
         assert_eq!(t.next_aid, 8, "alloc_aid 避让:越过最大已见 aid");
         assert_eq!(t.alloc_aid(), 8);
+    }
+
+    #[test]
+    fn adopt_live_recovers_alive_and_cleans_dead() {
+        let mut t = Table::new();
+        let snap = crate::runtime::RuntimeSnapshot {
+            next_aid: 10,
+            entries: vec![
+                crate::runtime::RuntimeEntry {
+                    aid: 2,
+                    parent: 0,
+                    name: "alive".into(),
+                    state: AgentState::Running,
+                    quota: Quota::default(),
+                    pid: 100,
+                    cgroup: Some("/cg/2".into()),
+                    args: vec![],
+                    bundle_path: "/agents/counter".into(),
+                },
+                crate::runtime::RuntimeEntry {
+                    aid: 3,
+                    parent: 99, // 死父 → 重挂 init
+                    name: "dead".into(),
+                    state: AgentState::Running,
+                    quota: Quota::default(),
+                    pid: 200,
+                    cgroup: Some("/cg/3".into()),
+                    args: vec![],
+                    bundle_path: "/agents/counter".into(),
+                },
+            ],
+        };
+        let (adopted, dead_cgs) = t.adopt_live(snap, |pid| pid == 100);
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].0, 2);
+        assert_eq!(dead_cgs, vec![PathBuf::from("/cg/3")]);
+        assert!(t.agents[&2].adopted);
+        assert_eq!(t.agents[&2].pid, Some(100));
+        assert!(!t.agents.contains_key(&3));
+        assert_eq!(t.next_aid, 10);
     }
 }

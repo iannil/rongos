@@ -45,18 +45,31 @@ pub struct Quota {
     /// token 预算(M3b):按 aid 在推理网关记账;0 = 不限
     #[serde(default)]
     pub tokens: u64,
+    /// 最大进程/线程数(M6,cgroup pids.max,防 fork bomb);0 = 不限
+    #[serde(default)]
+    pub pids_max: u32,
+    /// 状态/检查点目录磁盘上限字节(M6);0 = 不限
+    #[serde(default)]
+    pub disk_bytes: u64,
 }
 
 impl Default for Quota {
     fn default() -> Self {
-        Self { cpu_ms: 1000, mem_bytes: 256 * 1024 * 1024, wall_ms: 0, tokens: 0 }
+        Self {
+            cpu_ms: 1000,
+            mem_bytes: 256 * 1024 * 1024,
+            wall_ms: 0,
+            tokens: 0,
+            pids_max: 0,
+            disk_bytes: 0,
+        }
     }
 }
 
 impl Quota {
     /// 全 0 哨兵:表示调用方未指定任何配额,由 agentd 与 manifest 默认合并
     pub fn unspecified() -> Self {
-        Self { cpu_ms: 0, mem_bytes: 0, wall_ms: 0, tokens: 0 }
+        Self { cpu_ms: 0, mem_bytes: 0, wall_ms: 0, tokens: 0, pids_max: 0, disk_bytes: 0 }
     }
 }
 
@@ -324,9 +337,12 @@ mod tests {
         let q: Quota = serde_json::from_slice(legacy).unwrap();
         assert_eq!(q.tokens, 0, "旧帧 tokens 缺省 0(=不限)");
         let mut buf = Vec::new();
-        write_msg(&mut buf, &Quota { cpu_ms: 1, mem_bytes: 2, wall_ms: 3, tokens: 130 }).unwrap();
+        write_msg(&mut buf, &Quota { cpu_ms: 1, mem_bytes: 2, wall_ms: 3, tokens: 130, pids_max: 64, disk_bytes: 4096 }).unwrap();
         let back: Quota = read_msg(&mut buf.as_slice()).unwrap();
         assert_eq!(back.tokens, 130);
+        assert_eq!(back.pids_max, 64);
+        assert_eq!(back.disk_bytes, 4096);
+        assert_eq!((q.pids_max, q.disk_bytes), (0, 0), "旧帧 pids_max/disk_bytes 缺省 0(=不限)");
 
         // QuotaExceeded 变体:同镜像耦合(无 wire 兼容承诺,M3a Suspended{deep} 同性质)
         let st = ExitStatus { code: Some(3), signal: None, reason: ExitReason::QuotaExceeded };
