@@ -24,7 +24,7 @@ pub fn fork_exec(
     env: &[(&str, String)],
     cgroup_procs: Option<&Path>,
 ) -> io::Result<u32> {
-    fork_exec_sandboxed(entry, args, env, cgroup_procs, &crate::sandbox::SandboxPolicy::disabled())
+    fork_exec_with_options(entry, args, env, cgroup_procs, &crate::sandbox::SandboxPolicy::disabled(), None)
 }
 
 pub fn fork_exec_sandboxed(
@@ -34,8 +34,30 @@ pub fn fork_exec_sandboxed(
     cgroup_procs: Option<&Path>,
     sandbox: &crate::sandbox::SandboxPolicy,
 ) -> io::Result<u32> {
+    fork_exec_with_options(entry, args, env, cgroup_procs, sandbox, None)
+}
+
+/// M10:支持可选 per-agent 日志文件重定向(log_path != None 时 stdout/stderr 均写入该文件)
+pub fn fork_exec_with_options(
+    entry: &Path,
+    args: &[String],
+    env: &[(&str, String)],
+    cgroup_procs: Option<&Path>,
+    sandbox: &crate::sandbox::SandboxPolicy,
+    log_path: Option<&Path>,
+) -> io::Result<u32> {
     // M7:fork 前预构建 seccomp BPF 程序(子进程内零堆分配)
     let seccomp_prog = sandbox.seccomp.then(crate::sandbox::SeccompProg::default_blacklist);
+    // M10:fork 前预构建日志路径 CString(如父目录不存在先创建)
+    let log_c = if let Some(lp) = log_path {
+        if let Some(dir) = lp.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        Some(CString::new(lp.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "日志路径含 NUL"))?)
+    } else {
+        None
+    };
     // —— fork 前完成全部构建(fail-fast;本阶段不持任何 fd,错误即返)——
     let entry_c = CString::new(entry.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "入口路径含 NUL"))?;
@@ -110,7 +132,20 @@ pub fn fork_exec_sandboxed(
                     libc::close(cfd);
                 }
             }
-            // M7:沙箱隔离(unshare namespaces / setgid+setuid / NO_NEW_PRIVS / seccomp-bpf)
+            // M10:per-agent stdout/stderr 重定向到日志文件(在降权/seccomp 之前打开 fd,再 dup2 至 1/2)
+            if let Some(lp) = &log_c {
+                let lfd = libc::open(
+                    lp.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                );
+                if lfd >= 0 {
+                    libc::dup2(lfd, 1);
+                    libc::dup2(lfd, 2);
+                    libc::close(lfd);
+                }
+            }
+            // M7/M10:沙箱隔离(unshare namespaces / private tmpfs / setgid+setuid / NO_NEW_PRIVS / seccomp-bpf)
             if sandbox.is_active() {
                 if let Err(err) = crate::sandbox::apply_in_child(sandbox, seccomp_prog.as_ref()) {
                     let e = err as u8;

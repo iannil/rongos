@@ -19,8 +19,9 @@ pub struct Manifest {
     pub privileged: bool,
     /// M7:可选入口二进制 SHA-256 摘要(小写十六进制),存在时强校验防篡改
     pub entry_sha256: Option<String>,
-    /// M7:沙箱覆盖项(缺省继承 RONGOS_SANDBOX 全局策略)
+    /// M7/M10:沙箱覆盖项(缺省继承 RONGOS_SANDBOX 全局策略)
     pub net_isolated: Option<bool>,
+    pub mnt_isolated: Option<bool>,
     pub seccomp: Option<bool>,
     pub no_new_privs: Option<bool>,
     pub run_uid: Option<u32>,
@@ -31,6 +32,7 @@ pub struct Manifest {
 pub fn resolve_sandbox(m: &Manifest) -> crate::sandbox::SandboxPolicy {
     let mut p = crate::sandbox::SandboxPolicy::from_env();
     if let Some(v) = m.net_isolated { p.isolate_net = v; }
+    if let Some(v) = m.mnt_isolated { p.isolate_mnt = v; }
     if let Some(v) = m.seccomp { p.seccomp = v; }
     if let Some(v) = m.no_new_privs { p.no_new_privs = v; }
     if let Some(v) = m.run_uid { p.uid = Some(v); }

@@ -211,6 +211,10 @@ graph LR
     - GPT 四分区只读根文件系统布局（`BOOT` + `ROOT_A` RO + `ROOT_B` RO + `DATA` ext4 rw）与板卡镜像构建脚本（`board/scripts/mk-board-image.sh`）
     - A/B 原子升级与 3 次失败自动回滚工具链（`board/scripts/rongos-ab-update.sh`、`board/scripts/rongos-boot-confirm.sh`），配套自动化场景验证（`tests/scenarios/ab_update.sh`）
     - 参考板卡 BSP 与引导模板（`board/configs/rpi5.cfg`、`board/configs/rk3588.cfg`、`board/configs/extlinux.conf.template`、`board/README.md`），并同步对齐 `kernel/rongos*.cfg` 的 `CGROUP_PIDS` / `SECCOMP_FILTER` / `SQUASHFS` 符号
+11. **[x] M10 — 生产安全收口与业务原语增强（P0 收尾）**:
+    - `CLONE_NEWNS` 挂载命名空间私有化 + 每 agent 独立 `/tmp` tmpfs；`deploy/install-host.sh` 自动创建低权限用户 `rongos-agent` 并注入 `RONGOS_AGENT_UID`/`GID`
+    - 按 `aid` 采集 stdout/stderr 日志（`RONGOS_AGENT_LOG_DIR`）与 `agsh agent logs <aid> [lines]`
+    - `gateway` 与 `librongos::llm_chat` 升级支持多轮 `messages`、`tools`（tool-calling `tool_calls` 解析）与按请求模型路由（完全向后兼容旧 `llm_call` 帧）
 
 ---
 

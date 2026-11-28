@@ -276,6 +276,19 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
             println!("exit aid={aid} {}", fmt_exit(&st));
             Ok(true)
         }
+        ["agent", "logs", a] => {
+            let aid = parse_aid(a)?;
+            let text = librongos::logs(aid, 100).map_err(fmt_err)?;
+            print!("{text}");
+            Ok(true)
+        }
+        ["agent", "logs", a, n] => {
+            let aid = parse_aid(a)?;
+            let lines: usize = n.parse().map_err(|_| format!("行数非法: {n}"))?;
+            let text = librongos::logs(aid, lines).map_err(fmt_err)?;
+            print!("{text}");
+            Ok(true)
+        }
         _ => Err(format!("未知命令: {cmd}(help 查看用法)")),
     }
 }
@@ -286,7 +299,7 @@ fn print_help() {
     println!("  spawn 父子键:parent=<aid> inherit=true|false");
     println!("agent kill <aid> [tree]      # tree=级联终止全部活体后代");
     println!("agent suspend <aid> [deep]   # deep=协作深挂起:checkpoint 落盘后终止进程,跨重启可 resume(未协作 agent 会被请求本身终止——SIGUSR1 默认处置)");
-    println!("agent ls | info <aid> | resume <aid> | wait <aid> | self");
+    println!("agent ls | info <aid> | logs <aid> [lines] | resume <aid> | wait <aid> | self");
     println!("exit | help");
 }
 

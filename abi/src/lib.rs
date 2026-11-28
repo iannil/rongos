@@ -166,26 +166,55 @@ pub enum Request {
     Wait { aid: Aid },
     Info { aid: Aid },
     List,
+    /// M10:读取托管 agent 采集的 stdout/stderr 日志尾部
+    Logs {
+        aid: Aid,
+        #[serde(default)]
+        tail_lines: usize,
+    },
 }
 
-/// gateway UDS 帧协议(M3b §3.1;编码复用 4 字节长度前缀 + JSON)。
-/// LlmCall 由 agent 发起(aid 经 SO_PEERCRED 核验,§3.4);Register/Unregister
-/// 由 agentd 发起(信任通道,v0 单用户 root,不做 cred 校验)。
+/// M10:多轮对话消息(content 支持纯文本或 Anthropic/OpenAI tool_use/tool_result 块)
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LlmMessage {
+    pub role: String,
+    pub content: serde_json::Value,
+}
+
+/// gateway UDS 帧协议(M3b §3.1 + M10 多轮/tools/按请求模型路由;向后兼容旧帧)。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum GatewayRequest {
     /// spawn/adopt 后开户:declared 为解析后的声明值(0=不限);幂等(已有户头不覆盖)
     Register { aid: Aid, parent: Aid, declared: u64 },
     /// 直杀/树杀/wall 超时后注销(fire-and-forget;残户无害,aid 单调不复用)
     Unregister { aid: Aid },
-    /// 单轮调用:余额≤0 拒绝(EAGAIN);响应后按 usage 扣账(末笔允许透支)
-    LlmCall { aid: Aid, system: String, prompt: String, max_tokens: u32 },
+    /// LLM 调用:余额≤0 拒绝(EAGAIN);响应后按 usage 扣账。
+    /// M10:messages 非空时走多轮消息列表,否则退回单轮 prompt;tools/model 均可选。
+    LlmCall {
+        aid: Aid,
+        system: String,
+        prompt: String,
+        max_tokens: u32,
+        #[serde(default)]
+        messages: Vec<LlmMessage>,
+        #[serde(default)]
+        tools: Vec<serde_json::Value>,
+        #[serde(default)]
+        model: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum GatewayResponse {
-    /// 成功结果(ok 恒为 true,保留字段为将来流式/部分成功留位而不改帧型;
-    /// 拒绝/上游错误一律走 Err——简化消费方匹配)
-    LlmResult { ok: bool, text: String, input_tokens: u64, output_tokens: u64 },
+    /// 成功结果(M10 新增可选 tool_calls 列表,向后兼容旧消费方)
+    LlmResult {
+        ok: bool,
+        text: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        tool_calls: Vec<serde_json::Value>,
+    },
     Ok,
     Err { code: u16, message: String },
 }
@@ -196,6 +225,7 @@ pub enum Response {
     Info(AgentInfo),
     List(Vec<AgentInfo>),
     Status(ExitStatus),
+    Logs(String),
     Ok,
     Err { code: u16, message: String },
 }
@@ -311,20 +341,33 @@ mod tests {
 
     #[test]
     fn v03_gateway_contract_and_quota_tokens() {
-        // GatewayRequest/Response 帧往返
+        // GatewayRequest/Response 帧往返(含 M10 messages/tools/model/tool_calls)
         let req = GatewayRequest::LlmCall {
             aid: 2, system: "s".into(), prompt: "p".into(), max_tokens: 64,
+            messages: vec![LlmMessage { role: "user".into(), content: serde_json::json!("hi") }],
+            tools: vec![serde_json::json!({"name": "get_time"})],
+            model: Some("claude-sonnet-5-5".into()),
         };
         let mut buf = Vec::new();
         write_msg(&mut buf, &req).unwrap();
         let back: GatewayRequest = read_msg(&mut buf.as_slice()).unwrap();
-        assert!(matches!(back, GatewayRequest::LlmCall { aid: 2, max_tokens: 64, .. }));
+        assert!(matches!(back, GatewayRequest::LlmCall { aid: 2, max_tokens: 64, ref messages, ref tools, ref model, .. }
+            if messages.len() == 1 && tools.len() == 1 && model.as_deref() == Some("claude-sonnet-5-5")));
 
-        let resp = GatewayResponse::LlmResult { ok: true, text: "t".into(), input_tokens: 100, output_tokens: 20 };
+        // v0.3 旧帧(无 messages/tools/model)向后兼容反序列化
+        let legacy_call = br#"{"LlmCall":{"aid":2,"system":"s","prompt":"p","max_tokens":32}}"#;
+        let back: GatewayRequest = serde_json::from_slice(legacy_call).unwrap();
+        assert!(matches!(back, GatewayRequest::LlmCall { aid: 2, ref messages, ref tools, model: None, .. }
+            if messages.is_empty() && tools.is_empty()));
+
+        let resp = GatewayResponse::LlmResult {
+            ok: true, text: "t".into(), input_tokens: 100, output_tokens: 20,
+            tool_calls: vec![serde_json::json!({"type": "tool_use", "name": "get_time"})],
+        };
         let mut buf = Vec::new();
         write_msg(&mut buf, &resp).unwrap();
         let back: GatewayResponse = read_msg(&mut buf.as_slice()).unwrap();
-        assert!(matches!(back, GatewayResponse::LlmResult { ok: true, input_tokens: 100, output_tokens: 20, .. }));
+        assert!(matches!(back, GatewayResponse::LlmResult { ok: true, input_tokens: 100, output_tokens: 20, ref tool_calls, .. } if tool_calls.len() == 1));
 
         // Register 帧
         let mut buf = Vec::new();

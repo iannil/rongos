@@ -108,27 +108,69 @@ where
     }
 }
 
-/// 发起调用(带瞬态重试),返回 (text, input_tokens, output_tokens)。
+/// 发起单轮调用(向后兼容 M3b/M6)
 pub fn call_messages(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) -> Result<(String, u64, u64), String> {
-    with_retry(2, Duration::from_millis(200), || {
-        call_messages_once(cfg, system, prompt, max_tokens)
-    })
+    let (text, it, ot, _) = call_messages_ext(cfg, system, prompt, &[], &[], None, max_tokens)?;
+    Ok((text, it, ot))
+}
+
+/// M10:多轮 messages + tools(tool-calling) + 按请求模型覆盖,返回 (text, input_tokens, output_tokens, tool_calls)
+pub fn call_messages_ext(
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+    let mut attempt = 0;
+    loop {
+        match call_messages_once_ext(cfg, system, prompt, messages, tools, model_override, max_tokens) {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < 2 && is_transient_error(&e) => {
+                std::thread::sleep(Duration::from_millis(200 * (1u64 << attempt)));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// 单次调用(无重试,供探针与重试包装调用)
 pub fn call_messages_once(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) -> Result<(String, u64, u64), String> {
+    let (text, it, ot, _) = call_messages_once_ext(cfg, system, prompt, &[], &[], None, max_tokens)?;
+    Ok((text, it, ot))
+}
+
+pub fn call_messages_once_ext(
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
     let agent = build_agent();
-    let body = serde_json::json!({
-        "model": cfg.model,
+    let msgs_val = if messages.is_empty() {
+        serde_json::json!([{ "role": "user", "content": prompt }])
+    } else {
+        serde_json::to_value(messages).map_err(|e| e.to_string())?
+    };
+    let mut payload = serde_json::json!({
+        "model": model_override.unwrap_or(&cfg.model),
         "max_tokens": max_tokens,
         "system": system,
-        "messages": [{ "role": "user", "content": prompt }],
-    })
-    .to_string();
+        "messages": msgs_val,
+    });
+    if !tools.is_empty() {
+        payload["tools"] = serde_json::Value::Array(tools.to_vec());
+    }
+    let body = payload.to_string();
     let mut req = agent
         .post(&cfg.upstream_url)
         .header("content-type", "application/json");
-    // mock(环回)不带凭据头;anthropic 缺 key 时仍发无凭据请求——上游 401 即诚实错误向上
     if !cfg.upstream_url.starts_with("http://127.0.0.1") {
         if let Some(k) = &cfg.api_key {
             req = req.header("x-api-key", k).header("anthropic-version", "2023-06-01");
@@ -137,34 +179,59 @@ pub fn call_messages_once(cfg: &Config, system: &str, prompt: &str, max_tokens: 
     match req.send(body) {
         Ok(mut resp) => {
             let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-            parse_message_response(&text)
+            parse_message_response_ext(&text)
         }
         Err(ureq::Error::StatusCode(code)) => Err(format!("http {code}")),
         Err(e) => Err(e.to_string()),
     }
 }
 
-/// M5:OpenAI 兼容调用(llama-server /v1/chat/completions;local 上游专用)。
+/// M5/M10:OpenAI 兼容调用(local 上游,支持多轮 messages + tools)
 pub fn call_openai(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) -> Result<(String, u64, u64), String> {
+    let (text, it, ot, _) = call_openai_ext(cfg, system, prompt, &[], &[], None, max_tokens)?;
+    Ok((text, it, ot))
+}
+
+pub fn call_openai_ext(
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
     let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
     let agent = build_agent();
-    let body = serde_json::json!({
-        "model": "local",
+    let mut all_msgs = vec![serde_json::json!({ "role": "system", "content": system })];
+    if messages.is_empty() {
+        all_msgs.push(serde_json::json!({ "role": "user", "content": prompt }));
+    } else {
+        for m in messages {
+            all_msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
+        }
+    }
+    let mut payload = serde_json::json!({
+        "model": model_override.unwrap_or("local"),
         "max_tokens": max_tokens,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": prompt }
-        ]
-    })
-    .to_string();
+        "messages": all_msgs,
+    });
+    if !tools.is_empty() {
+        payload["tools"] = serde_json::Value::Array(tools.to_vec());
+    }
+    let body = payload.to_string();
     match agent.post(url).header("content-type", "application/json").send(&body) {
         Ok(mut resp) => {
             let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
             let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
             let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+            let tool_calls = v["choices"][0]["message"]["tool_calls"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             let it = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
             let ot = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-            Ok((content, it, ot))
+            Ok((content, it, ot, tool_calls))
         }
         Err(ureq::Error::StatusCode(code)) => Err(format!("http {code}")),
         Err(e) => Err(e.to_string()),
@@ -191,16 +258,37 @@ fn build_agent() -> ureq::Agent {
     )
 }
 
-/// Anthropic Messages 响应 → (content[0].text, usage.input_tokens, usage.output_tokens)
-fn parse_message_response(body: &str) -> Result<(String, u64, u64), String> {
+/// Anthropic Messages 响应 → (text, input_tokens, output_tokens, tool_calls)
+fn parse_message_response_ext(body: &str) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("响应非 JSON: {e}"))?;
-    let text = v["content"][0]["text"]
-        .as_str()
-        .ok_or_else(|| format!("响应缺 content[0].text: {}", truncate(body, 200)))?
-        .to_string();
+    let blocks = v["content"]
+        .as_array()
+        .ok_or_else(|| format!("响应缺 content 数组: {}", truncate(body, 200)))?;
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    for b in blocks {
+        match b["type"].as_str() {
+            Some("text") => {
+                if let Some(t) = b["text"].as_str() {
+                    text_parts.push(t);
+                }
+            }
+            Some("tool_use") => tool_calls.push(b.clone()),
+            _ => {}
+        }
+    }
+    if text_parts.is_empty() && tool_calls.is_empty() {
+        return Err(format!("响应缺 text 或 tool_use 块: {}", truncate(body, 200)));
+    }
     let it = v["usage"]["input_tokens"].as_u64().ok_or("响应缺 usage.input_tokens")?;
     let ot = v["usage"]["output_tokens"].as_u64().ok_or("响应缺 usage.output_tokens")?;
-    Ok((text, it, ot))
+    Ok((text_parts.join("\n"), it, ot, tool_calls))
+}
+
+#[cfg(test)]
+fn parse_message_response(body: &str) -> Result<(String, u64, u64), String> {
+    let (t, it, ot, _) = parse_message_response_ext(body)?;
+    Ok((t, it, ot))
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -223,6 +311,19 @@ mod tests {
         let (text, it, ot) = parse_message_response(&body).unwrap();
         assert_eq!((text.as_str(), it, ot), ("mock-reply", 100, 20));
         assert!(parse_message_response("{\"bad\":1}").is_err());
+
+        // M10:解析 Anthropic tool_use 块
+        let tool_body = serde_json::json!({
+            "content": [
+                { "type": "text", "text": "calling tool" },
+                { "type": "tool_use", "id": "tu_1", "name": "get_time", "input": {"tz": "UTC"} }
+            ],
+            "usage": { "input_tokens": 50, "output_tokens": 30 }
+        })
+        .to_string();
+        let (t, it, ot, tc) = parse_message_response_ext(&tool_body).unwrap();
+        assert_eq!((t.as_str(), it, ot, tc.len()), ("calling tool", 50, 30, 1));
+        assert_eq!(tc[0]["name"], "get_time");
     }
 
     #[test]

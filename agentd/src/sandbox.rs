@@ -13,6 +13,8 @@ pub struct SandboxPolicy {
     pub isolate_net: bool,
     /// CLONE_NEWUTS | CLONE_NEWIPC
     pub isolate_uts_ipc: bool,
+    /// M10:CLONE_NEWNS 隔离挂载命名空间(MS_REC|MS_PRIVATE + 独立私有 tmpfs /tmp)
+    pub isolate_mnt: bool,
     /// 非 root 降权目标 UID/GID(None = 保持当前)
     pub uid: Option<u32>,
     pub gid: Option<u32>,
@@ -35,6 +37,7 @@ impl SandboxPolicy {
         Self {
             isolate_net: enabled,
             isolate_uts_ipc: enabled,
+            isolate_mnt: enabled,
             uid,
             gid,
             no_new_privs: enabled,
@@ -45,6 +48,7 @@ impl SandboxPolicy {
     pub fn is_active(&self) -> bool {
         self.isolate_net
             || self.isolate_uts_ipc
+            || self.isolate_mnt
             || self.uid.is_some()
             || self.gid.is_some()
             || self.no_new_privs
@@ -183,8 +187,32 @@ pub unsafe fn apply_in_child(policy: &SandboxPolicy, seccomp_prog: Option<&Secco
     if policy.isolate_uts_ipc {
         ns_flags |= libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
     }
+    if policy.isolate_mnt {
+        ns_flags |= libc::CLONE_NEWNS;
+    }
     if ns_flags != 0 && libc::unshare(ns_flags) != 0 {
         return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
+    }
+    // M10:mount namespace 私有化 + 为 agent 挂载独立私有 tmpfs /tmp(隔离宿主 /tmp)
+    if policy.isolate_mnt {
+        let root_c = b"/\0".as_ptr() as *const libc::c_char;
+        let _ = libc::mount(
+            std::ptr::null(),
+            root_c,
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        );
+        let tmp_c = b"/tmp\0".as_ptr() as *const libc::c_char;
+        let tmpfs_c = b"tmpfs\0".as_ptr() as *const libc::c_char;
+        let opts_c = b"mode=1777,size=64m\0".as_ptr() as *const libc::c_void;
+        let _ = libc::mount(
+            tmpfs_c,
+            tmp_c,
+            tmpfs_c,
+            libc::MS_NOSUID | libc::MS_NODEV,
+            opts_c,
+        );
     }
     if let Some(gid) = policy.gid {
         if libc::setgid(gid) != 0 {

@@ -253,25 +253,21 @@ pub fn persist_op(path: &Path, ledger: &mut Ledger, op: &JournalOp, compact_ever
     }
 }
 
-/// 并发请求处理本体(M6):
-/// - Register/Unregister:短持锁修改 + WAL + 快照;
-/// - LlmCall:① 锁外 SO_PEERCRED 校验 → ② 短持锁 reserve 预扣 →
-///   ③ 锁外上游调用(受 CircuitBreaker 保护 + 可选 local 回落) → ④ 短持锁 settle/release。
-pub fn handle_concurrent(
+/// M10:完整并发请求处理本体(支持多轮 messages / tools / model 透传与 tool_calls 返回)
+pub fn handle_concurrent_ext(
     ledger: &Arc<Mutex<Ledger>>,
     proc_dir: &Path,
     peer_pid: Option<u32>,
     ledger_path: &Path,
     cfg: &crate::Config,
     breaker: &Arc<CircuitBreaker>,
-    upstream: &dyn Fn(&crate::Config, &str, &str, u32) -> Result<(String, u64, u64), String>,
-    local: &dyn Fn(&crate::Config, &str, &str, u32) -> Result<(String, u64, u64), String>,
+    upstream: &dyn Fn(&crate::Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32) -> Result<(String, u64, u64, Vec<serde_json::Value>), String>,
+    local: &dyn Fn(&crate::Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32) -> Result<(String, u64, u64, Vec<serde_json::Value>), String>,
     req: GatewayRequest,
     compact_every: usize,
 ) -> GatewayResponse {
     match req {
         GatewayRequest::Register { aid, parent, declared } => {
-            // M7 鉴权:托管 agent 不得调用 Register 伪造/篡改配额(返 EPERM)
             if let Some(pid) = peer_pid {
                 if crate::cred::aid_for_pid(proc_dir, pid).is_some() {
                     return GatewayResponse::Err {
@@ -286,7 +282,6 @@ pub fn handle_concurrent(
             GatewayResponse::Ok
         }
         GatewayRequest::Unregister { aid } => {
-            // M7 鉴权:托管 agent 不得调用 Unregister 抹除账户(返 EPERM)
             if let Some(pid) = peer_pid {
                 if crate::cred::aid_for_pid(proc_dir, pid).is_some() {
                     return GatewayResponse::Err {
@@ -300,7 +295,7 @@ pub fn handle_concurrent(
             persist_op(ledger_path, &mut l, &JournalOp::Unregister { aid }, compact_every);
             GatewayResponse::Ok
         }
-        GatewayRequest::LlmCall { aid, system, prompt, max_tokens } => {
+        GatewayRequest::LlmCall { aid, system, prompt, max_tokens, messages, tools, model } => {
             // ① 身份:锁外反查 procexport(带 50ms 启动竞态退避重试)
             let verified = peer_pid
                 .is_some_and(|p| crate::cred::aid_for_pid_retry(proc_dir, p, aid));
@@ -331,7 +326,7 @@ pub fn handle_concurrent(
             };
             // ③ 上游调用(完全不持账本锁!)
             let remote_res = if breaker.allow() {
-                let res = upstream(cfg, &system, &prompt, max_tokens);
+                let res = upstream(cfg, &system, &prompt, &messages, &tools, model.as_deref(), max_tokens);
                 match &res {
                     Ok(_) => breaker.record_success(),
                     Err(e) if crate::upstream::is_transient_error(e) => breaker.record_failure(),
@@ -345,7 +340,7 @@ pub fn handle_concurrent(
                 Ok(v) => Ok(v),
                 Err(e) => {
                     if cfg.local_url.is_some() {
-                        local(cfg, &system, &prompt, max_tokens)
+                        local(cfg, &system, &prompt, &messages, &tools, model.as_deref(), max_tokens)
                             .map_err(|e2| format!("upstream: {e} / local: {e2}"))
                     } else {
                         Err(format!("upstream: {e}"))
@@ -355,11 +350,11 @@ pub fn handle_concurrent(
             // ④ 结算或释放预扣
             let mut l = ledger.lock().unwrap();
             match final_res {
-                Ok((text, it, ot)) => {
+                Ok((text, it, ot, tool_calls)) => {
                     let tokens = it + ot;
                     let _ = l.settle(aid, held, tokens);
                     persist_op(ledger_path, &mut l, &JournalOp::Debit { aid, tokens }, compact_every);
-                    GatewayResponse::LlmResult { ok: true, text, input_tokens: it, output_tokens: ot }
+                    GatewayResponse::LlmResult { ok: true, text, input_tokens: it, output_tokens: ot, tool_calls }
                 }
                 Err(message) => {
                     l.release(aid, held);
@@ -368,6 +363,28 @@ pub fn handle_concurrent(
             }
         }
     }
+}
+
+/// 兼容 M6 测试签名的薄委托
+pub fn handle_concurrent(
+    ledger: &Arc<Mutex<Ledger>>,
+    proc_dir: &Path,
+    peer_pid: Option<u32>,
+    ledger_path: &Path,
+    cfg: &crate::Config,
+    breaker: &Arc<CircuitBreaker>,
+    upstream: &dyn Fn(&crate::Config, &str, &str, u32) -> Result<(String, u64, u64), String>,
+    local: &dyn Fn(&crate::Config, &str, &str, u32) -> Result<(String, u64, u64), String>,
+    req: GatewayRequest,
+    compact_every: usize,
+) -> GatewayResponse {
+    let up = |c: &crate::Config, s: &str, p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, mt: u32| {
+        upstream(c, s, p, mt).map(|(text, it, ot)| (text, it, ot, Vec::new()))
+    };
+    let loc = |c: &crate::Config, s: &str, p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, mt: u32| {
+        local(c, s, p, mt).map(|(text, it, ot)| (text, it, ot, Vec::new()))
+    };
+    handle_concurrent_ext(ledger, proc_dir, peer_pid, ledger_path, cfg, breaker, &up, &loc, req, compact_every)
 }
 
 /// 兼容 M3b/M5 测试签名的单线程薄委托
@@ -442,6 +459,18 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    fn llm_req(aid: Aid, max_tokens: u32) -> GatewayRequest {
+        GatewayRequest::LlmCall {
+            aid,
+            system: "s".into(),
+            prompt: "p".into(),
+            max_tokens,
+            messages: vec![],
+            tools: vec![],
+            model: None,
+        }
+    }
+
     #[test]
     fn handle_rejects_depleted_and_spoofed_aid() {
         let d = tmp_dir("handle");
@@ -456,21 +485,18 @@ mod tests {
         let noop = |_c: &Config, _s: &str, _p: &str, _m: u32| -> Result<(String, u64, u64), String> {
             Err("上游不应被调用".into())
         };
-        let resp = handle(&mut l, &agents, Some(4242), &led, &cfg(), &noop,
-            GatewayRequest::LlmCall { aid: 5, system: "s".into(), prompt: "p".into(), max_tokens: 8 });
+        let resp = handle(&mut l, &agents, Some(4242), &led, &cfg(), &noop, llm_req(5, 8));
         assert!(matches!(resp, GatewayResponse::Err { code, .. } if code == abi::EAGAIN));
         assert_eq!(l.balance(5), Some(Some(-120)));
-        let resp = handle(&mut l, &agents, Some(4242), &led, &cfg(), &noop,
-            GatewayRequest::LlmCall { aid: 7, system: "s".into(), prompt: "p".into(), max_tokens: 8 });
+        let resp = handle(&mut l, &agents, Some(4242), &led, &cfg(), &noop, llm_req(7, 8));
         assert!(matches!(resp, GatewayResponse::Err { code, .. } if code == abi::EPERM));
         let mut l2 = Ledger::default();
         l2.register(6, 0, 130);
         let fake = |_c: &Config, _s: &str, _p: &str, _m: u32| -> Result<(String, u64, u64), String> {
             Ok(("ok".into(), 100, 20))
         };
-        let resp = handle(&mut l2, &agents, Some(4243), &led, &cfg(), &fake,
-            GatewayRequest::LlmCall { aid: 6, system: "s".into(), prompt: "p".into(), max_tokens: 8 });
-        assert!(matches!(resp, GatewayResponse::LlmResult { ok: true, ref text, input_tokens: 100, output_tokens: 20 } if text == "ok"));
+        let resp = handle(&mut l2, &agents, Some(4243), &led, &cfg(), &fake, llm_req(6, 8));
+        assert!(matches!(resp, GatewayResponse::LlmResult { ok: true, ref text, input_tokens: 100, output_tokens: 20, .. } if text == "ok"));
         assert_eq!(l2.balance(6), Some(Some(10)));
         assert!(std::fs::read_to_string(&led).unwrap().contains(r#""remaining":10"#), "成功后落盘");
         std::fs::remove_dir_all(&d).ok();
@@ -492,17 +518,14 @@ mod tests {
             Ok(("local-ok".into(), 10, 5))
         };
         let cfg_off = Config { local_url: None, ..cfg() };
-        let resp = handle_with_fallback(&mut l, &agents, Some(4242), &led, &cfg_off, &fail, &ok,
-            GatewayRequest::LlmCall { aid: 5, system: "s".into(), prompt: "p".into(), max_tokens: 8 });
+        let resp = handle_with_fallback(&mut l, &agents, Some(4242), &led, &cfg_off, &fail, &ok, llm_req(5, 8));
         assert!(matches!(resp, GatewayResponse::Err { code: 0, .. }));
         assert_eq!(l.balance(5), Some(Some(130)), "未启用回落不扣账");
         let cfg_on = Config { local_url: Some("http://127.0.0.1:8901".into()), ..cfg() };
-        let resp = handle_with_fallback(&mut l, &agents, Some(4242), &led, &cfg_on, &fail, &ok,
-            GatewayRequest::LlmCall { aid: 5, system: "s".into(), prompt: "p".into(), max_tokens: 8 });
-        assert!(matches!(resp, GatewayResponse::LlmResult { ok: true, ref text, input_tokens: 10, output_tokens: 5 } if text == "local-ok"));
+        let resp = handle_with_fallback(&mut l, &agents, Some(4242), &led, &cfg_on, &fail, &ok, llm_req(5, 8));
+        assert!(matches!(resp, GatewayResponse::LlmResult { ok: true, ref text, input_tokens: 10, output_tokens: 5, .. } if text == "local-ok"));
         assert_eq!(l.balance(5), Some(Some(115)), "回落成功同样扣账");
-        let resp = handle_with_fallback(&mut l, &agents, Some(4242), &led, &cfg_on, &fail, &fail,
-            GatewayRequest::LlmCall { aid: 5, system: "s".into(), prompt: "p".into(), max_tokens: 8 });
+        let resp = handle_with_fallback(&mut l, &agents, Some(4242), &led, &cfg_on, &fail, &fail, llm_req(5, 8));
         assert!(matches!(resp, GatewayResponse::Err { code: 0, ref message } if message.contains("local")));
         std::fs::remove_dir_all(&d).ok();
     }
@@ -559,8 +582,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(60));
                 Ok(("r1".into(), 40, 20))
             };
-            handle_concurrent(&s1, &ag1, Some(1001), &lp1, &cfg(), &b1, &slow, &slow,
-                GatewayRequest::LlmCall { aid: 1, system: "s".into(), prompt: "p".into(), max_tokens: 100 }, 1)
+            handle_concurrent(&s1, &ag1, Some(1001), &lp1, &cfg(), &b1, &slow, &slow, llm_req(1, 100), 1)
         });
 
         // 等线程 1 进入上游调用(证明不持锁)
@@ -570,16 +592,14 @@ mod tests {
         let never = |_c: &Config, _s: &str, _p: &str, _m: u32| -> Result<(String, u64, u64), String> {
             Err("不应穿透到上游".into())
         };
-        let r_dup = handle_concurrent(&shared, &agents, Some(1001), &led_path, &cfg(), &breaker, &never, &never,
-            GatewayRequest::LlmCall { aid: 1, system: "s".into(), prompt: "p".into(), max_tokens: 100 }, 1);
+        let r_dup = handle_concurrent(&shared, &agents, Some(1001), &led_path, &cfg(), &breaker, &never, &never, llm_req(1, 100), 1);
         assert!(matches!(r_dup, GatewayResponse::Err { code, .. } if code == abi::EAGAIN));
 
         // 同时对 aid=2 发起请求:必须立刻通过(证明线程 1 慢上游没有锁住账本!)
         let fast = |_c: &Config, _s: &str, _p: &str, _m: u32| -> Result<(String, u64, u64), String> {
             Ok(("r2".into(), 10, 5))
         };
-        let r2 = handle_concurrent(&shared, &agents, Some(1002), &led_path, &cfg(), &breaker, &fast, &fast,
-            GatewayRequest::LlmCall { aid: 2, system: "s".into(), prompt: "p".into(), max_tokens: 50 }, 1);
+        let r2 = handle_concurrent(&shared, &agents, Some(1002), &led_path, &cfg(), &breaker, &fast, &fast, llm_req(2, 50), 1);
         assert!(matches!(r2, GatewayResponse::LlmResult { ok: true, .. }));
 
         let r1 = t1.join().unwrap();

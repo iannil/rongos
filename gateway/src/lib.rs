@@ -64,6 +64,11 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
     }
     let _ = std::fs::remove_file(sock_path);
     let listener = UnixListener::bind(sock_path)?;
+    // M10:允许非 root 托管 agent 连接 gateway UDS(身份由 SO_PEERCRED 严格校验)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
+    }
     if cfg.upstream_url.starts_with("https://") && cfg.api_key.is_none() {
         eprintln!("gateway: RONGOS_ANTHROPIC_KEY 未配置,LLM 调用将以 401 诚实失败");
     }
@@ -105,15 +110,15 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
             };
             let is_llm = matches!(req, GatewayRequest::LlmCall { .. });
             eprintln!("gateway: {req:?}");
-            let resp = ledger::handle_concurrent(
+            let resp = ledger::handle_concurrent_ext(
                 &ledger,
                 &proc_dir,
                 peer_pid,
                 &ledger_path,
                 &cfg,
                 &breaker,
-                &upstream::call_messages,
-                &upstream::call_openai,
+                &upstream::call_messages_ext,
+                &upstream::call_openai_ext,
                 req,
                 1,
             );

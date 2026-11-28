@@ -25,6 +25,8 @@ pub struct Ctx {
     /// M8:Prometheus 指标与可选审计日志
     pub metrics: Arc<crate::telemetry::AgentdMetrics>,
     pub audit: Option<crate::telemetry::AuditLogger>,
+    /// M10:可选 per-agent stdout/stderr 日志目录(RONGOS_AGENT_LOG_DIR)
+    pub agent_log_dir: Option<PathBuf>,
 }
 
 pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: Duration) -> Result<()> {
@@ -33,8 +35,17 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     }
     let _ = std::fs::remove_file(sock);
     let listener = UnixListener::bind(sock)?;
+    // M10:允许非 root 托管 agent 连接 UDS(越权由 SO_PEERCRED 严格拦截)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o666));
+    }
     let runtime_path = crate::runtime::runtime_path_for(proc_dir);
     let metrics = Arc::new(crate::telemetry::AgentdMetrics::default());
+    let agent_log_dir = std::env::var("RONGOS_AGENT_LOG_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let ctx = Arc::new(Ctx {
         table: Mutex::new(Table::new()),
         pending_exits: Mutex::new(HashMap::new()),
@@ -45,6 +56,7 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         suspend_timeout,
         metrics: metrics.clone(),
         audit: crate::telemetry::AuditLogger::from_env(),
+        agent_log_dir,
     });
     if let Ok(addr) = std::env::var("RONGOS_METRICS_ADDR") {
         if !addr.is_empty() {
@@ -139,6 +151,31 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
             let snap = ctx.table.lock().unwrap().snapshot();
             Response::List(snap)
         }
+        Request::Logs { aid, tail_lines } => {
+            let Some(dir) = &ctx.agent_log_dir else {
+                return Response::Err {
+                    code: abi::EINVAL,
+                    message: "未启用 RONGOS_AGENT_LOG_DIR 日志采集".into(),
+                };
+            };
+            let path = dir.join(format!("{aid}.log"));
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let limit = if tail_lines == 0 { 100 } else { tail_lines };
+                    let lines: Vec<&str> = text.lines().collect();
+                    let start = lines.len().saturating_sub(limit);
+                    let mut out = lines[start..].join("\n");
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    Response::Logs(out)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Response::Err { code: abi::ESRCH, message: format!("无此 agent 日志: {aid}") }
+                }
+                Err(e) => Response::Err { code: abi::EINVAL, message: format!("读取日志失败: {e}") },
+            }
+        }
         Request::Suspend { aid, deep: false } => {
             if let Err(msg) = crate::auth::authorize_control(&ctx.table.lock().unwrap(), cred, aid, daemon_uid) {
                 return Response::Err { code: abi::EPERM, message: msg };
@@ -218,7 +255,8 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 ("RONGOS_SOCK", abi::sock_path()),
                 (abi::ENV_CHECKPOINT, cp_path.to_string_lossy().into_owned()),
             ];
-            let pid = match crate::spawn::fork_exec_sandboxed(&entry, &e.args, &env, cg.as_deref(), &sandbox) {
+            let log_path = ctx.agent_log_dir.as_ref().map(|d| d.join(format!("{aid}.log")));
+            let pid = match crate::spawn::fork_exec_with_options(&entry, &e.args, &env, cg.as_deref(), &sandbox, log_path.as_deref()) {
                 Ok(p) => p,
                 Err(err) => {
                     if let Some(d) = &cg {
@@ -506,7 +544,8 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
         (abi::ENV_AID, aid.to_string()),
         ("RONGOS_SOCK", abi::sock_path()),
     ];
-    let pid = match crate::spawn::fork_exec_sandboxed(&entry, &spec.args, &env, cg.as_deref(), &sandbox) {
+    let log_path = ctx.agent_log_dir.as_ref().map(|d| d.join(format!("{aid}.log")));
+    let pid = match crate::spawn::fork_exec_with_options(&entry, &spec.args, &env, cg.as_deref(), &sandbox, log_path.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             if let Some(d) = &cg {

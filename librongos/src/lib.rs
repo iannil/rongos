@@ -98,6 +98,15 @@ pub fn list() -> Result<Vec<AgentInfo>, AbiError> {
     }
 }
 
+/// M10:读取托管 agent 的 stdout/stderr 日志尾部(tail_lines=0 默认取最近 100 行)
+pub fn logs(aid: Aid, tail_lines: usize) -> Result<String, AbiError> {
+    match call(Request::Logs { aid, tail_lines })? {
+        Response::Logs(text) => Ok(text),
+        Response::Err { code, message } => Err(err_from(code, message)),
+        _ => Err(unexpected()),
+    }
+}
+
 /// agent 自查身份:读 RONGOS_AID(v0 单用户,信任环境;越权校验留待多用户阶段)
 pub fn self_aid() -> Option<Aid> {
     std::env::var(ENV_AID).ok().and_then(|v| v.parse().ok())
@@ -129,6 +138,15 @@ pub struct LlmOutput {
     pub output_tokens: u64,
 }
 
+/// M10:LLM 多轮/tool-calling 调用结果
+#[derive(Debug, PartialEq)]
+pub struct LlmChatOutput {
+    pub text: String,
+    pub tool_calls: Vec<serde_json::Value>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum LlmError {
     /// EAGAIN:token 预算耗尽,网关拒绝(agent 应 exit(EXIT_QUOTA))
@@ -138,20 +156,47 @@ pub enum LlmError {
     Io(String),
 }
 
-/// agent 的模型出口(spec 父文档 §5:gateway 是 LLM agent 的模型出口)。
-/// aid 由库从 RONGOS_AID 自取(与 checkpoint 同构);连接失败 = gateway 缺席
-/// (诚实降级面:脚本 agent 世界不受影响)。
+/// agent 的单轮模型出口(向后兼容 M3b)
 pub fn llm_call(system: &str, prompt: &str, max_tokens: u32) -> Result<LlmOutput, LlmError> {
+    let out = llm_chat_raw(system, prompt, Vec::new(), Vec::new(), None, max_tokens)?;
+    Ok(LlmOutput { text: out.text, input_tokens: out.input_tokens, output_tokens: out.output_tokens })
+}
+
+/// M10:多轮 messages + tools(tool-calling) + 可选按请求模型覆盖
+pub fn llm_chat(
+    system: &str,
+    messages: Vec<abi::LlmMessage>,
+    tools: Vec<serde_json::Value>,
+    model: Option<String>,
+    max_tokens: u32,
+) -> Result<LlmChatOutput, LlmError> {
+    llm_chat_raw(system, "", messages, tools, model, max_tokens)
+}
+
+fn llm_chat_raw(
+    system: &str,
+    prompt: &str,
+    messages: Vec<abi::LlmMessage>,
+    tools: Vec<serde_json::Value>,
+    model: Option<String>,
+    max_tokens: u32,
+) -> Result<LlmChatOutput, LlmError> {
     install_suspend_handler();
     let aid = self_aid().ok_or_else(|| LlmError::Io("RONGOS_AID 未注入:非 agent 进程不可 llm_call".into()))?;
     let mut s = UnixStream::connect(abi::gateway_sock_path()).map_err(|e| LlmError::Io(e.to_string()))?;
     write_msg(&mut s, &GatewayRequest::LlmCall {
-        aid, system: system.to_string(), prompt: prompt.to_string(), max_tokens,
+        aid,
+        system: system.to_string(),
+        prompt: prompt.to_string(),
+        max_tokens,
+        messages,
+        tools,
+        model,
     }).map_err(|e| LlmError::Io(e.to_string()))?;
     let resp: GatewayResponse = read_msg(&mut s).map_err(|e| LlmError::Io(e.to_string()))?;
     match resp {
-        GatewayResponse::LlmResult { ok: true, text, input_tokens, output_tokens } => {
-            Ok(LlmOutput { text, input_tokens, output_tokens })
+        GatewayResponse::LlmResult { ok: true, text, input_tokens, output_tokens, tool_calls } => {
+            Ok(LlmChatOutput { text, tool_calls, input_tokens, output_tokens })
         }
         GatewayResponse::Err { code, message } => match code {
             abi::EAGAIN => Err(LlmError::Quota),
@@ -304,10 +349,10 @@ mod tests {
             // 第一连:成功调用(aid 从 RONGOS_AID 自取)
             let (mut c, _) = l.accept().unwrap();
             let req: abi::GatewayRequest = abi::read_msg(&mut c).unwrap();
-            assert!(matches!(req, abi::GatewayRequest::LlmCall { aid: 8, max_tokens: 32, ref system, ref prompt }
+            assert!(matches!(req, abi::GatewayRequest::LlmCall { aid: 8, max_tokens: 32, ref system, ref prompt, .. }
                 if system == "sys" && prompt == "hi"), "{req:?}");
             abi::write_msg(&mut c, &abi::GatewayResponse::LlmResult {
-                ok: true, text: "reply".into(), input_tokens: 10, output_tokens: 2,
+                ok: true, text: "reply".into(), input_tokens: 10, output_tokens: 2, tool_calls: vec![],
             }).unwrap();
             // 第二连:EAGAIN → Quota
             let (mut c, _) = l.accept().unwrap();
