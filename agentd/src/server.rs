@@ -79,15 +79,17 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let mut s = stream;
+            let cred = crate::auth::peer_cred(&s);
             let Ok(req) = read_msg::<Request>(&mut s) else { return };
-            let resp = handle(&ctx, req);
+            let resp = handle(&ctx, cred, req);
             let _ = write_msg(&mut s, &resp);
         });
     }
     Ok(())
 }
 
-fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
+fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> Response {
+    let daemon_uid = crate::auth::self_uid();
     match req {
         Request::Spawn(spec) => do_spawn(ctx, spec),
         Request::Info { aid } => {
@@ -102,16 +104,29 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             let snap = ctx.table.lock().unwrap().snapshot();
             Response::List(snap)
         }
-        Request::Suspend { aid, deep: false } => with_agent(ctx, aid, |a| {
-            let next = state::transition(a.state, state::Event::Freeze)?;
-            if let Some(pid) = a.pid {
-                let _ = unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+        Request::Suspend { aid, deep: false } => {
+            if let Err(msg) = crate::auth::authorize_control(&ctx.table.lock().unwrap(), cred, aid, daemon_uid) {
+                return Response::Err { code: abi::EPERM, message: msg };
             }
-            a.state = next;
-            Ok(Response::Ok)
-        }),
-        Request::Suspend { aid, deep: true } => suspend_deep(ctx, aid),
+            with_agent(ctx, aid, |a| {
+                let next = state::transition(a.state, state::Event::Freeze)?;
+                if let Some(pid) = a.pid {
+                    let _ = unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+                }
+                a.state = next;
+                Ok(Response::Ok)
+            })
+        }
+        Request::Suspend { aid, deep: true } => {
+            if let Err(msg) = crate::auth::authorize_control(&ctx.table.lock().unwrap(), cred, aid, daemon_uid) {
+                return Response::Err { code: abi::EPERM, message: msg };
+            }
+            suspend_deep(ctx, aid)
+        }
         Request::Resume { aid } => {
+            if let Err(msg) = crate::auth::authorize_control(&ctx.table.lock().unwrap(), cred, aid, daemon_uid) {
+                return Response::Err { code: abi::EPERM, message: msg };
+            }
             // 档位判定(锁内);DEEP 走重建(锁外 IO),轻量走原路径
             let deep_entry = {
                 let t = ctx.table.lock().unwrap();
@@ -146,13 +161,14 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             // DEEP 重建(spec §3.4):bundle → cgroup → fork_exec(+RONGOS_CHECKPOINT)→ 入表
             // M3b:不发 Register——gateway 账本盘上恢复 + Register 幂等,DEEP 链的余额接续不依赖重发
             let bundle = PathBuf::from(&e.bundle_path);
-            let (_, entry) = match manifest::load_bundle(&bundle) {
+            let (m, entry) = match manifest::load_bundle(&bundle) {
                 Ok(x) => x,
                 Err(msg) => {
                     // 失败回退:表条目原样保持 SUSPENDED(DEEP),checkpoint/entry 不删
                     return Response::Err { code: abi::EINVAL, message: format!("resume bundle 加载失败: {msg}") };
                 }
             };
+            let sandbox = manifest::resolve_sandbox(&m);
             let cg = if ctx.cgroup_enabled {
                 match cgroup::create(aid, &e.quota) {
                     Ok(d) => Some(d),
@@ -167,7 +183,7 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
                 ("RONGOS_SOCK", abi::sock_path()),
                 (abi::ENV_CHECKPOINT, cp_path.to_string_lossy().into_owned()),
             ];
-            let pid = match crate::spawn::fork_exec(&entry, &e.args, &env, cg.as_deref()) {
+            let pid = match crate::spawn::fork_exec_sandboxed(&entry, &e.args, &env, cg.as_deref(), &sandbox) {
                 Ok(p) => p,
                 Err(err) => {
                     if let Some(d) = &cg {
@@ -257,6 +273,9 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             }
         }
         Request::Kill { aid, tree } => {
+            if let Err(msg) = crate::auth::authorize_control(&ctx.table.lock().unwrap(), cred, aid, daemon_uid) {
+                return Response::Err { code: abi::EPERM, message: msg };
+            }
             // 不存在 → ESRCH;Zombie → Ok(无操作,M1 Task 8 已裁定);活体 → terminate
             let known = ctx.table.lock().unwrap().get(aid).is_some();
             if !known {
@@ -290,6 +309,10 @@ fn handle(ctx: &Arc<Ctx>, req: Request) -> Response {
             Response::Ok
         }
         Request::Checkpoint { aid, payload, suspend } => {
+            // M7:SO_PEERCRED 校验——托管 agent 不得冒充他人 aid 上报 checkpoint
+            if let Err(msg) = crate::auth::authorize_checkpoint(&ctx.table.lock().unwrap(), cred, aid, daemon_uid) {
+                return Response::Err { code: abi::EPERM, message: msg };
+            }
             // 校验 + 快照在锁内,文件 I/O 在锁外(publish 同款纪律;I-3 重排:
             // 落盘全部成功后才落定 DeepFreeze——写盘失败时状态仍 Running,
             // counter 可重试或由超时降级兜底,均诚实)
@@ -442,12 +465,13 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
     } else {
         None
     };
-    // 4. fork+execveat 受控 spawn:exec 前入 cgroup(消 M1 微秒窗口),持 fd 至 exec(消 TOCTOU)
+    // 4. fork+execveat 受控 spawn + M7 沙箱隔离
+    let sandbox = manifest::resolve_sandbox(&m);
     let env = [
         (abi::ENV_AID, aid.to_string()),
         ("RONGOS_SOCK", abi::sock_path()),
     ];
-    let pid = match crate::spawn::fork_exec(&entry, &spec.args, &env, cg.as_deref()) {
+    let pid = match crate::spawn::fork_exec_sandboxed(&entry, &spec.args, &env, cg.as_deref(), &sandbox) {
         Ok(p) => p,
         Err(e) => {
             if let Some(d) = &cg {
@@ -487,6 +511,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             args: spec.args.clone(),
             bundle_path: spec.bundle_path.clone(),
             adopted: false,
+            privileged: m.privileged,
         });
         if let Some((status, _)) = ctx.pending_exits.lock().unwrap().remove(&pid) {
             // 早退对账:按暂存 status 直接收尸(reaper 不会再见到该 pid)

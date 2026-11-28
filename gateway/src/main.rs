@@ -5,7 +5,14 @@ use std::path::Path;
 fn main() {
     let upstream_url = std::env::var("RONGOS_LLM_UPSTREAM")
         .unwrap_or_else(|_| "https://api.anthropic.com/v1/messages".into());
-    let api_key = std::env::var("RONGOS_ANTHROPIC_KEY").ok().filter(|s| !s.is_empty());
+    // M7:优先从外部密钥文件(RONGOS_ANTHROPIC_KEY_FILE,如 tmpfs /run/secrets/anthropic_key)读取,
+    // 避免密钥明文留在进程环境变量或 initramfs 中;未设时回退 RONGOS_ANTHROPIC_KEY 兼容旧通路
+    let api_key = std::env::var("RONGOS_ANTHROPIC_KEY_FILE")
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("RONGOS_ANTHROPIC_KEY").ok().filter(|s| !s.is_empty()));
     let model = std::env::var("RONGOS_LLM_MODEL").unwrap_or_else(|_| "claude-sonnet-5-5".into());
     let probe = std::env::var("RONGOS_LLM_PROBE").ok().as_deref() == Some("1");
     // M5:local 第三上游(env 键即回落开关;init.sh 仅在 rongos_fallback_local=1 时注入)

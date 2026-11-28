@@ -18,6 +18,8 @@ pub struct RuntimeEntry {
     pub cgroup: Option<String>,
     pub args: Vec<String>,
     pub bundle_path: String,
+    #[serde(default)]
+    pub privileged: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -103,6 +105,7 @@ mod tests {
                 cgroup: Some("/sys/fs/cgroup/agents/2".into()),
                 args: vec!["--fast".into()],
                 bundle_path: "/agents/counter".into(),
+                privileged: false,
             }],
         };
         save_runtime(&path, &snap).unwrap();

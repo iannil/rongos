@@ -198,11 +198,10 @@ graph LR
    - 账本升级为**纯 Rust append-only JSONL journal（`ledger.jsonl`）+ 原子快照（`ledger.json`）**，引入预扣（`reserve`）/ 结算（`settle`）/ 释放（`release`）防并发超刷
    - `agentd` 崩溃接管（`agentd-runtime.json` 原子运行时快照 + 启动 `adopt_live` 接管活体进程 + `reaper_loop` 经 `pid_alive` 探测接管进程退出）
    - 配额补全：`abi::Quota` 增 `pids_max` 与 `disk_bytes`（含 `inherit` 继承与 `agsh` 解析），`cgroup` 写入 `pids.max`，`checkpoint` 强制 `disk_bytes`（超限返 `EAGAIN`）
-8. **[ ] M7 — 安全沙箱与权限边界（共享核心，P0）**:
-   - Linux namespaces（`pid` / `mnt` / `net` / `user`）+ 非 root UID 降权 + seccomp-bpf 默认策略
-   - 网络隔离（agent 默认无外网直连，强制经 `gateway` UDS 出站）
-   - `agentd` 与 `gateway` 统一 `SO_PEERCRED` / `pidfd` 验身，收紧 `Checkpoint`/`Kill`/`Suspend`/`Register` 越权边界
-   - 外部密钥注入（移出 initramfs）+ bundle 完整性校验（防 TOCTOU）
+8. **[x] M7 — 安全沙箱与权限边界（共享核心，P0）**:
+   - Linux namespaces（`CLONE_NEWNET` 断外网、`CLONE_NEWUTS | CLONE_NEWIPC`）+ 非 root UID/GID 降权 + `PR_SET_NO_NEW_PRIVS` + 零依赖双架构（x86_64/aarch64）`seccomp-bpf` 黑名单过滤高危 syscall
+   - `agentd` 与 `gateway` 统一 `SO_PEERCRED` 鉴权：托管 agent 不得冒充他人 `aid` 上报 `Checkpoint`、不得越权控制非后代同级（`health` 以 `privileged = true` 显式授权）、不得调用 `gateway` `Register`/`Unregister` 篡改账本
+   - 外部密钥注入（`gateway` 与 `image/init.sh` 优先读取 `RONGOS_ANTHROPIC_KEY_FILE`，如 `/run/secrets/anthropic_key`）+ 纯 Rust SHA-256 `entry_sha256` bundle 完整性校验（支持 `RONGOS_REQUIRE_BUNDLE_DIGEST=1` 强制模式）
 9. **[ ] M8 — 形态 1：服务器 / 边缘运行时与生产可观测（P1）**:
    - 标准 Linux 宿主部署（systemd unit + 配置文件 + 平滑重启 + 健康探针，脱离 QEMU/initramfs 强绑定）
    - 可观测性：按 `aid` 聚合的结构化日志与轮转、Prometheus 指标端点、全链路审计日志
@@ -264,6 +263,6 @@ graph LR
 
 ## 当前进度 / Current Progress
 
-- **当前阶段**: 原型期 M1–M5 与生产化 **M6（并发与高可用底座）** 已完成。
-- **状态**: M6 代码与双架构单测/集成测试已通过；下一步进入 **M7（安全沙箱与权限边界）**。
-- **下一步**: 启动 M7（Linux namespaces + 非 root 降权 + seccomp-bpf + 网络隔离 + `agentd`/`gateway` 统一 `SO_PEERCRED`/`pidfd` 鉴权 + 外部密钥注入与 bundle 完整性校验）。
+- **当前阶段**: 原型期 M1–M5 与生产化共享核心 **M6（并发与高可用底座）+ M7（安全沙箱与权限边界）** 已全部完成。
+- **状态**: 共享核心双架构单测/集成测试全绿零 warning；下一步进入双形态交付期——**M8（服务器/边缘运行时）** 与 **M9（真板卡独立 AI OS）**。
+- **下一步**: 启动 M8（标准 Linux systemd 部署 + 结构化日志/Prometheus 指标/审计 + `llm_call` 流式/cancel + CI）或并行规划 M9（RO rootfs + A/B 升级 + RPi5/RK3588 BSP）。

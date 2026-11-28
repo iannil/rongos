@@ -7,9 +7,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-/// SO_PEERCRED 取对端 pid(accept 层调用;偏离 brief 的 std peer_cred:
-/// musl 目标上该 API 仍 unstable E0658,libc getsockopt 直取同语义)。
-pub fn peer_pid(s: &UnixStream) -> Option<u32> {
+/// SO_PEERCRED 取对端 (pid, uid)(M7 扩展:供 Register/Unregister 鉴权)
+pub fn peer_cred(s: &UnixStream) -> Option<(u32, u32)> {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {
@@ -21,7 +20,12 @@ pub fn peer_pid(s: &UnixStream) -> Option<u32> {
             &mut len,
         )
     };
-    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+    (rc == 0 && cred.pid > 0).then_some((cred.pid as u32, cred.uid))
+}
+
+/// SO_PEERCRED 取对端 pid
+pub fn peer_pid(s: &UnixStream) -> Option<u32> {
+    peer_cred(s).map(|(pid, _)| pid)
 }
 
 /// pid → aid;找不到返回 None(调用方拒绝)。aid 取目录名,匹配取 pid= 行值。

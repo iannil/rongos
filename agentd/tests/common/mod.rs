@@ -46,6 +46,7 @@ pub fn boot_server_with_timeout(tmp: &std::path::Path, timeout: std::time::Durat
 }
 
 /// 写测试 bundle:拷贝宿主真二进制为 bundle 内入口(entry="agent",containment 合法)。
+#[allow(dead_code)]
 pub fn write_bundle(tmp: &std::path::Path, name: &str, src_bin: &str) -> String {
     let b = tmp.join(name);
     std::fs::create_dir_all(&b).unwrap();

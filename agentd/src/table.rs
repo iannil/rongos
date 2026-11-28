@@ -34,6 +34,8 @@ pub struct Agent {
     pub bundle_path: String,
     /// M6:是否由崩溃重启接管(非当前 agentd 直接子进程,需经 pid_alive 轮询探测退出)
     pub adopted: bool,
+    /// M7:是否为受信任服务 agent(如 health,允许经公开 ABI 处置异常同级 agent)
+    pub privileged: bool,
 }
 
 pub struct Table {
@@ -154,6 +156,7 @@ impl Table {
                 args: e.args,
                 bundle_path: e.bundle_path,
                 adopted: false,
+                privileged: false,
             });
         }
         let aids: std::collections::HashSet<Aid> = self.agents.keys().copied().collect();
@@ -182,6 +185,7 @@ impl Table {
                     cgroup: a.cgroup.as_ref().map(|p| p.to_string_lossy().into_owned()),
                     args: a.args.clone(),
                     bundle_path: a.bundle_path.clone(),
+                    privileged: a.privileged,
                 })
             })
             .collect();
@@ -229,6 +233,7 @@ impl Table {
                         args: e.args,
                         bundle_path: e.bundle_path,
                         adopted: true,
+                        privileged: e.privileged,
                     },
                 );
                 adopted.push((e.aid, e.parent, e.quota));
@@ -269,6 +274,7 @@ mod tests {
             args: vec![],
             bundle_path: String::new(),
             adopted: false,
+            privileged: false,
         }
     }
     #[test]
@@ -361,6 +367,7 @@ mod tests {
                     cgroup: Some("/cg/2".into()),
                     args: vec![],
                     bundle_path: "/agents/counter".into(),
+                    privileged: false,
                 },
                 crate::runtime::RuntimeEntry {
                     aid: 3,
@@ -372,6 +379,7 @@ mod tests {
                     cgroup: Some("/cg/3".into()),
                     args: vec![],
                     bundle_path: "/agents/counter".into(),
+                    privileged: false,
                 },
             ],
         };

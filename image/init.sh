@@ -137,8 +137,10 @@ GW_ENV=""
 if [ "$LLM_MODE" = mock ]; then
   (while :; do /mock-upstream >/dev/null 2>&1; sleep 1; done) &
   GW_ENV="RONGOS_LLM_UPSTREAM=http://127.0.0.1:8300"
+elif [ -f /run/secrets/anthropic_key ]; then
+  GW_ENV="RONGOS_ANTHROPIC_KEY_FILE=/run/secrets/anthropic_key"
 elif [ -f /.anthropic_key ]; then
-  GW_ENV="RONGOS_ANTHROPIC_KEY=$(cat /.anthropic_key)"
+  GW_ENV="RONGOS_ANTHROPIC_KEY_FILE=/.anthropic_key"
 fi
 grep -q rongos_llm_probe=1 /proc/cmdline && GW_ENV="$GW_ENV RONGOS_LLM_PROBE=1"
 # M5:opt-in local 回落——RONGOS_LLM_LOCAL_UPSTREAM 是回落开关(gateway 认其存在性);

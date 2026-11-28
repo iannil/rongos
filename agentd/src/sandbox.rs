@@ -1,0 +1,243 @@
+//! Agent 沙箱隔离(M7):
+//! - Linux namespaces: CLONE_NEWNET(默认断外网,强制经 gateway UDS 出站)、CLONE_NEWUTS | CLONE_NEWIPC
+//! - 权限降级: setgid / setuid + PR_SET_NO_NEW_PRIVS
+//! - seccomp-bpf: 拦截高危内核攻击面 syscall(mount/reboot/kexec/ptrace/bpf/module 等),返回 EPERM
+//!
+//! 纪律:策略与 BPF 程序全部在 fork() 前构建完成;子进程内 apply_in_child() 只调用
+//! async-signal-safe 的原始 syscall(unshare/setgid/setuid/prctl),零堆分配。
+
+/// Agent 沙箱策略(由 manifest 与全局 env RONGOS_SANDBOX 合并生成)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SandboxPolicy {
+    /// CLONE_NEWNET:隔离网络命名空间(无外网接口,强制走 gateway UDS)
+    pub isolate_net: bool,
+    /// CLONE_NEWUTS | CLONE_NEWIPC
+    pub isolate_uts_ipc: bool,
+    /// 非 root 降权目标 UID/GID(None = 保持当前)
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    /// PR_SET_NO_NEW_PRIVS=1(阻止 setuid 提权;启用 seccomp 时自动开启)
+    pub no_new_privs: bool,
+    /// 安装默认 seccomp-bpf 黑名单过滤高危系统调用
+    pub seccomp: bool,
+}
+
+impl SandboxPolicy {
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// 从环境变量 RONGOS_SANDBOX=1 / RONGOS_AGENT_UID / RONGOS_AGENT_GID 读取全局默认策略
+    pub fn from_env() -> Self {
+        let enabled = std::env::var("RONGOS_SANDBOX").ok().as_deref() == Some("1");
+        let uid = std::env::var("RONGOS_AGENT_UID").ok().and_then(|v| v.parse().ok());
+        let gid = std::env::var("RONGOS_AGENT_GID").ok().and_then(|v| v.parse().ok());
+        Self {
+            isolate_net: enabled,
+            isolate_uts_ipc: enabled,
+            uid,
+            gid,
+            no_new_privs: enabled,
+            seccomp: enabled,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.isolate_net
+            || self.isolate_uts_ipc
+            || self.uid.is_some()
+            || self.gid.is_some()
+            || self.no_new_privs
+            || self.seccomp
+    }
+}
+
+// —— seccomp-bpf 原始结构(零外部 crate,双架构 x86_64 / aarch64 对齐 Linux ABI) ——
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+#[repr(C)]
+pub struct SockFprog {
+    pub len: u16,
+    pub filter: *const SockFilter,
+}
+
+const BPF_LD: u16 = 0x00;
+const BPF_W: u16 = 0x00;
+const BPF_ABS: u16 = 0x20;
+const BPF_JMP: u16 = 0x05;
+const BPF_JEQ: u16 = 0x10;
+const BPF_K: u16 = 0x00;
+const BPF_RET: u16 = 0x06;
+
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+
+/// offsetof(struct seccomp_data, nr) = 0
+const OFFSET_NR: u32 = 0;
+/// offsetof(struct seccomp_data, arch) = 4
+const OFFSET_ARCH: u32 = 4;
+
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH: u32 = 0xc000_003e;
+#[cfg(target_arch = "aarch64")]
+const AUDIT_ARCH: u32 = 0xc000_00b7;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const AUDIT_ARCH: u32 = 0;
+
+/// 预构建的 seccomp-bpf 程序(在 fork() 前构造,子进程只读其指针)
+pub struct SeccompProg {
+    insns: Vec<SockFilter>,
+}
+
+/// 高危内核攻击面 syscall 列表(拦截并返回 EPERM)
+fn blocked_syscalls() -> Vec<u32> {
+    vec![
+        libc::SYS_mount as u32,
+        libc::SYS_umount2 as u32,
+        libc::SYS_pivot_root as u32,
+        libc::SYS_reboot as u32,
+        libc::SYS_swapon as u32,
+        libc::SYS_swapoff as u32,
+        libc::SYS_init_module as u32,
+        libc::SYS_finit_module as u32,
+        libc::SYS_delete_module as u32,
+        libc::SYS_kexec_load as u32,
+        libc::SYS_ptrace as u32,
+        libc::SYS_bpf as u32,
+        libc::SYS_perf_event_open as u32,
+    ]
+}
+
+impl SeccompProg {
+    /// 构建默认黑名单 BPF 程序:
+    /// 1. 校验 arch == 本机 AUDIT_ARCH(防 32-bit 兼容号绕过)
+    /// 2. 读取 nr,命中黑名单返回 SECCOMP_RET_ERRNO | EPERM
+    /// 3. 其余放行 SECCOMP_RET_ALLOW
+    pub fn default_blacklist() -> Self {
+        let denied = blocked_syscalls();
+        let mut insns = Vec::with_capacity(denied.len() + 5);
+        // [0] load arch
+        insns.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_ARCH });
+        // [1] if arch == AUDIT_ARCH goto next, else goto deny_idx
+        let deny_offset_from_arch = (denied.len() + 2) as u8;
+        insns.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: deny_offset_from_arch,
+            k: AUDIT_ARCH,
+        });
+        // [2] load nr
+        insns.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_NR });
+        // [3 .. 3+N-1] compare each blocked syscall; if match jump to deny
+        for (idx, nr) in denied.iter().enumerate() {
+            let remaining_checks = (denied.len() - 1 - idx) as u8;
+            // allow is immediately after checks (offset = remaining_checks), deny is 1 past allow
+            let jt_to_deny = remaining_checks + 1;
+            insns.push(SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: jt_to_deny,
+                jf: 0,
+                k: *nr,
+            });
+        }
+        // allow
+        insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+        // deny (EPERM)
+        insns.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+        });
+        Self { insns }
+    }
+
+    pub fn len(&self) -> usize {
+        self.insns.len()
+    }
+
+    pub fn as_fprog(&self) -> SockFprog {
+        SockFprog {
+            len: self.insns.len() as u16,
+            filter: self.insns.as_ptr(),
+        }
+    }
+}
+
+/// 在 fork() 后的子进程内执行沙箱加固(仅 async-signal-safe 原始 syscall)。
+/// 返回 Ok(()) 或具体失败的 errno。
+pub unsafe fn apply_in_child(policy: &SandboxPolicy, seccomp_prog: Option<&SeccompProg>) -> Result<(), i32> {
+    let mut ns_flags: libc::c_int = 0;
+    if policy.isolate_net {
+        ns_flags |= libc::CLONE_NEWNET;
+    }
+    if policy.isolate_uts_ipc {
+        ns_flags |= libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
+    }
+    if ns_flags != 0 && libc::unshare(ns_flags) != 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
+    }
+    if let Some(gid) = policy.gid {
+        if libc::setgid(gid) != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
+        }
+    }
+    if let Some(uid) = policy.uid {
+        if libc::setuid(uid) != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
+        }
+    }
+    if policy.no_new_privs || policy.seccomp {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
+        }
+    }
+    if policy.seccomp {
+        if let Some(prog) = seccomp_prog {
+            let fprog = prog.as_fprog();
+            if libc::prctl(
+                libc::PR_SET_SECCOMP,
+                SECCOMP_MODE_FILTER,
+                &fprog as *const SockFprog,
+                0,
+                0,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seccomp_program_builds_valid_bpf_structure() {
+        let prog = SeccompProg::default_blacklist();
+        assert!(prog.len() >= 15);
+        assert_eq!(prog.insns[0].k, OFFSET_ARCH);
+        assert_eq!(prog.insns[1].k, AUDIT_ARCH);
+        assert_eq!(prog.insns[2].k, OFFSET_NR);
+        let last = prog.insns.last().unwrap();
+        assert_eq!(last.k, SECCOMP_RET_ERRNO | (libc::EPERM as u32));
+        let allow = &prog.insns[prog.insns.len() - 2];
+        assert_eq!(allow.k, SECCOMP_RET_ALLOW);
+    }
+
+    #[test]
+    fn disabled_policy_is_inactive() {
+        assert!(!SandboxPolicy::disabled().is_active());
+    }
+}

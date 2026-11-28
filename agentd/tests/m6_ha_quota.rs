@@ -37,6 +37,7 @@ fn m6_disk_quota_and_crash_readopt() {
                 cgroup: None,
                 args: vec!["30".into()],
                 bundle_path: sleep_bundle.clone(),
+                privileged: false,
             }],
         },
     )

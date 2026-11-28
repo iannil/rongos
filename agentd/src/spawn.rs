@@ -24,6 +24,18 @@ pub fn fork_exec(
     env: &[(&str, String)],
     cgroup_procs: Option<&Path>,
 ) -> io::Result<u32> {
+    fork_exec_sandboxed(entry, args, env, cgroup_procs, &crate::sandbox::SandboxPolicy::disabled())
+}
+
+pub fn fork_exec_sandboxed(
+    entry: &Path,
+    args: &[String],
+    env: &[(&str, String)],
+    cgroup_procs: Option<&Path>,
+    sandbox: &crate::sandbox::SandboxPolicy,
+) -> io::Result<u32> {
+    // M7:fork 前预构建 seccomp BPF 程序(子进程内零堆分配)
+    let seccomp_prog = sandbox.seccomp.then(crate::sandbox::SeccompProg::default_blacklist);
     // —— fork 前完成全部构建(fail-fast;本阶段不持任何 fd,错误即返)——
     let entry_c = CString::new(entry.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "入口路径含 NUL"))?;
@@ -96,6 +108,14 @@ pub fn fork_exec(
                 if cfd >= 0 {
                     let _ = libc::write(cfd, buf[i..].as_ptr() as *const libc::c_void, buf.len() - i);
                     libc::close(cfd);
+                }
+            }
+            // M7:沙箱隔离(unshare namespaces / setgid+setuid / NO_NEW_PRIVS / seccomp-bpf)
+            if sandbox.is_active() {
+                if let Err(err) = crate::sandbox::apply_in_child(sandbox, seccomp_prog.as_ref()) {
+                    let e = err as u8;
+                    let _ = libc::write(pipe_w, &e as *const u8 as *const libc::c_void, 1);
+                    libc::_exit(127);
                 }
             }
             // raw syscall:libc 0.2.191 musl target 无 execveat 包装,统一走 SYS_execveat

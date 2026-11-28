@@ -271,12 +271,30 @@ pub fn handle_concurrent(
 ) -> GatewayResponse {
     match req {
         GatewayRequest::Register { aid, parent, declared } => {
+            // M7 鉴权:托管 agent 不得调用 Register 伪造/篡改配额(返 EPERM)
+            if let Some(pid) = peer_pid {
+                if crate::cred::aid_for_pid(proc_dir, pid).is_some() {
+                    return GatewayResponse::Err {
+                        code: abi::EPERM,
+                        message: format!("越权 Register: 托管 agent(pid={pid}) 不得操作账本"),
+                    };
+                }
+            }
             let mut l = ledger.lock().unwrap();
             eprintln!("{}", l.register(aid, parent, declared));
             persist_op(ledger_path, &mut l, &JournalOp::Register { aid, parent, declared }, compact_every);
             GatewayResponse::Ok
         }
         GatewayRequest::Unregister { aid } => {
+            // M7 鉴权:托管 agent 不得调用 Unregister 抹除账户(返 EPERM)
+            if let Some(pid) = peer_pid {
+                if crate::cred::aid_for_pid(proc_dir, pid).is_some() {
+                    return GatewayResponse::Err {
+                        code: abi::EPERM,
+                        message: format!("越权 Unregister: 托管 agent(pid={pid}) 不得操作账本"),
+                    };
+                }
+            }
             let mut l = ledger.lock().unwrap();
             eprintln!("{}", l.unregister(aid));
             persist_op(ledger_path, &mut l, &JournalOp::Unregister { aid }, compact_every);
@@ -571,6 +589,13 @@ mod tests {
         assert_eq!(l.balance(1), Some(Some(40)), "100 - 60 = 40");
         assert_eq!(l.available(1), Some(Some(40)), "预扣已全部结算释放");
         assert_eq!(l.balance(2), Some(Some(485)), "500 - 15 = 485");
+        // M7:托管 agent(pid=1001)企图调用 Register/Unregister 篡改账本必须被 EPERM 拒绝
+        let r_reg = handle_concurrent(&shared, &agents, Some(1001), &led_path, &cfg(), &breaker, &never, &never,
+            GatewayRequest::Register { aid: 1, parent: 0, declared: 999999 }, 1);
+        assert!(matches!(r_reg, GatewayResponse::Err { code, .. } if code == abi::EPERM));
+        let r_unreg = handle_concurrent(&shared, &agents, Some(1001), &led_path, &cfg(), &breaker, &never, &never,
+            GatewayRequest::Unregister { aid: 2 }, 1);
+        assert!(matches!(r_unreg, GatewayResponse::Err { code, .. } if code == abi::EPERM));
         std::fs::remove_dir_all(&d).ok();
     }
 }
