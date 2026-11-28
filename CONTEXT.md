@@ -1,0 +1,239 @@
+# rongos — Project Blueprint
+
+> 本蓝图由 `fde-architect` 通过逆向分析现有代码库（HEAD `a610f3a`）与 `docs/superpowers/specs/` 生成，作为后续 FDE 开发（`fde-orchestrator` / `fde-workflow` / `fde-qa`）的单一事实源。
+> 标注约定：`[observed]` = 代码/spec 实证；`[inferred]` = 结构推断；`[gap]` = 已知缺口。
+
+---
+
+## 系统全景 / System Overview `[observed]`
+
+- **项目类型**: AI Native 操作系统研究原型（最小可启动 Linux 镜像 + 用户态系统守护进程 + ABI 库 + Shell + 演示 Agent 集）
+- **一句话描述**: 以 "Agent 是 OS 第一公民" 为核心命题，通过 ABI 先行（用户态模拟）实现可启动、可测试的 agent 生命周期、配额、深度挂起、推理网关与本地智能层。
+- **技术栈**:
+  - **系统组件语言**: Rust（Cargo workspace，edition 2021，resolver 2），全静态 musl 链接部署至 initramfs
+  - **核心依赖**: `serde` / `serde_json`、`toml`、`libc`、`ureq`（rustls 内嵌根证书）
+  - **内核与根文件系统**: Linux LTS 最小配置（`kernel/rongos*.cfg`，启用 cgroup v2 与 `CONFIG_EXT4_FS=y`）+ BusyBox 静态 init + `image/init.sh`
+  - **本地推理引擎**: `llama.cpp`（`llama-server` 静态 musl 构建）+ `Qwen3-0.6B` Q8 GGUF（落 ext4 独立模型盘）
+  - **构建与虚拟化**: GNU `Makefile`、Docker（`rongos/build` x86_64/arm64 构建容器）、QEMU（`qemu-system-x86_64` / `qemu-system-aarch64`，支持 macOS `hvf` 加速）
+- **架构红线 / Architectural Rules**:
+  1. **ABI 先行与零侵入切换**：应用与 agent 仅经 `librongos` 调用原语，禁止绕过 ABI 直接依赖 `agentd` 内部状态。
+  2. **单一裁决者**：`agentd` 是生命周期与配额的唯一裁决者；`health` 等智能服务必须经公开 ABI 与用户同权同责，零特权后门、不内嵌智能进 `agentd`。
+  3. **硬分层路由**：系统自身行为（`agsh` NL、`health`）只走本地推理且不经 `gateway` 记账；agent 推理任务默认走 `gateway` 远端上游，仅显式 opt-in 才回落本地。
+  4. **诚实降级**：本地模型/网关/API Key 缺席时明确报错并保持确定性能力面可用，严禁静默吞错或冒充成功。
+  5. **原子持久化与权限收紧**：`checkpoint`、`entry.toml`、`ledger.json` 必须经临时文件 + `rename` 原子落盘；checkpoint 目录 `0700`、文件 `0600`；bundle 入口禁止路径逃逸与越界 symlink。
+  6. **模型落盘原则**：模型权重与 `llama-server` 落独立 ext4 数据盘，严禁打入 `initramfs` 或提交进 Git 仓库。
+
+---
+
+## 核心数据字典 / Core Data Dictionary `[observed]`
+
+### 1. `Quota`（`abi/src/lib.rs`）
+| 字段 | 类型 | 约束 / 语义 | 说明 |
+|---|---|---|---|
+| `cpu_ms` | `u32` | 默认 `1000`，`0` = 请求未指定 / manifest 不限 | 每秒可用 CPU 毫秒数（cgroup `cpu.max`） |
+| `mem_bytes` | `u64` | 默认 `256 MiB`，`0` = 请求未指定 / 不限 | 内存上限字节（cgroup `memory.max`） |
+| `wall_ms` | `u64` | 默认 `0`（不限时），不继承 | 墙钟预算毫秒，自 spawn 起算 |
+| `tokens` | `u64` | `#[serde(default)]`，`0` = 不限 | Token 声明预算，余额归 `gateway` 账本 |
+
+### 2. `AgentSpec` & `Manifest`（`abi/src/lib.rs`, `agentd/src/manifest.rs`）
+| 字段 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| `bundle_path` | `String` | 必填，含 `manifest.toml` | Agent 包目录路径 |
+| `parent` | `Aid` (`u32`) | `0` = 挂靠 init | 父 agent ID |
+| `quota` | `Quota` | 与 manifest/默认合并 | 请求配额 |
+| `inherit` | `bool` | `true` 时对 cpu/mem 做 0 感知 `min` | 是否继承父配额 |
+| `priority` | `i32` | v0 仅记账 | 优先级 |
+| `args` | `Vec<String>` | 可选 | 传给入口二进制的命令行参数 |
+
+`manifest.toml` 字段：`name`, `entry`, `quota_cpu_ms?`, `quota_mem_bytes?`, `quota_wall_ms?`, `quota_tokens?`。
+
+### 3. `Agent` & `AgentInfo`（`agentd/src/table.rs`, `abi/src/lib.rs`）
+| 字段 | 类型 | 持久化 / 导出 | 说明 |
+|---|---|---|---|
+| `aid` | `Aid` (`u32`) | 单调递增，从 1 起永不复用 | Agent 全局唯一标识 |
+| `parent` | `Aid` | 导出至 `AgentInfo` / `entry.toml` | 父 aid（孤儿重挂 `0`） |
+| `name` | `String` | 导出 | 来自 manifest |
+| `state` | `AgentState` | `New \| Running \| Suspended{deep} \| Zombie \| Dead` | 生命周期状态（`Display` 为单一显示事实源） |
+| `quota` | `Quota` | 导出 | 生效配额 |
+| `pid` | `Option<u32>` | 仅运行时 | 对应 Linux PID（DEEP 挂起/退出后为 `None`） |
+| `exit` | `Option<ExitStatus>` | `code`, `signal`, `reason: ExitReason` | 退出信息（`Normal` / `WallClockExceeded` / `OomKilled` / `ParentKilled` / `QuotaExceeded` / `Other`） |
+| `cgroup` / `wall_deadline` / `zombied_at` / `escalating` | 运行时字段 | 仅 `agentd` 内存 | cgroup 路径、墙钟定时器、僵尸宽限计时（10s）、SIGTERM 升级防重入 |
+
+### 4. `Entry`（`/var/lib/rongos/agents/<aid>/entry.toml`，`agentd/src/checkpoint.rs`）
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `name`, `parent`, `quota`, `args`, `bundle_path` | 同 `Agent` | DEEP 挂起跨重启重建所需的最小表快照 |
+| `suspend_deep` | `bool` | 仅 `true` 时在重启扫描中被采纳；离开 DEEP 时删除文件 |
+
+### 5. `Ledger` & `Account`（`/var/lib/rongos/gateway/ledger.json`，`gateway/src/ledger.rs`）
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `accounts` | `HashMap<Aid, Account>` | 按 `aid` 索引的 token 账户表 |
+| `Account.parent` | `Aid` | 开户时的父 aid |
+| `Account.remaining` | `Option<i64>` | `None` = 不限；`Some(v)` = 剩余 token，末笔允许透支为负 |
+
+---
+
+## 架构模式 / Architecture Patterns `[observed]`
+
+| 模式 | 状态 | 说明 |
+|---|:---:|---|
+| **ABI Shim + 用户态守护进程** | ✅ | `librongos` 暴露类 syscall 函数签名，内部经 4B 长度前缀 + JSON 帧（上限 `16 MiB`）走 UDS 调 `agentd` |
+| **双平级守护进程（关注点分离）** | ✅ | `agentd` 管生命周期/cgroup/检查点，`gateway` 管 token 账本/上游推理；两本账各管各的 |
+| **协作式信号状态机** | ✅ | `agentd/src/state.rs` 纯函数状态机 + `SIGUSR1` 协作深挂起标志 |
+| **文件化可观测导出** | ✅ | `/proc/fs/agents/<aid>` 同时作为人类/脚本视图与 `gateway` `SO_PEERCRED` PID→AID 反查数据源 |
+| **硬分层本地/远端推理路由** | ✅ | 系统行为直连 guest 内 `llama-server`（127.0.0.1:8901）；agent 任务经 `gateway` 走远端（opt-in 回落本地） |
+
+---
+
+## 部署架构 / Deployment Architecture `[observed]`
+
+```mermaid
+graph TD
+    subgraph Host["宿主 (macOS / Linux)"]
+        Make["Makefile + Docker 构建容器<br/>(x86_64 / aarch64)"]
+        DiskP[("persist-disk.img<br/>/var/lib/rongos")]
+        DiskM[("model-disk.img (ext4)<br/>llama-server + Qwen3-0.6B")]
+    end
+
+    subgraph Guest["QEMU Guest (Linux LTS + cgroup v2 + BusyBox init)"]
+        AGSH["agsh (串口 REPL / NL 入口)"]
+        Health["agents/health (服务 Agent)"]
+        Agents["内置 / LLM Agents<br/>(echo/counter/ckpt/llm-demo/...)"]
+        Lib["librongos (ABI Shim)"]
+        Agentd["agentd<br/>/run/rongos/agentd.sock"]
+        Gateway["gateway<br/>/run/rongos/gateway.sock"]
+        Llama["llama-server<br/>127.0.0.1:8901"]
+        Proc["/proc/fs/agents/<aid>"]
+    end
+
+    Remote["Anthropic API / mock-upstream"]
+
+    Make --> Guest
+    DiskP -. virtio .-> Agentd
+    DiskP -. virtio .-> Gateway
+    DiskM -. virtio .-> Llama
+
+    AGSH --> Lib
+    Health --> Lib
+    Agents --> Lib
+    Lib -- "UDS (Request/Response)" --> Agentd
+    Lib -- "UDS (LlmCall + SO_PEERCRED)" --> Gateway
+    Agentd -. "Register/Unregister" .-> Gateway
+    Agentd --> Proc
+    Gateway -. "PID→AID 校验" .-> Proc
+    AGSH -- "NL (rongos_nl=on)" --> Llama
+    Gateway -- "默认远端" --> Remote
+    Gateway -. "opt-in 回落" .-> Llama
+```
+
+---
+
+## API 契约 / API Contracts `[observed]`
+
+### 1. `librongos` ABI（`librongos/src/lib.rs` → `/run/rongos/agentd.sock`）
+- `spawn(&AgentSpec) -> Result<Aid, AbiError>`
+- `suspend(aid, deep: bool) -> Result<(), AbiError>`（`false`=SIGSTOP，`true`=协作 DEEP）
+- `resume(aid) -> Result<(), AbiError>`
+- `kill(aid)` / `kill_tree(aid) -> Result<(), AbiError>`
+- `wait(aid) -> Result<ExitStatus, AbiError>`
+- `info(aid) -> Result<AgentInfo, AbiError>` / `list() -> Result<Vec<AgentInfo>, AbiError>`
+- `self_aid() -> Option<Aid>` / `checkpoint_path() -> Option<String>`
+- `checkpoint(payload: &[u8])` / `checkpoint_suspend(payload: &[u8]) -> Result<(), AbiError>`
+- `install_suspend_handler()` / `suspend_requested() -> bool` / `clear_suspend_requested()`
+- **错误码映射**：`EPERM(1)`、`ESRCH(3)`、`EAGAIN(11)`、`EINVAL(22)`。
+
+### 2. Gateway UDS 协议（`abi/src/lib.rs` → `/run/rongos/gateway.sock`）
+- `GatewayRequest::Register { aid, parent, declared }` → `GatewayResponse::Ok`（幂等开户）
+- `GatewayRequest::Unregister { aid }` → `GatewayResponse::Ok`
+- `GatewayRequest::LlmCall { aid, system, prompt, max_tokens }` → `GatewayResponse::LlmResult { ok, text, input_tokens, output_tokens }` | `Err { code, message }`
+- 对应客户端函数：`librongos::llm_call(system, prompt, max_tokens) -> Result<LlmOutput, LlmError>`。
+
+### 3. `agsh` 命令与 NL 协议（`agsh/src/lib.rs`）
+- 确定性保留字：`agent spawn|ls|info|suspend|resume|kill|wait ...`、`help`、`exit`。
+- 非保留字行按 `RONGOS_NL`（`on` / `mock` / `off`，缺省 `mock`）路由至本地模型或固定映射表，解析为单条或分号分隔的确定性 `agent` 命令后复用 `run_cmd` 执行。
+
+---
+
+## 领域词汇表 / Domain Glossary `[observed]`
+
+| 术语 | 英文 / 代码名 | 定义 | 边界 / 说明 |
+|---|---|---|---|
+| 智能体 | `Agent` / `Aid` | OS 托管的第一公民执行实体，由单调递增 `u32` 标识 | 底层对应 Linux 进程 + cgroup，但语义独立于 PID |
+| 智能体包 | `Bundle` (`manifest.toml`) | `spawn` 的输入目录，包含元数据与入口可执行文件 | 入口严禁逃逸 bundle 根目录 |
+| 轻量挂起 | `Suspended { deep: false }` | `SIGSTOP` 冻结进程，状态留内存 | 不写 `entry.toml`，不可跨重启存活 |
+| 深度挂起 | `Suspended { deep: true }` | `SIGUSR1` 通知协作 checkpoint + 写 `entry.toml` + 终止进程 | 释放运行时资源，可跨重启由 `agentd` 扫描重建 |
+| 检查点 | `Checkpoint` | Agent 主动上报的不透明字节流，落盘 `/var/lib/rongos/agents/<aid>/checkpoint` | OS 管原子持久化，不解释内部语义 |
+| 推理网关 | `gateway` | 与 `agentd` 平级的 UDS 守护进程，负责 `SO_PEERCRED` 验身、token 记账与上游转发 | 不参与系统自身行为（`agsh` NL / `health`）的调用 |
+| 硬分层路由 | Hard Tiered Routing | 按调用者身份划分本地/远端模型路径 | 不按任务复杂度动态路由 |
+| 服务智能体 | Service Agent (`health`) | 常驻巡检并经公开 ABI 处置异常 agent 的系统 agent | 与普通 agent 同权同责，无特权后门 |
+
+**术语一致性检查 `[observed]`**：代码与 spec 间术语高度一致（`Aid`、`AgentState::Display` 单一事实源），未发现混用冲突。
+
+---
+
+## 已固化的结构里程碑 / Solidified Milestones `[observed]`
+
+以下 M1–M5 均已落地并合入 `master`（HEAD `a610f3a`），构成当前蓝图地基：
+
+1. **[x] M1 — 单 Agent 生命周期与基础配额**: QEMU 启动 → `agsh` 交互；`echo`/`counter`/`longrun`；`cpu`/`mem`/`wall` 配额强制；`/proc/fs/agents` 导出。
+2. **[x] M2 — 父子编排与协作检查点**: 父子 spawn + 0 感知 `min` 配额继承、`kill tree` 级联终止、孤儿挂靠 init、`10s` 僵尸兜底回收、`agent_checkpoint` 原子落盘。
+3. **[x] M3a — 深度挂起与跨重启恢复**: `SIGUSR1` 协作深挂起、`entry.toml` 最小表持久化、重启扫描采纳、`RONGOS_CHECKPOINT` 注入续跑。
+4. **[x] M3b — 推理网关与 Token 配额**: `gateway` UDS 服务、`SO_PEERCRED` PID→AID 防伪、`ledger.json` 持久化账本、`llm-demo`/`llm-loop` + `QuotaExceeded`（exit 3）。
+5. **[x] M4 — aarch64 双架构与真机演示通路**: `build/` 与 `build-aarch64/` 并存、双架构单测与八场景回归、OrbStack 演示通路。
+6. **[x] M5 — 本地智能层**: ext4 模型盘 + 静态 `llama-server` + `Qwen3-0.6B`、`agsh` 三档 NL 入口、`health` 服务 agent、`gateway` local 第三上游 opt-in 回落、macOS `hvf` 加速演示通路。
+7. **[ ] 后续里程碑（M6+）** `[gap]`: 待用户确定下一阶段方向（例如真板卡引导线、内核补丁原型、或新原语扩展）。
+
+---
+
+## 决策记录 / Decision Log `[observed]`
+
+> 以下核心决策均已记录于 `docs/superpowers/specs/`；若后续需要独立 `docs/adr/`，可按此表提炼。
+
+| 决策 | 选项 | 选择 | 理由 |
+|---|---|:-:|---|
+| 系统形态 | 直接改 Linux 内核 vs ABI 先行用户态模拟 | **ABI 先行用户态 shim** | 快速验证 agent 原语语义，未来内核化时调用方零改动 |
+| 检查点机制 | CRIU 透明检查点 vs 协作式检查点 | **协作式检查点** | Agent 语义状态由自身最清楚，避免内核/用户态复杂状态捕获 |
+| 记账归属 | `agentd` 统一管账 vs `gateway` 独立账本 | **`gateway` 独立账本** | 两本账解耦，避免推理网络 IO 阻塞生命周期守护进程 |
+| 本地推理载体 | 模型打入 initramfs vs 独立 ext4 模型盘 | **独立 ext4 模型盘** | 模型是数据非镜像；ext4 全平台容器与内核皆支持（minix 已淘汰） |
+| 智能体处置通道 | 新增 hint 文件协议 / 内嵌 `agentd` vs 复用现有 ABI | **复用现有 ABI** | 零新机制、零特权后门，`agentd` 保持唯一裁决者 |
+| 演示加速 | OrbStack VM 内 TCG vs 宿主直跑 `hvf` | **宿主 `hvf` 直通** | TCG 下本地推理退化至 0.16 tok/s；4 vCPU `hvf` 实测 ~118 tok/s |
+
+---
+
+## 测试策略 / Testing Strategy `[observed]`
+
+- **单元测试 & 宿主集成测试**: `make test-cargo`（x86_64）与 `make test-cargo-aarch64`（arm64），覆盖 `abi` 帧往返/兼容、`agentd` 状态机穷举与集成测试（`it`/`m2_ckpt`/`m2_family`/`m3_suspend`/`m3b_quota`）、`librongos` fake server、`gateway` 账本与回落、`agsh` NL 解析、`health` 判定规则。
+- **端到端 QEMU 场景测试**: `make test`（x86_64）与 `make test-aarch64`（arm64），以及 `make test-hvf`（本地推理 smoke），覆盖 `tests/scenarios/` 全部 11 个脚本（`lifecycle`, `suspend_resume`, `deep_suspend`, `quotas`, `family`, `checkpoint`, `agentd_crash`, `llm_tokens`, `net_probe`, `nl_demo`, `health_demo`）。
+- **测试纪律**:
+  1. 确定性双轨：自动化回归默认走 `rongos_llm=mock` 与 `rongos_nl=mock`，保证 100% 确定性；`rongos_nl=on` 仅断言连通与可执行（不以模型输出质量作自动闸）。
+  2. 双架构零回归：变更须保持 x86_64 与 aarch64 双 target 零 warning 且场景全绿。
+
+---
+
+## 文档规范 / Documentation Conventions `[observed]` / `[gap]`
+
+- **README**: [README.md](file:///Users/rong.zhu/Code/zhurong/rongos/README.md) 维护快速开始、测试命令、演示流程、目录布局与里程碑勾选。
+- **设计文档**: 历史设计归档于 `docs/superpowers/specs/` 与 `docs/superpowers/plans/`；后续 FDE 迭代以根目录 `REQUIREMENTS.md` + `CONTEXT.md` 为蓝图主入口。
+- **缺口 `[gap]`**: 仓库目前无 `CHANGELOG.md` 与 `docs/adr/`，后续发布或重大架构变更时建议按需补齐。
+
+---
+
+## 部署与运行方案 / Deployment Plan `[observed]`
+
+- **构建方式**: Docker 容器交叉/原生构建（`make build-image` / `make build-image-aarch64`），产物落 `build/` 与 `build-aarch64/`（均 git-ignored）。
+- **运行形态**:
+  - 快速交互：`make run`（x86_64）/ `make run-aarch64`
+  - 本地智能演示（macOS Apple Silicon）：`make model-disk-aarch64 && make run-hvf`
+  - 真实 API 演示：`ANTHROPIC_API_KEY=... make run`（key 经 `0600` 文件注入临时 fs，不入仓库）
+- **CI/CD `[gap]`**: 当前无 GitHub Actions 等自动化 CI 配置，验证在本地通过 `Makefile` 执行。
+
+---
+
+## 当前进度 / Current Progress
+
+- **当前阶段**: M1–M5 均已完成并收口（`master` HEAD `a610f3a`），已完成 FDE 逆向建模。
+- **状态**: `REQUIREMENTS.md` 与 `CONTEXT.md` 蓝图已就绪，待用户审核确认；尚未规划 M6 或新需求。
+- **下一步**:
+  1. 用户审核本蓝图与 `REQUIREMENTS.md` 中的推断与缺口标注；
+  2. 确认无误后，可选提交蓝图，或直接补充下一阶段需求（M6 / 新功能）交由 `fde-architect` 增量规划并转 `fde-orchestrator` / `fde-workflow` 执行。

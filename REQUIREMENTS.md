@@ -1,0 +1,114 @@
+# rongos — 需求规格说明（逆向建模）
+
+> 本文档由 `fde-architect` 基于现有代码库（HEAD `a610f3a`）与 `docs/superpowers/specs/` 逆向提炼，将已交付的 M1–M5 固化为 FDE 流程基线。
+> 标注约定：`[observed]` = 代码与既有 spec 明确实证；`[inferred]` = 基于代码结构推断；`[gap]` = 已知缺口或未决项。
+
+---
+
+## 1. 产品定位与核心价值 `[observed]`
+
+- **定位**：AI Native 操作系统研究原型——把 **Agent 作为 OS 第一公民**（类比进程之于传统 OS）。
+- **核心命题**：操作系统应为 agent 提供独立的生命周期原语（spawn / suspend / resume / kill / wait / checkpoint）、父子与配额治理、跨重启深度挂起、按 aid 记账的推理网关，以及不依赖远端的本地智能层。
+- **技术路线**：ABI 先行（用户态 `librongos` + UDS + `agentd` 模拟）→ 未来内核补丁；应用与 agent 链接 `librongos`，未来切换真内核 syscall 时调用方零改动。
+- **形态**：可一键在 QEMU（x86_64 / aarch64）或 macOS `hvf` 直通启动的最小 Linux 镜像（BusyBox init + Rust musl 静态二进制）。
+
+---
+
+## 2. 参与角色 `[observed]`
+
+| 角色 | 职责 | 交互入口 |
+|---|---|---|
+| **操作者 / 研究者** | 在 guest 串口终端管理 agent 生命周期、演示与验证 OS 原语 | `agsh`（确定性命令 + 自然语言入口） |
+| **普通 / 脚本 Agent** | 被 `agentd` 托管的确定性工作进程（如 `echo`、`counter`、`longrun`、`memhog`、`spin`、`parent`、`ckpt`） | `librongos` ABI（`self_aid` / `checkpoint` / `spawn` 等） |
+| **LLM Agent** | 需要模型推理能力的 agent（如 `llm-demo`、`llm-loop`），受 token 配额约束 | `librongos::llm_call()` → `gateway` UDS |
+| **系统服务 Agent** | 常驻被治理的自治服务（如 `health`），通过公开 ABI 监测并处置异常 agent | `librongos`（`list` / `kill_tree` / `suspend deep`）+ `/proc` + cgroup |
+| **宿主验证者 / CI** `[inferred]` | 在 macOS/Linux 宿主经 Docker + QEMU 执行双架构单测与端到端场景回归 | `Makefile`（`make test` / `make test-aarch64` / `make test-cargo` / `make run-hvf`） |
+
+---
+
+## 3. 核心功能矩阵 `[observed]`
+
+### 3.1 Agent 生命周期原语（M1）
+- **Spawn**：从 bundle 目录（`manifest.toml` + 入口二进制）创建 agent，分配单调递增且不复用的 `Aid`，注入 `RONGOS_AID` 环境变量，纳入 cgroup v2 管控。
+- **Bundle 安全边界**：禁止绝对路径、`..` 路径逃逸与越界 symlink（`canonicalize` + `starts_with` 校验）。
+- **轻量 Suspend / Resume**：`SIGSTOP` 冻结进程、`SIGCONT` 恢复，状态保留在内存。
+- **Kill**：优雅终止（`SIGTERM`）并带有限升级至 `SIGKILL`（每个 agent 至多一个升级线程）。
+- **Wait / Info / List**：类似 `waitpid` 回收僵尸并返回 `ExitStatus`；查询单个或全量 `AgentInfo`。
+- **Proc 导出**：`agentd` 将活跃表同步至 `/proc/fs/agents/<aid>`（文本键值视图），供外部工具与 `gateway` 反查。
+
+### 3.2 资源配额强制（M1 / M2 / M3b）
+- **合并优先级**：请求显式值（`> 0`） > `manifest.toml` 声明值 > ABI 默认值（`cpu_ms=1000`, `mem_bytes=256MiB`, `wall_ms=0`, `tokens=0`）。
+- **CPU / 内存**：经 cgroup v2（`cpu.max`、`memory.max`）强约束，内存超限触发 `ExitReason::OomKilled`。
+- **墙钟预算（`wall_ms`）**：自 spawn 起算，超时强制终止并标记 `ExitReason::WallClockExceeded`。
+- **Token 配额（`tokens`）**：由 `gateway` 按 `aid` 记账；余额 `<= 0` 返回 `EAGAIN`（末笔允许透支），agent 自愿以退出码 `3`（`EXIT_QUOTA`）退出并由 `agentd` 映射为 `ExitReason::QuotaExceeded`。
+
+### 3.3 父子关系、级联终止与检查点（M2）
+- **配额继承（`inherit=true`）**：子 agent 的 `cpu_ms` / `mem_bytes` 按 0 感知 `min(parent, child)` 封顶（`wall_ms` 不继承；`tokens` 由 `gateway` 侧在 `Register` 时按父余额封顶）。
+- **级联终止（`kill <aid> tree`）**：沿活体父子链终止子树（跳过已为 `Zombie` 的节点），后代退出原因标记为 `ExitReason::ParentKilled`。
+- **孤儿与僵尸兜底**：父退出后直接子 agent 挂靠 `parent=0`（init）；僵尸超时 `ZOMBIE_GRACE = 10s` 无人 `wait` 时由 `agentd` 自动回收并清理 cgroup。
+- **协作式检查点**：agent 主动上报不透明 `payload`（上限 16MiB 帧限制），`agentd` 以唯一临时文件 + `rename` 原子落盘至 `/var/lib/rongos/agents/<aid>/checkpoint`（目录 `0700`、文件 `0600`）。
+
+### 3.4 深度挂起与跨重启恢复（M3a）
+- **DEEP Suspend**：`agentd` 向目标发 `SIGUSR1`，agent 轮询 `librongos::suspend_requested()` 后调用 `checkpoint_suspend(payload)`；`agentd` 原子落盘 `checkpoint` 与 `entry.toml`（`suspend_deep=true`）并终止进程，状态转入 `Suspended { deep: true }`。
+- **跨重启重建**：`agentd` 启动时扫描 `/var/lib/rongos/agents/*/entry.toml`，将有效 DEEP 条目重建为 `Suspended { deep: true }`（无 pid、无 cgroup），`next_aid` 越过最大已见 aid，失父孤儿挂靠 init。
+- **DEEP Resume**：重建进程并注入 `RONGOS_CHECKPOINT` 路径，由 agent 自行反序列化续跑；离开 DEEP 状态时删除 `entry.toml`。
+
+### 3.5 LLM 推理网关（M3b）
+- **独立平级守护进程**：`gateway` 监听 `/run/rongos/gateway.sock`，与 `agentd` 解耦（`agentd` 仅 fire-and-forget 发送 `Register`/`Unregister`）。
+- **身份防伪**：`LlmCall` 经 Unix socket `SO_PEERCRED` 获取对端 PID，反查 `/proc/fs/agents/<aid>` 校验调用者不得谎报 `aid`（不符返 `EPERM`）。
+- **账本自治持久化**：`/var/lib/rongos/gateway/ledger.json` 原子写入（`tmp` + `sync_all` + `rename`），`Register` 幂等保护重启后的剩余余额。
+- **多上游适配**：支持 `mock` 上游（确定性测试）、`anthropic` 远端上游（支持 `--probe` 无凭据连通性自检）与 M5 新增 `local` 上游（OpenAI `/v1/chat/completions` 兼容）。
+
+### 3.6 双架构与演示载体（M4 / M5）
+- **双架构构建与测试**：同一套源码产出 `build/`（x86_64）与 `build-aarch64/`（aarch64），对应双架构 `cargo test` 与 QEMU 场景回归。
+- **演示通路**：macOS 宿主直跑 `make run-hvf`（`-accel hvf -cpu host -smp 4 -m 2048M` + 持久盘 + ext4 模型盘）；OrbStack VM 保留为无模型 mock 兜底通路。
+
+### 3.7 本地智能层（M5）
+- **模型落盘与 guest 内推理**：ext4 第二 virtio 盘承载静态 musl `llama-server` 与 `Qwen3-0.6B` Q8 GGUF，guest 内监听 `127.0.0.1:8901`。
+- **硬分层路由**：
+  - 系统行为（`agsh` NL 入口、`health` agent）**只走本地**、零远端依赖、不过 `gateway` 记账；本地不可用时诚实降级（输出 `智能功能不可用,确定性命令仍可用`）。
+  - Agent 推理任务**默认远端**，仅在显式开启 `rongos_fallback_local=1`（`cfg.local_url = Some(...)`）时远端失败后回落本地并照常扣账。
+- **`agsh` 自然语言入口**：按 `RONGOS_NL`（`on` / `mock` / `off`，缺省 `mock`）路由非保留字输入；保留字（`agent` / `exit` / `help`）永不被劫持。
+- **`health` 服务 Agent**：定期扫描全量 agent 的 RSS 与 cgroup `cpu.stat`，RSS 连续上涨超阈值 → `kill_tree`，低 CPU 长运行 → `suspend deep`；完全走公开 ABI，零特权后门。
+
+---
+
+## 4. 核心状态机 `[observed]`
+
+```mermaid
+stateDiagram-v2
+    [*] --> New: spawn()
+    New --> Running: Start
+    Running --> Suspended_Light: Freeze (SIGSTOP)
+    Running --> Suspended_Deep: DeepFreeze (SIGUSR1 + checkpoint_suspend)
+    Suspended_Light --> Running: Unfreeze (SIGCONT)
+    Suspended_Deep --> Running: Unfreeze (respawn + RONGOS_CHECKPOINT)
+    New --> Zombie: Terminate
+    Running --> Zombie: Terminate (exit / OOM / wall / kill / quota)
+    Suspended_Light --> Zombie: Terminate (kill)
+    Suspended_Deep --> Zombie: Terminate (kill)
+    Zombie --> Dead: Reap (agent_wait / 10s grace auto-reap)
+    Dead --> [*]
+```
+
+---
+
+## 5. 明确不做（YAGNI 边界）`[observed]`
+
+以下内容在父设计与 M5 spec 中明确排除：
+- 多用户与完整安全隔离模型（`EPERM` 仅保留语义）
+- Agent 感知内核调度器（`priority` 仅记账）
+- 分布式 / 多机 agent 迁移、GUI 图形界面、真内核补丁（当前仅维护 `abi/` 契约）
+- CRIU 式透明检查点（坚持协作式）
+- 多上游自动 fallback 路由、模型权重进 initramfs、kernel 内推理、hint 文件协议、`agentd` 内嵌智能、`agsh` 多轮对话、自动模型选择
+
+---
+
+## 6. 已知缺口与待决项 `[gap]`
+
+| # | 类别 | 描述 | 来源 / 建议 |
+|---|---|---|---|
+| G1 | 路线缺口 | M1–M5 已全部交付，仓库内尚无 **M6 或下一阶段目标**（如真板卡板级引导线、真内核 syscall 补丁、或新原语） | 需用户明确下一期目标 |
+| G2 | 人工验收缺口 | M4/M5 真实 API Key 三连（真实 Anthropic 上游 + DEEP 跨重启账本）及 `make run-hvf` 现场 NL/health 质量验收属人工项，无自动化归档记录 | 可经 `fde-qa` 建立验收记录 |
+| G3 | 已知设计近似 | `health` 的 `wall_ms` 以 `(当前轮 - 首见轮) × 5000ms` 估算，未读 `/proc/<pid>/stat` starttime；`gateway` 账本崩溃窗口可能丢最后一笔记账 | 代码注释已明示为 v0 接受项 |
+| G4 | 工具链 / 流程缺口 | 尚无 `CHANGELOG.md`、无 `docs/adr/` 独立 ADR 目录、无 CI 配置（GitHub Actions） | `[inferred]` 可按需补齐 |
