@@ -138,6 +138,18 @@ make run-hvf
 | `kernel/` | 内核构建输入:`rongos.cfg` 配置片段 + 内核源码树(构建时下载,不入库) |
 | `docs/` | 设计文档与开发计划 |
 
+## 生产部署形态（M6–M9）
+
+`rongos` 共享同一套核心（并发 `gateway` + WAL 预扣账本、`agentd` 崩溃接管、`SO_PEERCRED` 鉴权、namespaces/`seccomp-bpf` 沙箱、Prometheus/`/healthz`/审计日志），同时支持两种生产交付形态：
+
+1. **服务器 / 边缘 Agent 运行时（M8）**：无需 QEMU/initramfs，直接部署至标准 Linux 发行版（systemd 托管）：
+   ```sh
+   sudo ./deploy/install-host.sh target/x86_64-unknown-linux-musl/release
+   sudo systemctl enable --now rongos-agentd rongos-gateway
+   ```
+   配置模板见 `deploy/config/*.env.example` 与 `deploy/systemd/*.service`。
+2. **真板卡独立 AI OS（M9）**：GPT 四分区（`BOOT` + 只读 `ROOT_A`/`ROOT_B` + 可写 `DATA`）+ A/B 原子升级与 3 次失败自动回滚，支持通用 aarch64 / Raspberry Pi 5 / RK3588，详见 [board/README.md](board/README.md)。
+
 ## 里程碑
 
 - [x] M1 单 agent 生命周期 + cpu/mem/wall 配额 + /proc/fs/agents
@@ -145,3 +157,7 @@ make run-hvf
 - [x] M3 深度挂起跨重启存活、推理网关、LLM agent + token 配额(M3a/M3b 均已交付:`agent suspend deep` 协作式深挂起——agent checkpoint 后进程终止,重启经 checkpoint 目录 entry.toml 扫描重建 SUSPENDED(DEEP),`agent resume` 跨重启从 checkpoint 续值)
 - [x] M4 aarch64 移植 + OrbStack 真机演示通路
 - [x] M5 本地智能层:模型盘 + llama-server guest 内推理 + agsh NL 入口(rongos_nl 三档)+ health service agent + gateway local opt-in 回落
+- [x] M6 并发与高可用底座:有界并发 `gateway` + 重试/熔断 + 纯 Rust JSONL WAL 预扣/结算账本 + `agentd` 崩溃接管(`runtime.json` re-adopt) + `pids.max`/磁盘配额
+- [x] M7 安全沙箱与权限边界:`agentd`/`gateway` 统一 `SO_PEERCRED` 鉴权 + Linux namespaces/UID/`seccomp-bpf` 沙箱 + 外部密钥文件 + SHA-256 bundle 完整性校验
+- [x] M8 形态 1(服务器/边缘运行时):标准 Linux systemd 部署 + Prometheus `/metrics`/`/healthz`/轮转审计 + `health` 精确内核指标与防误杀 + 双架构 CI
+- [x] M9 形态 2(真板卡独立 AI OS):GPT 四分区 RO rootfs + A/B 原子升级与自动回滚 + RPi5/RK3588 BSP 配置 + 内核安全符号对齐
