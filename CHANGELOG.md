@@ -2,6 +2,14 @@
 
 All notable changes to `rongos` are documented in this file.
 
+## [Unreleased] - M12 (OS-as-Agent & Universal Low-Cost Model Gateway)
+
+### Added
+- **通用低成本主上游（OpenAI 兼容 + Anthropic 双协议）**：`gateway` 新增 `RONGOS_LLM_PROVIDER=openai|anthropic` 与 `RONGOS_LLM_KEY_FILE`（`Authorization: Bearer`），支持直接对接 DeepSeek / Qwen (DashScope) / OpenRouter / Ollama / vLLM；网关层自动完成 `rongos` 规范 `tools`/`tool_use`/`tool_result` 与 OpenAI `function`/`tool` 双向协议翻译，并在 `deploy/config/gateway.env.example` 内置开箱配置模板。
+- **首个内置任务型系统 Agent（`agents/worker`）**：基于 `llm_chat_stream_with_id` + `tool_calls` + `checkpoint_suspend` 的多步 ReAct 任务执行器；内置严格路径防逃逸工作区工具（`list_dir`/`read_file`/`write_file`）、`os_agents` 只读观测与 opt-in `run_cmd`（15s 超时 + 16 KiB 输出上限），支持 `QuotaExceeded`（exit 3）硬熔断与 `SIGUSR1` `DEEP` 跨重启续跑。
+- **`agsh do` 统一任务入口**：新增 `do [workspace=<dir>] [tokens=<N>] [wall_ms=<N>] [max_steps=<N>] [model=<m>] [allow_exec=true] <任务描述>` 命令，一键拉起受沙箱与预算约束的 `worker` 并输出任务日志。
+- **双架构集成测试与 OrbStack `systemd` 实测**：新增 `agentd/tests/m12_worker_openai.rs`（双架构 95/95 全绿零告警），并在 OrbStack Ubuntu Noble 真实 `systemd` + `cgroup v2` + `RONGOS_SANDBOX=1` 环境下通过 `tests/scenarios/soak_prod.sh`（30/30 echo + 10/10 llm-demo 零泄漏）与 `agsh do` OpenAI SSE 三步任务闭环。
+
 ## [0.1.0] - 2026-12-03
 
 首个“一核双发”里程碑版本（覆盖 M1–M11 全部核心能力）：

@@ -16,8 +16,27 @@ use std::sync::{Arc, Condvar, Mutex};
 /// 最大并发在途连接数(防恶意连接风暴耗尽线程)
 const MAX_CONCURRENT_CONNS: usize = 64;
 
+/// M12:主上游模型协议类型(Anthropic Messages 或 OpenAI 兼容 Chat Completions: DeepSeek/Qwen/OpenRouter/Ollama/vLLM)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Anthropic,
+    OpenAi,
+}
+
+impl Provider {
+    pub fn from_env_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai-compat" | "deepseek" | "qwen" | "dashscope" | "openrouter" | "ollama" | "vllm" => {
+                Self::OpenAi
+            }
+            _ => Self::Anthropic,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub provider: Provider,
     pub upstream_url: String,
     pub api_key: Option<String>,
     pub model: String,
@@ -70,9 +89,12 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
     }
     if cfg.upstream_url.starts_with("https://") && cfg.api_key.is_none() {
-        eprintln!("gateway: RONGOS_ANTHROPIC_KEY 未配置,LLM 调用将以 401 诚实失败");
+        eprintln!("gateway: 未配置上游 API Key(RONGOS_LLM_KEY_FILE/RONGOS_ANTHROPIC_KEY_FILE),远端 LLM 调用将以 401 诚实失败");
     }
-    println!("gateway ready (upstream={}, max_conns={MAX_CONCURRENT_CONNS})", cfg.upstream_url);
+    println!(
+        "gateway ready (provider={:?}, upstream={}, model={}, max_conns={MAX_CONCURRENT_CONNS})",
+        cfg.provider, cfg.upstream_url, cfg.model
+    );
 
     let ledger = Arc::new(Mutex::new(ledger::load(ledger_path)));
     let streams = Arc::new(ledger::StreamRegistry::default());
@@ -119,7 +141,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                 }
                 GatewayRequest::LlmStream { aid, request_id, system, prompt, max_tokens, messages, tools, model } => {
                     let up = |c: &Config, sys: &str, pr: &str, ms: &[abi::LlmMessage], ts: &[serde_json::Value], mo: Option<&str>, mt: u32, cancel: &std::sync::atomic::AtomicBool, cb: &mut dyn FnMut(upstream::StreamChunk) -> bool| {
-                        upstream::call_messages_stream(c, sys, pr, ms, ts, mo, mt, cancel, |ch| cb(ch))
+                        upstream::call_primary_stream(c, sys, pr, ms, ts, mo, mt, cancel, |ch| cb(ch))
                     };
                     let loc = |c: &Config, sys: &str, pr: &str, ms: &[abi::LlmMessage], ts: &[serde_json::Value], mo: Option<&str>, mt: u32, cancel: &std::sync::atomic::AtomicBool, cb: &mut dyn FnMut(upstream::StreamChunk) -> bool| {
                         upstream::call_openai_stream(c, sys, pr, ms, ts, mo, mt, cancel, |ch| cb(ch))
@@ -212,7 +234,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                         &ledger_path,
                         &cfg,
                         &breaker,
-                        &upstream::call_messages_ext,
+                        &upstream::call_primary_ext,
                         &upstream::call_openai_ext,
                         other,
                         1,

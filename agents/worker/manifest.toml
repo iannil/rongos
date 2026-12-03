@@ -1,0 +1,5 @@
+name = "worker"
+entry = "agent"
+quota_tokens = 20000
+quota_pids_max = 32
+quota_disk_bytes = 4194304

@@ -104,7 +104,7 @@ define image_recipe
 	  $(RELEASE_$(1))/mock-upstream $(A_$(1)_BUILDDIR)/fs/
 # agsh 打包在根目录,bin 里放链接使场景脚本可裸调 agsh(ash PATH 含 /bin 不含 /)
 	ln -sf /agsh $(A_$(1)_BUILDDIR)/fs/bin/agsh
-	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health; do \
+	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker; do \
 	  mkdir -p $(A_$(1)_BUILDDIR)/fs/agents/$$a; \
 	  cp $(RELEASE_$(1))/$$a $(A_$(1)_BUILDDIR)/fs/agents/$$a/agent; \
 	  cp agents/$$a/manifest.toml $(A_$(1)_BUILDDIR)/fs/agents/$$a/manifest.toml; \
@@ -375,7 +375,7 @@ define test_cargo_recipe
 	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR):/w \
 	  -v $$HOME/.cargo/registry:/usr/local/cargo/registry -w /w $(A_$(1)_IMAGE) sh -c \
 	  'rustup target add $(A_$(1)_TARGET) \
-	   && cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health --target $(A_$(1)_TARGET) --offline \
+	   && cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health -p agent-worker --target $(A_$(1)_TARGET) --offline \
 	   && cargo test --target $(A_$(1)_TARGET) --offline'
 endef
 

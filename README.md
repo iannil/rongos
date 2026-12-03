@@ -132,8 +132,8 @@ make run-hvf
 | `librongos/` | ABI shim:签名不变,UDS 实现 |
 | `agentd/` | agent 的内核参考实现:表、状态机、配额、沙箱、收尸、可观测 |
 | `gateway/` | 推理网关:有界并发、WAL 预扣账本、`SO_PEERCRED` 验身、多上游路由 |
-| `agsh/` | agent shell(确定性命令 + NL 入口 + `agent logs`) |
-| `agents/` | 内置演示 agent,均 Rust 实现(echo/counter/longrun/memhog/spin/parent/ckpt/llm-demo/llm-loop/health) |
+| `agsh/` | agent shell(确定性命令 + NL 入口 + `do` 任务执行 + `agent logs`) |
+| `agents/` | 内置演示与系统 agent,均 Rust 实现(echo/counter/longrun/memhog/spin/parent/ckpt/llm-demo/llm-loop/health/worker) |
 | `deploy/` | 形态 1(标准 Linux 宿主)systemd 服务、配置模板与安装脚本 |
 | `board/` | 形态 2(真板卡独立 AI OS)GPT 分区构建、A/B 原子升级与 RPi5/RK3588 BSP |
 | `image/` | init 脚本与构建容器 |
@@ -170,6 +170,7 @@ make run-hvf
 - [x] M9 形态 2(真板卡独立 AI OS):GPT 四分区 RO rootfs + A/B 原子升级与自动回滚 + RPi5/RK3588 BSP 配置 + 内核安全符号对齐
 - [x] M10 生产安全收口与业务原语增强:`CLONE_NEWNS` 私有挂载/tmpfs `/tmp`(fail-closed)、`rongos-agent` 非 root 降权、按 `aid` 日志(`SO_PEERCRED` 鉴权与尾部有界读取)与 `agsh agent logs`、多轮/tool-calling `llm_chat`
 - [x] M11 LLM 流式输出(SSE)与请求取消(cancel):`abi` 流式/取消帧(`ECANCELED`)、`gateway` Anthropic/OpenAI SSE 透传与 `SO_PEERCRED` 取消注册表、取消精准结算/释放预扣、Prometheus 流式/取消指标与 `librongos::llm_chat_stream`/`llm_cancel`
+- [x] M12 极低成本全模型网关与 OS-as-Agent 任务执行层:`gateway` OpenAI 兼容主上游(`RONGOS_LLM_PROVIDER=openai`,一行对接 DeepSeek/Qwen/OpenRouter/Ollama 并自动翻译工具协议)+ 内置任务 Agent `agents/worker`(工作区防逃逸读写/opt-in 命令执行/`DEEP` 断点续跑)+ `agsh do <任务>` + OrbStack Ubuntu `systemd`/`cgroup v2` 现场压测通过
 
 ## 许可证
 

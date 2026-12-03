@@ -19,7 +19,7 @@ jobs:
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build test agents (x86_64-musl)
-        run: cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health --target x86_64-unknown-linux-musl
+        run: cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health -p agent-worker --target x86_64-unknown-linux-musl
       - name: Run workspace unit & integration tests (x86_64-musl)
         run: cargo test --target x86_64-unknown-linux-musl
       - name: Run M9 A/B update & rollback scenario
@@ -35,6 +35,6 @@ jobs:
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build test agents (aarch64-musl)
-        run: cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health --target aarch64-unknown-linux-musl
+        run: cargo build -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health -p agent-worker --target aarch64-unknown-linux-musl
       - name: Run workspace unit & integration tests (aarch64-musl)
         run: cargo test --target aarch64-unknown-linux-musl

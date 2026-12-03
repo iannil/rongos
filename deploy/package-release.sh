@@ -6,7 +6,7 @@ set -euo pipefail
 
 VERSION="${1:-v0.1.0}"
 OUT_DIR="${2:-dist}"
-AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health"
+AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker"
 
 mkdir -p "$OUT_DIR"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/rongos-pkg.XXXXXX")

@@ -156,6 +156,7 @@ fn m11_streaming_sse_cancel_and_local_fallback() {
     std::env::set_var("RONGOS_GATEWAY_SOCK", &gw_sock);
 
     let cfg = gateway::Config {
+        provider: gateway::Provider::Anthropic,
         upstream_url: format!("http://127.0.0.1:{remote_port}/v1/messages"),
         api_key: None,
         model: "m11-normal".into(),

@@ -117,6 +117,7 @@ stateDiagram-v2
 | **M9** | 真板卡独立 AI OS（形态 2） | 只读根文件系统（RO rootfs）+ 独立持久/模型分区 + A/B 原子升级与 3 次失败回滚；参考板卡 BSP（RPi5 / RK3588 内核配置、引导模板）与裸机原生 `llama-server`；真机冷启/断电恢复/本地推理端到端验收 | 已实现（`9b67c88`；真机物理烧录待硬件现场验收） |
 | **M10** | 生产安全收口与业务原语增强 | `CLONE_NEWNS` 挂载命名空间私有化 + 独立 tmpfs `/tmp`（fail-closed）；`install-host.sh` 自动创建 `rongos-agent` 非 root 用户；按 `aid` 采集 stdout/stderr 日志与 `agsh agent logs`（含 `SO_PEERCRED` 鉴权与尾部有界读取）；`librongos::llm_chat` 多轮 `messages` / `tools`（tool-calling）与按请求模型覆盖 | 已实现并双架构复验通过 |
 | **M11** | LLM 流式输出（SSE）与请求取消（cancel） | `abi` 新增 `ECANCELED`/`LlmStream`/`Cancel`/`LlmChunk`/`LlmDone`；`gateway` Anthropic/OpenAI 双协议 SSE 透传、`StreamRegistry` `SO_PEERCRED` 取消鉴权、取消时精准结算/释放预扣、零 chunk 前失败回落本地 SSE、Prometheus 流式/取消指标与 `mock-upstream` SSE；`librongos::llm_chat_stream`/`llm_cancel` | 已实现并双架构复验通过 |
+| **M12** | 极低成本全模型网关与 OS-as-Agent 任务执行层 | `gateway` 主上游支持 `RONGOS_LLM_PROVIDER=openai\|anthropic` + `RONGOS_LLM_KEY_FILE`（DeepSeek/Qwen/OpenRouter/Ollama）及 `rongos`↔OpenAI 工具/消息双向透明翻译；内置任务型系统 Agent `agents/worker`（受控工作区防逃逸文件工具、`os_agents`、opt-in `run_cmd`、多步流式 ReAct、`DEEP` 跨重启续跑、`QuotaExceeded` 硬停）；`agsh do` 统一任务入口与 OrbStack systemd + cgroup v2 现场验收 | 已实现并通过双架构 + OrbStack systemd 实测 |
 
 ---
 

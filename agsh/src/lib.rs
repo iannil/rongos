@@ -43,10 +43,10 @@ fn nl_mock_lookup(line: &str) -> Option<&'static str> {
     }
 }
 
-/// NL 路由(spec M5 §3.3):保留字 bypass;mock/off 固定表;on 真实直连
+/// NL 路由(spec M5 §3.3 + M12 do 任务保留字):保留字 bypass;mock/off 固定表;on 真实直连
 fn nl_route(line: &str, mode: &str) -> NlOutcome {
     let t = line.trim();
-    if t.starts_with("agent") || t == "exit" || t == "help" || t.is_empty() {
+    if t.starts_with("agent") || t == "do" || t.starts_with("do ") || t == "exit" || t == "help" || t.is_empty() {
         return NlOutcome::Bypass;
     }
     match mode {
@@ -293,11 +293,138 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
             print!("{text}");
             Ok(true)
         }
+        ["do", rest @ ..] => {
+            let opts = parse_do_rest(rest)?;
+            let bundle_path = opts.bundle.unwrap_or_else(default_worker_bundle);
+            let mut worker_args = Vec::new();
+            if let Some(ws) = opts.workspace {
+                worker_args.push("--workspace".into());
+                worker_args.push(ws);
+            }
+            if let Some(ms) = opts.max_steps {
+                worker_args.push("--max-steps".into());
+                worker_args.push(ms.to_string());
+            }
+            if let Some(m) = opts.model {
+                worker_args.push("--model".into());
+                worker_args.push(m);
+            }
+            if opts.allow_exec {
+                worker_args.push("--allow-exec".into());
+            }
+            worker_args.push("--".into());
+            worker_args.extend(opts.task_words);
+            let mut quota = Quota::unspecified();
+            quota.tokens = opts.tokens;
+            quota.wall_ms = opts.wall_ms;
+            let spec = AgentSpec {
+                bundle_path,
+                parent: 0,
+                quota,
+                inherit: false,
+                priority: 0,
+                args: worker_args,
+            };
+            let aid = librongos::spawn(&spec).map_err(fmt_err)?;
+            println!("task aid={aid}");
+            let st = librongos::wait(aid).map_err(fmt_err)?;
+            if let Ok(log_text) = librongos::logs(aid, 200) {
+                if !log_text.is_empty() {
+                    print!("{log_text}");
+                }
+            }
+            println!("exit aid={aid} {}", fmt_exit(&st));
+            if st.code == Some(0) {
+                Ok(true)
+            } else {
+                Err(format!("task aid={aid} 失败: {}", fmt_exit(&st)))
+            }
+        }
         _ => Err(format!("未知命令: {cmd}(help 查看用法)")),
     }
 }
 
+fn default_worker_bundle() -> String {
+    if let Ok(p) = std::env::var("RONGOS_WORKER_BUNDLE") {
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    if std::path::Path::new("/opt/rongos/agents/worker/manifest.toml").exists() {
+        "/opt/rongos/agents/worker".into()
+    } else {
+        "/agents/worker".into()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct DoOpts {
+    pub bundle: Option<String>,
+    pub workspace: Option<String>,
+    pub tokens: u64,
+    pub wall_ms: u64,
+    pub max_steps: Option<usize>,
+    pub model: Option<String>,
+    pub allow_exec: bool,
+    pub task_words: Vec<String>,
+}
+
+/// 解析 `do [key=val ...] [--] <任务描述...>`(遇到首个非选项词自动进入任务正文)
+fn parse_do_rest(rest: &[&str]) -> Result<DoOpts, String> {
+    let mut bundle = None;
+    let mut workspace = None;
+    let mut tokens = 0u64;
+    let mut wall_ms = 0u64;
+    let mut max_steps = None;
+    let mut model = None;
+    let mut allow_exec = false;
+    let mut task_words = Vec::new();
+    let mut in_task = false;
+    for t in rest {
+        if in_task {
+            task_words.push((*t).to_string());
+            continue;
+        }
+        if *t == "--" {
+            in_task = true;
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            match k {
+                "bundle" => { bundle = Some(v.to_string()); continue; }
+                "workspace" => { workspace = Some(v.to_string()); continue; }
+                "tokens" | "quota_tokens" => {
+                    tokens = v.parse().map_err(|_| format!("tokens 非法: {v}"))?;
+                    continue;
+                }
+                "wall_ms" | "quota_wall_ms" => {
+                    wall_ms = v.parse().map_err(|_| format!("wall_ms 非法: {v}"))?;
+                    continue;
+                }
+                "max_steps" => {
+                    max_steps = Some(v.parse().map_err(|_| format!("max_steps 非法: {v}"))?);
+                    continue;
+                }
+                "model" => { model = Some(v.to_string()); continue; }
+                "allow_exec" => {
+                    allow_exec = v.parse().map_err(|_| format!("allow_exec 非法(true|false): {v}"))?;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        in_task = true;
+        task_words.push((*t).to_string());
+    }
+    if task_words.is_empty() {
+        return Err("用法: do [workspace=<dir>] [tokens=<N>] [wall_ms=<N>] [max_steps=<N>] [model=<m>] [allow_exec=true] <任务描述>".into());
+    }
+    Ok(DoOpts { bundle, workspace, tokens, wall_ms, max_steps, model, allow_exec, task_words })
+}
+
 fn print_help() {
+    println!("do [workspace=<dir>] [tokens=<N>] [wall_ms=<N>] [max_steps=<N>] [model=<m>] [allow_exec=true] <任务描述>");
+    println!("  以 OS-as-Agent 任务模式启动内置 worker 执行受控多步工具任务");
     println!("agent spawn <bundle> [key=val ...] [-- <agent 参数...>]");
     println!("  支持的配额键:quota_cpu_ms quota_mem_bytes quota_wall_ms quota_tokens quota_pids_max quota_disk_bytes");
     println!("  spawn 父子键:parent=<aid> inherit=true|false");
@@ -533,5 +660,21 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("翻译不了就输出 agent ls"));
+    }
+
+    #[test]
+    fn parse_do_rest_and_bypass_nl() {
+        assert!(matches!(nl_route("do summarize notes.md", NL_MOCK), NlOutcome::Bypass));
+        let opts = parse_do_rest(&[
+            "workspace=/tmp/w", "tokens=5000", "wall_ms=30000", "max_steps=6",
+            "model=deepseek-chat", "allow_exec=true", "inspect", "logs",
+        ])
+        .unwrap();
+        assert_eq!(opts.workspace.as_deref(), Some("/tmp/w"));
+        assert_eq!((opts.tokens, opts.wall_ms, opts.max_steps), (5000, 30000, Some(6)));
+        assert_eq!(opts.model.as_deref(), Some("deepseek-chat"));
+        assert!(opts.allow_exec);
+        assert_eq!(opts.task_words, vec!["inspect", "logs"]);
+        assert!(parse_do_rest(&["tokens=100"]).is_err(), "缺少任务正文必须报错");
     }
 }

@@ -649,7 +649,7 @@ mod tests {
     use std::time::Duration;
 
     fn cfg() -> Config {
-        Config { upstream_url: "http://x".into(), api_key: None, model: "m".into(), probe: false, local_url: None }
+        Config { provider: crate::Provider::Anthropic, upstream_url: "http://x".into(), api_key: None, model: "m".into(), probe: false, local_url: None }
     }
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("gw-{tag}-{}", std::process::id()));

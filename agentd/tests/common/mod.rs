@@ -87,6 +87,7 @@ pub fn boot_gateway(tmp: &std::path::Path, sock: &std::path::Path) {
         port
     };
     let cfg = gateway::Config {
+        provider: gateway::Provider::Anthropic,
         upstream_url: format!("http://127.0.0.1:{upstream_port}"),
         api_key: None,
         model: "mock".into(),

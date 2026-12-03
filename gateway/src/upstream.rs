@@ -2,7 +2,7 @@
 //! anthropic(rustls,WebPki 内嵌根)与 mock(明文)统一 Anthropic Messages 形状,
 //! local 上游走 OpenAI 兼容协议(/v1/chat/completions)。
 
-use crate::Config;
+use crate::{Config, Provider};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -206,6 +206,198 @@ pub fn call_messages_once_ext(
     }
 }
 
+/// M12:将 rongos 规范 tool 定义({name, description, input_schema})自动适配为 OpenAI tools 格式
+pub fn to_openai_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    tools
+        .iter()
+        .map(|t| {
+            if t["type"].as_str() == Some("function") {
+                t.clone()
+            } else {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description").cloned().unwrap_or_else(|| serde_json::json!("")),
+                        "parameters": t.get("input_schema").or_else(|| t.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
+                    }
+                })
+            }
+        })
+        .collect()
+}
+
+/// M12:将 rongos 规范多轮消息(含 Anthropic 风格 tool_use / tool_result 块)透明翻译为 OpenAI Chat Completions 消息数组
+pub fn to_openai_messages(system: &str, prompt: &str, messages: &[abi::LlmMessage]) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    if !system.is_empty() {
+        out.push(serde_json::json!({ "role": "system", "content": system }));
+    }
+    if messages.is_empty() {
+        out.push(serde_json::json!({ "role": "user", "content": prompt }));
+        return out;
+    }
+    for m in messages {
+        if let Some(arr) = m.content.as_array() {
+            if m.role == "assistant" {
+                let mut text_parts = Vec::new();
+                let mut tcs = Vec::new();
+                for b in arr {
+                    match b["type"].as_str() {
+                        Some("text") => {
+                            if let Some(t) = b["text"].as_str() {
+                                if !t.is_empty() {
+                                    text_parts.push(t);
+                                }
+                            }
+                        }
+                        Some("tool_use") => {
+                            let args_str = serde_json::to_string(&b["input"]).unwrap_or_else(|_| "{}".into());
+                            tcs.push(serde_json::json!({
+                                "id": b["id"].as_str().unwrap_or(""),
+                                "type": "function",
+                                "function": {
+                                    "name": b["name"].as_str().unwrap_or(""),
+                                    "arguments": args_str,
+                                }
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                let mut msg = serde_json::json!({
+                    "role": "assistant",
+                    "content": if text_parts.is_empty() { serde_json::Value::Null } else { serde_json::json!(text_parts.join("\n")) },
+                });
+                if !tcs.is_empty() {
+                    msg["tool_calls"] = serde_json::Value::Array(tcs);
+                }
+                out.push(msg);
+                continue;
+            }
+            if m.role == "user" && arr.iter().any(|b| b["type"].as_str() == Some("tool_result")) {
+                let mut user_texts = Vec::new();
+                for b in arr {
+                    if b["type"].as_str() == Some("tool_result") {
+                        let content_str = match &b["content"] {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        out.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": b["tool_use_id"].as_str().unwrap_or(""),
+                            "content": content_str,
+                        }));
+                    } else if b["type"].as_str() == Some("text") {
+                        if let Some(t) = b["text"].as_str() {
+                            user_texts.push(t);
+                        }
+                    }
+                }
+                if !user_texts.is_empty() {
+                    out.push(serde_json::json!({ "role": "user", "content": user_texts.join("\n") }));
+                }
+                continue;
+            }
+        }
+        out.push(serde_json::json!({ "role": m.role, "content": m.content }));
+    }
+    out
+}
+
+/// M12:将 OpenAI tool_call 归一化为 rongos 统一格式({type:"tool_use", id, name, input})
+pub fn normalize_openai_tool_call(tc: &serde_json::Value) -> serde_json::Value {
+    if tc["type"].as_str() == Some("tool_use") {
+        return tc.clone();
+    }
+    let id = tc["id"].as_str().unwrap_or("").to_string();
+    let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+    let input = match &tc["function"]["arguments"] {
+        serde_json::Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| serde_json::json!({})),
+        other if !other.is_null() => other.clone(),
+        _ => serde_json::json!({}),
+    };
+    serde_json::json!({
+        "type": "tool_use",
+        "id": id,
+        "name": name,
+        "input": input,
+    })
+}
+
+/// M12:主上游统一分发(按 cfg.provider 路由至 Anthropic 或 OpenAI 兼容端点,均带瞬态指数退避重试)
+pub fn call_primary_ext(
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+    match cfg.provider {
+        Provider::Anthropic => call_messages_ext(cfg, system, prompt, messages, tools, model_override, max_tokens),
+        Provider::OpenAi => {
+            let mut attempt = 0;
+            loop {
+                match call_openai_url_ext(
+                    &cfg.upstream_url,
+                    cfg.api_key.as_deref(),
+                    &cfg.model,
+                    system,
+                    prompt,
+                    messages,
+                    tools,
+                    model_override,
+                    max_tokens,
+                ) {
+                    Ok(v) => return Ok(v),
+                    Err(e) if attempt < 2 && is_transient_error(&e) => {
+                        std::thread::sleep(Duration::from_millis(200 * (1u64 << attempt)));
+                        attempt += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+}
+
+/// M12:主上游流式统一分发(Anthropic SSE 或 OpenAI 兼容 SSE)
+pub fn call_primary_stream<F>(
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+    cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<StreamOutcome, String>
+where
+    F: FnMut(StreamChunk) -> bool,
+{
+    match cfg.provider {
+        Provider::Anthropic => {
+            call_messages_stream(cfg, system, prompt, messages, tools, model_override, max_tokens, cancel, on_chunk)
+        }
+        Provider::OpenAi => call_openai_url_stream(
+            &cfg.upstream_url,
+            cfg.api_key.as_deref(),
+            &cfg.model,
+            system,
+            prompt,
+            messages,
+            tools,
+            model_override,
+            max_tokens,
+            cancel,
+            on_chunk,
+        ),
+    }
+}
+
 /// M5/M10:OpenAI 兼容调用(local 上游,支持多轮 messages + tools)
 pub fn call_openai(cfg: &Config, system: &str, prompt: &str, max_tokens: u32) -> Result<(String, u64, u64), String> {
     let (text, it, ot, _) = call_openai_ext(cfg, system, prompt, &[], &[], None, max_tokens)?;
@@ -222,32 +414,44 @@ pub fn call_openai_ext(
     max_tokens: u32,
 ) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
     let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
+    call_openai_url_ext(url, None, "local", system, prompt, messages, tools, model_override, max_tokens)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_openai_url_ext(
+    url: &str,
+    api_key: Option<&str>,
+    default_model: &str,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
     let agent = build_agent();
-    let mut all_msgs = vec![serde_json::json!({ "role": "system", "content": system })];
-    if messages.is_empty() {
-        all_msgs.push(serde_json::json!({ "role": "user", "content": prompt }));
-    } else {
-        for m in messages {
-            all_msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
-        }
-    }
+    let all_msgs = to_openai_messages(system, prompt, messages);
     let mut payload = serde_json::json!({
-        "model": model_override.unwrap_or("local"),
+        "model": model_override.unwrap_or(default_model),
         "max_tokens": max_tokens,
         "messages": all_msgs,
     });
     if !tools.is_empty() {
-        payload["tools"] = serde_json::Value::Array(tools.to_vec());
+        payload["tools"] = serde_json::Value::Array(to_openai_tools(tools));
     }
     let body = payload.to_string();
-    match agent.post(url).header("content-type", "application/json").send(&body) {
+    let mut req = agent.post(url).header("content-type", "application/json");
+    if let Some(k) = api_key {
+        req = req.header("authorization", &format!("Bearer {k}"));
+    }
+    match req.send(&body) {
         Ok(mut resp) => {
             let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
             let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
             let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
             let tool_calls = v["choices"][0]["message"]["tool_calls"]
                 .as_array()
-                .cloned()
+                .map(|arr| arr.iter().map(normalize_openai_tool_call).collect())
                 .unwrap_or_default();
             let it = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
             let ot = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
@@ -260,7 +464,22 @@ pub fn call_openai_ext(
 
 /// 探针自检(spec §3.7):无凭据外发(单次无重试),401/403 = DNS+TCP+TLS+HTTP 全通。
 pub fn probe(cfg: &Config) -> i32 {
-    match call_messages_once(cfg, "probe", "probe", 8) {
+    let res = match cfg.provider {
+        Provider::Anthropic => call_messages_once(cfg, "probe", "probe", 8),
+        Provider::OpenAi => call_openai_url_ext(
+            &cfg.upstream_url,
+            None,
+            &cfg.model,
+            "probe",
+            "probe",
+            &[],
+            &[],
+            None,
+            8,
+        )
+        .map(|(t, it, ot, _)| (t, it, ot)),
+    };
+    match res {
         Err(e) if e.contains("http 401") || e.contains("http 403") => {
             println!("PROBE-OK {e}");
             0
@@ -348,6 +567,28 @@ pub fn call_openai_stream<F>(
 where
     F: FnMut(StreamChunk) -> bool,
 {
+    let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
+    call_openai_url_stream(url, None, "local", system, prompt, messages, tools, model_override, max_tokens, cancel, on_chunk)
+}
+
+/// M12:OpenAI 兼容流式调用(支持远端 DeepSeek/Qwen/OpenRouter Bearer 鉴权 + stream_options.include_usage)
+#[allow(clippy::too_many_arguments)]
+pub fn call_openai_url_stream<F>(
+    url: &str,
+    api_key: Option<&str>,
+    default_model: &str,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+    cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<StreamOutcome, String>
+where
+    F: FnMut(StreamChunk) -> bool,
+{
     if cancel.load(Ordering::Relaxed) {
         return Ok(StreamOutcome {
             text: String::new(),
@@ -357,32 +598,29 @@ where
             cancelled: true,
         });
     }
-    let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
     let agent = build_agent();
-    let mut all_msgs = vec![serde_json::json!({ "role": "system", "content": system })];
-    if messages.is_empty() {
-        all_msgs.push(serde_json::json!({ "role": "user", "content": prompt }));
-    } else {
-        for m in messages {
-            all_msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
-        }
-    }
+    let all_msgs = to_openai_messages(system, prompt, messages);
     let mut payload = serde_json::json!({
-        "model": model_override.unwrap_or("local"),
+        "model": model_override.unwrap_or(default_model),
         "max_tokens": max_tokens,
         "messages": all_msgs,
         "stream": true,
     });
+    if api_key.is_some() {
+        payload["stream_options"] = serde_json::json!({ "include_usage": true });
+    }
     if !tools.is_empty() {
-        payload["tools"] = serde_json::Value::Array(tools.to_vec());
+        payload["tools"] = serde_json::Value::Array(to_openai_tools(tools));
     }
     let body = payload.to_string();
-    match agent
+    let mut req = agent
         .post(url)
         .header("content-type", "application/json")
-        .header("accept", "text/event-stream")
-        .send(&body)
-    {
+        .header("accept", "text/event-stream");
+    if let Some(k) = api_key {
+        req = req.header("authorization", &format!("Bearer {k}"));
+    }
+    match req.send(&body) {
         Ok(resp) => {
             let reader = BufReader::new(resp.into_body().into_reader());
             parse_openai_sse_stream(reader, cancel, on_chunk)
@@ -603,7 +841,10 @@ pub fn parse_openai_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
             let _ = reader.read_to_string(&mut rest);
             let v: serde_json::Value = serde_json::from_str(&rest).map_err(|e| format!("响应非 JSON: {e}"))?;
             let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
-            let tcs = v["choices"][0]["message"]["tool_calls"].as_array().cloned().unwrap_or_default();
+            let tcs: Vec<serde_json::Value> = v["choices"][0]["message"]["tool_calls"]
+                .as_array()
+                .map(|arr| arr.iter().map(normalize_openai_tool_call).collect())
+                .unwrap_or_default();
             let it = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
             let ot = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
             let keep = on_chunk(StreamChunk {
@@ -670,12 +911,12 @@ pub fn parse_openai_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
 
     let mut tool_calls = Vec::new();
     for (_, (id, name, args)) in pending_tools {
-        let tc = serde_json::json!({
+        let raw_tc = serde_json::json!({
             "id": id,
             "type": "function",
             "function": { "name": name, "arguments": args }
         });
-        tool_calls.push(tc);
+        tool_calls.push(normalize_openai_tool_call(&raw_tc));
     }
     if !cancelled && !tool_calls.is_empty() {
         if !on_chunk(StreamChunk {
@@ -901,5 +1142,56 @@ mod tests {
         assert_eq!(parts, vec!["foo", "bar"]);
         assert_eq!(out.text, "foobar");
         assert_eq!((out.input_tokens, out.output_tokens), (7, 3));
+    }
+
+    #[test]
+    fn openai_translation_normalizes_tools_messages_and_sse_tool_calls() {
+        let tools = vec![serde_json::json!({
+            "name": "read_file",
+            "description": "read workspace file",
+            "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}
+        })];
+        let oai_tools = to_openai_tools(&tools);
+        assert_eq!(oai_tools[0]["type"], "function");
+        assert_eq!(oai_tools[0]["function"]["name"], "read_file");
+        assert_eq!(oai_tools[0]["function"]["parameters"]["type"], "object");
+
+        let msgs = vec![
+            abi::LlmMessage { role: "user".into(), content: serde_json::json!("check a.txt") },
+            abi::LlmMessage {
+                role: "assistant".into(),
+                content: serde_json::json!([
+                    {"type": "text", "text": "reading"},
+                    {"type": "tool_use", "id": "call_1", "name": "read_file", "input": {"path": "a.txt"}}
+                ]),
+            },
+            abi::LlmMessage {
+                role: "user".into(),
+                content: serde_json::json!([
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": "hello"}
+                ]),
+            },
+        ];
+        let oai_msgs = to_openai_messages("sys", "", &msgs);
+        assert_eq!(oai_msgs.len(), 4);
+        assert_eq!(oai_msgs[2]["role"], "assistant");
+        assert_eq!(oai_msgs[2]["tool_calls"][0]["function"]["name"], "read_file");
+        assert_eq!(oai_msgs[3]["role"], "tool");
+        assert_eq!(oai_msgs[3]["tool_call_id"], "call_1");
+
+        // OpenAI SSE tool_calls 归一化为 canonical tool_use
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_2\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\",\\\"content\\\":\\\"ok\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let cancel = AtomicBool::new(false);
+        let out = parse_openai_sse_stream(std::io::Cursor::new(sse.as_bytes()), &cancel, |_| true).unwrap();
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0]["type"], "tool_use");
+        assert_eq!(out.tool_calls[0]["id"], "call_2");
+        assert_eq!(out.tool_calls[0]["name"], "write_file");
+        assert_eq!(out.tool_calls[0]["input"]["path"], "b.txt");
+        assert_eq!(out.tool_calls[0]["input"]["content"], "ok");
     }
 }

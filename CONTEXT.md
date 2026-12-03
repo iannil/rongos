@@ -1,6 +1,6 @@
 # rongos — Project Blueprint
 
-> 本蓝图最初由 `fde-architect` 基于 `a610f3a` 逆向生成，已校准至 M1–M11 最新实现（`HEAD b002e33` + D1/O1 安全加固与 M11 流式/取消原语），作为后续 FDE 开发与验收的单一事实源。
+> 本蓝图最初由 `fde-architect` 基于 `a610f3a` 逆向生成，已校准至 M1–M12 最新实现（含 M12 通用 OpenAI 兼容主上游、`agents/worker` 任务执行器与 `agsh do`），作为后续 FDE 开发与验收的单一事实源。
 > 标注约定：`[observed]` = 代码/spec 实证；`[inferred]` = 结构推断；`[gap]` = 已知缺口。
 
 ---
@@ -161,7 +161,7 @@ graph TD
   - `librongos::llm_chat_stream(...)` / `librongos::llm_chat_stream_with_id(request_id, ..., on_chunk)` / `librongos::llm_cancel(request_id)`（M11 流式输出、回调返 `false` 断连取消与显式 `request_id` 取消，新增 `LlmError::Cancelled` / `ECANCELED=125`）
 
 ### 3. `agsh` 命令与 NL 协议（`agsh/src/lib.rs`）
-- 确定性保留字：`agent spawn|ls|info|logs|suspend|resume|kill|wait|self ...`、`help`、`exit`（spawn 支持 `quota_cpu_ms` / `quota_mem_bytes` / `quota_wall_ms` / `quota_tokens` / `quota_pids_max` / `quota_disk_bytes`、`parent`、`inherit`）。
+- 确定性保留字：`do [workspace=<dir>] [tokens=<N>] [wall_ms=<N>] [max_steps=<N>] [model=<m>] [allow_exec=true] <任务描述>`（M12 OS-as-Agent 任务入口，启动内置 `agents/worker`）、`agent spawn|ls|info|logs|suspend|resume|kill|wait|self ...`、`help`、`exit`（spawn 支持 `quota_cpu_ms` / `quota_mem_bytes` / `quota_wall_ms` / `quota_tokens` / `quota_pids_max` / `quota_disk_bytes`、`parent`、`inherit`）。
 - 非保留字行按 `RONGOS_NL`（`on` / `mock` / `off`，缺省 `mock`）路由至本地模型或固定映射表，解析为单条或分号分隔的确定性 `agent` 命令后复用 `run_cmd` 执行。
 
 ---
@@ -194,7 +194,7 @@ graph TD
 5. **[x] M4 — aarch64 双架构与真机演示通路**: `build/` 与 `build-aarch64/` 并存、双架构单测与八场景回归、OrbStack 演示通路。
 6. **[x] M5 — 本地智能层**: ext4 模型盘 + 静态 `llama-server` + `Qwen3-0.6B`、`agsh` 三档 NL 入口、`health` 服务 agent、`gateway` local 第三上游 opt-in 回落、macOS `hvf` 加速演示通路。
 
-### 生产化路线（M6–M11，双形态支持与安全/原语收口）
+### 生产化路线（M6–M12，双形态支持与 OS-as-Agent 任务闭环）
 
 ```mermaid
 graph LR
@@ -205,6 +205,7 @@ graph LR
     M8 --> M10["M10: 安全收口与业务原语 ✅"]
     M9 --> M10
     M10 --> M11["M11: LLM 流式与取消 ✅"]
+    M11 --> M12["M12: OS-as-Agent 与全模型网关 ✅"]
 ```
 
 7. **[x] M6 — 并发与高可用底座（共享核心，P0）**:
@@ -233,6 +234,10 @@ graph LR
     - `abi` 新增 `ECANCELED=125`、`GatewayRequest::{LlmStream, Cancel}`、`GatewayResponse::{LlmChunk, LlmDone}`
     - `gateway` 新增 Anthropic/OpenAI 双协议 SSE 流式解析、`StreamRegistry`（RAII 自动清理与 `SO_PEERCRED` 取消鉴权）、断连/显式取消即时中止上游并精准结算/释放预扣（零 chunk 前失败可回落本地 OpenAI SSE）、Prometheus `rongos_gateway_llm_stream_calls_total` / `rongos_gateway_llm_cancelled_total` 指标与 `mock-upstream` SSE 支持
     - `librongos` 新增 `LlmError::Cancelled`、`LlmStreamChunk`、`next_request_id()`、`llm_chat_stream` / `llm_chat_stream_with_id` / `llm_cancel`
+13. **[x] M12 — 极低成本全模型网关与 OS-as-Agent 任务执行层**:
+    - `gateway` 主上游新增 `Provider::{Anthropic, OpenAi}`（`RONGOS_LLM_PROVIDER=openai|anthropic` + `RONGOS_LLM_KEY_FILE` `Authorization: Bearer`），支持一行配置对接 DeepSeek / Qwen / OpenRouter / Ollama / vLLM，并在网关层透明完成 `rongos` 规范 `tools`/`tool_use`/`tool_result` 与 OpenAI `function`/`tool` 双向协议翻译
+    - 新增首个内置任务型系统 Agent [agents/worker](file:///Users/rong.zhu/Code/zhurong/rongos/agents/worker/src/main.rs)：基于 `llm_chat_stream_with_id` + `tool_calls` + `checkpoint_suspend` 的多步 ReAct 执行器，内置严格路径防逃逸工作区工具（`list_dir`/`read_file`/`write_file`）、`os_agents` 只读观测与 opt-in `run_cmd`（15s 超时 + 16KiB 输出上限），支持 `QuotaExceeded`（exit 3）硬停与 `SIGUSR1` `DEEP` 跨重启续跑
+    - `agsh` 新增 `do [workspace=...] [tokens=...] [wall_ms=...] [max_steps=...] [model=...] [allow_exec=true] <任务>` 统一任务入口，并已打通 OrbStack Ubuntu 真实 `systemd` + `cgroup v2` + `RONGOS_SANDBOX=1` 的 `soak_prod.sh` 与 `agsh do` 现场验收
 
 ---
 
@@ -256,7 +261,7 @@ graph LR
 
 ## 测试策略 / Testing Strategy `[observed]`
 
-- **单元测试 & 宿主集成测试**: `make test-cargo`（x86_64）与 `make test-cargo-aarch64`（arm64），覆盖 `abi` 帧往返/兼容、`agentd` 状态机穷举与集成测试（`it` / `m2_ckpt` / `m2_family` / `m3_suspend` / `m3b_quota` / `m6_ha_quota` / `m7_security` / `m10_sandbox_logs` / `m11_stream_cancel`）、`librongos` fake server（含 `llm_chat`/`llm_chat_stream`/`llm_cancel`/`logs`）、`gateway` WAL 账本/SSE 流式/取消/熔断/重试/回落、`agsh` NL 解析、`health` 判定规则。
+- **单元测试 & 宿主集成测试**: `make test-cargo`（x86_64）与 `make test-cargo-aarch64`（arm64），覆盖 `abi` 帧往返/兼容、`agentd` 状态机穷举与集成测试（`it` / `m2_ckpt` / `m2_family` / `m3_suspend` / `m3b_quota` / `m6_ha_quota` / `m7_security` / `m10_sandbox_logs` / `m11_stream_cancel` / `m12_worker_openai`）、`agents/worker` 工作区防逃逸与 checkpoint、`librongos` fake server（含 `llm_chat`/`llm_chat_stream`/`llm_cancel`/`logs`）、`gateway` WAL 账本/OpenAI-Anthropic 翻译/SSE 流式/取消/熔断/重试/回落、`agsh` NL 与 `do` 解析、`health` 判定规则。
 - **端到端与专项场景测试**:
   - QEMU 场景：`make test`（x86_64）、`make test-aarch64`（arm64）与 `make test-hvf`（本地推理 smoke），覆盖 `tests/scenarios/` 的 11 个 QEMU 场景（`lifecycle`, `suspend_resume`, `deep_suspend`, `quotas`, `family`, `checkpoint`, `agentd_crash`, `llm_tokens`, `net_probe`, `nl_demo`, `health_demo`）。
   - 生产与板卡专项：`tests/scenarios/ab_update.sh`（M9 A/B 升级与 3 次失败自动回滚，已接入 CI）与 `tests/scenarios/soak_prod.sh`（标准 Linux 宿主并发压测与零泄漏验收）。
@@ -287,6 +292,6 @@ graph LR
 
 ## 当前进度 / Current Progress
 
-- **当前阶段**: 原型期 M1–M5、生产化双形态 M6–M9、安全加固 M10 与 **M11（LLM SSE 流式输出与请求取消）** 已全部完成。
-- **验证状态**: `fde-qa` 验收结论为 **`PASS`**（详见 [.agents/qa-latest.md](file:///Users/rong.zhu/Code/zhurong/rongos/.agents/qa-latest.md)）：双架构 `cargo test`（**89/89**，`-D warnings` 零告警，含 `m10_sandbox_logs.rs` 与 `m11_stream_cancel.rs`）、`mock-upstream` JSON/SSE 双模式实测、QEMU `aarch64` 10 场景、M9 A/B 回滚与 M10 沙箱/日志/鉴权专项验证全部通过；真机物理板卡烧录、真实 Anthropic API 现场三连、systemd `soak_prod.sh`、`x86_64` QEMU 与 `make run-hvf` 人工验收仍待目标环境补档。
-- **已知剩余缺口**: 实体板卡物理烧录与真实远端 API / systemd `soak_prod.sh` 现场验收待目标环境补档；尚无独立 `docs/adr/`。
+- **当前阶段**: 原型期 M1–M5、生产化双形态 M6–M9、安全加固 M10、流式与取消 M11 与 **M12（全模型低成本网关 + `agents/worker` + `agsh do`）** 已全部完成。
+- **验证状态**: `fde-qa` 验收结论为 **`PASS`**（详见 [.agents/qa-latest.md](file:///Users/rong.zhu/Code/zhurong/rongos/.agents/qa-latest.md)）：双架构 `cargo test`（**95/95**，`-D warnings` 零告警，含 `m10_sandbox_logs` / `m11_stream_cancel` / `m12_worker_openai`）、OrbStack Ubuntu Noble 真实 `systemd` + `cgroup v2` + `RONGOS_SANDBOX=1` 现场验收（`soak_prod.sh` 30/30 echo + 10/10 llm-demo 零泄漏 + `agsh do` OpenAI SSE 3 步工具闭环）、QEMU `aarch64` 10 场景、M9 A/B 回滚与干净容器双形态安装均通过。
+- **已知剩余缺口**: 实体 RPi5/RK3588 物理板卡烧录验收、公网真实付费 API Key 现场联调与 `x86_64` QEMU 回归仍待目标硬件/凭据环境补档；尚无独立 `docs/adr/`。
