@@ -141,14 +141,14 @@ make run-hvf
 | `kernel/` | 内核构建输入:`rongos.cfg` 配置片段 + 内核源码树(构建时下载,不入库) |
 | `docs/` | 设计文档与开发计划 |
 
-## 生产部署形态（v0.2.0 一核双发：M6–M12）
+## 生产部署形态（v0.2.1 一核双发：M6–M12）
 
 `rongos` 共享同一套核心（并发 `gateway` + OpenAI/Anthropic 双协议 + WAL 预扣账本、`agentd` 崩溃接管、`SO_PEERCRED` 鉴权、namespaces/私有 tmpfs `/tmp`/非 root UID/`seccomp-bpf` 沙箱、Prometheus/`/healthz`/审计日志、按 `aid` 实时日志与 `agents/worker` + `agsh do` 任务执行层），提供两种发布形态（完整变更见 [CHANGELOG.md](CHANGELOG.md)）：
 
 1. **形态 1（单机生产就绪）— Linux 单机 Agent 运行时**：无需 QEMU/initramfs，直接部署至标准 Linux 发行版或 OrbStack Ubuntu/Debian VM（systemd 托管，自动创建低权限 `rongos-agent` 用户、默认可写工作区 `/var/lib/rongos/workspaces` 与按 `aid` 日志采集）：
    ```sh
    # 从发布包解压目录安装（自动安装 ./bin 与 ./agents 到 /usr/local/bin 与 /opt/rongos/agents）
-   tar -xzf rongos-v0.2.0-linux-aarch64.tar.gz && cd rongos-v0.2.0-linux-aarch64
+   tar -xzf rongos-v0.2.1-linux-aarch64.tar.gz && cd rongos-v0.2.1-linux-aarch64
    sudo ./deploy/install-host.sh
    # 写入模型 API Key（以 DeepSeek/Qwen/OpenRouter 或 Anthropic 为例，模板见 /etc/rongos/gateway.env）
    printf '%s' 'sk-...' | sudo tee /etc/rongos/secrets/llm_key >/dev/null && sudo chmod 600 /etc/rongos/secrets/llm_key
@@ -157,9 +157,9 @@ make run-hvf
    sudo agsh -c "do tokens=4000 -- 检查工作区并生成摘要到 summary.md"
    ```
    也可在源码目录直接指定 release 目录安装（`sudo ./deploy/install-host.sh target/<arch>-unknown-linux-musl/release`）；支持 `agsh -c "agent logs <aid> [lines|-f]"` 查看或实时跟随托管 agent 输出。
-2. **形态 2（Preview）— 独立 AI OS 镜像与真板卡工具链**：`rongos-v0.2.0-os-aarch64-preview.tar.gz` 含自有极简 Linux 内核与 `initramfs`（可经 `make run-hvf` / QEMU 启动直进 `rongos>`），以及 GPT 四分区（`BOOT` + 只读 `ROOT_A`/`ROOT_B` + 可写 `DATA`）+ A/B 原子升级与 3 次失败自动回滚工具链（支持通用 aarch64 / Raspberry Pi 5 / RK3588，待真板卡硬件验收），详见 [board/README.md](board/README.md)。
+2. **形态 2（Preview）— 独立 AI OS 镜像与真板卡工具链**：`rongos-v0.2.1-os-aarch64-preview.tar.gz` 含自有极简 Linux 内核与 `initramfs`（可经 `make run-hvf` / QEMU 启动直进 `rongos>`），以及 GPT 四分区（`BOOT` + 只读 `ROOT_A`/`ROOT_B` + 可写 `DATA`）+ A/B 原子升级与 3 次失败自动回滚工具链（支持通用 aarch64 / Raspberry Pi 5 / RK3588，待真板卡硬件验收），详见 [board/README.md](board/README.md)。
 
-> 构建本地双形态发布归档与 `SHA256SUMS`：`./deploy/package-release.sh v0.2.0 dist`。
+> 构建本地双形态发布归档与 `SHA256SUMS`：`./deploy/package-release.sh v0.2.1 dist`。
 
 ## 里程碑
 

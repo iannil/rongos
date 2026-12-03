@@ -2,6 +2,11 @@
 
 All notable changes to `rongos` are documented in this file.
 
+## [0.2.1] - 2026-12-03
+
+### Fixed
+- 修复 `agentd` 在存在处于 `Zombie` 10 秒宽限期的 agent 时发生重启会遗留孤儿空 cgroup 目录的问题（F4）：新增 `cgroup::sweep_orphans` / `sweep_orphans_in`，在 `agentd` 启动恢复 `adopt_live` 后安全清扫 `/sys/fs/cgroup/agents/*` 下不再归属任何活体/接管 agent 的孤儿空目录（仅非递归 `rmdir`，绝不误伤活体进程或非 Aid 目录），并补充单元测试 `sweep_orphans_removes_only_empty_untracked_aid_dirs`。
+
 ## [0.2.0] - 2026-12-03
 
 **OS-as-Agent 单机生产就绪版本**（在 `v0.1.0` 生产底座之上补齐 M12 全模型低成本网关、`agents/worker` 任务执行器、`agsh do` 实时流式任务入口，并完成真实 DeepSeek API + OrbStack Ubuntu `systemd`/`cgroup v2` 现场验收）。

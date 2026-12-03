@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -18,7 +18,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-ckpt"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "abi",
  "librongos",
@@ -26,21 +26,21 @@ dependencies = [
 
 [[package]]
 name = "agent-counter"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "librongos",
 ]
 
 [[package]]
 name = "agent-echo"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "librongos",
 ]
 
 [[package]]
 name = "agent-health"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "abi",
  "libc",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "agent-llm-demo"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "abi",
  "librongos",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "agent-llm-loop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "abi",
  "librongos",
@@ -65,21 +65,21 @@ dependencies = [
 
 [[package]]
 name = "agent-longrun"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "librongos",
 ]
 
 [[package]]
 name = "agent-memhog"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "librongos",
 ]
 
 [[package]]
 name = "agent-parent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "abi",
  "librongos",
@@ -87,14 +87,14 @@ dependencies = [
 
 [[package]]
 name = "agent-spin"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "librongos",
 ]
 
 [[package]]
 name = "agent-worker"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "abi",
  "librongos",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "agentd"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "abi",
  "gateway",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "agsh"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "abi",
  "librongos",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "gateway"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "abi",
  "libc",
@@ -253,7 +253,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "librongos"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "abi",
  "libc",

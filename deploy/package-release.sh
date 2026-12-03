@@ -4,7 +4,7 @@
 # 形态 2 (Preview): 独立 AI OS aarch64 镜像与板卡 A/B 固件工具链
 set -euo pipefail
 
-VERSION="${1:-v0.2.0}"
+VERSION="${1:-v0.2.1}"
 OUT_DIR="${2:-dist}"
 AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker"
 
