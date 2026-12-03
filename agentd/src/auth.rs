@@ -1,7 +1,7 @@
-//! 统一 SO_PEERCRED 鉴权(M7):
-//! - Checkpoint:托管 agent 只能为自身 aid 上报检查点,严禁冒充他人 aid(返 EPERM);
-//! - Kill / Suspend / Resume:托管 agent 仅可控制自身、活体子树后代,或自身为 privileged
-//!   服务 agent(如 health);非托管调用方(agsh/运维)须与 agentd 同 UID 或为 root(uid=0)。
+//! 统一 SO_PEERCRED 鉴权(M7/M10):
+//! - Checkpoint:托管 agent(含其派生子进程)只能为自身 aid 上报检查点,严禁冒充他人 aid(返 EPERM);
+//! - Kill / Suspend / Resume / Logs:托管 agent(含其派生子进程)仅可操作自身、活体子树后代,
+//!   或自身为 privileged 服务 agent(如 health);非托管调用方(agsh/运维)须与 agentd 同 UID 或为 root(uid=0)。
 
 use crate::table::Table;
 use abi::Aid;
@@ -57,8 +57,38 @@ fn is_descendant(table: &Table, ancestor: Aid, target: Aid) -> bool {
     false
 }
 
+/// 从 /proc/<pid>/status 读取 PPid(用于防托管 agent 通过 fork 子进程绕过 SO_PEERCRED 归属识别)
+fn read_ppid(pid: u32) -> Option<u32> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// 解析对端 PID 所属的托管 agent(直接匹配或沿 /proc/<pid>/status PPid 祖先链匹配)
+fn find_caller_agent<'a>(table: &'a Table, pid: u32) -> Option<&'a crate::table::Agent> {
+    if let Some(a) = table.agents.values().find(|a| a.pid == Some(pid)) {
+        return Some(a);
+    }
+    let mut cur = pid;
+    for _ in 0..64 {
+        let ppid = read_ppid(cur)?;
+        if ppid <= 1 || ppid == cur {
+            return None;
+        }
+        if let Some(a) = table.agents.values().find(|a| a.pid == Some(ppid)) {
+            return Some(a);
+        }
+        cur = ppid;
+    }
+    None
+}
+
 /// 校验 Checkpoint 调用者身份:
-/// 若 peer_pid 对应表中某个托管 agent,则其 aid 必须等于 req_aid;
+/// 若 peer_pid(或其祖先)对应表中某个托管 agent,则其 aid 必须等于 req_aid;
 /// 非托管调用方(如测试夹具/运维工具)须 uid == 0 或与 agentd 同 uid。
 pub fn authorize_checkpoint(
     table: &Table,
@@ -69,7 +99,7 @@ pub fn authorize_checkpoint(
     let Some(c) = cred else {
         return Ok(());
     };
-    if let Some(caller) = table.agents.values().find(|a| a.pid == Some(c.pid)) {
+    if let Some(caller) = find_caller_agent(table, c.pid) {
         if caller.aid != req_aid {
             return Err(format!(
                 "越权 checkpoint: pid={} 属于 aid={}, 不得冒充 aid={req_aid}",
@@ -85,8 +115,8 @@ pub fn authorize_checkpoint(
     }
 }
 
-/// 校验 Kill / Suspend / Resume 控制权:
-/// - 若调用者是托管 agent:仅允许操作自身、自身子树后代、或调用者具有 privileged=true;
+/// 校验 Kill / Suspend / Resume / Logs 控制权:
+/// - 若调用者(或其祖先)是托管 agent:仅允许操作自身、自身子树后代、或调用者具有 privileged=true;
 /// - 若调用者不是托管 agent(agsh/运维):须 uid == 0 或与 agentd 同 uid。
 pub fn authorize_control(
     table: &Table,
@@ -97,7 +127,7 @@ pub fn authorize_control(
     let Some(c) = cred else {
         return Ok(());
     };
-    if let Some(caller) = table.agents.values().find(|a| a.pid == Some(c.pid)) {
+    if let Some(caller) = find_caller_agent(table, c.pid) {
         if caller.privileged || caller.aid == target_aid || is_descendant(table, caller.aid, target_aid) {
             return Ok(());
         }

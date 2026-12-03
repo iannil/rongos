@@ -152,6 +152,9 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
             Response::List(snap)
         }
         Request::Logs { aid, tail_lines } => {
+            if let Err(msg) = crate::auth::authorize_control(&ctx.table.lock().unwrap(), cred, aid, daemon_uid) {
+                return Response::Err { code: abi::EPERM, message: msg };
+            }
             let Some(dir) = &ctx.agent_log_dir else {
                 return Response::Err {
                     code: abi::EINVAL,
@@ -159,17 +162,8 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 };
             };
             let path = dir.join(format!("{aid}.log"));
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let limit = if tail_lines == 0 { 100 } else { tail_lines };
-                    let lines: Vec<&str> = text.lines().collect();
-                    let start = lines.len().saturating_sub(limit);
-                    let mut out = lines[start..].join("\n");
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    Response::Logs(out)
-                }
+            match read_log_tail(&path, tail_lines, MAX_LOG_READ_BYTES) {
+                Ok(out) => Response::Logs(out),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     Response::Err { code: abi::ESRCH, message: format!("无此 agent 日志: {aid}") }
                 }
@@ -890,4 +884,78 @@ fn publish(ctx: &Arc<Ctx>) {
     procexport::sync(&ctx.proc_dir, &snap);
     let _ = crate::runtime::save_runtime(&ctx.runtime_path, &rt_snap);
     ctx.cv.notify_all();
+}
+
+/// M10 加固:单次 `Request::Logs` 尾部读取上限(1 MiB,远低于 abi::MAX_FRAME_BYTES=16 MiB)
+const MAX_LOG_READ_BYTES: usize = 1024 * 1024;
+
+/// 仅读取日志文件尾部至多 `max_bytes` 字节再截取末 `tail_lines` 行(0 默认 100 行),
+/// 防止超大日志把 agentd 撑爆或超出 UDS 帧上限;非 UTF-8 字节做 lossy 转换。
+fn read_log_tail(path: &Path, tail_lines: usize, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let max_u64 = max_bytes as u64;
+    let truncated = len > max_u64;
+    if truncated {
+        f.seek(SeekFrom::End(-(max_bytes as i64)))?;
+    }
+    let mut buf = Vec::with_capacity((len.min(max_u64)) as usize);
+    f.take(max_u64).read_to_end(&mut buf)?;
+    let raw = String::from_utf8_lossy(&buf);
+    // 截断读取落到行中时丢弃首条残行,保证输出整行边界清晰
+    let text = if truncated {
+        match raw.find('\n') {
+            Some(pos) => &raw[pos + 1..],
+            None => raw.as_ref(),
+        }
+    } else {
+        raw.as_ref()
+    };
+    let limit = if tail_lines == 0 { 100 } else { tail_lines };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(limit);
+    let mut out = lines[start..].join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_log_tail_bounds_large_files_and_handles_non_utf8() {
+        let dir = std::env::temp_dir().join(format!("rongos-logtail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("1.log");
+
+        // 写 50 行日志,总长约 650B;用 max_bytes=120 验证尾部有界读取与整行对齐
+        let mut content = String::new();
+        for i in 1..=50 {
+            content.push_str(&format!("line-{i:02}-payload\n"));
+        }
+        std::fs::write(&p, &content).unwrap();
+
+        let tail2 = read_log_tail(&p, 2, 120).unwrap();
+        assert_eq!(tail2, "line-49-payload\nline-50-payload\n");
+
+        let tail_all_window = read_log_tail(&p, 100, 120).unwrap();
+        assert!(tail_all_window.len() <= 120);
+        assert!(tail_all_window.ends_with("line-50-payload\n"));
+        assert!(tail_all_window.lines().all(|l| l.starts_with("line-")), "不应出现截断半行: {tail_all_window:?}");
+
+        // 非 UTF-8 字节不得报错
+        let bin = dir.join("2.log");
+        std::fs::write(&bin, b"ok\n\xff\xfe-bad\nlast\n").unwrap();
+        let out = read_log_tail(&bin, 2, 1024).unwrap();
+        assert!(out.ends_with("last\n"));
+        assert_eq!(out.lines().count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

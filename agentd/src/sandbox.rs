@@ -193,26 +193,32 @@ pub unsafe fn apply_in_child(policy: &SandboxPolicy, seccomp_prog: Option<&Secco
     if ns_flags != 0 && libc::unshare(ns_flags) != 0 {
         return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
     }
-    // M10:mount namespace 私有化 + 为 agent 挂载独立私有 tmpfs /tmp(隔离宿主 /tmp)
+    // M10:mount namespace 私有化 + 为 agent 挂载独立私有 tmpfs /tmp(隔离宿主 /tmp,失败即 fail-closed)
     if policy.isolate_mnt {
         let root_c = b"/\0".as_ptr() as *const libc::c_char;
-        let _ = libc::mount(
+        if libc::mount(
             std::ptr::null(),
             root_c,
             std::ptr::null(),
             libc::MS_REC | libc::MS_PRIVATE,
             std::ptr::null(),
-        );
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
+        }
         let tmp_c = b"/tmp\0".as_ptr() as *const libc::c_char;
         let tmpfs_c = b"tmpfs\0".as_ptr() as *const libc::c_char;
         let opts_c = b"mode=1777,size=64m\0".as_ptr() as *const libc::c_void;
-        let _ = libc::mount(
+        if libc::mount(
             tmpfs_c,
             tmp_c,
             tmpfs_c,
             libc::MS_NOSUID | libc::MS_NODEV,
             opts_c,
-        );
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
+        }
     }
     if let Some(gid) = policy.gid {
         if libc::setgid(gid) != 0 {
