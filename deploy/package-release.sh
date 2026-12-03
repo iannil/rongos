@@ -60,7 +60,7 @@ package_runtime() {
   chmod 755 "$stage/deploy/install-host.sh"
   cp deploy/systemd/*.service "$stage/deploy/systemd/"
   cp deploy/config/*.env.example "$stage/deploy/config/"
-  cp README.md CHANGELOG.md "$stage/"
+  cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$stage/"
   printf '%s\n' "$VERSION" > "$stage/VERSION"
 
   assert_no_secrets "$stage"
@@ -82,7 +82,7 @@ package_os_preview() {
   mkdir -p "$stage/boot"
   cp build-aarch64/Image build-aarch64/initramfs.cpio.gz "$stage/boot/"
   cp -R board "$stage/board"
-  cp README.md CHANGELOG.md "$stage/"
+  cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$stage/"
   printf '%s\n' "$VERSION" > "$stage/VERSION"
 
   assert_no_secrets "$stage"

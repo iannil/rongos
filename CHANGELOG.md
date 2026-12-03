@@ -18,7 +18,9 @@ All notable changes to `rongos` are documented in this file.
 - **独立板卡 AI OS 工具链（M9）**：GPT 四分区（`BOOT` / `ROOT_A` RO / `ROOT_B` RO / `DATA` rw）构建脚本 `mk-board-image.sh`、SHA-256 A/B 原子升级与 3 次启动失败自动回滚（`rongos-ab-update.sh` / `rongos-boot-confirm.sh` + `tests/scenarios/ab_update.sh`）、RPi5/RK3588 BSP 配置与内核符号对齐。
 - **多轮、Tool-Calling、SSE 流式与取消（M10–M11）**：`librongos::llm_chat`、`llm_chat_stream`、`llm_chat_stream_with_id`、`llm_cancel`（`ECANCELED=125`）；`gateway` Anthropic/OpenAI 双协议 SSE 解析、`StreamRegistry` `SO_PEERCRED` 取消鉴权、取消时精准结算/释放预扣、零 chunk 前失败无缝回落本地 OpenAI SSE、Prometheus 流式/取消指标与 `mock-upstream` SSE 支持；CLI `--version` 输出与 `deploy/package-release.sh` 双形态打包脚本。
 
+### License
+- 采用 **MIT OR Apache-2.0** 双许可（见 `LICENSE-MIT` / `LICENSE-APACHE`），并附 `THIRD_PARTY_NOTICES.md` 说明独立 OS 镜像中 Linux 内核（GPL-2.0）、BusyBox（GPL-2.0）等第三方组件来源与授权。
+
 ### Known Limitations
-- **许可证待定**：仓库暂未包含 `LICENSE` 文件，公开发布前需明确法律授权协议。
 - **单机边界**：不涵盖多机分布式编排、跨节点迁移、GUI 或真 Linux 内核 syscall 补丁。
 - **外部/硬件验证边界**：`x86_64` 与 `aarch64` 双架构 89 项单元/集成测试（`-D warnings` 零告警）、QEMU `aarch64` 10 场景、M9 A/B 回滚脚本及干净容器双形态安装/启动均已实测通过；实体 RPi5/RK3588 板卡物理烧录、真实 Anthropic API Key 现场三连与标准 Linux systemd `soak_prod.sh` 仍待目标硬件/凭据环境补档。

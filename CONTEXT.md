@@ -270,7 +270,7 @@ graph LR
 
 - **README**: [README.md](file:///Users/rong.zhu/Code/zhurong/rongos/README.md) 维护快速开始、测试命令、演示流程、目录布局与里程碑勾选。
 - **设计文档**: 历史设计归档于 `docs/superpowers/specs/` 与 `docs/superpowers/plans/`；后续 FDE 迭代以根目录 `REQUIREMENTS.md` + `CONTEXT.md` 为蓝图主入口，验收证据归档于 `.agents/qa-latest.md`。
-- **缺口 `[gap]`**: 仓库已补齐 [CHANGELOG.md](file:///Users/rong.zhu/Code/zhurong/rongos/CHANGELOG.md)，尚无 `LICENSE`（公开发布前待用户选定法律授权）与独立 `docs/adr/`。
+- **缺口 `[gap]`**: 仓库已补齐 [CHANGELOG.md](file:///Users/rong.zhu/Code/zhurong/rongos/CHANGELOG.md)、[LICENSE-MIT](file:///Users/rong.zhu/Code/zhurong/rongos/LICENSE-MIT)、[LICENSE-APACHE](file:///Users/rong.zhu/Code/zhurong/rongos/LICENSE-APACHE) 与 [THIRD_PARTY_NOTICES.md](file:///Users/rong.zhu/Code/zhurong/rongos/THIRD_PARTY_NOTICES.md)；尚无独立 `docs/adr/`。
 
 ---
 
@@ -289,4 +289,4 @@ graph LR
 
 - **当前阶段**: 原型期 M1–M5、生产化双形态 M6–M9、安全加固 M10 与 **M11（LLM SSE 流式输出与请求取消）** 已全部完成。
 - **验证状态**: `fde-qa` 验收结论为 **`PASS`**（详见 [.agents/qa-latest.md](file:///Users/rong.zhu/Code/zhurong/rongos/.agents/qa-latest.md)）：双架构 `cargo test`（**89/89**，`-D warnings` 零告警，含 `m10_sandbox_logs.rs` 与 `m11_stream_cancel.rs`）、`mock-upstream` JSON/SSE 双模式实测、QEMU `aarch64` 10 场景、M9 A/B 回滚与 M10 沙箱/日志/鉴权专项验证全部通过；真机物理板卡烧录、真实 Anthropic API 现场三连、systemd `soak_prod.sh`、`x86_64` QEMU 与 `make run-hvf` 人工验收仍待目标环境补档。
-- **已知剩余缺口**: 仓库尚无 `LICENSE`（公开开源前待用户选定）与 `docs/adr/`；实体板卡物理烧录与真实远端 API / systemd `soak_prod.sh` 现场验收待目标环境补档。
+- **已知剩余缺口**: 实体板卡物理烧录与真实远端 API / systemd `soak_prod.sh` 现场验收待目标环境补档；尚无独立 `docs/adr/`。

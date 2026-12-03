@@ -170,3 +170,7 @@ make run-hvf
 - [x] M9 形态 2(真板卡独立 AI OS):GPT 四分区 RO rootfs + A/B 原子升级与自动回滚 + RPi5/RK3588 BSP 配置 + 内核安全符号对齐
 - [x] M10 生产安全收口与业务原语增强:`CLONE_NEWNS` 私有挂载/tmpfs `/tmp`(fail-closed)、`rongos-agent` 非 root 降权、按 `aid` 日志(`SO_PEERCRED` 鉴权与尾部有界读取)与 `agsh agent logs`、多轮/tool-calling `llm_chat`
 - [x] M11 LLM 流式输出(SSE)与请求取消(cancel):`abi` 流式/取消帧(`ECANCELED`)、`gateway` Anthropic/OpenAI SSE 透传与 `SO_PEERCRED` 取消注册表、取消精准结算/释放预扣、Prometheus 流式/取消指标与 `librongos::llm_chat_stream`/`llm_cancel`
+
+## 许可证
+
+`rongos` 自研源码采用 **MIT OR Apache-2.0** 双许可（任选其一，见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)）。独立 OS 镜像与可选模型盘涉及的第三方组件授权（Linux LTS 内核 GPL-2.0、BusyBox GPL-2.0 等）见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

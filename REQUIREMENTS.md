@@ -126,6 +126,6 @@ stateDiagram-v2
 |---|---|---|---|
 | G1 | 人工与硬件验收缺口 | 真实 Anthropic API Key 三连、`make run-hvf` 现场 NL/health 体验与实体 RPi5/RK3588 板卡烧录冷启验收依赖外部凭据/硬件，无自动化归档记录 | 待接入硬件/凭据后经 `fde-qa` 补档 |
 | G2 | 历史近似（已收口） | `health` 的 `wall_ms` 已在 M8（`7b2fefe`）改为优先读取 `/proc/<pid>/stat` + `/proc/uptime` 真实进程运行时间，并增加白名单与 30s 冷却 | ✅ 已收口（M8） |
-| G3 | 工程化缺口（已收口） | GitHub Actions 双架构 CI（`.github/workflows/ci.yml`）已在 M8 落地，`CHANGELOG.md` 与双形态打包脚本 `deploy/package-release.sh` 已于 `v0.1.0` 补齐；仓库仍待用户选定 `LICENSE` | CI / CHANGELOG ✅ 已收口；`LICENSE` 待用户决策 |
+| G3 | 工程化缺口（已收口） | GitHub Actions 双架构 CI（`.github/workflows/ci.yml`）、`CHANGELOG.md`、`MIT OR Apache-2.0` 双许可、`THIRD_PARTY_NOTICES.md` 与 `deploy/package-release.sh` 均已收口 | ✅ 已收口（`v0.1.0`） |
 | G4 | M8 遗留功能缺口（已收口） | M11 已实现 `llm_chat_stream` / `llm_cancel`、`gateway` Anthropic/OpenAI SSE 流式透传、回调/显式双路径取消与精准预扣结算/释放，并经 `m11_stream_cancel.rs` 双架构验证 | ✅ 已收口（M11） |
 | G5 | M10 安全与测试缺口（已收口） | ① `Request::Logs` 已接入 `authorize_control`（含 `PPid` 祖先链防 `fork` 绕过）与 1 MiB 尾部有界读取 `read_log_tail`；② `agentd/src/sandbox.rs` 对 `CLONE_NEWNS` 挂载失败已改为 `fail-closed`；③ 已新增 `agentd/tests/m10_sandbox_logs.rs` 与 `librongos` M10 单测 | ✅ 已收口并双架构复验通过 |

@@ -2,6 +2,7 @@
 name = "librongos"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 abi = { workspace = true }
