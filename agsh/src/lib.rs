@@ -133,6 +133,10 @@ enum Flow {
 
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(|s| s.as_str()), Some("--version" | "-V")) {
+        println!("agsh {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.first().map(|s| s == "-c").unwrap_or(false) {
         let script = args.get(1).cloned().unwrap_or_default();
         // 三态(M1 遗留修复):exit → 0;命令错误 → 1;成功 → 0

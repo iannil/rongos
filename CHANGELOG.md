@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to `rongos` are documented in this file.
+
+## [0.1.0] - 2026-12-03
+
+首个“一核双发”里程碑版本（覆盖 M1–M11 全部核心能力）：
+- **形态 1（Beta）— Linux 单机 Agent 运行时**：`rongos-v0.1.0-linux-{x86_64,aarch64}.tar.gz`，可直接安装至标准 Linux 发行版或 OrbStack Ubuntu/Debian VM（systemd 托管），提供 OS 级 Agent 生命周期、沙箱隔离、Token 预算账本与可观测能力。
+- **形态 2（Preview）— 独立 AI OS 镜像与板卡固件工具链**：`rongos-v0.1.0-os-aarch64-preview.tar.gz`，含自有极简 Linux LTS 内核、`initramfs`（开机直进 `rongos>` `agsh`）与 GPT 四分区 RO rootfs A/B 升级工具链（RPi5 / RK3588 BSP 模板；待实体板卡物理烧录验收）。
+
+### Added
+- **Agent 生命周期与父子治理（M1–M2）**：`abi` 原语契约、`librongos` UDS shim、`agentd` 状态机与 `/proc/fs/agents` 导出、`agsh` REPL/批处理入口；CPU/内存/墙钟配额强制、父子 `inherit` 0 感知 `min` 继承、`kill tree` 级联终止、孤儿重挂、10s 僵尸兜底回收、协作式原子 `checkpoint` 与 bundle 路径逃逸防线。
+- **跨重启深度挂起与推理网关（M3a–M3b）**：`SIGUSR1` + `checkpoint_suspend` 协作深挂起、`entry.toml` 跨重启重建 `SUSPENDED deep=1` 与 `RONGOS_CHECKPOINT` 注入续跑；平级 `gateway` 守护进程、`SO_PEERCRED` PID→AID 防伪、持久化 Token 账本与 `QuotaExceeded`（exit 3）。
+- **双架构与本地智能层（M4–M5）**：`x86_64` 与 `aarch64` 全静态 musl 构建与 QEMU 双架构回归；ext4 独立模型盘（`llama-server` + `Qwen3-0.6B`）、`agsh` 三档 NL 入口（`on`/`mock`/`off`）、无特权后门的 `health` 自治服务 Agent、`gateway` opt-in 本地回落与 Apple Silicon `hvf` 演示通路。
+- **并发与高可用底座（M6）**：`gateway` 有界并发连接池（64）、瞬态重试与熔断器、纯 Rust append-only JSONL WAL（`ledger.jsonl`）+ 预扣/结算/释放防并发超刷；`agentd` 运行时快照崩溃接管（re-adopt）；补齐 `pids.max` 与 `disk_bytes` 配额。
+- **安全沙箱与统一鉴权（M7 / M10）**：Linux namespaces（`CLONE_NEWNET` 默认断外网、`CLONE_NEWUTS`/`IPC`、`CLONE_NEWNS` + 64MiB 私有 tmpfs `/tmp` 且挂载失败 `fail-closed`）、`rongos-agent` 非 root UID/GID 降权、`PR_SET_NO_NEW_PRIVS`、双架构零依赖 `seccomp-bpf` 黑名单；统一 `SO_PEERCRED` + `PPid` 祖先链防 `fork` 绕过鉴权；外部密钥文件 `RONGOS_ANTHROPIC_KEY_FILE` 与纯 Rust SHA-256 bundle 完整性校验。
+- **生产部署、可观测与日志（M8 / M10）**：`deploy/install-host.sh`、systemd unit 与 env 配置模板；`agentd`/`gateway` Prometheus `/metrics`、`/healthz` 与轮转 JSONL 审计日志；`health` 真实 `/proc/<pid>/stat` 运行时间、名称白名单与 30s 冷却；按 `aid` 采集 stdout/stderr（`0600`）、`Request::Logs` 鉴权与 1 MiB 尾部有界读取、`agsh agent logs <aid> [lines]`；GitHub Actions 双架构 CI 与 `soak_prod.sh` 宿主压测脚本。
+- **独立板卡 AI OS 工具链（M9）**：GPT 四分区（`BOOT` / `ROOT_A` RO / `ROOT_B` RO / `DATA` rw）构建脚本 `mk-board-image.sh`、SHA-256 A/B 原子升级与 3 次启动失败自动回滚（`rongos-ab-update.sh` / `rongos-boot-confirm.sh` + `tests/scenarios/ab_update.sh`）、RPi5/RK3588 BSP 配置与内核符号对齐。
+- **多轮、Tool-Calling、SSE 流式与取消（M10–M11）**：`librongos::llm_chat`、`llm_chat_stream`、`llm_chat_stream_with_id`、`llm_cancel`（`ECANCELED=125`）；`gateway` Anthropic/OpenAI 双协议 SSE 解析、`StreamRegistry` `SO_PEERCRED` 取消鉴权、取消时精准结算/释放预扣、零 chunk 前失败无缝回落本地 OpenAI SSE、Prometheus 流式/取消指标与 `mock-upstream` SSE 支持；CLI `--version` 输出与 `deploy/package-release.sh` 双形态打包脚本。
+
+### Known Limitations
+- **许可证待定**：仓库暂未包含 `LICENSE` 文件，公开发布前需明确法律授权协议。
+- **单机边界**：不涵盖多机分布式编排、跨节点迁移、GUI 或真 Linux 内核 syscall 补丁。
+- **外部/硬件验证边界**：`x86_64` 与 `aarch64` 双架构 89 项单元/集成测试（`-D warnings` 零告警）、QEMU `aarch64` 10 场景、M9 A/B 回滚脚本及干净容器双形态安装/启动均已实测通过；实体 RPi5/RK3588 板卡物理烧录、真实 Anthropic API Key 现场三连与标准 Linux systemd `soak_prod.sh` 仍待目标硬件/凭据环境补档。

@@ -3,6 +3,10 @@ use gateway::Config;
 use std::path::Path;
 
 fn main() {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("rongos-gateway {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let upstream_url = std::env::var("RONGOS_LLM_UPSTREAM")
         .unwrap_or_else(|_| "https://api.anthropic.com/v1/messages".into());
     // M7:优先从外部密钥文件(RONGOS_ANTHROPIC_KEY_FILE,如 tmpfs /run/secrets/anthropic_key)读取,

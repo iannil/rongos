@@ -1,6 +1,6 @@
 # rongos — 需求规格说明（逆向建模）
 
-> 本文档由 `fde-architect` 基于现有代码库（HEAD `a610f3a`）与 `docs/superpowers/specs/` 逆向提炼，将已交付的 M1–M5 固化为 FDE 流程基线。
+> 本文档最初由 `fde-architect` 基于 `a610f3a` 逆向提炼，已于 2026-12-01 由 `fde-reconcile` 校准至代码库 `HEAD b002e33`（M1–M10）。
 > 标注约定：`[observed]` = 代码与既有 spec 明确实证；`[inferred]` = 基于代码结构推断；`[gap]` = 已知缺口或未决项。
 
 ---
@@ -103,25 +103,29 @@ stateDiagram-v2
 
 ---
 
-## 6. 生产化演进需求（M6–M9，双形态支持）`[observed / confirmed]`
+## 6. 生产化演进需求（M6–M11，双形态支持与原语收口）`[observed]`
 
 生产目标同时支持两种交付形态，共享同一套核心引擎（`abi` / `librongos` / `agentd` / `gateway` / `agsh` / `agents/health`）：
 - **形态 1 — 服务器 / 边缘 Agent 运行时**：可直接运行在标准 Linux 发行版（systemd / 宿主进程），无需 QEMU / 定制 initramfs。
 - **形态 2 — 真板卡独立 AI OS**：可烧录至 aarch64 真板卡（首个参考平台：通用 aarch64 + Raspberry Pi 5 / RK3588）的独立系统镜像（RO rootfs + A/B 升级 + 裸机原生 `llama-server`）。
 
-| 里程碑 | 范围 | 核心需求 |
-|---|---|---|
-| **M6** | 并发与高可用底座（共享核心） | `gateway` 并发化（多线程/异步、超时、重试、熔断）；纯 Rust append-only JSONL journal + 定期快照账本（预扣/结算防并发超刷）；`agentd` 崩溃后运行时表持久化与 cgroup re-adopt；补齐 `pids.max` 与磁盘配额 |
-| **M7** | 安全沙箱与权限边界（共享核心） | Linux namespaces（pid/mnt/net/user）+ 非 root 降权 + seccomp-bpf；agent 默认无外网（强制经 `gateway` 出站）；`agentd`/`gateway` 统一 `SO_PEERCRED`/`pidfd` 鉴权；外部密钥注入（移出 initramfs）+ bundle 完整性校验 |
-| **M8** | 服务器 / 边缘运行时（形态 1） | 标准 Linux 宿主部署（systemd unit + 配置文件 + 平滑重启）；按 `aid` 结构化日志轮转、Prometheus 指标与审计日志；`llm_call` 流式 / cancel / tool-calling 透传；`health` 精确内核指标 + 防误杀；自动化 CI + 长稳压测 |
-| **M9** | 真板卡独立 AI OS（形态 2） | 只读根文件系统（RO rootfs）+ 独立持久/模型分区 + A/B 原子升级与回滚；参考板卡 BSP（内核配置、设备树、引导链）与裸机原生 `llama-server`；真机冷启/断电恢复/本地推理端到端验收 |
+| 里程碑 | 范围 | 核心需求 | 实现状态 |
+|---|---|---|---|
+| **M6** | 并发与高可用底座（共享核心） | `gateway` 并发化（有界并发、超时、重试、熔断）；纯 Rust append-only JSONL journal + 定期快照账本（预扣/结算防并发超刷）；`agentd` 崩溃后运行时表持久化与 cgroup re-adopt；补齐 `pids.max` 与磁盘配额 | 已实现（`49a94c1`） |
+| **M7** | 安全沙箱与权限边界（共享核心） | Linux namespaces（`CLONE_NEWNET/UTS/IPC`）+ 非 root 降权 + `seccomp-bpf`；agent 默认无外网（强制经 `gateway` 出站）；`agentd`/`gateway` 统一 `SO_PEERCRED` 鉴权；外部密钥注入（`RONGOS_ANTHROPIC_KEY_FILE`）+ SHA-256 bundle 完整性校验 | 已实现（`ff75dd9`） |
+| **M8** | 服务器 / 边缘运行时（形态 1） | 标准 Linux 宿主部署（systemd unit + 配置文件 + `install-host.sh`）；Prometheus `/metrics`、`/healthz` 与轮转审计日志；`health` 精确内核指标与白名单/冷却防误杀；自动化 CI + `soak_prod.sh` 压测；`llm_call` 流式 / cancel / tool-calling 透传 | 已全部收口（基础落于 `7b2fefe`+`057018b`，tool-calling 落于 M10，流式/cancel 落于 M11） |
+| **M9** | 真板卡独立 AI OS（形态 2） | 只读根文件系统（RO rootfs）+ 独立持久/模型分区 + A/B 原子升级与 3 次失败回滚；参考板卡 BSP（RPi5 / RK3588 内核配置、引导模板）与裸机原生 `llama-server`；真机冷启/断电恢复/本地推理端到端验收 | 已实现（`9b67c88`；真机物理烧录待硬件现场验收） |
+| **M10** | 生产安全收口与业务原语增强 | `CLONE_NEWNS` 挂载命名空间私有化 + 独立 tmpfs `/tmp`（fail-closed）；`install-host.sh` 自动创建 `rongos-agent` 非 root 用户；按 `aid` 采集 stdout/stderr 日志与 `agsh agent logs`（含 `SO_PEERCRED` 鉴权与尾部有界读取）；`librongos::llm_chat` 多轮 `messages` / `tools`（tool-calling）与按请求模型覆盖 | 已实现并双架构复验通过 |
+| **M11** | LLM 流式输出（SSE）与请求取消（cancel） | `abi` 新增 `ECANCELED`/`LlmStream`/`Cancel`/`LlmChunk`/`LlmDone`；`gateway` Anthropic/OpenAI 双协议 SSE 透传、`StreamRegistry` `SO_PEERCRED` 取消鉴权、取消时精准结算/释放预扣、零 chunk 前失败回落本地 SSE、Prometheus 流式/取消指标与 `mock-upstream` SSE；`librongos::llm_chat_stream`/`llm_cancel` | 已实现并双架构复验通过 |
 
 ---
 
 ## 7. 已知缺口与待决项 `[gap]`
 
-| # | 类别 | 描述 | 来源 / 建议 |
+| # | 类别 | 描述 | 状态 / 建议 |
 |---|---|---|---|
-| G1 | 人工验收缺口 | M4/M5 真实 API Key 三连（真实 Anthropic 上游 + DEEP 跨重启账本）及 `make run-hvf` 现场 NL/health 质量验收属人工项，无自动化归档记录 | 可经 `fde-qa` 建立验收记录 |
-| G2 | 已知设计近似（M8 收口） | `health` 的 `wall_ms` 目前以 `(当前轮 - 首见轮) × 5000ms` 估算，将在 M8 替换为真实内核/cgroup 指标 | M8 里程碑覆盖 |
-| G3 | 工程化缺口（M8 收口） | 尚无 `CHANGELOG.md` 与 GitHub Actions CI 配置 | M8 里程碑覆盖 |
+| G1 | 人工与硬件验收缺口 | 真实 Anthropic API Key 三连、`make run-hvf` 现场 NL/health 体验与实体 RPi5/RK3588 板卡烧录冷启验收依赖外部凭据/硬件，无自动化归档记录 | 待接入硬件/凭据后经 `fde-qa` 补档 |
+| G2 | 历史近似（已收口） | `health` 的 `wall_ms` 已在 M8（`7b2fefe`）改为优先读取 `/proc/<pid>/stat` + `/proc/uptime` 真实进程运行时间，并增加白名单与 30s 冷却 | ✅ 已收口（M8） |
+| G3 | 工程化缺口（已收口） | GitHub Actions 双架构 CI（`.github/workflows/ci.yml`）已在 M8 落地，`CHANGELOG.md` 与双形态打包脚本 `deploy/package-release.sh` 已于 `v0.1.0` 补齐；仓库仍待用户选定 `LICENSE` | CI / CHANGELOG ✅ 已收口；`LICENSE` 待用户决策 |
+| G4 | M8 遗留功能缺口（已收口） | M11 已实现 `llm_chat_stream` / `llm_cancel`、`gateway` Anthropic/OpenAI SSE 流式透传、回调/显式双路径取消与精准预扣结算/释放，并经 `m11_stream_cancel.rs` 双架构验证 | ✅ 已收口（M11） |
+| G5 | M10 安全与测试缺口（已收口） | ① `Request::Logs` 已接入 `authorize_control`（含 `PPid` 祖先链防 `fork` 绕过）与 1 MiB 尾部有界读取 `read_log_tail`；② `agentd/src/sandbox.rs` 对 `CLONE_NEWNS` 挂载失败已改为 `fail-closed`；③ 已新增 `agentd/tests/m10_sandbox_logs.rs` 与 `librongos` M10 单测 | ✅ 已收口并双架构复验通过 |

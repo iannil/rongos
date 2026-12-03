@@ -1,6 +1,6 @@
 # rongos — Project Blueprint
 
-> 本蓝图由 `fde-architect` 通过逆向分析现有代码库（HEAD `a610f3a`）与 `docs/superpowers/specs/` 生成，作为后续 FDE 开发（`fde-orchestrator` / `fde-workflow` / `fde-qa`）的单一事实源。
+> 本蓝图最初由 `fde-architect` 基于 `a610f3a` 逆向生成，已校准至 M1–M11 最新实现（`HEAD b002e33` + D1/O1 安全加固与 M11 流式/取消原语），作为后续 FDE 开发与验收的单一事实源。
 > 标注约定：`[observed]` = 代码/spec 实证；`[inferred]` = 结构推断；`[gap]` = 已知缺口。
 
 ---
@@ -34,6 +34,8 @@
 | `mem_bytes` | `u64` | 默认 `256 MiB`，`0` = 请求未指定 / 不限 | 内存上限字节（cgroup `memory.max`） |
 | `wall_ms` | `u64` | 默认 `0`（不限时），不继承 | 墙钟预算毫秒，自 spawn 起算 |
 | `tokens` | `u64` | `#[serde(default)]`，`0` = 不限 | Token 声明预算，余额归 `gateway` 账本 |
+| `pids_max` | `u32` | `#[serde(default)]`，`0` = 不限，支持 `inherit` | 最大进程/线程数（M6，cgroup `pids.max`） |
+| `disk_bytes` | `u64` | `#[serde(default)]`，`0` = 不限，支持 `inherit` | 状态/检查点目录磁盘上限字节（M6，超限返 `EAGAIN`） |
 
 ### 2. `AgentSpec` & `Manifest`（`abi/src/lib.rs`, `agentd/src/manifest.rs`）
 | 字段 | 类型 | 约束 | 说明 |
@@ -41,36 +43,36 @@
 | `bundle_path` | `String` | 必填，含 `manifest.toml` | Agent 包目录路径 |
 | `parent` | `Aid` (`u32`) | `0` = 挂靠 init | 父 agent ID |
 | `quota` | `Quota` | 与 manifest/默认合并 | 请求配额 |
-| `inherit` | `bool` | `true` 时对 cpu/mem 做 0 感知 `min` | 是否继承父配额 |
+| `inherit` | `bool` | `true` 时对 cpu/mem/pids/disk 做 0 感知 `min` | 是否继承父配额 |
 | `priority` | `i32` | v0 仅记账 | 优先级 |
 | `args` | `Vec<String>` | 可选 | 传给入口二进制的命令行参数 |
 
-`manifest.toml` 字段：`name`, `entry`, `quota_cpu_ms?`, `quota_mem_bytes?`, `quota_wall_ms?`, `quota_tokens?`。
+`manifest.toml` 字段：`name`, `entry`, `quota_cpu_ms?`, `quota_mem_bytes?`, `quota_wall_ms?`, `quota_tokens?`, `quota_pids_max?`, `quota_disk_bytes?`, `privileged?`, `entry_sha256?`, `net_isolated?`, `mnt_isolated?`, `seccomp?`, `no_new_privs?`, `run_uid?`, `run_gid?`。
 
 ### 3. `Agent` & `AgentInfo`（`agentd/src/table.rs`, `abi/src/lib.rs`）
 | 字段 | 类型 | 持久化 / 导出 | 说明 |
 |---|---|---|---|
 | `aid` | `Aid` (`u32`) | 单调递增，从 1 起永不复用 | Agent 全局唯一标识 |
-| `parent` | `Aid` | 导出至 `AgentInfo` / `entry.toml` | 父 aid（孤儿重挂 `0`） |
+| `parent` | `Aid` | 导出至 `AgentInfo` / `entry.toml` / `agentd-runtime.json` | 父 aid（孤儿重挂 `0`） |
 | `name` | `String` | 导出 | 来自 manifest |
 | `state` | `AgentState` | `New \| Running \| Suspended{deep} \| Zombie \| Dead` | 生命周期状态（`Display` 为单一显示事实源） |
 | `quota` | `Quota` | 导出 | 生效配额 |
-| `pid` | `Option<u32>` | 仅运行时 | 对应 Linux PID（DEEP 挂起/退出后为 `None`） |
+| `pid` | `Option<u32>` | 运行时 + 崩溃快照 | 对应 Linux PID（DEEP 挂起/退出后为 `None`） |
 | `exit` | `Option<ExitStatus>` | `code`, `signal`, `reason: ExitReason` | 退出信息（`Normal` / `WallClockExceeded` / `OomKilled` / `ParentKilled` / `QuotaExceeded` / `Other`） |
-| `cgroup` / `wall_deadline` / `zombied_at` / `escalating` | 运行时字段 | 仅 `agentd` 内存 | cgroup 路径、墙钟定时器、僵尸宽限计时（10s）、SIGTERM 升级防重入 |
+| `cgroup` / `wall_deadline` / `zombied_at` / `escalating` / `adopted` / `privileged` | 运行时字段 | 仅 `agentd` 内存（核心字段另落 `agentd-runtime.json`） | cgroup 路径、墙钟定时器、僵尸宽限计时（10s）、SIGTERM 防重入、崩溃接管标志、特权服务标志 |
 
-### 4. `Entry`（`/var/lib/rongos/agents/<aid>/entry.toml`，`agentd/src/checkpoint.rs`）
-| 字段 | 类型 | 说明 |
+### 4. `Entry` & 运行时快照（`agentd/src/checkpoint.rs`, `agentd/src/runtime.rs`）
+| 文件 / 字段 | 类型 | 说明 |
 |---|---|---|
-| `name`, `parent`, `quota`, `args`, `bundle_path` | 同 `Agent` | DEEP 挂起跨重启重建所需的最小表快照 |
-| `suspend_deep` | `bool` | 仅 `true` 时在重启扫描中被采纳；离开 DEEP 时删除文件 |
+| `agents/<aid>/entry.toml` | `Entry` | DEEP 挂起跨重启重建最小表快照（`name/parent/quota/args/bundle_path/suspend_deep`）；离开 DEEP 时删除 |
+| `agentd-runtime.json` | 运行时快照 | M6 新增，`agentd` 崩溃重启后 `adopt_live` 接管活体进程并恢复 `next_aid` |
 
-### 5. `Ledger` & `Account`（`/var/lib/rongos/gateway/ledger.json`，`gateway/src/ledger.rs`）
-| 字段 | 类型 | 说明 |
+### 5. `Ledger` & `LlmMessage`（`gateway/src/ledger.rs`, `abi/src/lib.rs`）
+| 结构 / 字段 | 类型 | 说明 |
 |---|---|---|
-| `accounts` | `HashMap<Aid, Account>` | 按 `aid` 索引的 token 账户表 |
-| `Account.parent` | `Aid` | 开户时的父 aid |
-| `Account.remaining` | `Option<i64>` | `None` = 不限；`Some(v)` = 剩余 token，末笔允许透支为负 |
+| `ledger.jsonl` + `ledger.json` | append-only WAL + 原子快照 | M6 升级：支持预扣（`reserve`）/ 结算（`settle`）/ 释放（`release`），防并发超刷 |
+| `accounts` | `HashMap<Aid, Account>` | 按 `aid` 索引的 token 账户表（`parent` + `remaining: Option<i64>`） |
+| `LlmMessage` | `{ role: String, content: Value }` | M10 新增：多轮对话与 `tool_use` / `tool_result` 消息块 |
 
 ---
 
@@ -81,8 +83,11 @@
 | **ABI Shim + 用户态守护进程** | ✅ | `librongos` 暴露类 syscall 函数签名，内部经 4B 长度前缀 + JSON 帧（上限 `16 MiB`）走 UDS 调 `agentd` |
 | **双平级守护进程（关注点分离）** | ✅ | `agentd` 管生命周期/cgroup/检查点，`gateway` 管 token 账本/上游推理；两本账各管各的 |
 | **协作式信号状态机** | ✅ | `agentd/src/state.rs` 纯函数状态机 + `SIGUSR1` 协作深挂起标志 |
-| **文件化可观测导出** | ✅ | `/proc/fs/agents/<aid>` 同时作为人类/脚本视图与 `gateway` `SO_PEERCRED` PID→AID 反查数据源 |
+| **文件化可观测导出** | ✅ | `/proc/fs/agents/<aid>`（支持 `RONGOS_PROC_DIR`）同时作为人类/脚本视图与 `gateway` `SO_PEERCRED` PID→AID 反查数据源 |
 | **硬分层本地/远端推理路由** | ✅ | 系统行为直连 guest 内 `llama-server`（127.0.0.1:8901）；agent 任务经 `gateway` 走远端（opt-in 回落本地） |
+| **并发保护与 WAL 预扣账本（M6）** | ✅ | `gateway` 有界并发（`MAX_CONCURRENT_CONNS=64`）+ 重试/熔断；`ledger.jsonl` WAL + `reserve`/`settle`/`release` 防超刷；`agentd-runtime.json` 崩溃接管 |
+| **进程级沙箱与统一鉴权（M7/M10）** | ✅ | `SO_PEERCRED` 统一鉴权 + `CLONE_NEWNET/UTS/IPC/NEWNS`（私有 tmpfs `/tmp`）+ 非 root UID/GID + `PR_SET_NO_NEW_PRIVS` + `seccomp-bpf` 黑名单 |
+| **生产可观测（M8/M10）** | ✅ | `agentd`/`gateway` 暴露 Prometheus `/metrics`、`/healthz`、大小轮转 JSONL 审计日志与按 `aid` 采集日志（`agsh agent logs`） |
 
 ---
 
@@ -138,6 +143,7 @@ graph TD
 - `kill(aid)` / `kill_tree(aid) -> Result<(), AbiError>`
 - `wait(aid) -> Result<ExitStatus, AbiError>`
 - `info(aid) -> Result<AgentInfo, AbiError>` / `list() -> Result<Vec<AgentInfo>, AbiError>`
+- `logs(aid, tail_lines) -> Result<String, AbiError>`（M10：读取 `RONGOS_AGENT_LOG_DIR/<aid>.log` 尾部，`0` 默认 100 行）
 - `self_aid() -> Option<Aid>` / `checkpoint_path() -> Option<String>`
 - `checkpoint(payload: &[u8])` / `checkpoint_suspend(payload: &[u8]) -> Result<(), AbiError>`
 - `install_suspend_handler()` / `suspend_requested() -> bool` / `clear_suspend_requested()`
@@ -146,11 +152,16 @@ graph TD
 ### 2. Gateway UDS 协议（`abi/src/lib.rs` → `/run/rongos/gateway.sock`）
 - `GatewayRequest::Register { aid, parent, declared }` → `GatewayResponse::Ok`（幂等开户）
 - `GatewayRequest::Unregister { aid }` → `GatewayResponse::Ok`
-- `GatewayRequest::LlmCall { aid, system, prompt, max_tokens }` → `GatewayResponse::LlmResult { ok, text, input_tokens, output_tokens }` | `Err { code, message }`
-- 对应客户端函数：`librongos::llm_call(system, prompt, max_tokens) -> Result<LlmOutput, LlmError>`。
+- `GatewayRequest::LlmCall { aid, system, prompt, max_tokens, messages?, tools?, model? }` → `GatewayResponse::LlmResult { ok, text, input_tokens, output_tokens, tool_calls? }` | `Err { code, message }`（M10 向后兼容旧帧）
+- `GatewayRequest::LlmStream { aid, request_id, system, prompt, max_tokens, messages?, tools?, model? }` → `GatewayResponse::LlmChunk*` + `GatewayResponse::LlmDone { text, input_tokens, output_tokens, tool_calls?, cancelled }` | `Err { code, message }`（M11 流式 SSE 透传）
+- `GatewayRequest::Cancel { aid, request_id }` → `GatewayResponse::Ok` | `Err { code: EPERM, .. }`（M11 显式取消在途流式请求，经 `SO_PEERCRED` 鉴权）
+- 对应客户端函数：
+  - `librongos::llm_call(system, prompt, max_tokens) -> Result<LlmOutput, LlmError>`（单轮兼容）
+  - `librongos::llm_chat(system, messages, tools, model, max_tokens) -> Result<LlmChatOutput, LlmError>`（M10 多轮/tool-calling/按请求模型覆盖）
+  - `librongos::llm_chat_stream(...)` / `librongos::llm_chat_stream_with_id(request_id, ..., on_chunk)` / `librongos::llm_cancel(request_id)`（M11 流式输出、回调返 `false` 断连取消与显式 `request_id` 取消，新增 `LlmError::Cancelled` / `ECANCELED=125`）
 
 ### 3. `agsh` 命令与 NL 协议（`agsh/src/lib.rs`）
-- 确定性保留字：`agent spawn|ls|info|suspend|resume|kill|wait ...`、`help`、`exit`。
+- 确定性保留字：`agent spawn|ls|info|logs|suspend|resume|kill|wait|self ...`、`help`、`exit`（spawn 支持 `quota_cpu_ms` / `quota_mem_bytes` / `quota_wall_ms` / `quota_tokens` / `quota_pids_max` / `quota_disk_bytes`、`parent`、`inherit`）。
 - 非保留字行按 `RONGOS_NL`（`on` / `mock` / `off`，缺省 `mock`）路由至本地模型或固定映射表，解析为单条或分号分隔的确定性 `agent` 命令后复用 `run_cmd` 执行。
 
 ---
@@ -183,14 +194,17 @@ graph TD
 5. **[x] M4 — aarch64 双架构与真机演示通路**: `build/` 与 `build-aarch64/` 并存、双架构单测与八场景回归、OrbStack 演示通路。
 6. **[x] M5 — 本地智能层**: ext4 模型盘 + 静态 `llama-server` + `Qwen3-0.6B`、`agsh` 三档 NL 入口、`health` 服务 agent、`gateway` local 第三上游 opt-in 回落、macOS `hvf` 加速演示通路。
 
-### 生产化路线（M6–M9，双形态支持，已确认）
+### 生产化路线（M6–M11，双形态支持与安全/原语收口）
 
 ```mermaid
 graph LR
-    M5["M5: 本地智能层 ✅"] --> M6["M6: 并发与高可用底座"]
-    M6 --> M7["M7: 安全沙箱与权限边界"]
-    M7 --> M8["M8: 服务器/边缘运行时"]
-    M7 --> M9["M9: 真板卡独立 AI OS"]
+    M5["M5: 本地智能层 ✅"] --> M6["M6: 并发与高可用底座 ✅"]
+    M6 --> M7["M7: 安全沙箱与权限边界 ✅"]
+    M7 --> M8["M8: 服务器/边缘运行时 ✅"]
+    M7 --> M9["M9: 真板卡独立 AI OS ✅"]
+    M8 --> M10["M10: 安全收口与业务原语 ✅"]
+    M9 --> M10
+    M10 --> M11["M11: LLM 流式与取消 ✅"]
 ```
 
 7. **[x] M6 — 并发与高可用底座（共享核心，P0）**:
@@ -212,9 +226,13 @@ graph LR
     - A/B 原子升级与 3 次失败自动回滚工具链（`board/scripts/rongos-ab-update.sh`、`board/scripts/rongos-boot-confirm.sh`），配套自动化场景验证（`tests/scenarios/ab_update.sh`）
     - 参考板卡 BSP 与引导模板（`board/configs/rpi5.cfg`、`board/configs/rk3588.cfg`、`board/configs/extlinux.conf.template`、`board/README.md`），并同步对齐 `kernel/rongos*.cfg` 的 `CGROUP_PIDS` / `SECCOMP_FILTER` / `SQUASHFS` 符号
 11. **[x] M10 — 生产安全收口与业务原语增强（P0 收尾）**:
-    - `CLONE_NEWNS` 挂载命名空间私有化 + 每 agent 独立 `/tmp` tmpfs；`deploy/install-host.sh` 自动创建低权限用户 `rongos-agent` 并注入 `RONGOS_AGENT_UID`/`GID`
-    - 按 `aid` 采集 stdout/stderr 日志（`RONGOS_AGENT_LOG_DIR`）与 `agsh agent logs <aid> [lines]`
+    - `CLONE_NEWNS` 挂载命名空间私有化 + 每 agent 独立 `/tmp` tmpfs（挂载失败 `fail-closed`）；`deploy/install-host.sh` 自动创建低权限用户 `rongos-agent` 并注入 `RONGOS_AGENT_UID`/`GID`
+    - 按 `aid` 采集 stdout/stderr 日志（`RONGOS_AGENT_LOG_DIR`，`0600`）、`Request::Logs` 接入 `SO_PEERCRED` 鉴权（含 `PPid` 祖先链防 `fork` 绕过）与 1 MiB 尾部有界读取，及 `agsh agent logs <aid> [lines]`
     - `gateway` 与 `librongos::llm_chat` 升级支持多轮 `messages`、`tools`（tool-calling `tool_calls` 解析）与按请求模型路由（完全向后兼容旧 `llm_call` 帧）
+12. **[x] M11 — LLM 流式输出（SSE）与请求取消（cancel）**:
+    - `abi` 新增 `ECANCELED=125`、`GatewayRequest::{LlmStream, Cancel}`、`GatewayResponse::{LlmChunk, LlmDone}`
+    - `gateway` 新增 Anthropic/OpenAI 双协议 SSE 流式解析、`StreamRegistry`（RAII 自动清理与 `SO_PEERCRED` 取消鉴权）、断连/显式取消即时中止上游并精准结算/释放预扣（零 chunk 前失败可回落本地 OpenAI SSE）、Prometheus `rongos_gateway_llm_stream_calls_total` / `rongos_gateway_llm_cancelled_total` 指标与 `mock-upstream` SSE 支持
+    - `librongos` 新增 `LlmError::Cancelled`、`LlmStreamChunk`、`next_request_id()`、`llm_chat_stream` / `llm_chat_stream_with_id` / `llm_cancel`
 
 ---
 
@@ -238,19 +256,21 @@ graph LR
 
 ## 测试策略 / Testing Strategy `[observed]`
 
-- **单元测试 & 宿主集成测试**: `make test-cargo`（x86_64）与 `make test-cargo-aarch64`（arm64），覆盖 `abi` 帧往返/兼容、`agentd` 状态机穷举与集成测试（`it`/`m2_ckpt`/`m2_family`/`m3_suspend`/`m3b_quota`）、`librongos` fake server、`gateway` 账本与回落、`agsh` NL 解析、`health` 判定规则。
-- **端到端 QEMU 场景测试**: `make test`（x86_64）与 `make test-aarch64`（arm64），以及 `make test-hvf`（本地推理 smoke），覆盖 `tests/scenarios/` 全部 11 个脚本（`lifecycle`, `suspend_resume`, `deep_suspend`, `quotas`, `family`, `checkpoint`, `agentd_crash`, `llm_tokens`, `net_probe`, `nl_demo`, `health_demo`）。
+- **单元测试 & 宿主集成测试**: `make test-cargo`（x86_64）与 `make test-cargo-aarch64`（arm64），覆盖 `abi` 帧往返/兼容、`agentd` 状态机穷举与集成测试（`it` / `m2_ckpt` / `m2_family` / `m3_suspend` / `m3b_quota` / `m6_ha_quota` / `m7_security` / `m10_sandbox_logs` / `m11_stream_cancel`）、`librongos` fake server（含 `llm_chat`/`llm_chat_stream`/`llm_cancel`/`logs`）、`gateway` WAL 账本/SSE 流式/取消/熔断/重试/回落、`agsh` NL 解析、`health` 判定规则。
+- **端到端与专项场景测试**:
+  - QEMU 场景：`make test`（x86_64）、`make test-aarch64`（arm64）与 `make test-hvf`（本地推理 smoke），覆盖 `tests/scenarios/` 的 11 个 QEMU 场景（`lifecycle`, `suspend_resume`, `deep_suspend`, `quotas`, `family`, `checkpoint`, `agentd_crash`, `llm_tokens`, `net_probe`, `nl_demo`, `health_demo`）。
+  - 生产与板卡专项：`tests/scenarios/ab_update.sh`（M9 A/B 升级与 3 次失败自动回滚，已接入 CI）与 `tests/scenarios/soak_prod.sh`（标准 Linux 宿主并发压测与零泄漏验收）。
 - **测试纪律**:
   1. 确定性双轨：自动化回归默认走 `rongos_llm=mock` 与 `rongos_nl=mock`，保证 100% 确定性；`rongos_nl=on` 仅断言连通与可执行（不以模型输出质量作自动闸）。
-  2. 双架构零回归：变更须保持 x86_64 与 aarch64 双 target 零 warning 且场景全绿。
+  2. 双架构零回归：变更须保持 x86_64 与 aarch64 双 target `RUSTFLAGS="-D warnings"` 零 warning 且场景全绿。
 
 ---
 
 ## 文档规范 / Documentation Conventions `[observed]` / `[gap]`
 
 - **README**: [README.md](file:///Users/rong.zhu/Code/zhurong/rongos/README.md) 维护快速开始、测试命令、演示流程、目录布局与里程碑勾选。
-- **设计文档**: 历史设计归档于 `docs/superpowers/specs/` 与 `docs/superpowers/plans/`；后续 FDE 迭代以根目录 `REQUIREMENTS.md` + `CONTEXT.md` 为蓝图主入口。
-- **缺口 `[gap]`**: 仓库目前无 `CHANGELOG.md` 与 `docs/adr/`，后续发布或重大架构变更时建议按需补齐。
+- **设计文档**: 历史设计归档于 `docs/superpowers/specs/` 与 `docs/superpowers/plans/`；后续 FDE 迭代以根目录 `REQUIREMENTS.md` + `CONTEXT.md` 为蓝图主入口，验收证据归档于 `.agents/qa-latest.md`。
+- **缺口 `[gap]`**: 仓库已补齐 [CHANGELOG.md](file:///Users/rong.zhu/Code/zhurong/rongos/CHANGELOG.md)，尚无 `LICENSE`（公开发布前待用户选定法律授权）与独立 `docs/adr/`。
 
 ---
 
@@ -258,15 +278,15 @@ graph LR
 
 - **构建方式**: Docker 容器交叉/原生构建（`make build-image` / `make build-image-aarch64`），产物落 `build/` 与 `build-aarch64/`（均 git-ignored）。
 - **运行形态**:
-  - 快速交互：`make run`（x86_64）/ `make run-aarch64`
-  - 本地智能演示（macOS Apple Silicon）：`make model-disk-aarch64 && make run-hvf`
-  - 真实 API 演示：`ANTHROPIC_API_KEY=... make run`（key 经 `0600` 文件注入临时 fs，不入仓库）
-- **CI/CD `[gap]`**: 当前无 GitHub Actions 等自动化 CI 配置，验证在本地通过 `Makefile` 执行。
+  - **QEMU 交互与演示**：`make run`（x86_64）/ `make run-aarch64` / `make model-disk-aarch64 && make run-hvf`（Apple Silicon 本地推理）；真实 API 演示支持 `ANTHROPIC_API_KEY=... make run` 或外部密钥文件 `RONGOS_ANTHROPIC_KEY_FILE`。
+  - **形态 1（服务器 / 边缘运行时）**：标准 Linux 宿主经 `deploy/install-host.sh` 安装 `rongos-agentd` / `rongos-gateway` / `agsh`、低权限用户 `rongos-agent` 与 `deploy/systemd/*.service`。
+  - **形态 2（真板卡独立 AI OS）**：按 `board/README.md` 用 `board/scripts/mk-board-image.sh` 生成 GPT 四分区镜像，经 `rongos-ab-update.sh` / `rongos-boot-confirm.sh` 管理 A/B 原子升级。
+- **CI/CD `[observed]`**: [.github/workflows/ci.yml](file:///Users/rong.zhu/Code/zhurong/rongos/.github/workflows/ci.yml) 已配置 x86_64 / aarch64 双架构 `RUSTFLAGS="-D warnings"` musl 构建、`cargo test` 与 `./tests/scenarios/ab_update.sh` 门禁（QEMU 全场景与 `soak_prod.sh` 仍为本地/目标宿主执行）。
 
 ---
 
 ## 当前进度 / Current Progress
 
-- **当前阶段**: 原型期 M1–M5 与生产化路线 **M6–M9（双形态：服务器/边缘运行时 + 真板卡独立 AI OS）** 已全部交付。
-- **状态**: 共享核心双架构单测/集成测试全绿零 warning，M9 A/B 升级与自动回滚自动化测试通过；真机物理板卡烧录验收待接入实体硬件执行。
-- **下一步**: 在实体 RPi5 / RK3588 板卡上执行 `board/README.md` 烧录与现场验收，或按业务场景扩展模型流式/tool-calling 原语。
+- **当前阶段**: 原型期 M1–M5、生产化双形态 M6–M9、安全加固 M10 与 **M11（LLM SSE 流式输出与请求取消）** 已全部完成。
+- **验证状态**: `fde-qa` 验收结论为 **`PASS`**（详见 [.agents/qa-latest.md](file:///Users/rong.zhu/Code/zhurong/rongos/.agents/qa-latest.md)）：双架构 `cargo test`（**89/89**，`-D warnings` 零告警，含 `m10_sandbox_logs.rs` 与 `m11_stream_cancel.rs`）、`mock-upstream` JSON/SSE 双模式实测、QEMU `aarch64` 10 场景、M9 A/B 回滚与 M10 沙箱/日志/鉴权专项验证全部通过；真机物理板卡烧录、真实 Anthropic API 现场三连、systemd `soak_prod.sh`、`x86_64` QEMU 与 `make run-hvf` 人工验收仍待目标环境补档。
+- **已知剩余缺口**: 仓库尚无 `LICENSE`（公开开源前待用户选定）与 `docs/adr/`；实体板卡物理烧录与真实远端 API / systemd `soak_prod.sh` 现场验收待目标环境补档。

@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # 标准 Linux 服务器/边缘节点安装脚本(形态 1:无需 QEMU/initramfs)
+# 支持从解压后的发布包根目录(./bin + ./agents)或源码仓库目录执行。
 set -euo pipefail
 
-BIN_DIR="${1:-target/x86_64-unknown-linux-musl/release}"
+if [ -n "${1:-}" ]; then
+  BIN_DIR="$1"
+elif [ -x "./bin/agentd" ]; then
+  BIN_DIR="./bin"
+else
+  BIN_DIR="target/x86_64-unknown-linux-musl/release"
+fi
 PREFIX="/usr/local/bin"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -13,6 +20,20 @@ fi
 install -Dm755 "$BIN_DIR/agentd"  "$PREFIX/rongos-agentd"
 install -Dm755 "$BIN_DIR/gateway" "$PREFIX/rongos-gateway"
 install -Dm755 "$BIN_DIR/agsh"    "$PREFIX/agsh"
+if [ -x "$BIN_DIR/mock-upstream" ]; then
+  install -Dm755 "$BIN_DIR/mock-upstream" "$PREFIX/rongos-mock-upstream"
+fi
+
+# 发布包自带预构建内置 agent bundles(./agents/<name>/agent)时一并安装到 /opt/rongos/agents
+if [ -d "./agents" ]; then
+  for d in ./agents/*; do
+    if [ -x "$d/agent" ] && [ -f "$d/manifest.toml" ]; then
+      name=$(basename "$d")
+      install -Dm755 "$d/agent" "/opt/rongos/agents/$name/agent"
+      install -Dm644 "$d/manifest.toml" "/opt/rongos/agents/$name/manifest.toml"
+    fi
+  done
+fi
 
 # M10:创建专用低权限系统用户 rongos-agent(供托管 agent 降权运行)
 if ! id -u rongos-agent >/dev/null 2>&1; then
@@ -35,7 +56,9 @@ fi
 install -Dm644 deploy/systemd/rongos-agentd.service  /etc/systemd/system/rongos-agentd.service
 install -Dm644 deploy/systemd/rongos-gateway.service /etc/systemd/system/rongos-gateway.service
 
-systemctl daemon-reload
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload
+fi
 echo "rongos host runtime installed."
 echo "Next: put API key in /etc/rongos/secrets/anthropic_key (chmod 600), then:"
 echo "  systemctl enable --now rongos-agentd rongos-gateway"

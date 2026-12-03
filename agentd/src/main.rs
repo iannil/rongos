@@ -1,4 +1,8 @@
 fn main() -> std::io::Result<()> {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("rongos-agentd {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let cgroup_enabled = match std::env::var("RONGOS_CGROUP").ok().as_deref() {
         Some("off") | Some("0") => false,
         Some("on") | Some("1") => true,

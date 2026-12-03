@@ -3,7 +3,7 @@
 AI Native 操作系统研究原型:agent 是第一公民。
 
 OS 之于 agent,应当如进程之于程序。rongos 把这个命题做成可启动、可测试的最小系统。
-rongos 的能力面:父子/级联 agent 编排、协作检查点、DEEP 深挂起跨重启、按 aid 记账的推理网关——模型调用是系统原语;tool 调用循环等对话语义归 agent 侧,v0 不做。
+rongos 的能力面:父子/级联 agent 编排、协作检查点、DEEP 深挂起跨重启、按 aid 记账的推理网关与多轮/tool-calling 原语(`llm_chat`)——模型调用是系统原语;工具执行循环等上层对话编排归 agent 侧。
 
 - 设计文档:[docs/superpowers/specs/2026-11-18-rongos-agent-os-design.md](docs/superpowers/specs/2026-11-18-rongos-agent-os-design.md)
 - 路线:ABI 先行(用户态模拟)→ 内核补丁。`abi/` 即未来系统调用的契约。
@@ -130,25 +130,32 @@ make run-hvf
 |---|---|
 | `abi/` | ABI v0 契约(未来 syscall 的原型与类型) |
 | `librongos/` | ABI shim:签名不变,UDS 实现 |
-| `agentd/` | agent 的内核参考实现:表、状态机、配额、收尸 |
-| `agsh/` | agent shell |
+| `agentd/` | agent 的内核参考实现:表、状态机、配额、沙箱、收尸、可观测 |
+| `gateway/` | 推理网关:有界并发、WAL 预扣账本、`SO_PEERCRED` 验身、多上游路由 |
+| `agsh/` | agent shell(确定性命令 + NL 入口 + `agent logs`) |
 | `agents/` | 内置演示 agent,均 Rust 实现(echo/counter/longrun/memhog/spin/parent/ckpt/llm-demo/llm-loop/health) |
+| `deploy/` | 形态 1(标准 Linux 宿主)systemd 服务、配置模板与安装脚本 |
+| `board/` | 形态 2(真板卡独立 AI OS)GPT 分区构建、A/B 原子升级与 RPi5/RK3588 BSP |
 | `image/` | init 脚本与构建容器 |
-| `tests/` | QEMU 场景测试 |
+| `tests/` | QEMU 场景测试、A/B 回滚验收与宿主并发压测(`soak_prod.sh`) |
 | `kernel/` | 内核构建输入:`rongos.cfg` 配置片段 + 内核源码树(构建时下载,不入库) |
 | `docs/` | 设计文档与开发计划 |
 
-## 生产部署形态（M6–M9）
+## 生产部署形态（v0.1.0 一核双发：M6–M11）
 
-`rongos` 共享同一套核心（并发 `gateway` + WAL 预扣账本、`agentd` 崩溃接管、`SO_PEERCRED` 鉴权、namespaces/`seccomp-bpf` 沙箱、Prometheus/`/healthz`/审计日志），同时支持两种生产交付形态：
+`rongos` 共享同一套核心（并发 `gateway` + WAL 预扣账本、`agentd` 崩溃接管、`SO_PEERCRED` 鉴权、namespaces/私有 tmpfs `/tmp`/非 root UID/`seccomp-bpf` 沙箱、Prometheus/`/healthz`/审计日志、按 `aid` 日志与 `llm_chat` / `llm_chat_stream` / `llm_cancel`），提供两种发布形态（完整变更见 [CHANGELOG.md](CHANGELOG.md)）：
 
-1. **服务器 / 边缘 Agent 运行时（M8）**：无需 QEMU/initramfs，直接部署至标准 Linux 发行版（systemd 托管）：
+1. **形态 1（Beta）— Linux 单机 Agent 运行时**：无需 QEMU/initramfs，直接部署至标准 Linux 发行版或 OrbStack Ubuntu/Debian VM（systemd 托管，自动创建低权限 `rongos-agent` 用户并启用按 `aid` 日志采集）：
    ```sh
-   sudo ./deploy/install-host.sh target/x86_64-unknown-linux-musl/release
+   # 从发布包解压目录安装（自动安装 ./bin 与 ./agents 到 /usr/local/bin 与 /opt/rongos/agents）
+   tar -xzf rongos-v0.1.0-linux-aarch64.tar.gz && cd rongos-v0.1.0-linux-aarch64
+   sudo ./deploy/install-host.sh
    sudo systemctl enable --now rongos-agentd rongos-gateway
    ```
-   配置模板见 `deploy/config/*.env.example` 与 `deploy/systemd/*.service`。
-2. **真板卡独立 AI OS（M9）**：GPT 四分区（`BOOT` + 只读 `ROOT_A`/`ROOT_B` + 可写 `DATA`）+ A/B 原子升级与 3 次失败自动回滚，支持通用 aarch64 / Raspberry Pi 5 / RK3588，详见 [board/README.md](board/README.md)。
+   也可在源码目录直接指定 release 目录安装（`sudo ./deploy/install-host.sh target/<arch>-unknown-linux-musl/release`）；配置模板见 `deploy/config/*.env.example` 与 `deploy/systemd/*.service`，支持 `agsh -c "agent logs <aid> [lines]"` 查看托管 agent 输出。
+2. **形态 2（Preview）— 独立 AI OS 镜像与真板卡工具链**：`rongos-v0.1.0-os-aarch64-preview.tar.gz` 含自有极简 Linux 内核与 `initramfs`（可经 `make run-hvf` / QEMU 启动直进 `rongos>`），以及 GPT 四分区（`BOOT` + 只读 `ROOT_A`/`ROOT_B` + 可写 `DATA`）+ A/B 原子升级与 3 次失败自动回滚工具链（支持通用 aarch64 / Raspberry Pi 5 / RK3588，待真板卡硬件验收），详见 [board/README.md](board/README.md)。
+
+> 构建本地双形态发布归档与 `SHA256SUMS`：`./deploy/package-release.sh v0.1.0 dist`。
 
 ## 里程碑
 
@@ -161,3 +168,5 @@ make run-hvf
 - [x] M7 安全沙箱与权限边界:`agentd`/`gateway` 统一 `SO_PEERCRED` 鉴权 + Linux namespaces/UID/`seccomp-bpf` 沙箱 + 外部密钥文件 + SHA-256 bundle 完整性校验
 - [x] M8 形态 1(服务器/边缘运行时):标准 Linux systemd 部署 + Prometheus `/metrics`/`/healthz`/轮转审计 + `health` 精确内核指标与防误杀 + 双架构 CI
 - [x] M9 形态 2(真板卡独立 AI OS):GPT 四分区 RO rootfs + A/B 原子升级与自动回滚 + RPi5/RK3588 BSP 配置 + 内核安全符号对齐
+- [x] M10 生产安全收口与业务原语增强:`CLONE_NEWNS` 私有挂载/tmpfs `/tmp`(fail-closed)、`rongos-agent` 非 root 降权、按 `aid` 日志(`SO_PEERCRED` 鉴权与尾部有界读取)与 `agsh agent logs`、多轮/tool-calling `llm_chat`
+- [x] M11 LLM 流式输出(SSE)与请求取消(cancel):`abi` 流式/取消帧(`ECANCELED`)、`gateway` Anthropic/OpenAI SSE 透传与 `SO_PEERCRED` 取消注册表、取消精准结算/释放预扣、Prometheus 流式/取消指标与 `librongos::llm_chat_stream`/`llm_cancel`
