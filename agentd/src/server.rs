@@ -93,6 +93,15 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     for cg in dead_cgroups {
         cgroup::destroy(&cg);
     }
+    // F4: 清扫重启前处于 Zombie 宽限期而未落入 runtime.json 的孤儿空 cgroup 目录
+    if ctx.cgroup_enabled {
+        let keep_aids: std::collections::HashSet<abi::Aid> =
+            ctx.table.lock().unwrap().agents.keys().copied().collect();
+        let swept = cgroup::sweep_orphans(&keep_aids);
+        if swept > 0 {
+            eprintln!("agentd: swept {swept} orphan cgroup dir(s) on startup");
+        }
+    }
     for (aid, parent, quota) in &adopted_live {
         gw_notify(GatewayRequest::Register { aid: *aid, parent: *parent, declared: quota.tokens });
         if quota.wall_ms > 0 {

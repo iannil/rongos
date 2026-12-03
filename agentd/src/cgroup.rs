@@ -92,6 +92,39 @@ pub fn oom_killed(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 启动恢复后清扫 agents cgroup 根下不再归属任何活体/接管 agent 的孤儿空目录
+/// (例如某 agent 在 Zombie 10s 宽限期内恰好遇到 agentd 重启)。
+/// 仅对纯数字 Aid 子目录执行非递归 rmdir: 若目录非空或仍有进程则内核返回 EBUSY/ENOTEMPTY 安全跳过。
+pub fn sweep_orphans_in(agents_root: &Path, keep_aids: &std::collections::HashSet<Aid>) -> usize {
+    let Ok(entries) = std::fs::read_dir(agents_root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(aid) = name.parse::<Aid>() else {
+            continue;
+        };
+        if keep_aids.contains(&aid) {
+            continue;
+        }
+        if std::fs::remove_dir(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub fn sweep_orphans(keep_aids: &std::collections::HashSet<Aid>) -> usize {
+    sweep_orphans_in(&Path::new(CGROUP_BASE).join("agents"), keep_aids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +145,27 @@ mod tests {
         apply_pids_max(&dir, 32).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "32");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_orphans_removes_only_empty_untracked_aid_dirs() {
+        let root = std::env::temp_dir().join(format!("rongos-cg-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("11")).unwrap();
+        std::fs::create_dir_all(root.join("12")).unwrap();
+        std::fs::create_dir_all(root.join("13")).unwrap();
+        std::fs::write(root.join("13/busy"), b"1").unwrap();
+        std::fs::create_dir_all(root.join("not-an-aid")).unwrap();
+
+        let mut keep = std::collections::HashSet::new();
+        keep.insert(12);
+        let removed = sweep_orphans_in(&root, &keep);
+        assert_eq!(removed, 1);
+        assert!(!root.join("11").exists());
+        assert!(root.join("12").exists());
+        assert!(root.join("13").exists());
+        assert!(root.join("not-an-aid").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
