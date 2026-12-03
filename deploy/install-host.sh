@@ -44,7 +44,10 @@ AGENT_UID=$(id -u rongos-agent 2>/dev/null || true)
 AGENT_GID=$(id -g rongos-agent 2>/dev/null || true)
 
 install -dm750 /etc/rongos /etc/rongos/secrets /var/lib/rongos/agents /var/lib/rongos/gateway
-install -dm755 /var/log/rongos /var/log/rongos/agents
+install -dm755 /var/log/rongos /var/log/rongos/agents /var/lib/rongos/workspaces
+if [ -n "$AGENT_UID" ] && [ -n "$AGENT_GID" ]; then
+  chown "$AGENT_UID:$AGENT_GID" /var/lib/rongos/workspaces
+fi
 if [ ! -f /etc/rongos/agentd.env ]; then
   install -Dm640 deploy/config/agentd.env.example /etc/rongos/agentd.env
   if [ -n "$AGENT_UID" ] && [ -n "$AGENT_GID" ]; then

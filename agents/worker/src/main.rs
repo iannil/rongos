@@ -31,11 +31,21 @@ struct WorkerState {
     messages: Vec<LlmMessage>,
 }
 
+fn default_workspace() -> String {
+    if let Ok(p) = std::env::var("RONGOS_WORKSPACE") {
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    if Path::new("/var/lib/rongos/workspaces").is_dir() {
+        "/var/lib/rongos/workspaces".into()
+    } else {
+        "/tmp/rongos-work".into()
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<WorkerState, String> {
-    let mut workspace = std::env::var("RONGOS_WORKSPACE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/tmp/rongos-work".into());
+    let mut workspace = default_workspace();
     let mut max_steps: usize = 12;
     let mut max_tokens_per_turn: u32 = 1024;
     let mut model: Option<String> = None;

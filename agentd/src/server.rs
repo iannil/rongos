@@ -913,11 +913,12 @@ fn read_log_tail(path: &Path, tail_lines: usize, max_bytes: usize) -> std::io::R
     } else {
         raw.as_ref()
     };
+    let ends_with_nl = text.ends_with('\n');
     let limit = if tail_lines == 0 { 100 } else { tail_lines };
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(limit);
     let mut out = lines[start..].join("\n");
-    if !out.is_empty() {
+    if !out.is_empty() && ends_with_nl {
         out.push('\n');
     }
     Ok(out)
@@ -955,6 +956,13 @@ mod tests {
         let out = read_log_tail(&bin, 2, 1024).unwrap();
         assert!(out.ends_with("last\n"));
         assert_eq!(out.lines().count(), 2);
+
+        // 实时流式未换行尾部不得伪造 '\n'(防 agsh 增量跟随丢字)
+        let partial = dir.join("3.log");
+        std::fs::write(&partial, b"Hel").unwrap();
+        assert_eq!(read_log_tail(&partial, 100, 1024).unwrap(), "Hel");
+        std::fs::write(&partial, b"Hello\n").unwrap();
+        assert_eq!(read_log_tail(&partial, 100, 1024).unwrap(), "Hello\n");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

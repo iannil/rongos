@@ -193,6 +193,18 @@ fn run_line(line: &str, abort_on_error: bool) -> Flow {
         }
         return Flow::Continue;
     }
+    // M12(F1):`do ...` 后接自然语言任务描述(可能含分号 ;),整行直交 run_cmd,不按分号拆分为多条顶层命令
+    let trimmed = line.trim();
+    if trimmed == "do" || trimmed.starts_with("do ") {
+        return match run_cmd(trimmed) {
+            Ok(false) => Flow::Exit,
+            Ok(true) => Flow::Continue,
+            Err(e) => {
+                eprintln!("error: {e}");
+                if abort_on_error { Flow::Failed } else { Flow::Continue }
+            }
+        };
+    }
     for cmd in line.split(';') {
         let cmd = cmd.trim();
         if cmd.is_empty() {
@@ -286,6 +298,11 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
             print!("{text}");
             Ok(true)
         }
+        ["agent", "logs", a, "-f" | "follow"] => {
+            let aid = parse_aid(a)?;
+            follow_existing_logs(aid)?;
+            Ok(true)
+        }
         ["agent", "logs", a, n] => {
             let aid = parse_aid(a)?;
             let lines: usize = n.parse().map_err(|_| format!("行数非法: {n}"))?;
@@ -327,12 +344,8 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
             };
             let aid = librongos::spawn(&spec).map_err(fmt_err)?;
             println!("task aid={aid}");
-            let st = librongos::wait(aid).map_err(fmt_err)?;
-            if let Ok(log_text) = librongos::logs(aid, 200) {
-                if !log_text.is_empty() {
-                    print!("{log_text}");
-                }
-            }
+            // M12(F2):并行 wait + 实时增量跟随日志,流式推理与工具调用进度立即可见
+            let st = wait_and_follow_logs(aid)?;
             println!("exit aid={aid} {}", fmt_exit(&st));
             if st.code == Some(0) {
                 Ok(true)
@@ -342,6 +355,87 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
         }
         _ => Err(format!("未知命令: {cmd}(help 查看用法)")),
     }
+}
+
+fn flush_log_delta(text: &str, printed_len: &mut usize) {
+    use std::io::Write;
+    if text.len() > *printed_len && text.is_char_boundary(*printed_len) {
+        print!("{}", &text[*printed_len..]);
+        let _ = std::io::stdout().flush();
+        *printed_len = text.len();
+    }
+}
+
+/// M12(F2):后台 wait(aid) 的同时每 150ms 增量打印最新日志,退出后补打尾块
+fn wait_and_follow_logs(aid: u32) -> Result<ExitStatus, String> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(librongos::wait(aid));
+    });
+
+    let mut printed_len = 0usize;
+    let mut logs_enabled = true;
+    let st = loop {
+        match rx.try_recv() {
+            Ok(res) => break res.map_err(fmt_err)?,
+            Err(mpsc::TryRecvError::Disconnected) => return Err("wait 线程异常中断".into()),
+            Err(mpsc::TryRecvError::Empty) => {
+                if logs_enabled {
+                    match librongos::logs(aid, 10_000) {
+                        Ok(text) => flush_log_delta(&text, &mut printed_len),
+                        Err(librongos::AbiError::Invalid) => {
+                            // 未启用 RONGOS_AGENT_LOG_DIR(如 QEMU 控制台直出)→ 停止轮询直接阻塞等待
+                            logs_enabled = false;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if !logs_enabled {
+                    break rx.recv().map_err(|_| "wait 线程异常中断".to_string())?.map_err(fmt_err)?;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+    };
+    if logs_enabled {
+        if let Ok(text) = librongos::logs(aid, 10_000) {
+            flush_log_delta(&text, &mut printed_len);
+        }
+    }
+    Ok(st)
+}
+
+/// M12(F2):`agent logs <aid> -f` 实时跟随已有 agent 日志直至非 Running 状态
+fn follow_existing_logs(aid: u32) -> Result<(), String> {
+    use std::time::Duration;
+
+    let mut printed_len = 0usize;
+    loop {
+        match librongos::logs(aid, 10_000) {
+            Ok(text) => flush_log_delta(&text, &mut printed_len),
+            Err(e) => {
+                if printed_len == 0 {
+                    return Err(fmt_err(e));
+                }
+                break;
+            }
+        }
+        match librongos::info(aid) {
+            Ok(i) if matches!(i.state, abi::AgentState::Running | abi::AgentState::New) => {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            _ => {
+                if let Ok(text) = librongos::logs(aid, 10_000) {
+                    flush_log_delta(&text, &mut printed_len);
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn default_worker_bundle() -> String {
@@ -430,7 +524,7 @@ fn print_help() {
     println!("  spawn 父子键:parent=<aid> inherit=true|false");
     println!("agent kill <aid> [tree]      # tree=级联终止全部活体后代");
     println!("agent suspend <aid> [deep]   # deep=协作深挂起:checkpoint 落盘后终止进程,跨重启可 resume(未协作 agent 会被请求本身终止——SIGUSR1 默认处置)");
-    println!("agent ls | info <aid> | logs <aid> [lines] | resume <aid> | wait <aid> | self");
+    println!("agent ls | info <aid> | logs <aid> [lines|-f] | resume <aid> | wait <aid> | self");
     println!("exit | help");
 }
 
@@ -676,5 +770,11 @@ mod tests {
         assert!(opts.allow_exec);
         assert_eq!(opts.task_words, vec!["inspect", "logs"]);
         assert!(parse_do_rest(&["tokens=100"]).is_err(), "缺少任务正文必须报错");
+
+        // F1 回归:do 任务描述内含分号 ; 时不得拆成第二条顶层命令
+        let opts_semi = parse_do_rest(&["run", "a;", "then", "b"]).unwrap();
+        assert_eq!(opts_semi.task_words, vec!["run", "a;", "then", "b"]);
+        // 无可用 agentd 时 run_line("do a; bogus_cmd", true) 应作为整条 do 失败(不会报未知命令 bogus_cmd)
+        assert!(matches!(run_line("do tokens=100", true), Flow::Failed));
     }
 }
