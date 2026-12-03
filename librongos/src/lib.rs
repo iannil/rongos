@@ -4,8 +4,16 @@
 pub use abi::{ENV_AID, SOCK_PATH};
 
 use abi::{read_msg, write_msg, sock_path, Aid, AgentInfo, AgentSpec, ExitStatus, GatewayRequest, GatewayResponse, Request, Response};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+/// M11:分配进程内单调递增的流式 LLM 请求 ID(可传给 llm_chat_stream_with_id / llm_cancel)
+pub fn next_request_id() -> u64 {
+    NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, PartialEq)]
 pub enum AbiError {
@@ -147,12 +155,21 @@ pub struct LlmChatOutput {
     pub output_tokens: u64,
 }
 
+/// M11:流式单块增量
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlmStreamChunk {
+    pub text_delta: String,
+    pub tool_calls_delta: Vec<serde_json::Value>,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum LlmError {
     /// EAGAIN:token 预算耗尽,网关拒绝(agent 应 exit(EXIT_QUOTA))
     Quota,
     /// EPERM:无户头/SO_PEERCRED 不符
     Permission,
+    /// ECANCELED(M11):调用被回调返回 false 或显式 llm_cancel 中止
+    Cancelled,
     Io(String),
 }
 
@@ -171,6 +188,99 @@ pub fn llm_chat(
     max_tokens: u32,
 ) -> Result<LlmChatOutput, LlmError> {
     llm_chat_raw(system, "", messages, tools, model, max_tokens)
+}
+
+/// M11:流式多轮/tool-calling 调用(自动分配 request_id);on_chunk 返回 false 立即中断并取消
+pub fn llm_chat_stream<F>(
+    system: &str,
+    messages: Vec<abi::LlmMessage>,
+    tools: Vec<serde_json::Value>,
+    model: Option<String>,
+    max_tokens: u32,
+    on_chunk: F,
+) -> Result<LlmChatOutput, LlmError>
+where
+    F: FnMut(&LlmStreamChunk) -> bool,
+{
+    llm_chat_stream_with_id(next_request_id(), system, messages, tools, model, max_tokens, on_chunk)
+}
+
+/// M11:显式指定 request_id 的流式调用(便于另一线程调用 llm_cancel(request_id) 取消)
+pub fn llm_chat_stream_with_id<F>(
+    request_id: u64,
+    system: &str,
+    messages: Vec<abi::LlmMessage>,
+    tools: Vec<serde_json::Value>,
+    model: Option<String>,
+    max_tokens: u32,
+    mut on_chunk: F,
+) -> Result<LlmChatOutput, LlmError>
+where
+    F: FnMut(&LlmStreamChunk) -> bool,
+{
+    install_suspend_handler();
+    let aid = self_aid().ok_or_else(|| LlmError::Io("RONGOS_AID 未注入:非 agent 进程不可 llm_chat_stream".into()))?;
+    let mut s = UnixStream::connect(abi::gateway_sock_path()).map_err(|e| LlmError::Io(e.to_string()))?;
+    write_msg(
+        &mut s,
+        &GatewayRequest::LlmStream {
+            aid,
+            request_id,
+            system: system.to_string(),
+            prompt: String::new(),
+            max_tokens,
+            messages,
+            tools,
+            model,
+        },
+    )
+    .map_err(|e| LlmError::Io(e.to_string()))?;
+    loop {
+        let resp: GatewayResponse = read_msg(&mut s).map_err(|e| LlmError::Io(e.to_string()))?;
+        match resp {
+            GatewayResponse::LlmChunk { text_delta, tool_calls_delta } => {
+                let chunk = LlmStreamChunk { text_delta, tool_calls_delta };
+                if !on_chunk(&chunk) {
+                    let _ = s.shutdown(Shutdown::Both);
+                    return Err(LlmError::Cancelled);
+                }
+            }
+            GatewayResponse::LlmDone { text, input_tokens, output_tokens, tool_calls, cancelled } => {
+                if cancelled {
+                    return Err(LlmError::Cancelled);
+                }
+                return Ok(LlmChatOutput { text, tool_calls, input_tokens, output_tokens });
+            }
+            GatewayResponse::Err { code, message } => {
+                return Err(match code {
+                    abi::EAGAIN => LlmError::Quota,
+                    abi::EPERM => LlmError::Permission,
+                    abi::ECANCELED => LlmError::Cancelled,
+                    _ => LlmError::Io(message),
+                });
+            }
+            _ => return Err(LlmError::Io("unexpected gateway stream response".into())),
+        }
+    }
+}
+
+/// M11:向 gateway 显式发送取消指令(终止本 aid 指定 request_id 的在途流式推理)
+pub fn llm_cancel(request_id: u64) -> Result<(), LlmError> {
+    install_suspend_handler();
+    let aid = self_aid().ok_or_else(|| LlmError::Io("RONGOS_AID 未注入:非 agent 进程不可 llm_cancel".into()))?;
+    let mut s = UnixStream::connect(abi::gateway_sock_path()).map_err(|e| LlmError::Io(e.to_string()))?;
+    write_msg(&mut s, &GatewayRequest::Cancel { aid, request_id }).map_err(|e| LlmError::Io(e.to_string()))?;
+    let resp: GatewayResponse = read_msg(&mut s).map_err(|e| LlmError::Io(e.to_string()))?;
+    match resp {
+        GatewayResponse::Ok => Ok(()),
+        GatewayResponse::Err { code, message } => Err(match code {
+            abi::EAGAIN => LlmError::Quota,
+            abi::EPERM => LlmError::Permission,
+            abi::ECANCELED => LlmError::Cancelled,
+            _ => LlmError::Io(message),
+        }),
+        _ => Err(LlmError::Io("unexpected gateway cancel response".into())),
+    }
 }
 
 fn llm_chat_raw(
@@ -370,6 +480,132 @@ mod tests {
         std::env::set_var(abi::ENV_AID, "8");
         assert!(matches!(llm_call("s", "p", 8), Err(LlmError::Io(_))));
         std::env::remove_var(abi::ENV_AID);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llm_chat_and_logs_wire_format() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("librongos-m10-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. llm_chat 多轮 messages + tools + model + tool_calls
+        let gw_sock = dir.join("gw.sock");
+        let _ = std::fs::remove_file(&gw_sock);
+        std::env::set_var("RONGOS_GATEWAY_SOCK", &gw_sock);
+        let gl = std::os::unix::net::UnixListener::bind(&gw_sock).unwrap();
+        let gh = std::thread::spawn(move || {
+            let (mut c, _) = gl.accept().unwrap();
+            let req: abi::GatewayRequest = abi::read_msg(&mut c).unwrap();
+            assert!(matches!(
+                req,
+                abi::GatewayRequest::LlmCall { aid: 9, max_tokens: 128, ref messages, ref tools, ref model, .. }
+                if messages.len() == 2 && tools.len() == 1 && model.as_deref() == Some("claude-sonnet-5-5")
+            ));
+            abi::write_msg(&mut c, &abi::GatewayResponse::LlmResult {
+                ok: true,
+                text: "calling tool".into(),
+                input_tokens: 40,
+                output_tokens: 15,
+                tool_calls: vec![serde_json::json!({"type": "tool_use", "name": "get_time"})],
+            }).unwrap();
+        });
+        std::env::set_var(abi::ENV_AID, "9");
+        let out = llm_chat(
+            "sys",
+            vec![
+                abi::LlmMessage { role: "user".into(), content: serde_json::json!("hi") },
+                abi::LlmMessage { role: "assistant".into(), content: serde_json::json!("hello") },
+            ],
+            vec![serde_json::json!({"name": "get_time"})],
+            Some("claude-sonnet-5-5".into()),
+            128,
+        ).unwrap();
+        gh.join().unwrap();
+        assert_eq!((out.text.as_str(), out.input_tokens, out.output_tokens, out.tool_calls.len()), ("calling tool", 40, 15, 1));
+        std::env::remove_var(abi::ENV_AID);
+        std::env::remove_var("RONGOS_GATEWAY_SOCK");
+
+        // 2. logs(aid, tail_lines) 正常返回与 EPERM 映射
+        let sock = dir.join("agentd.sock");
+        let _ = std::fs::remove_file(&sock);
+        std::env::set_var("RONGOS_SOCK", &sock);
+        let al = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let ah = std::thread::spawn(move || {
+            let (mut c, _) = al.accept().unwrap();
+            let req: abi::Request = abi::read_msg(&mut c).unwrap();
+            assert!(matches!(req, abi::Request::Logs { aid: 4, tail_lines: 20 }));
+            abi::write_msg(&mut c, &abi::Response::Logs("line1\n".into())).unwrap();
+
+            let (mut c2, _) = al.accept().unwrap();
+            let _ = abi::read_msg::<abi::Request>(&mut c2).unwrap();
+            abi::write_msg(&mut c2, &abi::Response::Err { code: abi::EPERM, message: "denied".into() }).unwrap();
+        });
+        assert_eq!(logs(4, 20).unwrap(), "line1\n");
+        assert_eq!(logs(5, 10), Err(AbiError::Permission));
+        ah.join().unwrap();
+        std::env::remove_var("RONGOS_SOCK");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llm_stream_and_cancel_wire_format() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("librongos-m11-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gw_sock = dir.join("gw.sock");
+        let _ = std::fs::remove_file(&gw_sock);
+        std::env::set_var("RONGOS_GATEWAY_SOCK", &gw_sock);
+        let gl = std::os::unix::net::UnixListener::bind(&gw_sock).unwrap();
+
+        let gh = std::thread::spawn(move || {
+            // 1. 正常流式返回 2 块 + LlmDone
+            let (mut c1, _) = gl.accept().unwrap();
+            let req: abi::GatewayRequest = abi::read_msg(&mut c1).unwrap();
+            assert!(matches!(req, abi::GatewayRequest::LlmStream { aid: 11, request_id: 1001, .. }));
+            abi::write_msg(&mut c1, &abi::GatewayResponse::LlmChunk { text_delta: "hel".into(), tool_calls_delta: vec![] }).unwrap();
+            abi::write_msg(&mut c1, &abi::GatewayResponse::LlmChunk { text_delta: "lo".into(), tool_calls_delta: vec![] }).unwrap();
+            abi::write_msg(&mut c1, &abi::GatewayResponse::LlmDone {
+                text: "hello".into(), input_tokens: 12, output_tokens: 4, tool_calls: vec![], cancelled: false,
+            }).unwrap();
+
+            // 2. 回调返回 false 中止
+            let (mut c2, _) = gl.accept().unwrap();
+            let _ = abi::read_msg::<abi::GatewayRequest>(&mut c2).unwrap();
+            abi::write_msg(&mut c2, &abi::GatewayResponse::LlmChunk { text_delta: "stop".into(), tool_calls_delta: vec![] }).unwrap();
+
+            // 3. 显式 Cancel 请求
+            let (mut c3, _) = gl.accept().unwrap();
+            let req3: abi::GatewayRequest = abi::read_msg(&mut c3).unwrap();
+            assert!(matches!(req3, abi::GatewayRequest::Cancel { aid: 11, request_id: 1001 }));
+            abi::write_msg(&mut c3, &abi::GatewayResponse::Ok).unwrap();
+        });
+
+        std::env::set_var(abi::ENV_AID, "11");
+        let mut deltas = Vec::new();
+        let out = llm_chat_stream_with_id(
+            1001,
+            "sys",
+            vec![abi::LlmMessage { role: "user".into(), content: serde_json::json!("hi") }],
+            vec![],
+            None,
+            64,
+            |ch| {
+                deltas.push(ch.text_delta.clone());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(deltas, vec!["hel", "lo"]);
+        assert_eq!((out.text.as_str(), out.input_tokens, out.output_tokens), ("hello", 12, 4));
+
+        let err = llm_chat_stream("sys", vec![], vec![], None, 64, |_| false);
+        assert_eq!(err, Err(LlmError::Cancelled));
+
+        llm_cancel(1001).unwrap();
+        gh.join().unwrap();
+        std::env::remove_var(abi::ENV_AID);
+        std::env::remove_var("RONGOS_GATEWAY_SOCK");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

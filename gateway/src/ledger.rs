@@ -5,14 +5,49 @@
 //!    崩溃窗口内已提交账目在重启 load() 时经 journal 重放完整恢复;
 //! 3. 上游 HTTP I/O 期间不持账本锁,彻底消除单线程阻塞。
 
-use crate::upstream::CircuitBreaker;
+use crate::upstream::{CircuitBreaker, StreamChunk, StreamOutcome};
 use abi::{Aid, GatewayRequest, GatewayResponse};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// M11:在途流式请求取消注册表(key = (aid, request_id))
+#[derive(Default)]
+pub struct StreamRegistry {
+    active: Mutex<HashMap<(Aid, u64), Arc<AtomicBool>>>,
+}
+
+pub struct StreamGuard {
+    registry: Arc<StreamRegistry>,
+    key: (Aid, u64),
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.registry.active.lock().unwrap().remove(&self.key);
+    }
+}
+
+impl StreamRegistry {
+    pub fn register(self: &Arc<Self>, aid: Aid, request_id: u64) -> (Arc<AtomicBool>, StreamGuard) {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.active.lock().unwrap().insert((aid, request_id), flag.clone());
+        (flag, StreamGuard { registry: self.clone(), key: (aid, request_id) })
+    }
+
+    pub fn cancel(&self, aid: Aid, request_id: u64) -> bool {
+        if let Some(flag) = self.active.lock().unwrap().get(&(aid, request_id)) {
+            flag.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub const LEDGER_PATH: &str = "/var/lib/rongos/gateway/ledger.json";
 
@@ -362,7 +397,196 @@ pub fn handle_concurrent_ext(
                 }
             }
         }
+        GatewayRequest::LlmStream { .. } | GatewayRequest::Cancel { .. } => GatewayResponse::Err {
+            code: abi::EINVAL,
+            message: "流式与取消请求须经流式分发通道处理".into(),
+        },
     }
+}
+
+/// M11:处理 Cancel 请求(SO_PEERCRED 鉴权:托管 agent 仅可取消自身 aid;非托管调用方须 root 或与 gateway 同 UID)
+pub fn handle_cancel(
+    streams: &StreamRegistry,
+    proc_dir: &Path,
+    peer_cred: Option<(u32, u32)>,
+    daemon_uid: u32,
+    aid: Aid,
+    request_id: u64,
+) -> GatewayResponse {
+    if let Some((pid, uid)) = peer_cred {
+        if let Some(caller_aid) = crate::cred::aid_for_pid(proc_dir, pid) {
+            if caller_aid != aid {
+                return GatewayResponse::Err {
+                    code: abi::EPERM,
+                    message: format!("越权 Cancel: aid={caller_aid}(pid={pid}) 不得取消 aid={aid} 的请求"),
+                };
+            }
+        } else if uid != 0 && uid != daemon_uid {
+            return GatewayResponse::Err {
+                code: abi::EPERM,
+                message: format!("越权 Cancel: uid={uid} 无权取消 aid={aid} 的请求"),
+            };
+        }
+    }
+    let _ = streams.cancel(aid, request_id);
+    GatewayResponse::Ok
+}
+
+/// M11:流式请求处理本体(SO_PEERCRED → reserve → 注册取消句柄 → 逐 chunk 透传 → settle/release)
+/// 返回 (最终收尾帧 LlmDone/Err, 是否发生过本地回落)
+#[allow(clippy::too_many_arguments)]
+pub fn handle_stream<U, L, Emit>(
+    ledger: &Arc<Mutex<Ledger>>,
+    streams: &Arc<StreamRegistry>,
+    proc_dir: &Path,
+    peer_pid: Option<u32>,
+    ledger_path: &Path,
+    cfg: &crate::Config,
+    breaker: &Arc<CircuitBreaker>,
+    upstream: U,
+    local: L,
+    mut emit_chunk: Emit,
+    aid: Aid,
+    request_id: u64,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model: Option<&str>,
+    max_tokens: u32,
+    compact_every: usize,
+) -> (GatewayResponse, bool)
+where
+    U: Fn(&crate::Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32, &AtomicBool, &mut dyn FnMut(StreamChunk) -> bool) -> Result<StreamOutcome, String>,
+    L: Fn(&crate::Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32, &AtomicBool, &mut dyn FnMut(StreamChunk) -> bool) -> Result<StreamOutcome, String>,
+    Emit: FnMut(StreamChunk) -> bool,
+{
+    // ① SO_PEERCRED 验身
+    let verified = peer_pid.is_some_and(|p| crate::cred::aid_for_pid_retry(proc_dir, p, aid));
+    if !verified {
+        return (
+            GatewayResponse::Err {
+                code: abi::EPERM,
+                message: format!("SO_PEERCRED 校验失败: aid={aid} 与对端进程不符"),
+            },
+            false,
+        );
+    }
+    // ② 预扣防并发超刷
+    let held = {
+        let mut l = ledger.lock().unwrap();
+        match l.reserve(aid, max_tokens as u64) {
+            Ok(h) => h,
+            Err(abi::EPERM) => {
+                return (
+                    GatewayResponse::Err {
+                        code: abi::EPERM,
+                        message: format!("aid={aid} 无户头(记账缺席)"),
+                    },
+                    false,
+                );
+            }
+            Err(code) => {
+                return (
+                    GatewayResponse::Err {
+                        code,
+                        message: "quota exceeded".into(),
+                    },
+                    false,
+                );
+            }
+        }
+    };
+
+    // ③ 注册在途取消句柄(RAII 自动清理)
+    let (cancel_flag, _guard) = streams.register(aid, request_id);
+    let mut any_chunk_sent = false;
+    let mut used_local = false;
+
+    // ④ 锁外流式调用上游
+    let remote_res = if breaker.allow() {
+        let mut cb = |chunk: StreamChunk| -> bool {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return false;
+            }
+            if !emit_chunk(chunk) {
+                cancel_flag.store(true, Ordering::Relaxed);
+                return false;
+            }
+            any_chunk_sent = true;
+            true
+        };
+        let res = upstream(cfg, system, prompt, messages, tools, model, max_tokens, &cancel_flag, &mut cb);
+        match &res {
+            Ok(_) => breaker.record_success(),
+            Err(e) if crate::upstream::is_transient_error(e) && !cancel_flag.load(Ordering::Relaxed) => {
+                breaker.record_failure();
+            }
+            Err(_) => {}
+        }
+        res
+    } else {
+        Err("circuit open".into())
+    };
+
+    // 仅在尚未向客户端发送任何 chunk 且未取消时允许回落 local 流式(绝不拼接两段不同模型半截输出)
+    let final_res = match remote_res {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if !any_chunk_sent && !cancel_flag.load(Ordering::Relaxed) && cfg.local_url.is_some() {
+                used_local = true;
+                let mut cb = |chunk: StreamChunk| -> bool {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if !emit_chunk(chunk) {
+                        cancel_flag.store(true, Ordering::Relaxed);
+                        return false;
+                    }
+                    any_chunk_sent = true;
+                    true
+                };
+                local(cfg, system, prompt, messages, tools, model, max_tokens, &cancel_flag, &mut cb)
+                    .map_err(|e2| format!("upstream: {e} / local: {e2}"))
+            } else {
+                Err(format!("upstream: {e}"))
+            }
+        }
+    };
+
+    // ⑤ 结算或释放预扣
+    let mut l = ledger.lock().unwrap();
+    let resp = match final_res {
+        Ok(mut out) => {
+            if cancel_flag.load(Ordering::Relaxed) {
+                out.cancelled = true;
+            }
+            let tokens = out.input_tokens + out.output_tokens;
+            if out.cancelled {
+                if tokens > 0 {
+                    let _ = l.settle(aid, held, tokens);
+                    persist_op(ledger_path, &mut l, &JournalOp::Debit { aid, tokens }, compact_every);
+                } else {
+                    l.release(aid, held);
+                }
+            } else {
+                let _ = l.settle(aid, held, tokens);
+                persist_op(ledger_path, &mut l, &JournalOp::Debit { aid, tokens }, compact_every);
+            }
+            GatewayResponse::LlmDone {
+                text: out.text,
+                input_tokens: out.input_tokens,
+                output_tokens: out.output_tokens,
+                tool_calls: out.tool_calls,
+                cancelled: out.cancelled,
+            }
+        }
+        Err(message) => {
+            l.release(aid, held);
+            GatewayResponse::Err { code: 0, message }
+        }
+    };
+    (resp, used_local)
 }
 
 /// 兼容 M6 测试签名的薄委托
@@ -615,6 +839,92 @@ mod tests {
         let r_unreg = handle_concurrent(&shared, &agents, Some(1001), &led_path, &cfg(), &breaker, &never, &never,
             GatewayRequest::Unregister { aid: 2 }, 1);
         assert!(matches!(r_unreg, GatewayResponse::Err { code, .. } if code == abi::EPERM));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn m11_stream_cancel_settles_and_enforces_peercred() {
+        let d = tmp_dir("m11-stream");
+        let agents = d.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("1"), "aid=1\npid=2001\n").unwrap();
+        std::fs::write(agents.join("2"), "aid=2\npid=2002\n").unwrap();
+        let led_path = d.join("ledger.json");
+
+        let mut l = Ledger::default();
+        l.register(1, 0, 200);
+        l.register(2, 0, 200);
+        let shared = Arc::new(Mutex::new(l));
+        let streams = Arc::new(StreamRegistry::default());
+        let breaker = Arc::new(CircuitBreaker::default_production());
+
+        // 1. 越权 Cancel: aid=2(pid=2002) 企图取消 aid=1 的流必须被 EPERM 拒绝
+        let denied = handle_cancel(&streams, &agents, Some((2002, 0)), 0, 1, 99);
+        assert!(matches!(denied, GatewayResponse::Err { code, .. } if code == abi::EPERM));
+
+        // 2. 并发外部取消在途流:线程 1 进入流后由主线程(aid=1 自己)调 handle_cancel
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let entered_c = entered.clone();
+        let s1 = shared.clone();
+        let st1 = streams.clone();
+        let ag1 = agents.clone();
+        let lp1 = led_path.clone();
+        let b1 = breaker.clone();
+        let t1 = std::thread::spawn(move || {
+            let up = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32, cancel: &AtomicBool, cb: &mut dyn FnMut(StreamChunk) -> bool| {
+                let _ = cb(StreamChunk { text_delta: "part-1".into(), tool_calls_delta: vec![] });
+                entered_c.wait();
+                for _ in 0..100 {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(StreamOutcome {
+                            text: "part-1".into(),
+                            input_tokens: 15,
+                            output_tokens: 5,
+                            tool_calls: vec![],
+                            cancelled: true,
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(StreamOutcome { text: "timeout".into(), input_tokens: 0, output_tokens: 0, tool_calls: vec![], cancelled: false })
+            };
+            let mut chunks = Vec::new();
+            let (resp, _) = handle_stream(
+                &s1, &st1, &ag1, Some(2001), &lp1, &cfg(), &b1, up, up,
+                |c| { chunks.push(c.text_delta); true },
+                1, 77, "sys", "hi", &[], &[], None, 100, 1,
+            );
+            (resp, chunks)
+        });
+
+        entered.wait();
+        // aid=1 取消自己的 request_id=77 → Ok
+        let ok = handle_cancel(&streams, &agents, Some((2001, 0)), 0, 1, 77);
+        assert!(matches!(ok, GatewayResponse::Ok));
+
+        let (resp, chunks) = t1.join().unwrap();
+        assert_eq!(chunks, vec!["part-1"]);
+        assert!(matches!(resp, GatewayResponse::LlmDone { cancelled: true, input_tokens: 15, output_tokens: 5, .. }));
+        // 余额精准结算: 200 - (15 + 5) = 180, 且预扣全部释放(available == 180)
+        let lg = shared.lock().unwrap();
+        assert_eq!(lg.balance(1), Some(Some(180)));
+        assert_eq!(lg.available(1), Some(Some(180)));
+        drop(lg);
+
+        // 3. 回调返回 false(客户端断连)且上游未报 usage → 全额释放预扣,余额不变
+        let up_zero = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32, _cancel: &AtomicBool, cb: &mut dyn FnMut(StreamChunk) -> bool| {
+            let keep = cb(StreamChunk { text_delta: "drop-me".into(), tool_calls_delta: vec![] });
+            Ok(StreamOutcome { text: "drop-me".into(), input_tokens: 0, output_tokens: 0, tool_calls: vec![], cancelled: !keep })
+        };
+        let (resp2, _) = handle_stream(
+            &shared, &streams, &agents, Some(2001), &led_path, &cfg(), &breaker, up_zero, up_zero,
+            |_| false,
+            1, 78, "sys", "hi", &[], &[], None, 80, 1,
+        );
+        assert!(matches!(resp2, GatewayResponse::LlmDone { cancelled: true, .. }));
+        let lg = shared.lock().unwrap();
+        assert_eq!(lg.balance(1), Some(Some(180)));
+        assert_eq!(lg.available(1), Some(Some(180)));
         std::fs::remove_dir_all(&d).ok();
     }
 }

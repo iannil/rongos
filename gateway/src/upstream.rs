@@ -3,8 +3,28 @@
 //! local 上游走 OpenAI 兼容协议(/v1/chat/completions)。
 
 use crate::Config;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// M11:流式单块增量(text 片段和/或完成的 tool_call)
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamChunk {
+    pub text_delta: String,
+    pub tool_calls_delta: Vec<serde_json::Value>,
+}
+
+/// M11:流式调用最终汇总(正常结束或被取消)
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamOutcome {
+    pub text: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub tool_calls: Vec<serde_json::Value>,
+    pub cancelled: bool,
+}
 
 /// 熔断器(M6):连续瞬态失败达到阈值后短路上游,避免慢失败拖垮并发连接池;
 /// 冷却期满放行单次探测(HalfOpen),成功即恢复 Closed。
@@ -252,6 +272,429 @@ pub fn probe(cfg: &Config) -> i32 {
     }
 }
 
+/// M11:Anthropic Messages 流式调用("stream": true),逐 SSE 事件回调 on_chunk;
+/// 当 cancel 置位或 on_chunk 返回 false 时立刻中断并关闭上游流。
+pub fn call_messages_stream<F>(
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+    cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<StreamOutcome, String>
+where
+    F: FnMut(StreamChunk) -> bool,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(StreamOutcome {
+            text: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            tool_calls: vec![],
+            cancelled: true,
+        });
+    }
+    let agent = build_agent();
+    let msgs_val = if messages.is_empty() {
+        serde_json::json!([{ "role": "user", "content": prompt }])
+    } else {
+        serde_json::to_value(messages).map_err(|e| e.to_string())?
+    };
+    let mut payload = serde_json::json!({
+        "model": model_override.unwrap_or(&cfg.model),
+        "max_tokens": max_tokens,
+        "system": system,
+        "messages": msgs_val,
+        "stream": true,
+    });
+    if !tools.is_empty() {
+        payload["tools"] = serde_json::Value::Array(tools.to_vec());
+    }
+    let body = payload.to_string();
+    let mut req = agent
+        .post(&cfg.upstream_url)
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream");
+    if !cfg.upstream_url.starts_with("http://127.0.0.1") {
+        if let Some(k) = &cfg.api_key {
+            req = req.header("x-api-key", k).header("anthropic-version", "2023-06-01");
+        }
+    }
+    match req.send(body) {
+        Ok(resp) => {
+            let reader = BufReader::new(resp.into_body().into_reader());
+            parse_anthropic_sse_stream(reader, cancel, on_chunk)
+        }
+        Err(ureq::Error::StatusCode(code)) => Err(format!("http {code}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// M11:OpenAI 兼容流式调用(local 上游,"stream": true)
+pub fn call_openai_stream<F>(
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+    cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<StreamOutcome, String>
+where
+    F: FnMut(StreamChunk) -> bool,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(StreamOutcome {
+            text: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            tool_calls: vec![],
+            cancelled: true,
+        });
+    }
+    let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
+    let agent = build_agent();
+    let mut all_msgs = vec![serde_json::json!({ "role": "system", "content": system })];
+    if messages.is_empty() {
+        all_msgs.push(serde_json::json!({ "role": "user", "content": prompt }));
+    } else {
+        for m in messages {
+            all_msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
+        }
+    }
+    let mut payload = serde_json::json!({
+        "model": model_override.unwrap_or("local"),
+        "max_tokens": max_tokens,
+        "messages": all_msgs,
+        "stream": true,
+    });
+    if !tools.is_empty() {
+        payload["tools"] = serde_json::Value::Array(tools.to_vec());
+    }
+    let body = payload.to_string();
+    match agent
+        .post(url)
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .send(&body)
+    {
+        Ok(resp) => {
+            let reader = BufReader::new(resp.into_body().into_reader());
+            parse_openai_sse_stream(reader, cancel, on_chunk)
+        }
+        Err(ureq::Error::StatusCode(code)) => Err(format!("http {code}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// 纯函数 Anthropic SSE 解析器(兼容非流式 JSON 单体响应回落)
+pub fn parse_anthropic_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
+    mut reader: R,
+    cancel: &AtomicBool,
+    mut on_chunk: F,
+) -> Result<StreamOutcome, String> {
+    let mut full_text = String::new();
+    let mut input_tokens: u64 = 0;
+    let mut output_tokens: u64 = 0;
+    let mut tool_calls: Vec<serde_json::Value> = Vec::new();
+    let mut pending_tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut cancelled = false;
+    let mut line = String::new();
+    let mut saw_non_empty = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // 非 SSE 兜底:上游直接返回普通 JSON 响应体
+        if !saw_non_empty && trimmed.starts_with('{') {
+            let mut rest = String::from(trimmed);
+            let _ = reader.read_to_string(&mut rest);
+            let (text, it, ot, tcs) = parse_message_response_ext(&rest)?;
+            let keep = on_chunk(StreamChunk {
+                text_delta: text.clone(),
+                tool_calls_delta: tcs.clone(),
+            });
+            return Ok(StreamOutcome {
+                text,
+                input_tokens: it,
+                output_tokens: ot,
+                tool_calls: tcs,
+                cancelled: !keep || cancel.load(Ordering::Relaxed),
+            });
+        }
+        saw_non_empty = true;
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("message_start") => {
+                if let Some(it) = v["message"]["usage"]["input_tokens"].as_u64() {
+                    input_tokens = it;
+                }
+                if let Some(ot) = v["message"]["usage"]["output_tokens"].as_u64() {
+                    output_tokens = ot;
+                }
+            }
+            Some("content_block_start") => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                let cb = &v["content_block"];
+                if cb["type"].as_str() == Some("tool_use") {
+                    let id = cb["id"].as_str().unwrap_or("").to_string();
+                    let name = cb["name"].as_str().unwrap_or("").to_string();
+                    pending_tools.insert(idx, (id, name, String::new()));
+                } else if cb["type"].as_str() == Some("text") {
+                    if let Some(t) = cb["text"].as_str() {
+                        if !t.is_empty() {
+                            full_text.push_str(t);
+                            if !on_chunk(StreamChunk {
+                                text_delta: t.to_string(),
+                                tool_calls_delta: vec![],
+                            }) {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Some("content_block_delta") => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                let delta = &v["delta"];
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        if let Some(t) = delta["text"].as_str() {
+                            if !t.is_empty() {
+                                full_text.push_str(t);
+                                if !on_chunk(StreamChunk {
+                                    text_delta: t.to_string(),
+                                    tool_calls_delta: vec![],
+                                }) {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(part) = delta["partial_json"].as_str() {
+                            if let Some(entry) = pending_tools.get_mut(&idx) {
+                                entry.2.push_str(part);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("content_block_stop") => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                if let Some((id, name, raw_input)) = pending_tools.remove(&idx) {
+                    let input: serde_json::Value = if raw_input.trim().is_empty() {
+                        serde_json::json!({})
+                    } else {
+                        serde_json::from_str(&raw_input).unwrap_or_else(|_| serde_json::json!({}))
+                    };
+                    let tc = serde_json::json!({
+                        "type": "tool_use",
+                        "id": id,
+                        "name": name,
+                        "input": input,
+                    });
+                    tool_calls.push(tc.clone());
+                    if !on_chunk(StreamChunk {
+                        text_delta: String::new(),
+                        tool_calls_delta: vec![tc],
+                    }) {
+                        cancelled = true;
+                        break;
+                    }
+                }
+            }
+            Some("message_delta") => {
+                if let Some(ot) = v["usage"]["output_tokens"].as_u64() {
+                    output_tokens = ot;
+                }
+                if let Some(it) = v["usage"]["input_tokens"].as_u64() {
+                    input_tokens = it;
+                }
+            }
+            Some("message_stop") => {
+                break;
+            }
+            Some("error") => {
+                let msg = v["error"]["message"]
+                    .as_str()
+                    .unwrap_or("upstream stream error");
+                return Err(format!("响应流错误: {msg}"));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(StreamOutcome {
+        text: full_text,
+        input_tokens,
+        output_tokens,
+        tool_calls,
+        cancelled,
+    })
+}
+
+/// 纯函数 OpenAI 兼容 SSE 解析器(供 local llama-server 流式回落)
+pub fn parse_openai_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
+    mut reader: R,
+    cancel: &AtomicBool,
+    mut on_chunk: F,
+) -> Result<StreamOutcome, String> {
+    let mut full_text = String::new();
+    let mut input_tokens: u64 = 0;
+    let mut output_tokens: u64 = 0;
+    let mut pending_tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut cancelled = false;
+    let mut line = String::new();
+    let mut saw_non_empty = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !saw_non_empty && trimmed.starts_with('{') {
+            let mut rest = String::from(trimmed);
+            let _ = reader.read_to_string(&mut rest);
+            let v: serde_json::Value = serde_json::from_str(&rest).map_err(|e| format!("响应非 JSON: {e}"))?;
+            let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+            let tcs = v["choices"][0]["message"]["tool_calls"].as_array().cloned().unwrap_or_default();
+            let it = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+            let ot = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            let keep = on_chunk(StreamChunk {
+                text_delta: content.clone(),
+                tool_calls_delta: tcs.clone(),
+            });
+            return Ok(StreamOutcome {
+                text: content,
+                input_tokens: it,
+                output_tokens: ot,
+                tool_calls: tcs,
+                cancelled: !keep || cancel.load(Ordering::Relaxed),
+            });
+        }
+        saw_non_empty = true;
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        if data.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if let Some(it) = v["usage"]["prompt_tokens"].as_u64() {
+            input_tokens = it;
+        }
+        if let Some(ot) = v["usage"]["completion_tokens"].as_u64() {
+            output_tokens = ot;
+        }
+        let delta = &v["choices"][0]["delta"];
+        if let Some(content) = delta["content"].as_str() {
+            if !content.is_empty() {
+                full_text.push_str(content);
+                if !on_chunk(StreamChunk {
+                    text_delta: content.to_string(),
+                    tool_calls_delta: vec![],
+                }) {
+                    cancelled = true;
+                    break;
+                }
+            }
+        }
+        if let Some(tcs) = delta["tool_calls"].as_array() {
+            for tc in tcs {
+                let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                let entry = pending_tools.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
+                if let Some(id) = tc["id"].as_str() {
+                    entry.0.push_str(id);
+                }
+                if let Some(name) = tc["function"]["name"].as_str() {
+                    entry.1.push_str(name);
+                }
+                if let Some(args) = tc["function"]["arguments"].as_str() {
+                    entry.2.push_str(args);
+                }
+            }
+        }
+    }
+
+    let mut tool_calls = Vec::new();
+    for (_, (id, name, args)) in pending_tools {
+        let tc = serde_json::json!({
+            "id": id,
+            "type": "function",
+            "function": { "name": name, "arguments": args }
+        });
+        tool_calls.push(tc);
+    }
+    if !cancelled && !tool_calls.is_empty() {
+        if !on_chunk(StreamChunk {
+            text_delta: String::new(),
+            tool_calls_delta: tool_calls.clone(),
+        }) {
+            cancelled = true;
+        }
+    }
+
+    Ok(StreamOutcome {
+        text: full_text,
+        input_tokens,
+        output_tokens,
+        tool_calls,
+        cancelled,
+    })
+}
+
 fn build_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder().timeout_per_call(Some(Duration::from_secs(60))).build(),
@@ -368,5 +811,95 @@ mod tests {
         assert!(!cb.allow(), "HalfOpen 期间拒绝并发探测");
         cb.record_success();
         assert!(cb.allow(), "探测成功恢复 Closed");
+    }
+
+    #[test]
+    fn anthropic_sse_streams_text_tool_calls_and_usage() {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":42}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hel\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"get_time\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"tz\\\":\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"UTC\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":18}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let cancel = AtomicBool::new(false);
+        let mut chunks = Vec::new();
+        let out = parse_anthropic_sse_stream(std::io::Cursor::new(sse.as_bytes()), &cancel, |c| {
+            chunks.push(c);
+            true
+        })
+        .unwrap();
+        assert!(!out.cancelled);
+        assert_eq!(out.text, "hello");
+        assert_eq!((out.input_tokens, out.output_tokens), (42, 18));
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0]["name"], "get_time");
+        assert_eq!(out.tool_calls[0]["input"]["tz"], "UTC");
+        assert_eq!(chunks.len(), 3);
+    }
+
+    #[test]
+    fn anthropic_sse_honors_callback_and_atomic_cancel() {
+        let sse = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"part1\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"part2\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        // 回调返回 false 立即中止
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let out = parse_anthropic_sse_stream(std::io::Cursor::new(sse.as_bytes()), &cancel, |c| {
+            seen.push(c.text_delta);
+            false
+        })
+        .unwrap();
+        assert!(out.cancelled);
+        assert_eq!(seen, vec!["part1"]);
+        assert_eq!(out.text, "part1");
+
+        // 外部 AtomicBool 预取消:零 chunk 立即返回
+        let pre_cancel = AtomicBool::new(true);
+        let mut called = 0;
+        let out2 = parse_anthropic_sse_stream(std::io::Cursor::new(sse.as_bytes()), &pre_cancel, |_| {
+            called += 1;
+            true
+        })
+        .unwrap();
+        assert!(out2.cancelled);
+        assert_eq!(called, 0);
+    }
+
+    #[test]
+    fn openai_sse_streams_deltas_and_usage() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"foo\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"bar\"}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let cancel = AtomicBool::new(false);
+        let mut parts = Vec::new();
+        let out = parse_openai_sse_stream(std::io::Cursor::new(sse.as_bytes()), &cancel, |c| {
+            parts.push(c.text_delta);
+            true
+        })
+        .unwrap();
+        assert!(!out.cancelled);
+        assert_eq!(parts, vec!["foo", "bar"]);
+        assert_eq!(out.text, "foobar");
+        assert_eq!((out.input_tokens, out.output_tokens), (7, 3));
     }
 }

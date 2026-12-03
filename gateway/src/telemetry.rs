@@ -14,6 +14,8 @@ pub const DEFAULT_AUDIT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 #[derive(Default)]
 pub struct GatewayMetrics {
     pub llm_calls: AtomicU64,
+    pub llm_stream_calls: AtomicU64,
+    pub llm_cancelled: AtomicU64,
     pub llm_errors: AtomicU64,
     pub quota_denied: AtomicU64,
     pub auth_denied: AtomicU64,
@@ -27,6 +29,12 @@ pub fn render_prometheus(m: &GatewayMetrics) -> String {
         "# HELP rongos_gateway_llm_calls_total Total successful LLM calls\n\
          # TYPE rongos_gateway_llm_calls_total counter\n\
          rongos_gateway_llm_calls_total {}\n\
+         # HELP rongos_gateway_llm_stream_calls_total Total successful streaming LLM calls\n\
+         # TYPE rongos_gateway_llm_stream_calls_total counter\n\
+         rongos_gateway_llm_stream_calls_total {}\n\
+         # HELP rongos_gateway_llm_cancelled_total Total cancelled LLM calls\n\
+         # TYPE rongos_gateway_llm_cancelled_total counter\n\
+         rongos_gateway_llm_cancelled_total {}\n\
          # HELP rongos_gateway_llm_errors_total Total failed LLM calls\n\
          # TYPE rongos_gateway_llm_errors_total counter\n\
          rongos_gateway_llm_errors_total {}\n\
@@ -44,6 +52,8 @@ pub fn render_prometheus(m: &GatewayMetrics) -> String {
          rongos_gateway_tokens_total{{dir=\"input\"}} {}\n\
          rongos_gateway_tokens_total{{dir=\"output\"}} {}\n",
         m.llm_calls.load(Ordering::Relaxed),
+        m.llm_stream_calls.load(Ordering::Relaxed),
+        m.llm_cancelled.load(Ordering::Relaxed),
         m.llm_errors.load(Ordering::Relaxed),
         m.quota_denied.load(Ordering::Relaxed),
         m.auth_denied.load(Ordering::Relaxed),
@@ -141,10 +151,14 @@ mod tests {
     fn renders_gateway_prometheus_metrics() {
         let m = GatewayMetrics::default();
         m.llm_calls.fetch_add(4, Ordering::Relaxed);
+        m.llm_stream_calls.fetch_add(2, Ordering::Relaxed);
+        m.llm_cancelled.fetch_add(1, Ordering::Relaxed);
         m.tokens_in.fetch_add(400, Ordering::Relaxed);
         m.tokens_out.fetch_add(80, Ordering::Relaxed);
         let out = render_prometheus(&m);
         assert!(out.contains("rongos_gateway_llm_calls_total 4"));
+        assert!(out.contains("rongos_gateway_llm_stream_calls_total 2"));
+        assert!(out.contains("rongos_gateway_llm_cancelled_total 1"));
         assert!(out.contains("rongos_gateway_tokens_total{dir=\"input\"} 400"));
         assert!(out.contains("rongos_gateway_tokens_total{dir=\"output\"} 80"));
     }

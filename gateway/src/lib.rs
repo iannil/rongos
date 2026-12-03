@@ -75,6 +75,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
     println!("gateway ready (upstream={}, max_conns={MAX_CONCURRENT_CONNS})", cfg.upstream_url);
 
     let ledger = Arc::new(Mutex::new(ledger::load(ledger_path)));
+    let streams = Arc::new(ledger::StreamRegistry::default());
     let breaker = Arc::new(upstream::CircuitBreaker::default_production());
     let metrics = Arc::new(telemetry::GatewayMetrics::default());
     let audit = Arc::new(telemetry::AuditLogger::from_env());
@@ -83,6 +84,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
             telemetry::spawn_http_server(addr, metrics.clone());
         }
     }
+    let daemon_uid = unsafe { libc::geteuid() };
     let sem = Arc::new((Mutex::new(0usize), Condvar::new()));
     let proc_dir = proc_dir.to_path_buf();
     let ledger_path = ledger_path.to_path_buf();
@@ -92,6 +94,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         let Ok(mut s) = stream else { continue };
         let permit = ConnPermit::acquire(sem.clone());
         let ledger = ledger.clone();
+        let streams = streams.clone();
         let breaker = breaker.clone();
         let metrics = metrics.clone();
         let audit = audit.clone();
@@ -101,60 +104,153 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
 
         std::thread::spawn(move || {
             let _permit = permit;
-            let peer_pid = cred::peer_pid(&s);
+            let peer_cred = cred::peer_cred(&s);
+            let peer_pid = peer_cred.map(|(pid, _)| pid);
             let Ok(req) = read_msg::<GatewayRequest>(&mut s) else { return };
-            let req_aid = match &req {
-                GatewayRequest::LlmCall { aid, .. }
-                | GatewayRequest::Register { aid, .. }
-                | GatewayRequest::Unregister { aid } => *aid,
-            };
-            let is_llm = matches!(req, GatewayRequest::LlmCall { .. });
             eprintln!("gateway: {req:?}");
-            let resp = ledger::handle_concurrent_ext(
-                &ledger,
-                &proc_dir,
-                peer_pid,
-                &ledger_path,
-                &cfg,
-                &breaker,
-                &upstream::call_messages_ext,
-                &upstream::call_openai_ext,
-                req,
-                1,
-            );
-            if is_llm {
-                use std::sync::atomic::Ordering::Relaxed;
-                match &resp {
-                    abi::GatewayResponse::LlmResult { input_tokens, output_tokens, .. } => {
-                        metrics.llm_calls.fetch_add(1, Relaxed);
-                        metrics.tokens_in.fetch_add(*input_tokens, Relaxed);
-                        metrics.tokens_out.fetch_add(*output_tokens, Relaxed);
-                        if let Some(a) = audit.as_ref() {
-                            a.record(req_aid, "ok", *input_tokens, *output_tokens);
-                        }
-                    }
-                    abi::GatewayResponse::Err { code, .. } if *code == abi::EAGAIN => {
-                        metrics.quota_denied.fetch_add(1, Relaxed);
-                        if let Some(a) = audit.as_ref() {
-                            a.record(req_aid, "quota_denied", 0, 0);
-                        }
-                    }
-                    abi::GatewayResponse::Err { code, .. } if *code == abi::EPERM => {
+            use std::sync::atomic::Ordering::Relaxed;
+            match req {
+                GatewayRequest::Cancel { aid, request_id } => {
+                    let resp = ledger::handle_cancel(&streams, &proc_dir, peer_cred, daemon_uid, aid, request_id);
+                    if matches!(resp, abi::GatewayResponse::Err { code, .. } if code == abi::EPERM) {
                         metrics.auth_denied.fetch_add(1, Relaxed);
-                        if let Some(a) = audit.as_ref() {
-                            a.record(req_aid, "auth_denied", 0, 0);
+                    }
+                    let _ = write_msg(&mut s, &resp);
+                }
+                GatewayRequest::LlmStream { aid, request_id, system, prompt, max_tokens, messages, tools, model } => {
+                    let up = |c: &Config, sys: &str, pr: &str, ms: &[abi::LlmMessage], ts: &[serde_json::Value], mo: Option<&str>, mt: u32, cancel: &std::sync::atomic::AtomicBool, cb: &mut dyn FnMut(upstream::StreamChunk) -> bool| {
+                        upstream::call_messages_stream(c, sys, pr, ms, ts, mo, mt, cancel, |ch| cb(ch))
+                    };
+                    let loc = |c: &Config, sys: &str, pr: &str, ms: &[abi::LlmMessage], ts: &[serde_json::Value], mo: Option<&str>, mt: u32, cancel: &std::sync::atomic::AtomicBool, cb: &mut dyn FnMut(upstream::StreamChunk) -> bool| {
+                        upstream::call_openai_stream(c, sys, pr, ms, ts, mo, mt, cancel, |ch| cb(ch))
+                    };
+                    let (resp, used_local) = ledger::handle_stream(
+                        &ledger,
+                        &streams,
+                        &proc_dir,
+                        peer_pid,
+                        &ledger_path,
+                        &cfg,
+                        &breaker,
+                        up,
+                        loc,
+                        |chunk| {
+                            write_msg(
+                                &mut s,
+                                &abi::GatewayResponse::LlmChunk {
+                                    text_delta: chunk.text_delta,
+                                    tool_calls_delta: chunk.tool_calls_delta,
+                                },
+                            )
+                            .is_ok()
+                        },
+                        aid,
+                        request_id,
+                        &system,
+                        &prompt,
+                        &messages,
+                        &tools,
+                        model.as_deref(),
+                        max_tokens,
+                        1,
+                    );
+                    if used_local {
+                        metrics.fallback_local.fetch_add(1, Relaxed);
+                    }
+                    match &resp {
+                        abi::GatewayResponse::LlmDone { input_tokens, output_tokens, cancelled: false, .. } => {
+                            metrics.llm_calls.fetch_add(1, Relaxed);
+                            metrics.llm_stream_calls.fetch_add(1, Relaxed);
+                            metrics.tokens_in.fetch_add(*input_tokens, Relaxed);
+                            metrics.tokens_out.fetch_add(*output_tokens, Relaxed);
+                            if let Some(a) = audit.as_ref() {
+                                a.record(aid, "ok", *input_tokens, *output_tokens);
+                            }
+                        }
+                        abi::GatewayResponse::LlmDone { input_tokens, output_tokens, cancelled: true, .. } => {
+                            metrics.llm_cancelled.fetch_add(1, Relaxed);
+                            metrics.tokens_in.fetch_add(*input_tokens, Relaxed);
+                            metrics.tokens_out.fetch_add(*output_tokens, Relaxed);
+                            if let Some(a) = audit.as_ref() {
+                                a.record(aid, "cancelled", *input_tokens, *output_tokens);
+                            }
+                        }
+                        abi::GatewayResponse::Err { code, .. } if *code == abi::EAGAIN => {
+                            metrics.quota_denied.fetch_add(1, Relaxed);
+                            if let Some(a) = audit.as_ref() {
+                                a.record(aid, "quota_denied", 0, 0);
+                            }
+                        }
+                        abi::GatewayResponse::Err { code, .. } if *code == abi::EPERM => {
+                            metrics.auth_denied.fetch_add(1, Relaxed);
+                            if let Some(a) = audit.as_ref() {
+                                a.record(aid, "auth_denied", 0, 0);
+                            }
+                        }
+                        abi::GatewayResponse::Err { .. } => {
+                            metrics.llm_errors.fetch_add(1, Relaxed);
+                            if let Some(a) = audit.as_ref() {
+                                a.record(aid, "error", 0, 0);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let _ = write_msg(&mut s, &resp);
+                }
+                other => {
+                    let req_aid = match &other {
+                        GatewayRequest::LlmCall { aid, .. }
+                        | GatewayRequest::Register { aid, .. }
+                        | GatewayRequest::Unregister { aid } => *aid,
+                        _ => 0,
+                    };
+                    let is_llm = matches!(other, GatewayRequest::LlmCall { .. });
+                    let resp = ledger::handle_concurrent_ext(
+                        &ledger,
+                        &proc_dir,
+                        peer_pid,
+                        &ledger_path,
+                        &cfg,
+                        &breaker,
+                        &upstream::call_messages_ext,
+                        &upstream::call_openai_ext,
+                        other,
+                        1,
+                    );
+                    if is_llm {
+                        match &resp {
+                            abi::GatewayResponse::LlmResult { input_tokens, output_tokens, .. } => {
+                                metrics.llm_calls.fetch_add(1, Relaxed);
+                                metrics.tokens_in.fetch_add(*input_tokens, Relaxed);
+                                metrics.tokens_out.fetch_add(*output_tokens, Relaxed);
+                                if let Some(a) = audit.as_ref() {
+                                    a.record(req_aid, "ok", *input_tokens, *output_tokens);
+                                }
+                            }
+                            abi::GatewayResponse::Err { code, .. } if *code == abi::EAGAIN => {
+                                metrics.quota_denied.fetch_add(1, Relaxed);
+                                if let Some(a) = audit.as_ref() {
+                                    a.record(req_aid, "quota_denied", 0, 0);
+                                }
+                            }
+                            abi::GatewayResponse::Err { code, .. } if *code == abi::EPERM => {
+                                metrics.auth_denied.fetch_add(1, Relaxed);
+                                if let Some(a) = audit.as_ref() {
+                                    a.record(req_aid, "auth_denied", 0, 0);
+                                }
+                            }
+                            abi::GatewayResponse::Err { .. } => {
+                                metrics.llm_errors.fetch_add(1, Relaxed);
+                                if let Some(a) = audit.as_ref() {
+                                    a.record(req_aid, "error", 0, 0);
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    abi::GatewayResponse::Err { .. } => {
-                        metrics.llm_errors.fetch_add(1, Relaxed);
-                        if let Some(a) = audit.as_ref() {
-                            a.record(req_aid, "error", 0, 0);
-                        }
-                    }
-                    _ => {}
+                    let _ = write_msg(&mut s, &resp);
                 }
             }
-            let _ = write_msg(&mut s, &resp);
         });
     }
     Ok(())

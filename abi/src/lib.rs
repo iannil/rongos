@@ -11,6 +11,8 @@ pub const EPERM: u16 = 1;
 pub const ESRCH: u16 = 3;
 pub const EAGAIN: u16 = 11;
 pub const EINVAL: u16 = 22;
+/// M11:操作已取消(Linux ECANCELED=125)
+pub const ECANCELED: u16 = 125;
 
 /// gateway UDS 服务地址(M3b;agentd 平级 daemon,init watch 循环拉起)
 pub const GATEWAY_SOCK_PATH: &str = "/run/rongos/gateway.sock";
@@ -181,7 +183,7 @@ pub struct LlmMessage {
     pub content: serde_json::Value,
 }
 
-/// gateway UDS 帧协议(M3b §3.1 + M10 多轮/tools/按请求模型路由;向后兼容旧帧)。
+/// gateway UDS 帧协议(M3b §3.1 + M10 多轮/tools/按请求模型路由 + M11 流式/取消;向后兼容旧帧)。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum GatewayRequest {
     /// spawn/adopt 后开户:declared 为解析后的声明值(0=不限);幂等(已有户头不覆盖)
@@ -202,6 +204,25 @@ pub enum GatewayRequest {
         #[serde(default)]
         model: Option<String>,
     },
+    /// M11:流式 LLM 调用(SSE 逐块返回 LlmChunk*,末尾 LlmDone 或 Err)
+    LlmStream {
+        aid: Aid,
+        request_id: u64,
+        system: String,
+        prompt: String,
+        max_tokens: u32,
+        #[serde(default)]
+        messages: Vec<LlmMessage>,
+        #[serde(default)]
+        tools: Vec<serde_json::Value>,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    /// M11:取消在途流式 LLM 调用(经 SO_PEERCRED 校验仅允许本 aid 或同权限运维取消)
+    Cancel {
+        aid: Aid,
+        request_id: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -214,6 +235,22 @@ pub enum GatewayResponse {
         output_tokens: u64,
         #[serde(default)]
         tool_calls: Vec<serde_json::Value>,
+    },
+    /// M11:流式增量帧(零个或多个,随后必有 LlmDone 或 Err 收尾)
+    LlmChunk {
+        text_delta: String,
+        #[serde(default)]
+        tool_calls_delta: Vec<serde_json::Value>,
+    },
+    /// M11:流式完成/取消收尾帧
+    LlmDone {
+        text: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        tool_calls: Vec<serde_json::Value>,
+        #[serde(default)]
+        cancelled: bool,
     },
     Ok,
     Err { code: u16, message: String },
@@ -394,5 +431,59 @@ mod tests {
         let back: ExitStatus = read_msg(&mut buf.as_slice()).unwrap();
         assert!(matches!(back.reason, ExitReason::QuotaExceeded));
         assert_eq!(EXIT_QUOTA, 3);
+    }
+
+    #[test]
+    fn m11_stream_and_cancel_frames_roundtrip() {
+        assert_eq!(ECANCELED, 125);
+        let req = GatewayRequest::LlmStream {
+            aid: 5,
+            request_id: 42,
+            system: "sys".into(),
+            prompt: "".into(),
+            max_tokens: 128,
+            messages: vec![LlmMessage { role: "user".into(), content: serde_json::json!("stream hi") }],
+            tools: vec![serde_json::json!({"name": "lookup"})],
+            model: Some("claude-sonnet-5-5".into()),
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &req).unwrap();
+        let back: GatewayRequest = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(
+            back,
+            GatewayRequest::LlmStream { aid: 5, request_id: 42, max_tokens: 128, ref messages, ref tools, ref model, .. }
+            if messages.len() == 1 && tools.len() == 1 && model.as_deref() == Some("claude-sonnet-5-5")
+        ));
+
+        let cancel = GatewayRequest::Cancel { aid: 5, request_id: 42 };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &cancel).unwrap();
+        let back: GatewayRequest = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back, GatewayRequest::Cancel { aid: 5, request_id: 42 }));
+
+        let chunk = GatewayResponse::LlmChunk {
+            text_delta: "hel".into(),
+            tool_calls_delta: vec![],
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &chunk).unwrap();
+        let back: GatewayResponse = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back, GatewayResponse::LlmChunk { ref text_delta, .. } if text_delta == "hel"));
+
+        let done = GatewayResponse::LlmDone {
+            text: "hello".into(),
+            input_tokens: 12,
+            output_tokens: 5,
+            tool_calls: vec![serde_json::json!({"type": "tool_use", "name": "lookup"})],
+            cancelled: true,
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &done).unwrap();
+        let back: GatewayResponse = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(
+            back,
+            GatewayResponse::LlmDone { ref text, input_tokens: 12, output_tokens: 5, ref tool_calls, cancelled: true }
+            if text == "hello" && tool_calls.len() == 1
+        ));
     }
 }
