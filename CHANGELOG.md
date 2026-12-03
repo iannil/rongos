@@ -2,13 +2,19 @@
 
 All notable changes to `rongos` are documented in this file.
 
-## [Unreleased] - M12 (OS-as-Agent & Universal Low-Cost Model Gateway)
+## [0.2.0] - 2026-12-03
+
+**OS-as-Agent 单机生产就绪版本**（在 `v0.1.0` 生产底座之上补齐 M12 全模型低成本网关、`agents/worker` 任务执行器、`agsh do` 实时流式任务入口，并完成真实 DeepSeek API + OrbStack Ubuntu `systemd`/`cgroup v2` 现场验收）。
 
 ### Added
 - **通用低成本主上游（OpenAI 兼容 + Anthropic 双协议）**：`gateway` 新增 `RONGOS_LLM_PROVIDER=openai|anthropic` 与 `RONGOS_LLM_KEY_FILE`（`Authorization: Bearer`），支持直接对接 DeepSeek / Qwen (DashScope) / OpenRouter / Ollama / vLLM；网关层自动完成 `rongos` 规范 `tools`/`tool_use`/`tool_result` 与 OpenAI `function`/`tool` 双向协议翻译，并在 `deploy/config/gateway.env.example` 内置开箱配置模板。
 - **首个内置任务型系统 Agent（`agents/worker`）**：基于 `llm_chat_stream_with_id` + `tool_calls` + `checkpoint_suspend` 的多步 ReAct 任务执行器；内置严格路径防逃逸工作区工具（`list_dir`/`read_file`/`write_file`）、`os_agents` 只读观测与 opt-in `run_cmd`（15s 超时 + 16 KiB 输出上限），支持 `QuotaExceeded`（exit 3）硬熔断与 `SIGUSR1` `DEEP` 跨重启续跑。
-- **`agsh do` 统一任务入口**：新增 `do [workspace=<dir>] [tokens=<N>] [wall_ms=<N>] [max_steps=<N>] [model=<m>] [allow_exec=true] <任务描述>` 命令，一键拉起受沙箱与预算约束的 `worker` 并输出任务日志。
-- **双架构集成测试与 OrbStack `systemd` 实测**：新增 `agentd/tests/m12_worker_openai.rs`（双架构 95/95 全绿零告警），并在 OrbStack Ubuntu Noble 真实 `systemd` + `cgroup v2` + `RONGOS_SANDBOX=1` 环境下通过 `tests/scenarios/soak_prod.sh`（30/30 echo + 10/10 llm-demo 零泄漏）与 `agsh do` OpenAI SSE 三步任务闭环。
+- **`agsh do` 统一任务入口与实时日志跟随**：新增 `do [workspace=<dir>] [tokens=<N>] [wall_ms=<N>] [max_steps=<N>] [model=<m>] [allow_exec=true] <任务描述>`（保护任务文本内分号 `;`、并行 `wait` + 实时增量流式打印任务输出）与 `agent logs <aid> -f`；`deploy/install-host.sh` 自动预建并授权 `/var/lib/rongos/workspaces`（`rongos-agent` 属主）作为零前置配置默认工作区。
+- **双架构门禁与真实 DeepSeek 生产现场验收**：新增 `agentd/tests/m12_worker_openai.rs`（双架构 95/95 全绿零告警），并在 OrbStack Ubuntu Noble 真实 `systemd` + `cgroup v2` + `RONGOS_SANDBOX=1` 环境下完成 `soak_prod.sh`（30/30 `echo` + 10/10 `llm-demo` 零泄漏）及真实 DeepSeek API 端到端验收（多步工具诊断、硬 Token 熔断、`CLONE_NEWNET` 断外网、越界路径与 `llm_key` 权限防线、墙钟止损自动取消在途 SSE 释放预扣、实时日志无丢字输出）。
+
+### Fixed
+- 修复 `agsh` `run_line` 对含分号 `;` 的 `do` 任务文本误拆分问题（F1）。
+- 修复 `agentd` `read_log_tail` 对未换行流式日志尾部伪造 `\n` 导致增量跟随丢字的问题（F2）。
 
 ## [0.1.0] - 2026-12-03
 
