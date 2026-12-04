@@ -1,5 +1,6 @@
 /target
 /build
 /build-aarch64
+/build-pc
 /dist
 /kernel/linux-*

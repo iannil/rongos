@@ -27,7 +27,8 @@ KARCH_aarch64 := arm64
 
 .PHONY: all build-image build-image-aarch64 kernel-bzImage image image-aarch64 \
   bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 demo \
-  run-hvf run-hvf-x86 test-hvf test-cargo test-cargo-aarch64 clean
+  run-hvf run-hvf-x86 test-hvf test-cargo test-cargo-aarch64 \
+  pc-image run-pc-uefi test-pc-uefi clean
 
 all: kernel-bzImage
 
@@ -385,7 +386,81 @@ test-cargo:
 test-cargo-aarch64:
 	$(call test_cargo_recipe,aarch64)
 
+# ---- M13: ThinkPad / 通用 x86_64 PC UEFI 裸机可启动 U 盘镜像 ----
+# 将 initramfs 内嵌至 EFI Stub 内核(单一 BOOTX64.EFI), 叠加 board/configs/x86_64-thinkpad.cfg
+# (UEFI GOP SimpleDRM 亮屏 + PS/2 & USB 键盘 + NVMe/SATA/USB 存储 + Intel e1000e/igc + Realtek r8169 + RTC/ACPI)
+OVMF_CODE ?= /opt/homebrew/share/qemu/edk2-x86_64-code.fd
+
+build-pc/initramfs.cpio.gz: build-image bins-in-container
+	rm -rf build-pc/fs
+	mkdir -p build-pc/fs/bin build-pc/fs/dev build-pc/fs/proc build-pc/fs/sys \
+	  build-pc/fs/run build-pc/fs/var/lib/rongos/agents build-pc/fs/var/lib/rongos/workspaces \
+	  build-pc/fs/opt/rongos/test
+	cp image/test/*.sh build-pc/fs/opt/rongos/test/
+	cp tests/scenarios/*.sh build-pc/fs/opt/rongos/test/
+	ln -sf busybox build-pc/fs/bin/sh
+	cp $(RELEASE_x86_64)/agentd $(RELEASE_x86_64)/agsh $(RELEASE_x86_64)/gateway \
+	  $(RELEASE_x86_64)/mock-upstream build-pc/fs/
+	ln -sf /agsh build-pc/fs/bin/agsh
+	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker; do \
+	  mkdir -p build-pc/fs/agents/$$a; \
+	  cp $(RELEASE_x86_64)/$$a build-pc/fs/agents/$$a/agent; \
+	  cp agents/$$a/manifest.toml build-pc/fs/agents/$$a/manifest.toml; \
+	done
+	cp image/init.sh build-pc/fs/init
+	chmod +x build-pc/fs/init
+	id=$$(docker create --platform linux/amd64 \
+	  busybox:musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6) \
+	  && docker cp $$id:/bin/busybox build-pc/fs/bin/busybox && docker rm $$id >/dev/null
+	chmod +x build-pc/fs/bin/busybox
+	docker run --rm --platform linux/amd64 -v $(CURDIR)/build-pc:/out $(IMAGE) sh -c \
+	  'cp -a /out/fs /tmp/fs && cd /tmp/fs && mknod dev/console c 5 1 \
+	   && find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.cpio.gz'
+
+build-pc/bzImage: $(KERNEL_DIR)/Makefile kernel/rongos.cfg board/configs/x86_64-thinkpad.cfg build-pc/initramfs.cpio.gz
+	test "$$(cat $(KERNEL_DIR)/.rongos-arch 2>/dev/null)" = "x86_64-pc" \
+	  || rm -f $(KERNEL_DIR)/.config
+	docker run --rm --platform linux/amd64 -v $(CURDIR):/w -w /w/$(KERNEL_DIR) \
+	  -e KBUILD_BUILD_TIMESTAMP='Jan 01 2026 00:00:00 UTC' -e KBUILD_BUILD_VERSION=1 \
+	  -e KBUILD_BUILD_USER=rongos -e KBUILD_BUILD_HOST=rongos-pc $(IMAGE) sh -c \
+	  'if ! test -f .config || test /w/kernel/rongos.cfg -nt .config || test /w/board/configs/x86_64-thinkpad.cfg -nt .config; then \
+	     make ARCH=x86_64 mrproper \
+	     && make ARCH=x86_64 tinyconfig \
+	     && scripts/kconfig/merge_config.sh -m .config /w/kernel/rongos.cfg /w/board/configs/x86_64-thinkpad.cfg \
+	     && printf "CONFIG_INITRAMFS_SOURCE=\"/w/build-pc/initramfs.cpio.gz\"\nCONFIG_INITRAMFS_COMPRESSION_GZIP=y\n" >> .config \
+	     && make ARCH=x86_64 olddefconfig; fi \
+	   && make -j$$(nproc) bzImage \
+	   && echo x86_64-pc > /w/$(KERNEL_DIR)/.rongos-arch'
+	mkdir -p build-pc
+	cp $(KERNEL_DIR)/arch/x86/boot/bzImage build-pc/bzImage
+
+pc-image: build-pc/bzImage
+	chmod +x board/scripts/mk-pc-uefi-image.sh
+	./board/scripts/mk-pc-uefi-image.sh build-pc/bzImage build-pc/rongos-pc-x86_64-uefi.img
+
+run-pc-uefi: pc-image
+	qemu-system-x86_64 -M q35 -m 1024M -smp 2 \
+	  -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	  -drive id=nvm0,file=build-pc/rongos-pc-x86_64-uefi.img,format=raw,if=none \
+	  -device nvme,serial=RONGOSPC01,drive=nvm0 \
+	  -netdev user,id=net0 -device e1000e,netdev=net0 \
+	  -nographic -no-reboot
+
+test-pc-uefi: build-pc/bzImage
+	chmod +x board/scripts/mk-pc-uefi-image.sh
+	PC_UEFI_EXTRA_CMDLINE="rongos_test=pc_uefi rongos_llm=mock" \
+	  ./board/scripts/mk-pc-uefi-image.sh build-pc/bzImage build-pc/rongos-pc-x86_64-uefi-test.img
+	rm -f /tmp/rongos-pc-uefi.log
+	qemu-system-x86_64 -M q35 -m 1024M -smp 2 \
+	  -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	  -drive id=nvm0,file=build-pc/rongos-pc-x86_64-uefi-test.img,format=raw,if=none \
+	  -device nvme,serial=RONGOSPC01,drive=nvm0 \
+	  -netdev user,id=net0 -device e1000e,netdev=net0 \
+	  -nographic -no-reboot > /tmp/rongos-pc-uefi.log 2>&1 || true
+	grep -q "TEST-RESULT pass pc_uefi" /tmp/rongos-pc-uefi.log || (cat /tmp/rongos-pc-uefi.log; exit 1)
+	echo "PASS pc_uefi (UEFI + NVMe + e1000e + agsh do)"
+
 # M4:双架构产物目录一并清(x86 build/ 与 arm64 build-aarch64/ 同生命周期)
 # M5:model-disk 产物也在 build*/ 下,clean 天然覆盖;clean-model-disk 是"只清模型盘"的精准入口
 clean:
-	rm -rf build build-aarch64
+	rm -rf build build-aarch64 build-pc

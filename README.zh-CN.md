@@ -107,6 +107,7 @@ exit aid=1 code=0 signal=none reason=Normal
 | **标准 Linux 服务器 / 边缘节点（`systemd`）** | 生产就绪（`v0.2.1`） | 见上方[快速开始](#快速开始3-分钟跑通)或 `./deploy/package-release.sh v0.2.1 dist` | 任意 Ubuntu/Debian/Linux 宿主运行隔离限额 Agent |
 | **macOS OrbStack Ubuntu VM** | 已实网验收（`v0.2.1`） | 在 OrbStack Ubuntu Noble VM 内解压安装 `aarch64` 发布包 | Apple Silicon 本机体验完整 `systemd` + `cgroup v2` + 沙箱 |
 | **独立 AI OS（QEMU / `hvf` 本地智能）** | Preview（`v0.2.1`） | `make run`（x86_64）或 `make run-hvf`（Apple Silicon + `Qwen3-0.6B` 模型盘） | 极简 Linux 内核开机直进 `rongos>`，零宿主机依赖 |
+| **ThinkPad / x86_64 PC（UEFI U 盘直启）** | QEMU OVMF 已验（`M13`） | `make pc-image` → 刷写 `build-pc/rongos-pc-x86_64-uefi.img`（见 [board/README.md](board/README.md)） | ThinkPad/PC 免装系统 U 盘裸机直进 `rongos>` |
 | **ARM64 开发板（RPi5 / RK3588）** | Preview（BSP + A/B 脚本） | 详见 [board/README.md](board/README.md) | GPT 四分区只读根文件系统 + 3 次失败自动回滚固件 |
 | **源码编译与双架构回归** | CI 全绿（`x86_64` & `aarch64`） | `make test` / `make test-aarch64` / `cargo test` | 二次开发或定制 ABI、沙箱与系统 Agent |
 
