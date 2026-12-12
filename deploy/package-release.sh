@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# deploy/package-release.sh — 构建“一核双发”发布归档与 SHA256SUMS
+# deploy/package-release.sh — 构建“一核多发”发布归档与 SHA256SUMS
 # 形态 1 (Beta): Linux 单机 Agent 运行时 (x86_64 / aarch64)
 # 形态 2 (Preview): 独立 AI OS aarch64 镜像与板卡 A/B 固件工具链
+# 形态 3 (M13): ThinkPad / 通用 x86_64 PC UEFI 裸机启动盘镜像
 set -euo pipefail
 
-VERSION="${1:-v0.2.1}"
+VERSION="${1:-v0.3.0}"
 OUT_DIR="${2:-dist}"
 AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker"
 
@@ -90,9 +91,28 @@ package_os_preview() {
   echo "PACKAGED: $OUT_DIR/${pkg}.tar.gz"
 }
 
+package_pc_uefi() {
+  if [ ! -f "build-pc/rongos-pc-x86_64-uefi.img" ]; then
+    echo "error: 缺少 build-pc/rongos-pc-x86_64-uefi.img，请先运行 make pc-image" >&2
+    exit 1
+  fi
+  local pkg="rongos-${VERSION}-pc-x86_64-uefi"
+  local stage="$WORK/$pkg"
+  mkdir -p "$stage"
+  cp build-pc/rongos-pc-x86_64-uefi.img "$stage/rongos-pc-x86_64-uefi.img"
+  cp board/README.md "$stage/BOARD-GUIDE.md"
+  cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$stage/"
+  printf '%s\n' "$VERSION" > "$stage/VERSION"
+
+  assert_no_secrets "$stage"
+  make_tar "$OUT_DIR/${pkg}.tar.gz" "$WORK" "$pkg"
+  echo "PACKAGED: $OUT_DIR/${pkg}.tar.gz"
+}
+
 package_runtime aarch64
 package_runtime x86_64
 package_os_preview
+package_pc_uefi
 
 (
   cd "$OUT_DIR"

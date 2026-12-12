@@ -2,6 +2,19 @@
 
 All notable changes to `rongos` are documented in this file.
 
+## [0.3.0] - 2026-12-12
+
+**ThinkPad / x86_64 PC UEFI 裸机可启动 AI OS 发布（M13）**（在 `v0.2.1` 单机生产运行时之上，新增可直接写入 U 盘或 NVMe/SATA 盘裸机引导的 x86_64 UEFI 单文件启动镜像与自动化 OVMF 验收）。
+
+### Added
+- **ThinkPad / 通用 x86_64 PC UEFI 裸机启动盘（M13）**：
+  - 新增内核配置片段 `board/configs/x86_64-thinkpad.cfg`（UEFI Stub 单文件 `BOOTX64.EFI` 内嵌 `initramfs`、UEFI GOP `SimpleDRM` 160×50 显示、PS/2 & USB 键盘、NVMe/AHCI SATA/USB 存储、Intel `e1000e`/`igc` & Realtek `r8169` & USB-C 有线网卡、RTC 与 ACPI）。
+  - 新增零 sudo 容器化镜像构建脚本 `board/scripts/mk-pc-uefi-image.sh`，产出 256 MiB GPT 双分区镜像（`p1 RONGOS_BOOT` 64 MiB FAT32 ESP + `p2 RONGOS_DATA` 190 MiB ext4）。
+  - 升级 `image/init.sh` 裸机启动链路：自动挂载 `RONGOS_DATA` 至 `/var/lib/rongos`、从 `RONGOS_BOOT` 导入 `gateway.env` 与 `llm_key`（落盘 `0600` 并自动擦除 FAT32 明文种子）、支持 `cmdline.extra` 与有线网卡 DHCP。
+  - 新增 `Makefile` 目标 `make pc-image`、`make run-pc-uefi`、`make test-pc-uefi` 与自动化 OVMF 验收场景 `tests/scenarios/pc_uefi.sh`。
+- **多语言文档与贡献指南**：重构英文优先 `README.md`，新增中文版 `README.zh-CN.md` 与 `CONTRIBUTING.md`。
+- **发布打包升级**：`deploy/package-release.sh` 新增 `rongos-v0.3.0-pc-x86_64-uefi.tar.gz` 归档及 `SHA256SUMS` 校验。
+
 ## [0.2.1] - 2026-12-03
 
 ### Fixed

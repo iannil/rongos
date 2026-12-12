@@ -1,6 +1,6 @@
 # rongos — Project Blueprint
 
-> 本蓝图最初由 `fde-architect` 基于 `a610f3a` 逆向生成，已校准至 M1–M12 最新实现（含 M12 通用 OpenAI 兼容主上游、`agents/worker` 任务执行器与 `agsh do`），作为后续 FDE 开发与验收的单一事实源。
+> 本蓝图最初由 `fde-architect` 基于 `a610f3a` 逆向生成，已由 `fde-reconcile` 校准至 `HEAD 5140b28`（M1–M13 与 `v0.2.1` F4 修正），作为后续 FDE 开发与验收的单一事实源。
 > 标注约定：`[observed]` = 代码/spec 实证；`[inferred]` = 结构推断；`[gap]` = 已知缺口。
 
 ---
@@ -194,7 +194,7 @@ graph TD
 5. **[x] M4 — aarch64 双架构与真机演示通路**: `build/` 与 `build-aarch64/` 并存、双架构单测与八场景回归、OrbStack 演示通路。
 6. **[x] M5 — 本地智能层**: ext4 模型盘 + 静态 `llama-server` + `Qwen3-0.6B`、`agsh` 三档 NL 入口、`health` 服务 agent、`gateway` local 第三上游 opt-in 回落、macOS `hvf` 加速演示通路。
 
-### 生产化路线（M6–M12，双形态支持与 OS-as-Agent 任务闭环）
+### 生产化路线（M6–M13，双形态支持、OS-as-Agent 任务闭环与 PC UEFI 裸机启动）
 
 ```mermaid
 graph LR
@@ -206,6 +206,7 @@ graph LR
     M9 --> M10
     M10 --> M11["M11: LLM 流式与取消 ✅"]
     M11 --> M12["M12: OS-as-Agent 与全模型网关 ✅"]
+    M12 --> M13["M13: ThinkPad / x86_64 UEFI 启动盘 ✅"]
 ```
 
 7. **[x] M6 — 并发与高可用底座（共享核心，P0）**:
@@ -237,7 +238,12 @@ graph LR
 13. **[x] M12 — 极低成本全模型网关与 OS-as-Agent 任务执行层**:
     - `gateway` 主上游新增 `Provider::{Anthropic, OpenAi}`（`RONGOS_LLM_PROVIDER=openai|anthropic` + `RONGOS_LLM_KEY_FILE` `Authorization: Bearer`），支持一行配置对接 DeepSeek / Qwen / OpenRouter / Ollama / vLLM，并在网关层透明完成 `rongos` 规范 `tools`/`tool_use`/`tool_result` 与 OpenAI `function`/`tool` 双向协议翻译
     - 新增首个内置任务型系统 Agent [agents/worker](file:///Users/rong.zhu/Code/zhurong/rongos/agents/worker/src/main.rs)：基于 `llm_chat_stream_with_id` + `tool_calls` + `checkpoint_suspend` 的多步 ReAct 执行器，内置严格路径防逃逸工作区工具（`list_dir`/`read_file`/`write_file`）、`os_agents` 只读观测与 opt-in `run_cmd`（15s 超时 + 16KiB 输出上限），支持 `QuotaExceeded`（exit 3）硬停与 `SIGUSR1` `DEEP` 跨重启续跑
-    - `agsh` 新增 `do [workspace=...] [tokens=...] [wall_ms=...] [max_steps=...] [model=...] [allow_exec=true] <任务>` 统一任务入口，并已打通 OrbStack Ubuntu 真实 `systemd` + `cgroup v2` + `RONGOS_SANDBOX=1` 的 `soak_prod.sh` 与 `agsh do` 现场验收
+    - `agsh` 新增 `do [workspace=...] [tokens=...] [wall_ms=...] [max_steps=...] [model=...] [allow_exec=true] <任务>` 统一任务入口，并已打通 OrbStack Ubuntu 真实 `systemd` + `cgroup v2` + `RONGOS_SANDBOX=1` 的 `soak_prod.sh` 与 `agsh do` 现场验收；`v0.2.1` 另补齐 `agentd` 启动清扫孤儿空 cgroup 目录（`cgroup::sweep_orphans`，F4）
+14. **[x] M13 — ThinkPad / 通用 x86_64 PC UEFI 裸机可启动 U 盘镜像**:
+    - 新增内核片段 [board/configs/x86_64-thinkpad.cfg](file:///Users/rong.zhu/Code/zhurong/rongos/board/configs/x86_64-thinkpad.cfg)：UEFI Stub 单文件 `BOOTX64.EFI`（内嵌 `initramfs`）、UEFI GOP `SimpleDRM` 显示、PS/2 与 USB 键盘、NVMe/SATA/USB 存储、Intel `e1000e`/`igc` & Realtek `r8169` & USB-C 网卡、RTC 与 ACPI
+    - 新增零 sudo 镜像构建脚本 [board/scripts/mk-pc-uefi-image.sh](file:///Users/rong.zhu/Code/zhurong/rongos/board/scripts/mk-pc-uefi-image.sh)：组装 256 MiB GPT 双分区镜像（`p1 RONGOS_BOOT` 64 MiB FAT32 ESP + `p2 RONGOS_DATA` 190 MiB ext4）
+    - 升级 [image/init.sh](file:///Users/rong.zhu/Code/zhurong/rongos/image/init.sh) 裸机启动链路：自动挂载 `RONGOS_DATA` 至 `/var/lib/rongos`、从 `RONGOS_BOOT` 导入 `gateway.env` 与 `llm_key`（落盘 `0600` 并擦除 FAT32 明文种子）、读取 `cmdline.extra` 并为有线网卡获取 DHCP
+    - 新增 `Makefile` 目标 `make pc-image` / `make run-pc-uefi` / `make test-pc-uefi` 与自动化 OVMF 验收场景 [tests/scenarios/pc_uefi.sh](file:///Users/rong.zhu/Code/zhurong/rongos/tests/scenarios/pc_uefi.sh)
 
 ---
 
@@ -264,7 +270,7 @@ graph LR
 - **单元测试 & 宿主集成测试**: `make test-cargo`（x86_64）与 `make test-cargo-aarch64`（arm64），覆盖 `abi` 帧往返/兼容、`agentd` 状态机穷举与集成测试（`it` / `m2_ckpt` / `m2_family` / `m3_suspend` / `m3b_quota` / `m6_ha_quota` / `m7_security` / `m10_sandbox_logs` / `m11_stream_cancel` / `m12_worker_openai`）、`agents/worker` 工作区防逃逸与 checkpoint、`librongos` fake server（含 `llm_chat`/`llm_chat_stream`/`llm_cancel`/`logs`）、`gateway` WAL 账本/OpenAI-Anthropic 翻译/SSE 流式/取消/熔断/重试/回落、`agsh` NL 与 `do` 解析、`health` 判定规则。
 - **端到端与专项场景测试**:
   - QEMU 场景：`make test`（x86_64）、`make test-aarch64`（arm64）与 `make test-hvf`（本地推理 smoke），覆盖 `tests/scenarios/` 的 11 个 QEMU 场景（`lifecycle`, `suspend_resume`, `deep_suspend`, `quotas`, `family`, `checkpoint`, `agentd_crash`, `llm_tokens`, `net_probe`, `nl_demo`, `health_demo`）。
-  - 生产与板卡专项：`tests/scenarios/ab_update.sh`（M9 A/B 升级与 3 次失败自动回滚，已接入 CI）与 `tests/scenarios/soak_prod.sh`（标准 Linux 宿主并发压测与零泄漏验收）。
+  - 生产与板卡专项：`tests/scenarios/ab_update.sh`（M9 A/B 升级与 3 次失败自动回滚，已接入 CI）、`tests/scenarios/soak_prod.sh`（标准 Linux 宿主并发压测与零泄漏验收）与 `make test-pc-uefi`（`tests/scenarios/pc_uefi.sh`，M13 QEMU OVMF UEFI + NVMe + Intel e1000e + `agsh do` 裸机链路验收）。
 - **测试纪律**:
   1. 确定性双轨：自动化回归默认走 `rongos_llm=mock` 与 `rongos_nl=mock`，保证 100% 确定性；`rongos_nl=on` 仅断言连通与可执行（不以模型输出质量作自动闸）。
   2. 双架构零回归：变更须保持 x86_64 与 aarch64 双 target `RUSTFLAGS="-D warnings"` 零 warning 且场景全绿。
@@ -285,13 +291,15 @@ graph LR
 - **运行形态**:
   - **QEMU 交互与演示**：`make run`（x86_64）/ `make run-aarch64` / `make model-disk-aarch64 && make run-hvf`（Apple Silicon 本地推理）；真实 API 演示支持 `ANTHROPIC_API_KEY=... make run` 或外部密钥文件 `RONGOS_ANTHROPIC_KEY_FILE`。
   - **形态 1（服务器 / 边缘运行时）**：标准 Linux 宿主经 `deploy/install-host.sh` 安装 `rongos-agentd` / `rongos-gateway` / `agsh`、低权限用户 `rongos-agent` 与 `deploy/systemd/*.service`。
-  - **形态 2（真板卡独立 AI OS）**：按 `board/README.md` 用 `board/scripts/mk-board-image.sh` 生成 GPT 四分区镜像，经 `rongos-ab-update.sh` / `rongos-boot-confirm.sh` 管理 A/B 原子升级。
+  - **形态 2（真板卡 / PC UEFI 独立 AI OS）**：ARM64 板卡按 [board/README.md](file:///Users/rong.zhu/Code/zhurong/rongos/board/README.md) 用 `board/scripts/mk-board-image.sh` 生成 GPT 四分区镜像并经 `rongos-ab-update.sh` / `rongos-boot-confirm.sh` 管理 A/B 原子升级；ThinkPad / 通用 x86_64 PC 用 `make pc-image` 生成 `build-pc/rongos-pc-x86_64-uefi.img`（GPT 双分区 UEFI 启动盘），支持 `make test-pc-uefi` / `make run-pc-uefi`（OVMF）与 `dd` 写 U 盘裸机启动。
 - **CI/CD `[observed]`**: [.github/workflows/ci.yml](file:///Users/rong.zhu/Code/zhurong/rongos/.github/workflows/ci.yml) 已配置 x86_64 / aarch64 双架构 `RUSTFLAGS="-D warnings"` musl 构建、`cargo test` 与 `./tests/scenarios/ab_update.sh` 门禁（QEMU 全场景与 `soak_prod.sh` 仍为本地/目标宿主执行）。
 
 ---
 
 ## 当前进度 / Current Progress
 
-- **当前阶段**: 原型期 M1–M5、生产化双形态 M6–M9、安全加固 M10、流式与取消 M11 与 **M12（全模型低成本网关 + `agents/worker` + `agsh do`）** 已全部完成。
-- **验证状态**: `fde-qa` 验收结论为 **`PASS`**（详见 [.agents/qa-latest.md](file:///Users/rong.zhu/Code/zhurong/rongos/.agents/qa-latest.md)）：双架构 `cargo test`（**95/95**，`-D warnings` 零告警，含 `m10_sandbox_logs` / `m11_stream_cancel` / `m12_worker_openai`）、OrbStack Ubuntu Noble 真实 `systemd` + `cgroup v2` + `RONGOS_SANDBOX=1` 现场验收（`soak_prod.sh` 30/30 echo + 10/10 llm-demo 零泄漏 + `agsh do` OpenAI SSE 3 步工具闭环）、QEMU `aarch64` 10 场景、M9 A/B 回滚与干净容器双形态安装均通过。
-- **已知剩余缺口**: 实体 RPi5/RK3588 物理板卡烧录验收、公网真实付费 API Key 现场联调与 `x86_64` QEMU 回归仍待目标硬件/凭据环境补档；尚无独立 `docs/adr/`。
+- **当前阶段**: 原型期 M1–M5、生产化双形态 M6–M9、安全加固 M10、流式与取消 M11、**M12（全模型低成本网关 + `agents/worker` + `agsh do`，已发布 `v0.2.0`/`v0.2.1`）** 与 **M13（ThinkPad / x86_64 PC UEFI 裸机启动盘，`5140b28`）** 已全部实现。
+- **验证状态**: `fde-qa` 验收结论为 **`PASS`**（详见 [.agents/qa-latest.md](file:///Users/rong.zhu/Code/zhurong/rongos/.agents/qa-latest.md)）：
+  - `v0.2.0`/`v0.2.1`：双架构 `cargo test`（**96/96**，`-D warnings` 零告警，含 F4 `sweep_orphans`）、OrbStack Ubuntu Noble 真实 `systemd` + `cgroup v2` + `RONGOS_SANDBOX=1` + 真实 DeepSeek API（T1–T8 全绿 + `soak_prod.sh` 零泄漏）、QEMU `aarch64` 10 场景与干净容器验包均通过。
+  - `M13`（`5140b28`，2026-12-12 复验）：脚本语法检查、`./tests/scenarios/ab_update.sh` 回归与 `make test-pc-uefi`（QEMU OVMF UEFI + NVMe GPT ext4 + `gateway.env` 导入 + Intel `e1000e` DHCP + `agsh do`）全部通过。
+- **已知剩余缺口**: 实体 ThinkPad U 盘裸机冷启与 RPi5/RK3588 物理板卡烧录验收仍待目标硬件现场补档；`x86_64` 常规 QEMU 全场景回归与独立 `docs/adr/` 尚待按需补充。

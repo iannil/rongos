@@ -1,6 +1,6 @@
 # rongos — 需求规格说明（逆向建模）
 
-> 本文档最初由 `fde-architect` 基于 `a610f3a` 逆向提炼，已于 2026-12-01 由 `fde-reconcile` 校准至代码库 `HEAD b002e33`（M1–M10）。
+> 本文档最初由 `fde-architect` 基于 `a610f3a` 逆向提炼，已于 2026-12-12 由 `fde-reconcile` 校准至代码库 `HEAD 5140b28`（M1–M13 与 `v0.2.1`）。
 > 标注约定：`[observed]` = 代码与既有 spec 明确实证；`[inferred]` = 基于代码结构推断；`[gap]` = 已知缺口或未决项。
 
 ---
@@ -103,7 +103,7 @@ stateDiagram-v2
 
 ---
 
-## 6. 生产化演进需求（M6–M11，双形态支持与原语收口）`[observed]`
+## 6. 生产化演进需求（M6–M13，双形态支持、原语收口与 PC UEFI 启动）`[observed]`
 
 生产目标同时支持两种交付形态，共享同一套核心引擎（`abi` / `librongos` / `agentd` / `gateway` / `agsh` / `agents/health`）：
 - **形态 1 — 服务器 / 边缘 Agent 运行时**：可直接运行在标准 Linux 发行版（systemd / 宿主进程），无需 QEMU / 定制 initramfs。
@@ -117,7 +117,8 @@ stateDiagram-v2
 | **M9** | 真板卡独立 AI OS（形态 2） | 只读根文件系统（RO rootfs）+ 独立持久/模型分区 + A/B 原子升级与 3 次失败回滚；参考板卡 BSP（RPi5 / RK3588 内核配置、引导模板）与裸机原生 `llama-server`；真机冷启/断电恢复/本地推理端到端验收 | 已实现（`9b67c88`；真机物理烧录待硬件现场验收） |
 | **M10** | 生产安全收口与业务原语增强 | `CLONE_NEWNS` 挂载命名空间私有化 + 独立 tmpfs `/tmp`（fail-closed）；`install-host.sh` 自动创建 `rongos-agent` 非 root 用户；按 `aid` 采集 stdout/stderr 日志与 `agsh agent logs`（含 `SO_PEERCRED` 鉴权与尾部有界读取）；`librongos::llm_chat` 多轮 `messages` / `tools`（tool-calling）与按请求模型覆盖 | 已实现并双架构复验通过 |
 | **M11** | LLM 流式输出（SSE）与请求取消（cancel） | `abi` 新增 `ECANCELED`/`LlmStream`/`Cancel`/`LlmChunk`/`LlmDone`；`gateway` Anthropic/OpenAI 双协议 SSE 透传、`StreamRegistry` `SO_PEERCRED` 取消鉴权、取消时精准结算/释放预扣、零 chunk 前失败回落本地 SSE、Prometheus 流式/取消指标与 `mock-upstream` SSE；`librongos::llm_chat_stream`/`llm_cancel` | 已实现并双架构复验通过 |
-| **M12** | 极低成本全模型网关与 OS-as-Agent 任务执行层 | `gateway` 主上游支持 `RONGOS_LLM_PROVIDER=openai\|anthropic` + `RONGOS_LLM_KEY_FILE`（DeepSeek/Qwen/OpenRouter/Ollama）及 `rongos`↔OpenAI 工具/消息双向透明翻译；内置任务型系统 Agent `agents/worker`（受控工作区防逃逸文件工具、`os_agents`、opt-in `run_cmd`、多步流式 ReAct、`DEEP` 跨重启续跑、`QuotaExceeded` 硬停）；`agsh do` 统一任务入口与 OrbStack systemd + cgroup v2 现场验收 | 已实现并通过双架构 + OrbStack systemd 实测 |
+| **M12** | 极低成本全模型网关与 OS-as-Agent 任务执行层 | `gateway` 主上游支持 `RONGOS_LLM_PROVIDER=openai\|anthropic` + `RONGOS_LLM_KEY_FILE`（DeepSeek/Qwen/OpenRouter/Ollama）及 `rongos`↔OpenAI 工具/消息双向透明翻译；内置任务型系统 Agent `agents/worker`（受控工作区防逃逸文件工具、`os_agents`、opt-in `run_cmd`、多步流式 ReAct、`DEEP` 跨重启续跑、`QuotaExceeded` 硬停）；`agsh do` 统一任务入口与 OrbStack systemd + cgroup v2 现场验收（`v0.2.1` 另补 `cgroup::sweep_orphans` F4 修复） | 已实现并发布 `v0.2.0`/`v0.2.1`（双架构 96/96 + 真实 DeepSeek T1–T8 通过） |
+| **M13** | ThinkPad / x86_64 PC UEFI 裸机启动盘 | `board/configs/x86_64-thinkpad.cfg`（UEFI Stub 单文件 `BOOTX64.EFI` 内嵌 `initramfs` + SimpleDRM + NVMe/SATA/USB + Intel/Realtek 有线网卡）；`board/scripts/mk-pc-uefi-image.sh` 零 sudo 组装 256 MiB GPT 双分区镜像（`RONGOS_BOOT` FAT32 + `RONGOS_DATA` ext4）；裸机 `image/init.sh` 自动挂盘、导入并擦除 FAT32 种子密钥与 DHCP；`make pc-image` / `make run-pc-uefi` / `make test-pc-uefi` 与 `tests/scenarios/pc_uefi.sh` | 已实现（`5140b28`）并通过 QEMU OVMF `make test-pc-uefi` 验收（实体 ThinkPad U 盘烧录待物理机现场验证） |
 
 ---
 
@@ -125,7 +126,7 @@ stateDiagram-v2
 
 | # | 类别 | 描述 | 状态 / 建议 |
 |---|---|---|---|
-| G1 | 人工与硬件验收缺口 | 真实 Anthropic API Key 三连、`make run-hvf` 现场 NL/health 体验与实体 RPi5/RK3588 板卡烧录冷启验收依赖外部凭据/硬件，无自动化归档记录 | 待接入硬件/凭据后经 `fde-qa` 补档 |
+| G1 | 人工与硬件验收缺口 | 真实 DeepSeek API（T1–T8）已在 `v0.2.0` OrbStack 验收归档；实体 ThinkPad U 盘裸机冷启、RPi5/RK3588 物理板卡烧录冷启、`make run-hvf` 现场 NL/health 体验仍依赖物理硬件 | 待接入目标硬件后经 `fde-qa` 补档 |
 | G2 | 历史近似（已收口） | `health` 的 `wall_ms` 已在 M8（`7b2fefe`）改为优先读取 `/proc/<pid>/stat` + `/proc/uptime` 真实进程运行时间，并增加白名单与 30s 冷却 | ✅ 已收口（M8） |
 | G3 | 工程化缺口（已收口） | GitHub Actions 双架构 CI（`.github/workflows/ci.yml`）、`CHANGELOG.md`、`MIT OR Apache-2.0` 双许可、`THIRD_PARTY_NOTICES.md` 与 `deploy/package-release.sh` 均已收口 | ✅ 已收口（`v0.1.0`） |
 | G4 | M8 遗留功能缺口（已收口） | M11 已实现 `llm_chat_stream` / `llm_cancel`、`gateway` Anthropic/OpenAI SSE 流式透传、回调/显式双路径取消与精准预扣结算/释放，并经 `m11_stream_cancel.rs` 双架构验证 | ✅ 已收口（M11） |
