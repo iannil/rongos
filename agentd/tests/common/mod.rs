@@ -45,17 +45,40 @@ pub fn boot_server_with_timeout(tmp: &std::path::Path, timeout: std::time::Durat
     assert!(sock.exists(), "agentd socket 未就绪");
 }
 
-/// 写测试 bundle:拷贝宿主真二进制为 bundle 内入口(保留原文件名以兼容 uutils/BusyBox multi-call 二进制)。
+/// 返回当前测试目标架构下的 debug 产物路径(双架构 x86_64 / aarch64 通用)。
+#[allow(dead_code)]
+pub fn target_bin(name: &str) -> String {
+    #[cfg(target_arch = "aarch64")]
+    let triple = "aarch64-unknown-linux-musl";
+    #[cfg(target_arch = "x86_64")]
+    let triple = "x86_64-unknown-linux-musl";
+    format!("{}/../target/{triple}/debug/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// 写测试 bundle:拷贝入口二进制入 bundle。
+/// 对 `/bin/sleep` / `/bin/true` 优先使用本仓静态 musl 的 `longrun` / `echo` 产物,
+/// 避免 Ubuntu 25.10+/26.04 `uutils-coreutils` multi-call 宿主二进制跨路径拷贝后立即退出。
 #[allow(dead_code)]
 pub fn write_bundle(tmp: &std::path::Path, name: &str, src_bin: &str) -> String {
     let b = tmp.join(name);
     std::fs::create_dir_all(&b).unwrap();
-    let entry = std::path::Path::new(src_bin)
+    let resolved = match src_bin {
+        "/bin/sleep" => {
+            let p = target_bin("longrun");
+            if std::path::Path::new(&p).exists() { p } else { src_bin.to_string() }
+        }
+        "/bin/true" => {
+            let p = target_bin("echo");
+            if std::path::Path::new(&p).exists() { p } else { src_bin.to_string() }
+        }
+        other => other.to_string(),
+    };
+    let entry = std::path::Path::new(&resolved)
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("agent");
-    std::fs::copy(src_bin, b.join(entry)).expect("拷贝宿主二进制入 bundle");
+    std::fs::copy(&resolved, b.join(entry)).expect("拷贝入口二进制入 bundle");
     std::fs::write(b.join("manifest.toml"), format!("name = \"{name}\"\nentry = \"{entry}\"\n")).unwrap();
     b.to_string_lossy().into()
 }

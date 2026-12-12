@@ -20,13 +20,13 @@ fn m3b_quota_full_chain() {
     boot_server(&tmp);
     boot_gateway(&tmp, &gw_sock);
     let ledger_path = tmp.join("gateway-ledger.json");
-    let demo_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-linux-musl/debug/llm-demo");
-    let loop_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-linux-musl/debug/llm-loop");
-    assert!(std::path::Path::new(demo_bin).exists(), "llm-demo debug 产物缺失(test-cargo 预构建)");
-    assert!(std::path::Path::new(loop_bin).exists(), "llm-loop debug 产物缺失(test-cargo 预构建)");
+    let demo_bin = common::target_bin("llm-demo");
+    let loop_bin = common::target_bin("llm-loop");
+    assert!(std::path::Path::new(&demo_bin).exists(), "llm-demo debug 产物缺失: {demo_bin}");
+    assert!(std::path::Path::new(&loop_bin).exists(), "llm-loop debug 产物缺失: {loop_bin}");
 
     // ① 成功链
-    let bundle1 = write_bundle(&tmp, "llm-demo", demo_bin);
+    let bundle1 = write_bundle(&tmp, "llm-demo", &demo_bin);
     let aid1 = librongos::spawn(&abi::AgentSpec {
         bundle_path: bundle1,
         parent: 0,
@@ -42,7 +42,7 @@ fn m3b_quota_full_chain() {
     assert!(led_text.contains(r#""remaining":10"#), "账本应余 10: {led_text}");
 
     // ② DEEP 链:tick1 透支 → deep → resume → tick2 被拒 → exit(3)
-    let bundle2 = write_bundle(&tmp, "llm-loop", loop_bin);
+    let bundle2 = write_bundle(&tmp, "llm-loop", &loop_bin);
     let aid2 = librongos::spawn(&abi::AgentSpec {
         bundle_path: bundle2,
         parent: 0,

@@ -14,11 +14,10 @@ fn m3_deep_suspend_full_chain() {
     // 800ms(非 300ms):counter 轮询周期 500ms,协作 checkpoint 最迟 ~500ms+ε 到达,
     // 超时必须大于它才不会把协作者误降级(不压边界);降级路径 800ms 兜底,仍远短于生产 5s
     boot_server_with_timeout(&tmp, Duration::from_millis(800));
-    let counter_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-linux-musl/debug/counter");
-    // 注:cargo test 不链接无测试的纯 bin 成员——counter 须先经
-    // `cargo build -p agent-counter --target x86_64-unknown-linux-musl` 落到此路径
-    assert!(std::path::Path::new(counter_bin).exists(), "counter 测试二进制缺失: {counter_bin}(先跑 cargo build -p agent-counter --target x86_64-unknown-linux-musl)");
-    let bundle = write_bundle(&tmp, "counter", counter_bin);
+    let counter_bin = common::target_bin("counter");
+    // 注:cargo test 不链接无测试的纯 bin 成员——counter 须先经 cargo build -p agent-counter 构建
+    assert!(std::path::Path::new(&counter_bin).exists(), "counter 测试二进制缺失: {counter_bin}");
+    let bundle = write_bundle(&tmp, "counter", &counter_bin);
     let mk = || abi::AgentSpec {
         bundle_path: bundle.clone(),
         parent: 0,
@@ -97,7 +96,7 @@ fn m3_deep_suspend_full_chain() {
 
     // —— 5) 恢复 bundle 后 resume 成功:新进程 + RUNNING + entry.toml 已清 ——
     std::fs::create_dir_all(&bundle).unwrap();
-    std::fs::copy(counter_bin, std::path::Path::new(&bundle).join("agent")).unwrap();
+    std::fs::copy(&counter_bin, std::path::Path::new(&bundle).join("agent")).unwrap();
     std::fs::write(
         std::path::Path::new(&bundle).join("manifest.toml"),
         "name = \"counter\"\nentry = \"agent\"\n",
