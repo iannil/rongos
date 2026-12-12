@@ -45,13 +45,18 @@ pub fn boot_server_with_timeout(tmp: &std::path::Path, timeout: std::time::Durat
     assert!(sock.exists(), "agentd socket 未就绪");
 }
 
-/// 写测试 bundle:拷贝宿主真二进制为 bundle 内入口(entry="agent",containment 合法)。
+/// 写测试 bundle:拷贝宿主真二进制为 bundle 内入口(保留原文件名以兼容 uutils/BusyBox multi-call 二进制)。
 #[allow(dead_code)]
 pub fn write_bundle(tmp: &std::path::Path, name: &str, src_bin: &str) -> String {
     let b = tmp.join(name);
     std::fs::create_dir_all(&b).unwrap();
-    std::fs::copy(src_bin, b.join("agent")).expect("拷贝宿主二进制入 bundle");
-    std::fs::write(b.join("manifest.toml"), format!("name = \"{name}\"\nentry = \"agent\"\n")).unwrap();
+    let entry = std::path::Path::new(src_bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agent");
+    std::fs::copy(src_bin, b.join(entry)).expect("拷贝宿主二进制入 bundle");
+    std::fs::write(b.join("manifest.toml"), format!("name = \"{name}\"\nentry = \"{entry}\"\n")).unwrap();
     b.to_string_lossy().into()
 }
 
