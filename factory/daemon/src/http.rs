@@ -220,7 +220,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback;
+    use super::{is_loopback, PORTAL_HTML};
 
     #[test]
     fn loopback_addresses_are_recognised() {
@@ -229,6 +229,23 @@ mod tests {
         }
         for a in ["0.0.0.0:9108", "10.0.0.5:9108", "[::]:9108", "example.com:80", "9108"] {
             assert!(!is_loopback(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn portal_page_uses_bearer_token_and_escapes_api_data() {
+        assert!(PORTAL_HTML.contains("type=\"password\""), "应有令牌输入框");
+        assert!(PORTAL_HTML.contains("'Authorization'"), "应发送 Authorization 头");
+        assert!(!PORTAL_HTML.contains("X-Rongos-Role"));
+        assert!(!PORTAL_HTML.contains("X-Rongos-Actor"));
+        assert!(!PORTAL_HTML.contains("localStorage"), "令牌不得写入本地存储");
+        for v in [
+            "s.id", "s.kind", "s.parent_id || '-'", "s.quota.tokens",
+            "w.id", "w.space_id", "w.line", "w.current_stage", "JSON.stringify(w.status)",
+            "t.slot", "t.id", "t.detail",
+            "k.id", "k.space_id", "k.title", "JSON.stringify(k.status)",
+        ] {
+            assert!(PORTAL_HTML.contains(&format!("${{esc({v})}}")), "{v} 未转义");
         }
     }
 }

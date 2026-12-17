@@ -39,16 +39,10 @@
 <header>
   <h1>RongOS 软件工厂 · 标准化总厂 + 特色分厂控制门户</h1>
   <div class="role-bar">
-    <span>当前身份</span>
-    <input id="actor" value="portal-admin" style="width:120px" />
-    <select id="role">
-      <option value="admin">Admin</option>
-      <option value="architect">Architect</option>
-      <option value="developer">Developer</option>
-      <option value="ops_engineer">OpsEngineer</option>
-      <option value="end_user">EndUser</option>
-    </select>
+    <span>访问令牌</span>
+    <input id="token" type="password" placeholder="Bearer 令牌" style="width:260px" autocomplete="off" />
     <button class="secondary" onclick="refreshAll()">刷新大盘</button>
+    <span id="auth-msg" style="color:#b3261e"></span>
   </div>
 </header>
 
@@ -107,13 +101,16 @@
 </main>
 
 <script>
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 async function api(path, method = 'GET', body = null) {
-  const headers = {
-    'X-Rongos-Actor': document.getElementById('actor').value || 'portal',
-    'X-Rongos-Role': document.getElementById('role').value || 'end_user',
-  };
+  const headers = {};
+  const token = document.getElementById('token').value.trim();
+  if (token) headers['Authorization'] = 'Bearer ' + token;
   if (body) headers['Content-Type'] = 'application/json';
   const r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const msg = document.getElementById('auth-msg');
+  if (r.status === 401) { msg.textContent = '令牌缺失或无效'; return {}; }
+  msg.textContent = '';
   return r.json();
 }
 async function refreshAll() {
@@ -130,22 +127,22 @@ async function refreshAll() {
   }
   const sp = await api('/api/v1/spaces');
   document.getElementById('tb-spaces').innerHTML = (sp.Spaces || []).map(s =>
-    `<tr><td>${s.id}</td><td>${s.kind}</td><td>${s.parent_id || '-'}</td><td>${s.quota.tokens}</td></tr>`
+    `<tr><td>${esc(s.id)}</td><td>${esc(s.kind)}</td><td>${esc(s.parent_id || '-')}</td><td>${esc(s.quota.tokens)}</td></tr>`
   ).join('');
   const wf = await api('/api/v1/workflows');
   document.getElementById('tb-workflows').innerHTML = (wf.Workflows || []).map(w =>
-    `<tr><td>${w.id}</td><td>${w.space_id}</td><td>${w.line}</td><td>${w.current_stage}</td><td>${JSON.stringify(w.status)}</td><td>
-      <button class="secondary" onclick="wfAct('/api/v1/workflows/approve','${w.id}')">批准</button>
-      <button class="danger" onclick="wfAct('/api/v1/workflows/reject','${w.id}')">驳回</button>
+    `<tr><td>${esc(w.id)}</td><td>${esc(w.space_id)}</td><td>${esc(w.line)}</td><td>${esc(w.current_stage)}</td><td>${esc(JSON.stringify(w.status))}</td><td>
+      <button class="secondary" data-id="${esc(w.id)}" onclick="wfAct('approve', this.dataset.id)">批准</button>
+      <button class="danger" data-id="${esc(w.id)}" onclick="wfAct('reject', this.dataset.id)">驳回</button>
     </td></tr>`
   ).join('');
   const th = await api('/api/v1/tools/health');
   document.getElementById('tb-tools').innerHTML = (th.ToolHealth || []).map(t =>
-    `<tr><td>${t.slot}</td><td>${t.id}</td><td><span class="badge ${t.healthy ? 'ok' : 'err'}">${t.healthy ? 'OK' : 'FAIL'}</span></td><td>${t.detail}</td></tr>`
+    `<tr><td>${esc(t.slot)}</td><td>${esc(t.id)}</td><td><span class="badge ${t.healthy ? 'ok' : 'err'}">${t.healthy ? 'OK' : 'FAIL'}</span></td><td>${esc(t.detail)}</td></tr>`
   ).join('');
   const tk = await api('/api/v1/tickets');
-  document.getElementById('tb-tickets').innerHTML = (tk.Tickets || []).map(t =>
-    `<tr><td>${t.id}</td><td>${t.space_id}</td><td>${t.title}</td><td>${JSON.stringify(t.status)}</td></tr>`
+  document.getElementById('tb-tickets').innerHTML = (tk.Tickets || []).map(k =>
+    `<tr><td>${esc(k.id)}</td><td>${esc(k.space_id)}</td><td>${esc(k.title)}</td><td>${esc(JSON.stringify(k.status))}</td></tr>`
   ).join('');
 }
 async function createSpace() {
@@ -160,8 +157,8 @@ async function createSpace() {
   if (res.Err) alert('失败: ' + res.Err.message);
   refreshAll();
 }
-async function wfAct(url, id) {
-  const res = await api(url, 'POST', { id, approver: document.getElementById('actor').value, reason: '门户审批驳回' });
+async function wfAct(kind, id) {
+  const res = await api('/api/v1/workflows/' + kind, 'POST', { id, reason: '门户审批驳回' });
   if (res.Err) alert('失败: ' + res.Err.message);
   refreshAll();
 }
