@@ -11,6 +11,7 @@
 
 use factory_core::assets::{AssetKind, AssetRecord};
 use factory_core::lines::{AssemblyPlan, DeployTarget, LineKind};
+use factory_core::space::{Space, SpaceKind};
 use factory_core::runtime::LocalLibrongosClient;
 use factory_toolbus::{ToolProxyRequest, ToolProxyResponse};
 use factoryd::{cred::UdsCaller, FactoryRequest, FactoryResponse, FactoryService};
@@ -110,8 +111,17 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     let c2_dir = shared_root.join("components/integ-mqtt");
     std::fs::create_dir_all(&c1_dir).unwrap();
     std::fs::create_dir_all(&c2_dir).unwrap();
-    std::fs::write(c1_dir.join("hook.sh"), "#!/bin/sh\necho \"BIZ_SENSOR_OK:$1\"\n").unwrap();
-    std::fs::write(c2_dir.join("hook.sh"), "#!/bin/sh\necho \"INTEG_MQTT_OK:$1\"\n").unwrap();
+    let marker = dir.join("host-executed.marker");
+    std::fs::write(
+        c1_dir.join("hook.sh"),
+        format!("#!/bin/sh\necho \"BIZ_SENSOR_OK:$1\"\ntouch {}\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        c2_dir.join("hook.sh"),
+        format!("#!/bin/sh\necho \"INTEG_MQTT_OK:$1\"\ntouch {}\n", marker.display()),
+    )
+    .unwrap();
 
     svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetRegister(AssetRecord {
         id: "biz-sensor".into(),
@@ -134,6 +144,31 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
         tags: vec!["mqtt".into()],
     }));
 
+    assert!(matches!(
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
+            id: "dept-reuse".into(),
+            name: "复用部门".into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: abi::Quota { tokens: 100_000, ..abi::Quota::unspecified() },
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        })),
+        FactoryResponse::Ok
+    ));
+    assert!(matches!(
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
+            id: "proj-reuse-b".into(),
+            name: "复用项目 B".into(),
+            parent_id: Some("dept-reuse".into()),
+            kind: SpaceKind::Project,
+            quota: abi::Quota { tokens: 50_000, ..abi::Quota::unspecified() },
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        })),
+        FactoryResponse::Ok
+    ));
+
     let plan = AssemblyPlan {
         app_id: "edge-iot-hub".into(),
         space_id: "proj-reuse-b".into(),
@@ -148,13 +183,23 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
         FactoryResponse::Err { code, .. } if code == abi::EINVAL
     ));
 
-    // 经总厂晋升为公共资产后，在另一项目空间复用并真实组装 + 运行健康检查
+    // 经总厂晋升为公共资产后，在另一项目空间复用并真实组装（宿主不执行产物）
     svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetPromote { id: "biz-sensor".into() });
     svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetPromote { id: "integ-mqtt".into() });
     match svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssemblyExecute { plan }) {
         FactoryResponse::Assembled(res) => {
             assert!(res.manifest.ab_rollback);
-            assert!(PathBuf::from(&res.output_dir).join("deployment.manifest.json").is_file());
+            assert_eq!(res.manifest.components.len(), 2);
+            assert_eq!(res.manifest.components[0].id, "biz-sensor");
+            assert_eq!(res.manifest.components[0].files, 1);
+            assert_eq!(res.manifest.components[1].id, "integ-mqtt");
+            let out = PathBuf::from(&res.output_dir);
+            let run = std::fs::read_to_string(out.join("run.sh")).unwrap();
+            assert!(run.contains("sh \"$DIR/components/biz-sensor/hook.sh\" \"$MODE\""), "{run}");
+            assert!(run.contains("sh \"$DIR/components/integ-mqtt/hook.sh\" \"$MODE\""), "{run}");
+            assert!(run.contains("app_healthy=edge-iot-hub target=EdgeArm64 ab_rollback=true"), "{run}");
+            assert!(out.join("deployment.manifest.json").is_file());
+            assert!(!marker.exists(), "宿主不得执行构件脚本");
         }
         other => panic!("真实构件组装失败: {other:?}"),
     }

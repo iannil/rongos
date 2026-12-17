@@ -11,6 +11,7 @@ use factory_core::assembler::{assemble, AssemblyResult};
 use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
 use factory_core::audit::{RotatingAuditLog, DEFAULT_AUDIT_MAX_BYTES};
 use factory_core::governance::{authorize, Action, ActorRole, GovernanceAudit};
+use factory_core::ids::is_safe_id;
 use factory_core::lines::{AssemblyError, AssemblyPlan, DeploymentManifest, LineKind};
 use factory_core::metrics::{
     compute_efficiency, estimate_pricing_calibrated, read_gateway_space_tokens, EfficiencySnapshot,
@@ -662,6 +663,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     fn ensure_space_dir(&self, space_id: &str) -> Result<PathBuf, String> {
+        if !is_safe_id(space_id, 48) {
+            return Err(format!("非法空间 ID: {space_id:?}"));
+        }
         let dir = self.space_physical_dir(space_id);
         if !dir.exists() {
             std::fs::DirBuilder::new()
@@ -670,7 +674,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 .create(&dir)
                 .map_err(|e| format!("创建空间物理目录失败 ({}): {e}", dir.display()))?;
         }
-        Ok(dir)
+        let root = self
+            .spaces_root
+            .canonicalize()
+            .map_err(|e| format!("空间根目录不可访问 ({}): {e}", self.spaces_root.display()))?;
+        let canon = dir
+            .canonicalize()
+            .map_err(|e| format!("空间物理目录不可访问 ({}): {e}", dir.display()))?;
+        if canon == root || !canon.starts_with(&root) {
+            return Err(format!(
+                "空间物理目录越界: {} 不在 {} 之内",
+                canon.display(),
+                root.display()
+            ));
+        }
+        Ok(canon)
     }
 
     fn dispatch_inner(&mut self, req: FactoryRequest, actor: &str) -> FactoryResponse {
@@ -965,7 +983,20 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
             }
             FactoryRequest::AssemblyExecute { plan } => {
-                let dist_root = self.spaces_root.join(&plan.space_id).join("dist");
+                // 先校验蓝图（不碰磁盘）：非法或未晋升是 EINVAL，构件资产不存在是 ESRCH
+                if let Err(err) = plan.build_deployment(&self.assets, true) {
+                    return assembly_err(err);
+                }
+                if self.spaces.get(&plan.space_id).is_none() {
+                    return FactoryResponse::Err {
+                        code: abi::ESRCH,
+                        message: format!("空间不存在: {}", plan.space_id),
+                    };
+                }
+                let dist_root = match self.ensure_space_dir(&plan.space_id) {
+                    Ok(dir) => dir.join("dist"),
+                    Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                };
                 if !dist_root.exists() {
                     if let Err(e) = std::fs::DirBuilder::new().mode(0o750).create(&dist_root) {
                         return FactoryResponse::Err {
@@ -1027,13 +1058,46 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Ok(v) => v,
             Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
         };
-        let ro_mounts: Vec<MountSpec> = assets
-            .into_iter()
-            .map(|asset| MountSpec {
-                source: self.shared_root.join(&asset).to_string_lossy().into_owned(),
-                target: format!("/mnt/rongos/{asset}"),
-            })
-            .collect();
+        let mut ro_mounts: Vec<MountSpec> = Vec::with_capacity(assets.len());
+        if !assets.is_empty() {
+            let shared_canon = match self.shared_root.canonicalize() {
+                Ok(p) => p,
+                Err(e) => {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("共享资源库不可访问 ({}): {e}", self.shared_root.display()),
+                    }
+                }
+            };
+            for asset in assets {
+                if !is_safe_id(&asset, 48) {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("非法共享资产名: {asset:?}"),
+                    };
+                }
+                let src = self.shared_root.join(&asset);
+                let src_canon = match src.canonicalize() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return FactoryResponse::Err {
+                            code: abi::EINVAL,
+                            message: format!("共享资产目录不存在或不可访问 ({}): {e}", src.display()),
+                        }
+                    }
+                };
+                if src_canon == shared_canon || !src_canon.starts_with(&shared_canon) {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("共享资产目录越界: {}", src.display()),
+                    };
+                }
+                ro_mounts.push(MountSpec {
+                    source: src_canon.to_string_lossy().into_owned(),
+                    target: format!("/mnt/rongos/{asset}"),
+                });
+            }
+        }
 
         let space_allowed = match self.spaces.effective_allowed_slots(space_id) {
             Ok(v) => v,
@@ -1646,7 +1710,7 @@ mod tests {
             dir.join("audit.jsonl"),
             dir.join("spaces"),
             dir.join("tools.d"),
-            PathBuf::from("/var/lib/rongos/shared"),
+            dir.join("shared"),
             dir.join("workspaces"),
         )
     }
@@ -1783,6 +1847,8 @@ mod tests {
         let mut svc = mk_svc(&dir);
         let ws = dir.join("workspaces").join("rel-v0.4");
         std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(dir.join("shared").join("standards")).unwrap();
+        std::fs::create_dir_all(dir.join("shared").join("components")).unwrap();
 
         assert!(matches!(
             svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
@@ -1862,6 +1928,47 @@ mod tests {
             FactoryResponse::Dispatched { aid: 1, effective_quota, .. } if effective_quota.tokens == 50_000
         ));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_is_refused_while_a_declared_shared_asset_is_missing() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-c4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut svc = mk_svc(&dir);
+        let ws = dir.join("workspaces").join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
+                id: "dept-m".into(),
+                name: "挂载部门".into(),
+                parent_id: None,
+                kind: SpaceKind::Department,
+                quota: Quota { tokens: 100_000, ..Quota::unspecified() },
+                shared_assets: vec!["standards".into()],
+                allowed_slots: vec![],
+            })),
+            FactoryResponse::Ok
+        ));
+
+        let dispatch = || FactoryRequest::DispatchTask {
+            space_id: "dept-m".into(),
+            role: RoleKind::AiReq,
+            workspace: ws.to_string_lossy().into_owned(),
+            prompt: "hi".into(),
+            extra_quota: None,
+            line: None,
+        };
+        assert!(
+            matches!(svc.handle_uds(UdsCaller::root(None), dispatch()), FactoryResponse::Err { code, .. } if code == abi::EINVAL),
+            "共享资产目录不存在时必须拒绝派发"
+        );
+        std::fs::create_dir_all(dir.join("shared").join("standards")).unwrap();
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), dispatch()),
+            FactoryResponse::Dispatched { aid: 1, .. }
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
