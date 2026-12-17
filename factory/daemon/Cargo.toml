@@ -11,3 +11,4 @@ factory-toolbus = { path = "../toolbus" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true

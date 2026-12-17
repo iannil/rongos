@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
+pub mod auth;
 pub mod cred;
 pub mod http;
 
