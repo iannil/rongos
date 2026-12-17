@@ -410,10 +410,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             })
             .collect();
         let mut proxy = ToolProxyEngine::new(executor);
+        let mut dropped = 0usize;
         for (aid, rec) in recovered.tool_grants {
             if live_aids.contains(&aid) {
                 proxy.grant(aid, rec.slots, rec.workspace);
+            } else {
+                dropped += 1;
             }
+        }
+        if dropped > 0 {
+            eprintln!("factoryd: {dropped} 条工具授权不属于在跑的阶段 Agent，重启后作废");
         }
         let tool_proxy_sock = std::env::var("RONGOS_FACTORY_SOCK")
             .ok()

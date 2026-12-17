@@ -1,11 +1,14 @@
 //! H1 回归：状态损坏拒绝启动、持久化失败即停、授权与审计列表跨重启保留、监视线程重接。
 
 use factory_core::roles::RoleKind;
+use factory_core::roles::Stage;
 use factory_core::runtime::{MockRuntimeClient, RuntimeClient};
 use factory_core::space::{Space, SpaceKind};
-use factory_core::workflow::WorkItemStatus;
+use factory_core::wal::{FactoryStateSnapshot, ToolGrantRecord};
+use factory_core::workflow::{AgentExit, WorkItem, WorkItemStatus};
 use factoryd::cred::UdsCaller;
 use factoryd::{FactoryRequest, FactoryResponse, FactoryService};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -208,6 +211,8 @@ fn tool_grants_survive_restart_only_for_the_current_stage_agent() {
     assert_eq!(next, 2, "共享底座替身的新 spawn 拿到新的 aid");
     assert!(!svc.lock().unwrap().proxy.grants.contains_key(&aid), "旧 aid 的授权必须撤销");
     assert!(svc.lock().unwrap().proxy.grants.contains_key(&next));
+    let wal_text = std::fs::read_to_string(dir.join("factory.state.wal.jsonl")).unwrap();
+    assert!(wal_text.contains("\"ToolRevoke\":{\"aid\":1}"), "撤销必须落进 WAL: {wal_text}");
     drop(svc);
 
     // 再重启：只有新阶段 aid 的授权还在
@@ -244,4 +249,60 @@ fn direct_dispatch_grants_are_not_restored() {
 
     let svc = boot(&dir, &rt);
     assert!(svc.lock().unwrap().proxy.grants.is_empty(), "不经工单的授权重启后作废");
+}
+
+#[test]
+fn the_record_that_triggers_compaction_survives_a_restart() {
+    let dir = tmp("compact-order");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    // daemon 的压缩阈值是 32：第 33 条记录会触发压缩。
+    for i in 0..33 {
+        let resp = call(&svc, FactoryRequest::SpaceCreate(space(&format!("dept-{i}"))));
+        assert!(matches!(resp, FactoryResponse::Ok), "第 {i} 条必须成功: {resp:?}");
+    }
+    drop(svc);
+
+    let svc = boot(&dir, &rt);
+    let spaces = match call(&svc, FactoryRequest::SpaceList) {
+        FactoryResponse::Spaces(spaces) => spaces,
+        other => panic!("预期 Spaces，得到 {other:?}"),
+    };
+    assert_eq!(spaces.len(), 33, "触发压缩的那条记录重启后必须仍在");
+    assert!(spaces.iter().any(|s| s.id == "dept-32"));
+}
+
+#[test]
+fn grants_are_restored_for_an_awaiting_approval_stage_unless_its_agent_already_exited() {
+    let exit_of = |aid: u32| Some(AgentExit { aid, code: Some(0), signal: None, reason: abi::ExitReason::Normal });
+    for (label, last_exit, expect) in [
+        ("未记录退出", None, true),
+        ("已记录该 aid 的退出", exit_of(5), false),
+        ("记录的是另一个 aid 的退出", exit_of(4), true),
+    ] {
+        let dir = tmp("grants-awaiting");
+        let mut snap = FactoryStateSnapshot::default();
+        snap.workflows
+            .create(WorkItem {
+                id: "wf-gate".into(),
+                space_id: "dept-1".into(),
+                title: "t".into(),
+                description: "d".into(),
+                workspace: "/w".into(),
+                line: "main".into(),
+                current_stage: Stage::ArchDesign,
+                status: WorkItemStatus::AwaitingApproval { aid: 5, gate_reason: "架构评审".into() },
+                created_at_ms: 0,
+                completed_at_ms: None,
+                artifacts: BTreeMap::new(),
+                history: vec![],
+                last_exit,
+            })
+            .unwrap();
+        snap.tool_grants.insert(5, ToolGrantRecord { slots: vec![], workspace: PathBuf::from("/w") });
+        std::fs::write(dir.join("factory.state.json"), serde_json::to_vec(&snap).unwrap()).unwrap();
+
+        let svc = new_service(&dir, &SharedRuntime::default()).expect("状态可加载");
+        assert_eq!(svc.proxy.grants.contains_key(&5), expect, "{label}");
+    }
 }
