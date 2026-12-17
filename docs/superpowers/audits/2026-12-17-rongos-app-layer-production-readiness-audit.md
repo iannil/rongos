@@ -108,7 +108,7 @@
 
 **影响**：沙箱内 Agent 自称 Admin 即可创建空间、注册工具，审批门禁、晋升资产，还能派发任意 workspace 的 Agent。P1 门禁“消除任何绕过 RBAC 的写操作”与 P4 门禁“强制 RBAC”只在“自称角色”的层面成立。
 
-**修复状态（2026-12-17，分支 `fix/c2-control-plane-auth`，未合并、未推送）**
+**修复状态（2026-12-17，分支 `fix/c2-control-plane-auth`；已随 `fix/c3-approval-gate-enforcement` 合入本地 `master`（`21ed9d8`），未推送）**
 
 已修：
 
@@ -155,7 +155,7 @@
 
 **影响**：Developer 角色可以把工单推进到 Completed，不经过任何门禁，也不要求 Agent 做过任何事。P2 测试通过是因为测试脚本自己调用 `WorkflowPauseForGate` 并逐个等待 Agent。
 
-**修复状态（2026-12-17，分支 `fix/c3-approval-gate-enforcement`，基线 `fix/c2-control-plane-auth` `fa3b7aa`，未合并、未推送）**
+**修复状态（2026-12-17，分支 `fix/c3-approval-gate-enforcement`，基线 `fix/c2-control-plane-auth` `fa3b7aa`；已合入本地 `master`（`21ed9d8`），未推送）**
 
 已修：
 
@@ -194,7 +194,7 @@
 
 ### C4 · 组装脚本注入与宿主执行
 
-**修复状态（2026-12-17，分支 `fix/c4-assembly-script-injection`，基线 `fix/c3-approval-gate-enforcement` `c208a7c`；已合入本地 `fix/c3-approval-gate-enforcement`（`68b2d85`），未推送）**
+**修复状态（2026-12-17，分支 `fix/c4-assembly-script-injection`，基线 `fix/c3-approval-gate-enforcement` `c208a7c`；已随该分支合入本地 `master`（`21ed9d8`），未推送）**
 
 已修：
 
