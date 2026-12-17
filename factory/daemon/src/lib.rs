@@ -1323,7 +1323,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 if let Err(failure) = self.grant_tools(aid, resolved_slots, workspace_canon) {
                     // 派发失败：已起跑的 Agent 没有工单认领也没有授权，收回它，
                     // 不留控制面不认识的孤儿（aid 0 在 agentd 里查无此人，回收是空操作）。
-                    let _ = self.runtime.kill_tree(aid);
+                    if let Err(e) = self.runtime.kill_tree(aid) {
+                        eprintln!("factoryd: 派发失败后回收 aid={aid} 失败: {e}");
+                    }
                     return match failure {
                         GrantFailure::Invalid(msg) => {
                             eprintln!("factoryd: 工具授权未通过校验，aid={aid}: {msg}");
