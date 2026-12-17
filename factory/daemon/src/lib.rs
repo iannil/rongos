@@ -370,6 +370,12 @@ impl<R: RuntimeClient + 'static> FactoryService<R, LocalToolExecutor> {
     }
 }
 
+/// `grant_tools` 的两类失败：校验不过（本次请求不合法，未落盘、不停机）与落盘失败（服务已停机）。
+enum GrantFailure {
+    Invalid(String),
+    Persist(String),
+}
+
 impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E> {
     pub fn with_executor(
         runtime: R,
@@ -613,14 +619,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     /// `append` 要求快照已含本次记录，否则触发压缩的那条授权会丢。
     /// 重放走的是与重启后重放相同的校验；被拒时不写任何东西、内存也不变，只让本次请求失败
     /// （校验失败不是落盘失败，不停机）。
-    fn grant_tools(&mut self, aid: Aid, slots: Vec<String>, workspace: PathBuf) -> Result<(), String> {
+    fn grant_tools(
+        &mut self,
+        aid: Aid,
+        slots: Vec<String>,
+        workspace: PathBuf,
+    ) -> Result<(), GrantFailure> {
         let op = FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone() };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
-            return Err(format!("工具授权记录未通过校验，未落盘: {msg}"));
+            return Err(GrantFailure::Invalid(format!("工具授权记录未通过校验，未落盘: {msg}")));
         }
         if let Err(msg) = self.wal_append(snap, &op) {
-            return Err(msg);
+            return Err(GrantFailure::Persist(msg));
         }
         self.proxy.grant(aid, slots, workspace);
         Ok(())
@@ -1309,8 +1320,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         match self.runtime.spawn(&spec) {
             Ok(aid) => {
-                if let Err(msg) = self.grant_tools(aid, resolved_slots, workspace_canon) {
-                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                if let Err(failure) = self.grant_tools(aid, resolved_slots, workspace_canon) {
+                    // 派发失败：已起跑的 Agent 没有工单认领也没有授权，收回它，
+                    // 不留控制面不认识的孤儿（aid 0 在 agentd 里查无此人，回收是空操作）。
+                    let _ = self.runtime.kill_tree(aid);
+                    return match failure {
+                        GrantFailure::Invalid(msg) => {
+                            eprintln!("factoryd: 工具授权未通过校验，aid={aid}: {msg}");
+                            FactoryResponse::Err { code: abi::EINVAL, message: msg }
+                        }
+                        GrantFailure::Persist(msg) => {
+                            FactoryResponse::Err { code: abi::EIO, message: msg }
+                        }
+                    };
                 }
                 FactoryResponse::Dispatched { aid, effective_quota, resolved_tools }
             }

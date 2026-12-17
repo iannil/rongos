@@ -14,18 +14,27 @@ use std::sync::{Arc, Mutex};
 
 /// 跨“重启”共享的底座替身：真实世界里 agentd 的 aid 不会因 factoryd 重启而重来，
 /// 所以同一个 `MockRuntimeClient` 要活过所有 `boot`。
+/// 第二个字段为 true 时 `spawn` 返回 aid 0（底座出故障；真实 agentd 从 1 开始分配）。
 #[derive(Clone, Default)]
-struct SharedRuntime(Arc<MockRuntimeClient>);
+struct SharedRuntime(Arc<MockRuntimeClient>, bool);
 
 impl SharedRuntime {
     #[allow(dead_code)]
     fn exit(&self, aid: u32, code: i32) {
         self.0.exit(aid, code)
     }
+
+    /// `spawn` 一律返回 aid 0 的底座。
+    fn spawning_zero_aid() -> Self {
+        Self(Arc::new(MockRuntimeClient::default()), true)
+    }
 }
 
 impl RuntimeClient for SharedRuntime {
     fn spawn(&self, spec: &abi::AgentSpec) -> Result<u32, String> {
+        if self.1 {
+            return Ok(0);
+        }
         self.0.spawn(spec)
     }
     fn suspend(&self, aid: u32, deep: bool) -> Result<(), String> {
@@ -350,4 +359,30 @@ fn a_grant_that_triggers_compaction_is_not_lost() {
     let in_snapshot = snap["tool_grants"].as_object().is_some_and(|m| m.contains_key(&aid.to_string()));
     let in_wal = wal_text.matches(&format!("\"ToolGrant\":{{\"aid\":{aid}")).count();
     assert_eq!(in_snapshot as usize + in_wal, 1, "触发压缩的授权记录必须恰好落盘一次: {snap_text}{wal_text}");
+}
+
+/// 底座返回 aid 0 时授权校验不过：这次派发失败（EINVAL，不是 EIO），已起跑的 Agent 被回收，
+/// 服务不停机，被拒的授权不落盘。
+#[test]
+fn a_grant_rejected_by_validation_fails_the_dispatch_without_halting() {
+    let dir = tmp("grant-reject");
+    let ws = dir.join("workspaces").join("wf");
+    let rt = SharedRuntime::spawning_zero_aid();
+    let svc = boot(&dir, &rt);
+    assert!(matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+
+    let resp = call(&svc, workflow_create("wf-1", &ws));
+    assert_eq!(err_code(&resp), abi::EINVAL, "校验失败是请求不合法，不是 I/O 错误");
+    {
+        let g = svc.lock().unwrap();
+        assert!(!g.is_halted(), "校验失败不停机");
+        assert!(g.workflows.get("wf-1").is_none(), "派发失败不得留下工单");
+    }
+    let wal_text = std::fs::read_to_string(dir.join("factory.state.wal.jsonl")).unwrap_or_default();
+    assert!(!wal_text.contains("ToolGrant"), "被拒的授权不得落盘: {wal_text}");
+    assert!(rt.0.killed_trees.lock().unwrap().contains(&0), "已起跑的 Agent 必须被回收");
+    assert!(
+        matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-2"))), FactoryResponse::Ok),
+        "服务照常可用"
+    );
 }
