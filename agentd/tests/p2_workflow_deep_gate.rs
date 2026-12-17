@@ -1,12 +1,13 @@
-//! P2 收口集成测试（零 Mock）：
+//! P2 收口集成测试（零 Mock，C3 后）：
 //! 真实 agentd + 真实 gateway + 真实 factoryd (LocalLibrongosClient) + 真实 agents/worker 二进制：
-//! 1. WorkflowCreate 启动 ProjectMgmt (AiReq, aid=1) -> 正常退出
+//! 1. WorkflowCreate 启动 ProjectMgmt (AiReq, aid=1) -> 正常退出 -> factoryd 等待线程记录退出状态
 //! 2. WorkflowAdvance 推进至 ArchDesign (AiDesign, aid=2) -> 在途调用 WorkflowPauseForGate
 //!    -> 触发真实 SIGUSR1 DEEP 挂起 -> 验证 agentd 状态变为 SUSPENDED deep=1 且 pid=None（进程已释放）
-//! 3. Developer 尝试审批设计门禁 -> 强制 RBAC 拒绝 EPERM
-//! 4. Architect 审批 WorkflowApproveGate -> 触发真实 librongos::resume(aid=2) 跨进程 checkpoint 续跑，
-//!    并自动推进至 DevBuild (AiCode, aid=3) -> QualityVerify (AiTest, aid=4) -> OpsMaintain (AiOps, aid=5) -> Completed
-//! 5. 校验全部 5 个阶段真实 worker 均成功运行、gateway 按空间精确归集全部 5 态 Token
+//! 3. 待审期间推进被拒（EINVAL）；Developer 尝试审批设计门禁 -> 强制 RBAC 拒绝 EPERM
+//! 4. Architect 审批 -> 触发真实 librongos::resume(aid=2) 跨进程 checkpoint 续跑，只恢复不推进
+//! 5. aid=2 正常退出后再次推进 -> 出口门禁 AwaitingApproval -> Architect 审批 -> DevBuild (aid=3)
+//! 6. 逐阶段正常退出后推进：QualityVerify (aid=4) -> OpsMaintain (aid=5) -> 运维门禁 -> OpsEngineer 审批 -> Completed
+//! 7. 校验全部 5 个阶段真实 worker 均成功运行、gateway 按空间精确归集全部 5 态 Token
 
 mod common;
 
@@ -20,7 +21,7 @@ use factoryd::{auth::ActorDirectory, cred::UdsCaller, FactoryRequest, FactoryRes
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn target_bin(name: &str) -> String {
@@ -163,6 +164,7 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
     svc.actors = ActorDirectory::from_entries(vec![
         (1001, "dev-bob".into(), ActorRole::Developer),
         (1002, "arch-alice".into(), ActorRole::Architect),
+        (1003, "ops-olive".into(), ActorRole::OpsEngineer),
     ])
     .unwrap();
 
@@ -179,30 +181,62 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
         FactoryResponse::Ok
     ));
 
+    // 挂上退出等待线程；之后所有请求经共享服务进入
+    let svc = Arc::new(Mutex::new(svc));
+    svc.lock().unwrap().attach_watcher(&svc);
+    let root = UdsCaller::root(None);
+    let call = |caller: UdsCaller, req: FactoryRequest| svc.lock().unwrap().handle_uds(caller, req);
+    let advance = |id: &str| call(root, FactoryRequest::WorkflowAdvance { id: id.to_string(), artifact: None });
+    let approve = |caller: UdsCaller, id: &str| call(caller, FactoryRequest::WorkflowApproveGate { id: id.to_string() });
+    let wait_exit = |id: &str, aid: abi::Aid| {
+        for _ in 0..400 {
+            let recorded = svc
+                .lock()
+                .unwrap()
+                .workflows
+                .get(id)
+                .and_then(|w| w.last_exit)
+                .is_some_and(|e| e.aid == aid);
+            if recorded {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("阶段 Agent aid={aid} 的退出状态在 20 秒内没有被 factoryd 记录");
+    };
+    let exit_code = |id: &str, aid: abi::Aid| {
+        svc.lock()
+            .unwrap()
+            .workflows
+            .get(id)
+            .and_then(|w| w.last_exit)
+            .filter(|e| e.aid == aid)
+            .and_then(|e| e.code)
+    };
+
     // Stage 1: ProjectMgmt (AiReq, aid=1)
-    let w1 = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowCreate {
-        id: "wf-real-1".into(),
-        space_id: "dept-wf".into(),
-        title: "五态全真闭环".into(),
-        description: "验证 DEEP 挂起与五态交接".into(),
-        workspace: ws.to_string_lossy().into_owned(),
-        line: Some("main".into()),
-    });
-    let aid1 = match w1 {
+    let aid1 = match call(
+        root,
+        FactoryRequest::WorkflowCreate {
+            id: "wf-real-1".into(),
+            space_id: "dept-wf".into(),
+            title: "五态全真闭环".into(),
+            description: "验证 DEEP 挂起与五态交接".into(),
+            workspace: ws.to_string_lossy().into_owned(),
+            line: Some("main".into()),
+        },
+    ) {
         FactoryResponse::Workflow(item) => match item.status {
             WorkItemStatus::Running { aid } => aid,
             other => panic!("预期 Running: {other:?}"),
         },
         other => panic!("WorkflowCreate 失败: {other:?}"),
     };
-    assert_eq!(librongos::wait(aid1).unwrap().code, Some(0));
+    wait_exit("wf-real-1", aid1);
+    assert_eq!(exit_code("wf-real-1", aid1), Some(0), "aid1 应正常退出");
 
     // Stage 2: ArchDesign (AiDesign, aid=2) -> 在途触发真实 DEEP 深度挂起
-    let w2 = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance {
-        id: "wf-real-1".into(),
-        artifact: None,
-    });
-    let aid2 = match w2 {
+    let aid2 = match advance("wf-real-1") {
         FactoryResponse::Workflow(item) => {
             assert_eq!(item.current_stage, Stage::ArchDesign);
             match item.status {
@@ -220,10 +254,13 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(matches!(
-        svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowPauseForGate {
-            id: "wf-real-1".into(),
-            gate_reason: "等待 4A 架构师评审".into(),
-        }),
+        call(
+            root,
+            FactoryRequest::WorkflowPauseForGate {
+                id: "wf-real-1".into(),
+                gate_reason: "等待 4A 架构师评审".into(),
+            },
+        ),
         FactoryResponse::Workflow(ref item) if matches!(item.status, WorkItemStatus::AwaitingApproval { .. })
     ));
 
@@ -240,19 +277,38 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
     }
     assert!(deeply_suspended, "aid={aid2} 应真实进入 SUSPENDED deep=1 且释放进程");
 
+    // 待审期间推进被拒
+    let blocked = advance("wf-real-1");
+    assert!(matches!(blocked, FactoryResponse::Err { code, .. } if code == abi::EINVAL), "{blocked:?}");
+
     // Developer 越权审批设计门禁 -> 强制 RBAC 拒绝 EPERM
-    let dev_try = svc.handle_uds(
-        UdsCaller { uid: 1001, gid: 1001, pid: None },
-        FactoryRequest::WorkflowApproveGate { id: "wf-real-1".into() },
-    );
+    let dev = UdsCaller { uid: 1001, gid: 1001, pid: None };
+    let arch = UdsCaller { uid: 1002, gid: 1002, pid: None };
+    let ops = UdsCaller { uid: 1003, gid: 1003, pid: None };
+    let dev_try = approve(dev, "wf-real-1");
     assert!(matches!(dev_try, FactoryResponse::Err { code, .. } if code == abi::EPERM));
 
-    // Architect 正式审批放行 -> 触发真实 resume(aid2) 续跑，并推进至 Stage 3 DevBuild (aid=3)
-    let w3 = svc.handle_uds(
-        UdsCaller { uid: 1002, gid: 1002, pid: None },
-        FactoryRequest::WorkflowApproveGate { id: "wf-real-1".into() },
+    // Architect 审批：只恢复，不推进
+    let resumed = approve(arch, "wf-real-1");
+    assert!(
+        matches!(resumed, FactoryResponse::Workflow(ref item) if matches!(item.status, WorkItemStatus::Running { aid } if aid == aid2)),
+        "{resumed:?}"
     );
-    let aid3 = match w3 {
+    wait_exit("wf-real-1", aid2);
+    assert_eq!(exit_code("wf-real-1", aid2), Some(0), "aid2 应从 checkpoint 续跑后正常退出");
+    let aid2_logs = librongos::logs(aid2, 100).unwrap_or_default();
+    assert!(
+        aid2_logs.contains("resumed from checkpoint"),
+        "aid2 应经真实 checkpoint 续跑，日志:\n{aid2_logs}"
+    );
+
+    // 出口门禁：再次推进 -> 待审 -> Architect 审批 -> Stage 3 DevBuild (aid=3)
+    let gated = advance("wf-real-1");
+    assert!(
+        matches!(gated, FactoryResponse::Workflow(ref item) if matches!(item.status, WorkItemStatus::AwaitingApproval { aid, .. } if aid == aid2)),
+        "{gated:?}"
+    );
+    let aid3 = match approve(arch, "wf-real-1") {
         FactoryResponse::Workflow(item) => {
             assert_eq!(item.current_stage, Stage::DevBuild);
             match item.status {
@@ -262,41 +318,49 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
         }
         other => panic!("Architect 审批失败: {other:?}"),
     };
-    // 验证 aid2 确实从 checkpoint 续跑并正常完成
-    assert_eq!(librongos::wait(aid2).unwrap().code, Some(0));
-    let aid2_logs = librongos::logs(aid2, 100).unwrap_or_default();
-    assert!(
-        aid2_logs.contains("resumed from checkpoint"),
-        "aid2 应经真实 checkpoint 续跑，日志:\n{aid2_logs}"
-    );
-    assert_eq!(librongos::wait(aid3).unwrap().code, Some(0));
+    wait_exit("wf-real-1", aid3);
+    assert_eq!(exit_code("wf-real-1", aid3), Some(0));
 
-    // Stage 4: QualityVerify (aid=4) -> Stage 5: OpsMaintain (aid=5) -> Completed
-    let w4 = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "wf-real-1".into(), artifact: None });
-    let aid4 = match w4 {
+    // Stage 4: QualityVerify (aid=4)
+    let aid4 = match advance("wf-real-1") {
         FactoryResponse::Workflow(item) => {
             assert_eq!(item.current_stage, Stage::QualityVerify);
-            match item.status { WorkItemStatus::Running { aid } => aid, _ => unreachable!() }
+            match item.status {
+                WorkItemStatus::Running { aid } => aid,
+                other => panic!("预期 Running: {other:?}"),
+            }
         }
         other => panic!("Stage 4 失败: {other:?}"),
     };
-    assert_eq!(librongos::wait(aid4).unwrap().code, Some(0));
+    wait_exit("wf-real-1", aid4);
+    assert_eq!(exit_code("wf-real-1", aid4), Some(0));
 
-    let w5 = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "wf-real-1".into(), artifact: None });
-    let aid5 = match w5 {
+    // Stage 5: OpsMaintain (aid=5) -> 运维门禁 -> OpsEngineer 审批 -> Completed
+    let aid5 = match advance("wf-real-1") {
         FactoryResponse::Workflow(item) => {
             assert_eq!(item.current_stage, Stage::OpsMaintain);
-            match item.status { WorkItemStatus::Running { aid } => aid, _ => unreachable!() }
+            match item.status {
+                WorkItemStatus::Running { aid } => aid,
+                other => panic!("预期 Running: {other:?}"),
+            }
         }
         other => panic!("Stage 5 失败: {other:?}"),
     };
-    assert_eq!(librongos::wait(aid5).unwrap().code, Some(0));
+    wait_exit("wf-real-1", aid5);
+    assert_eq!(exit_code("wf-real-1", aid5), Some(0));
 
-    let done = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "wf-real-1".into(), artifact: None });
-    assert!(matches!(done, FactoryResponse::Workflow(ref item) if item.status == WorkItemStatus::Completed));
+    let ops_gated = advance("wf-real-1");
+    assert!(
+        matches!(ops_gated, FactoryResponse::Workflow(ref item) if matches!(item.status, WorkItemStatus::AwaitingApproval { aid, .. } if aid == aid5)),
+        "{ops_gated:?}"
+    );
+    let arch_try = approve(arch, "wf-real-1");
+    assert!(matches!(arch_try, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{arch_try:?}");
+    let done = approve(ops, "wf-real-1");
+    assert!(matches!(done, FactoryResponse::Workflow(ref item) if item.status == WorkItemStatus::Completed), "{done:?}");
 
     // 校验 gateway 账本精准归集全部 5 态真实 Token（5 次成功完成 * 20 tokens = 100）
-    let snap = svc.efficiency_snapshot();
+    let snap = svc.lock().unwrap().efficiency_snapshot();
     assert_eq!(snap.completed_workflows, 1);
     assert!(
         snap.tokens_by_space.get("dept-wf").copied().unwrap_or(0) >= 100,
