@@ -84,21 +84,43 @@ fn status_for_resp(resp: &FactoryResponse) -> &'static str {
     }
 }
 
-/// P4: 完整 Web 门户 + 强制 RBAC REST API 服务
-pub fn spawn_portal_server<R, E>(addr: String, svc: Arc<Mutex<FactoryService<R, E>>>)
+/// 只有 loopback 地址允许明文 HTTP；其他地址需要显式放行并前置 TLS 代理。
+pub fn is_loopback(addr: &str) -> bool {
+    let Some((host, _port)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+/// P4: 完整 Web 门户 + 强制 RBAC REST API 服务。
+/// 启动前同步校验：非 loopback 地址需显式放行，令牌表不能为空，端口必须可绑定。
+pub fn spawn_portal_server<R, E>(
+    addr: String,
+    svc: Arc<Mutex<FactoryService<R, E>>>,
+) -> Result<(), String>
 where
     R: RuntimeClient + 'static,
     E: ToolExecutor + 'static,
 {
+    if !is_loopback(&addr) && std::env::var("RONGOS_FACTORY_HTTP_PUBLIC").as_deref() != Ok("1") {
+        return Err(format!(
+            "拒绝在非 loopback 地址 {addr} 启动明文 HTTP；如确需远程访问，请前置 TLS 代理并设置 RONGOS_FACTORY_HTTP_PUBLIC=1"
+        ));
+    }
+    if svc.lock().unwrap().tokens.is_empty() {
+        return Err("令牌表为空，拒绝启动 HTTP（配置 RONGOS_FACTORY_TOKENS）".into());
+    }
+    let listener = TcpListener::bind(&addr)
+        .map_err(|e| format!("HTTP 门户绑定 {addr} 失败: {e}"))?;
+    if !is_loopback(&addr) {
+        eprintln!("factoryd: 警告：HTTP 明文监听在 {addr}，令牌将以明文传输");
+    }
+    eprintln!("factoryd: Web portal & REST API listening on http://{addr}");
     std::thread::spawn(move || {
-        let listener = match TcpListener::bind(&addr) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("factoryd: HTTP 门户绑定 {addr} 失败: {e}");
-                return;
-            }
-        };
-        eprintln!("factoryd: Web portal & REST API listening on http://{addr}");
         for stream in listener.incoming().flatten() {
             let svc = svc.clone();
             std::thread::spawn(move || {
@@ -193,4 +215,20 @@ where
             });
         }
     });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback;
+
+    #[test]
+    fn loopback_addresses_are_recognised() {
+        for a in ["127.0.0.1:9108", "127.0.0.2:9108", "[::1]:9108", "localhost:9108"] {
+            assert!(is_loopback(a), "{a}");
+        }
+        for a in ["0.0.0.0:9108", "10.0.0.5:9108", "[::]:9108", "example.com:80", "9108"] {
+            assert!(!is_loopback(a), "{a}");
+        }
+    }
 }

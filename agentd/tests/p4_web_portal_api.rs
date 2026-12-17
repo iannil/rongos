@@ -99,7 +99,7 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
         l.local_addr().unwrap().port()
     };
     let shared = Arc::new(Mutex::new(svc));
-    factoryd::http::spawn_portal_server(format!("127.0.0.1:{port}"), shared);
+    factoryd::http::spawn_portal_server(format!("127.0.0.1:{port}"), shared).expect("HTTP 门户应启动");
     std::thread::sleep(Duration::from_millis(50));
 
     // 1. GET / 返回真实 Web 门户 HTML

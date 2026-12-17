@@ -2,7 +2,8 @@ use abi::{read_msg, write_msg};
 use factory_core::runtime::LocalLibrongosClient;
 use factoryd::{
     cred::peer_caller, factory_sock_path, FactoryRequest, FactoryResponse, FactoryService,
-    DEFAULT_SHARED_ROOT, DEFAULT_STATE_PATH, DEFAULT_TOOLS_DIR, DEFAULT_WORKSPACES_ROOT,
+    DEFAULT_ACTORS_PATH, DEFAULT_SHARED_ROOT, DEFAULT_STATE_PATH, DEFAULT_TOKENS_PATH,
+    DEFAULT_TOOLS_DIR, DEFAULT_WORKSPACES_ROOT,
 };
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -16,6 +17,41 @@ fn env_path(key: &str, default: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(default))
 }
 
+fn lookup_gid(name: &str) -> Option<u32> {
+    let c = std::ffi::CString::new(name).ok()?;
+    // SAFETY: getgrnam 返回的指针只在本次调用期间使用，这里只读取 gr_gid。
+    unsafe {
+        let g = libc::getgrnam(c.as_ptr());
+        if g.is_null() {
+            None
+        } else {
+            Some((*g).gr_gid)
+        }
+    }
+}
+
+/// 套接字 0660 + 指定属组；属组不可用时退回 0600（Agent 连不上 Tool Proxy，但控制面不对其他用户敞开）。
+fn secure_socket(path: &std::path::Path) {
+    use std::os::unix::fs::{chown, PermissionsExt};
+    let group = std::env::var("RONGOS_FACTORY_SOCK_GROUP").unwrap_or_else(|_| "rongos-agent".into());
+    let set_mode = |mode: u32| {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    };
+    match lookup_gid(&group) {
+        Some(gid) => {
+            set_mode(0o660);
+            if let Err(e) = chown(path, None, Some(gid)) {
+                eprintln!("factoryd: 设置套接字属组 {group} 失败: {e}，改为仅属主可连");
+                set_mode(0o600);
+            }
+        }
+        None => {
+            eprintln!("factoryd: 属组 {group} 不存在，套接字仅属主可连，Agent 将无法使用 Tool Proxy");
+            set_mode(0o600);
+        }
+    }
+}
+
 fn main() {
     let sock = factory_sock_path();
     let sock_path = PathBuf::from(&sock);
@@ -24,21 +60,38 @@ fn main() {
     }
     let _ = std::fs::remove_file(&sock_path);
 
+    // 绑定期间收紧 umask，避免套接字在改权限之前对其他用户可写。
+    // SAFETY: umask 只影响本进程后续创建文件的权限位，调用时还没有其他线程。
+    let old_umask = unsafe { libc::umask(0o077) };
     let listener = UnixListener::bind(&sock_path).unwrap_or_else(|e| {
+        unsafe { libc::umask(old_umask) };
         eprintln!("factoryd: 绑定 {sock} 失败: {e}");
         std::process::exit(1);
     });
+    unsafe { libc::umask(old_umask) };
+    secure_socket(&sock_path);
 
-    let svc = Arc::new(Mutex::new(FactoryService::new(
+    let actors_path = env_path("RONGOS_FACTORY_ACTORS", DEFAULT_ACTORS_PATH);
+    let tokens_path = env_path("RONGOS_FACTORY_TOKENS", DEFAULT_TOKENS_PATH);
+    let svc = FactoryService::new(
         LocalLibrongosClient,
         env_path("RONGOS_FACTORY_STATE", DEFAULT_STATE_PATH),
         env_path("RONGOS_TOOLS_DIR", DEFAULT_TOOLS_DIR),
         env_path("RONGOS_SHARED_ROOT", DEFAULT_SHARED_ROOT),
         env_path("RONGOS_WORKSPACES_ROOT", DEFAULT_WORKSPACES_ROOT),
-    )));
+    )
+    .with_auth(&actors_path, Some(&tokens_path))
+    .unwrap_or_else(|e| {
+        eprintln!("factoryd: 加载身份表失败: {e}");
+        std::process::exit(1);
+    });
+    let svc = Arc::new(Mutex::new(svc));
     if let Ok(addr) = std::env::var("RONGOS_FACTORY_METRICS_ADDR") {
         if !addr.is_empty() {
-            factoryd::http::spawn_portal_server(addr, svc.clone());
+            if let Err(e) = factoryd::http::spawn_portal_server(addr, svc.clone()) {
+                eprintln!("factoryd: {e}");
+                std::process::exit(1);
+            }
         }
     }
     eprintln!("factoryd: listening on {sock}");
