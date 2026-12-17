@@ -845,12 +845,35 @@ git commit -m "feat(factory-core): refuse to start on unreadable or corrupt stat
         assert!(recovered.spaces.get("dept-b").is_some(), "标记之后的记录必须重放");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn compaction_marker_and_snapshot_carry_the_same_id() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-sameid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        // 快照路径被一个目录占住：步骤 2 的 rename 必然失败，带 compaction_id 的临时文件留在原地。
+        std::fs::create_dir_all(&snap_path).unwrap();
+        let wal = FactoryWal::new(snap_path.clone(), 100);
+
+        assert!(wal.compact(&FactoryStateSnapshot::default()).is_err(), "rename 失败时 compact 必须返回 Err");
+
+        // 临时文件里是带 compaction_id 的快照，WAL 最后一行是标记行：两者必须是同一个 id。
+        let tmp = snap_path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let tmp_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&tmp).unwrap()).unwrap();
+        let bytes = std::fs::read(wal.wal_path()).unwrap();
+        let last = bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()).last().unwrap();
+        let marker: serde_json::Value = serde_json::from_slice(last).expect("最后一行必须是标记行");
+        let snap_id = tmp_json["compaction_id"].as_str().expect("快照必须带 compaction_id");
+        assert!(!snap_id.is_empty(), "快照的 compaction_id 不得为空");
+        assert_eq!(marker["__compacted__"].as_str(), Some(snap_id), "标记行与快照必须带同一个 id");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 ```
 
 - [ ] **Step 2: 运行，确认失败**
 
 Run: `cargo test -p factory-core --offline wal::tests`
-Expected: FAIL —— `compaction_marker_keeps_replay_from_duplicating_records` 断言失败（产物 2 条、历史 2 条）；`compaction_reports_failure_when_the_wal_cannot_be_written` 断言失败（`compact` 返回 `Ok` 且快照被写出）；`compaction_marker_is_on_disk_when_the_snapshot_step_fails` 断言失败（WAL 最后一行不是标记行）。`a_marker_with_a_different_id_does_not_stop_replay` 是对"只认 id 匹配的标记"这条规则的回归护栏，在实现前后都通过，不需要它先失败。
+Expected: FAIL —— `compaction_marker_keeps_replay_from_duplicating_records` 断言失败（产物 2 条、历史 2 条）；`compaction_reports_failure_when_the_wal_cannot_be_written` 断言失败（`compact` 返回 `Ok` 且快照被写出）；`compaction_marker_is_on_disk_when_the_snapshot_step_fails` 断言失败（WAL 最后一行不是标记行）；`compaction_marker_and_snapshot_carry_the_same_id` 失败（读不到 WAL 或快照没有 `compaction_id`）。`a_marker_with_a_different_id_does_not_stop_replay` 是对"只认 id 匹配的标记"这条规则的回归护栏，在实现前后都通过，不需要它先失败。
 
 - [ ] **Step 3: 实现标记与幂等重放**
 
@@ -983,7 +1006,7 @@ pub struct FactoryStateSnapshot {
 - [ ] **Step 5: 运行全部本地测试**
 
 Run: `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline`
-Expected: 全部通过（新增 6 个 core 测试）。
+Expected: 全部通过（新增 7 个 core 测试）。
 
 - [ ] **Step 6: 提交**
 
