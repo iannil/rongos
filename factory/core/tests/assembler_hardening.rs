@@ -6,6 +6,7 @@ use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
 use factory_core::lines::{
     AssemblyError, AssemblyPlan, ComponentSummary, DeployTarget, DeploymentManifest, LineKind,
 };
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 struct Env {
@@ -192,5 +193,75 @@ fn symlinks_and_unverified_components_are_rejected() {
     let err = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap_err();
     assert!(is_invalid(err), "未晋升构件必须被拒");
     assert!(!e.dist.join("edge-iot-hub").exists());
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn setuid_component_file_is_rejected() {
+    let mut e = new_env("setuid");
+    component_dir(&e, "biz-sensor", "#!/bin/sh\n");
+    let data = e.shared.join("components/biz-sensor/data.bin");
+    std::fs::write(&data, vec![7u8; 16]).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o6755)).unwrap();
+    promote(&mut e, "biz-sensor");
+
+    let err = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap_err();
+    let msg = err.to_string();
+    assert!(is_invalid(err), "带 setuid/setgid 位的构件文件必须被拒");
+    assert!(msg.contains("setuid/setgid"), "{msg}");
+    assert!(
+        !e.dist.join("edge-iot-hub").join("run.sh").exists(),
+        "被拒的组装不得留下产物入口脚本"
+    );
+    assert!(!e.dist.join(".edge-iot-hub.tmp").exists(), "临时目录必须清理");
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn world_writable_component_file_is_normalized_in_the_package() {
+    let mut e = new_env("perm");
+    component_dir(&e, "biz-sensor", "#!/bin/sh\n");
+    let data = e.shared.join("components/biz-sensor/data.bin");
+    std::fs::write(&data, vec![7u8; 16]).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o666)).unwrap();
+    promote(&mut e, "biz-sensor");
+
+    let res = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap();
+    let out = PathBuf::from(&res.output_dir);
+    let mode = std::fs::symlink_metadata(out.join("components/biz-sensor/data.bin"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(mode, 0o644, "全局可写的构件文件复制后必须归一为 0644");
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn dist_root_symlink_is_rejected_and_nothing_is_written_through_it() {
+    let mut e = new_env("distlink");
+    component_dir(&e, "biz-sensor", "#!/bin/sh\n");
+    promote(&mut e, "biz-sensor");
+
+    // dist 换成指向空间之外目录的符号链接，里面预置一个 victim 目录
+    let outside = e.dir.join("outside");
+    std::fs::create_dir_all(outside.join("victim")).unwrap();
+    std::fs::write(outside.join("victim").join("keep.txt"), "keep").unwrap();
+    std::fs::remove_dir(&e.dist).unwrap();
+    std::os::unix::fs::symlink(&outside, &e.dist).unwrap();
+
+    let err = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap_err();
+    assert!(is_invalid(err), "dist_root 是符号链接必须被拒");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("victim").join("keep.txt")).unwrap(),
+        "keep",
+        "符号链接指向的目录内容必须原样保留"
+    );
+    let mut entries: Vec<String> = std::fs::read_dir(&outside)
+        .unwrap()
+        .map(|en| en.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["victim".to_string()], "不得经符号链接写出任何条目");
     let _ = std::fs::remove_dir_all(&e.dir);
 }

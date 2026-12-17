@@ -207,6 +207,37 @@ fn unsafe_identifiers_are_rejected_and_unknown_space_is_not_found() {
 }
 
 #[test]
+fn registration_writes_the_stored_record_into_the_wal() {
+    let dir = tmp("walrecord");
+    let mut svc = new_service(&dir);
+    match call(
+        &mut svc,
+        DEV,
+        FactoryRequest::AssetRegister(asset("biz-sensor", "1.0.0", "components/biz-sensor", true)),
+    ) {
+        FactoryResponse::Asset(rec) => assert!(!rec.shared_verified, "注册不得自封已晋升"),
+        other => panic!("注册应成功: {other:?}"),
+    }
+    // WAL 里必须是入库后的记录，而不是客户端原记录
+    let wal = std::fs::read_to_string(dir.join("factory.state.wal.jsonl")).unwrap();
+    assert!(wal.contains("\"shared_verified\":false"), "{wal}");
+    assert!(!wal.contains("\"shared_verified\":true"), "{wal}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn space_create_fails_when_the_space_path_is_a_regular_file() {
+    let dir = tmp("spacedir");
+    std::fs::create_dir_all(dir.join("spaces")).unwrap();
+    std::fs::write(dir.join("spaces").join("dept-file"), "not a dir").unwrap();
+
+    let mut svc = new_service(&dir);
+    let resp = svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(space("dept-file")));
+    assert_eq!(err_code(&resp), Some(abi::EINVAL), "{resp:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn dispatch_is_refused_while_a_declared_shared_asset_is_missing() {
     let dir = tmp("mounts");
     let mut svc = new_service(&dir);

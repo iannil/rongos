@@ -52,16 +52,18 @@ pub enum FactoryWalOp {
 }
 
 impl FactoryStateSnapshot {
-    pub fn apply(&mut self, op: &FactoryWalOp) {
+    /// 重放一条 WAL 记录。被当前校验拒绝的记录返回 `Err`（记录本身不进入状态），
+    /// 由调用方决定记日志还是中止；哪些记录被接受、哪些被丢弃由各 store 的校验决定。
+    pub fn apply(&mut self, op: &FactoryWalOp) -> Result<(), String> {
         match op {
             FactoryWalOp::SpaceCreate(s) => {
-                let _ = self.spaces.create(s.clone());
+                self.spaces.create(s.clone())?;
             }
             FactoryWalOp::SpaceArchive { space_id } => {
                 self.spaces.spaces.remove(space_id);
             }
             FactoryWalOp::WorkflowCreate(w) => {
-                let _ = self.workflows.create(w.clone());
+                self.workflows.create(w.clone())?;
             }
             FactoryWalOp::WorkflowUpdateStatus { id, stage, status, event } => {
                 if let Some(w) = self.workflows.get_mut(id) {
@@ -71,7 +73,7 @@ impl FactoryStateSnapshot {
                 }
             }
             FactoryWalOp::WorkflowRecordArtifact { id, stage, artifact } => {
-                let _ = self.workflows.record_artifact(id, *stage, artifact.clone());
+                self.workflows.record_artifact(id, *stage, artifact.clone())?;
             }
             FactoryWalOp::WorkflowRecordExit { id, exit } => {
                 if let Some(w) = self.workflows.get_mut(id) {
@@ -79,27 +81,28 @@ impl FactoryStateSnapshot {
                 }
             }
             FactoryWalOp::AssetRegister(a) => {
-                let _ = self.assets.register(a.clone());
+                self.assets.register(a.clone())?;
             }
             FactoryWalOp::AssetPromote { id } => {
-                let _ = self.assets.promote(id);
+                self.assets.promote(id)?;
             }
             FactoryWalOp::TicketOpen(t) => {
-                let _ = self.tickets.open(t.clone());
+                self.tickets.open(t.clone())?;
             }
             FactoryWalOp::TicketTriage { id, ops_owner } => {
-                let _ = self.tickets.triage(id, ops_owner.clone());
+                self.tickets.triage(id, ops_owner.clone())?;
             }
             FactoryWalOp::TicketEscalate { id, workflow_id } => {
-                let _ = self.tickets.escalate(id, workflow_id.clone());
+                self.tickets.escalate(id, workflow_id.clone())?;
             }
             FactoryWalOp::TicketResolve { id, resolution } => {
-                let _ = self.tickets.resolve(id, resolution.clone());
+                self.tickets.resolve(id, resolution.clone())?;
             }
             FactoryWalOp::TicketClose { id } => {
-                let _ = self.tickets.close(id);
+                self.tickets.close(id)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -133,7 +136,11 @@ impl FactoryWal {
                     continue;
                 }
                 match serde_json::from_str::<FactoryWalOp>(trimmed) {
-                    Ok(op) => snap.apply(&op),
+                    Ok(op) => {
+                        if let Err(msg) = snap.apply(&op) {
+                            eprintln!("factoryd: WAL 第 {} 行被当前校验拒绝，跳过: {msg}", idx + 1);
+                        }
+                    }
                     Err(e) => {
                         eprintln!("factoryd: WAL 第 {} 行损坏或截断({e}), 跳过", idx + 1);
                     }
@@ -268,6 +275,40 @@ mod tests {
             .unwrap();
         let cleared = FactoryWal::new(snap_path, 100).load();
         assert_eq!(cleared.workflows.get("wf-exit").unwrap().last_exit, None, "None 用于重试时清除旧记录");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_replay_reports_records_rejected_by_current_validation() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-reject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("factory.state.json");
+
+        // 旧版本放行过的非法资产 ID：升级后重放必须被当前校验拒绝
+        let bad = AssetRecord {
+            id: "../evil".into(),
+            kind: crate::assets::AssetKind::Component,
+            name: "evil".into(),
+            version: "1.0.0".into(),
+            rel_path: "components/evil".into(),
+            source_line: "component".into(),
+            shared_verified: true,
+            tags: vec![],
+        };
+        let op = FactoryWalOp::AssetRegister(bad);
+
+        let mut snap = FactoryStateSnapshot::default();
+        assert!(snap.apply(&op).is_err(), "被当前校验拒绝的记录必须返回 Err");
+
+        let wal = FactoryWal::new(snap_path.clone(), 100);
+        std::fs::write(wal.wal_path(), format!("{}\n", serde_json::to_string(&op).unwrap())).unwrap();
+
+        let recovered = FactoryWal::new(snap_path, 100).load();
+        assert!(
+            recovered.assets.assets.get("../evil").is_none(),
+            "被当前校验拒绝的记录不得进入状态"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

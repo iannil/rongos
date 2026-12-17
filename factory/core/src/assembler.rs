@@ -70,6 +70,17 @@ fn copy_dir_strict(src: &Path, dst: &Path) -> Result<(), String> {
         } else if ft.is_file() {
             std::fs::copy(&p, &target)
                 .map_err(|e| format!("拷贝构件文件失败 ({}): {e}", p.display()))?;
+            // 产物属主是 factoryd（部署形态下是 root）：源文件上的 setuid/setgid/sticky 位一律拒绝，
+            // 其余权限归一为「源权限 & 0o755」，去掉属组/其他人的写位与全部特殊位
+            let mode = std::fs::symlink_metadata(&p)
+                .map_err(|e| format!("读取文件属性失败 ({}): {e}", p.display()))?
+                .permissions()
+                .mode();
+            if mode & 0o7000 != 0 {
+                return Err(format!("构件文件含 setuid/setgid 位，拒绝组装: {}", p.display()));
+            }
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o755))
+                .map_err(|e| format!("设置构件文件权限失败 ({}): {e}", target.display()))?;
         } else {
             return Err(format!("构件含符号链接或特殊文件，拒绝组装: {}", p.display()));
         }
@@ -88,6 +99,16 @@ pub fn assemble(
     let shared_canon = shared_root.canonicalize().map_err(|e| {
         AssemblyError::Invalid(format!("共享资源库不可访问 ({}): {e}", shared_root.display()))
     })?;
+    // 输出目录一侧同样严格：dist_root 本身是符号链接就拒绝，否则组装输出会被重定向到空间之外
+    let dist_md = std::fs::symlink_metadata(dist_root).map_err(|e| {
+        AssemblyError::Invalid(format!("组装输出目录不存在 ({}): {e}", dist_root.display()))
+    })?;
+    if !dist_md.file_type().is_dir() {
+        return Err(AssemblyError::Invalid(format!(
+            "组装输出目录不是真实目录或是符号链接: {}",
+            dist_root.display()
+        )));
+    }
     let dist_canon = dist_root.canonicalize().map_err(|e| {
         AssemblyError::Invalid(format!("组装输出目录不可访问 ({}): {e}", dist_root.display()))
     })?;
@@ -259,11 +280,15 @@ pub fn assemble(
                     AssemblyError::Invalid(format!("移开旧产物失败 ({}): {e}", app_dir.display()))
                 })?;
                 if let Err(e) = std::fs::rename(&tmp, &app_dir) {
-                    let _ = std::fs::rename(&old, &app_dir);
-                    return Err(AssemblyError::Invalid(format!(
-                        "替换旧产物失败，已恢复 ({}): {e}",
-                        app_dir.display()
-                    )));
+                    // 只有回滚真的成功才写「已恢复」
+                    return Err(AssemblyError::Invalid(match std::fs::rename(&old, &app_dir) {
+                        Ok(()) => format!("替换旧产物失败，已恢复 ({}): {e}", app_dir.display()),
+                        Err(rb) => format!(
+                            "替换旧产物失败 ({}): {e}；回滚也失败: {rb}；旧产物留在 {}，下次组装时会恢复",
+                            app_dir.display(),
+                            old.display()
+                        ),
+                    }));
                 }
                 let _ = std::fs::remove_dir_all(&old);
             }

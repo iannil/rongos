@@ -681,6 +681,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let canon = dir
             .canonicalize()
             .map_err(|e| format!("空间物理目录不可访问 ({}): {e}", dir.display()))?;
+        if !canon.is_dir() {
+            return Err(format!("空间物理目录不是目录: {}", canon.display()));
+        }
         if canon == root || !canon.starts_with(&root) {
             return Err(format!(
                 "空间物理目录越界: {} 不在 {} 之内",
@@ -800,11 +803,20 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 if let Err(msg) = self.assets.register(asset.clone()) {
                     return FactoryResponse::Err { code: abi::EINVAL, message: msg };
                 }
-                if let Err(msg) = self.persist_wal(&FactoryWalOp::AssetRegister(asset.clone())) {
+                // 只把入库后的记录写进 WAL 并回给客户端：不回显客户端原记录
+                let stored = match self.assets.assets.get(&asset.id).cloned() {
+                    Some(rec) => rec,
+                    None => {
+                        return FactoryResponse::Err {
+                            code: abi::EINVAL,
+                            message: "资产入库后读取失败".into(),
+                        }
+                    }
+                };
+                if let Err(msg) = self.persist_wal(&FactoryWalOp::AssetRegister(stored.clone())) {
                     return FactoryResponse::Err { code: abi::EINVAL, message: msg };
                 }
-                let stored = self.assets.assets.get(&asset.id).cloned();
-                FactoryResponse::Asset(stored.unwrap_or(asset))
+                FactoryResponse::Asset(stored)
             }
             FactoryRequest::AssetPromote { id } => match self.assets.promote(&id).cloned() {
                 Ok(rec) => {
