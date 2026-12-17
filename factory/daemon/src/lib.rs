@@ -610,13 +610,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     /// 授予工具槽位：先落 WAL，再改内存。传给 WAL 的快照先在副本上重放这条授权——
-    /// `append` 要求快照已含本次记录，否则触发压缩的那条授权会丢；
-    /// 重放走的是与重启后重放相同的校验，被拒则拒绝落盘并停机。
+    /// `append` 要求快照已含本次记录，否则触发压缩的那条授权会丢。
+    /// 重放走的是与重启后重放相同的校验；被拒时不写任何东西、内存也不变，只让本次请求失败
+    /// （校验失败不是落盘失败，不停机）。
     fn grant_tools(&mut self, aid: Aid, slots: Vec<String>, workspace: PathBuf) -> Result<(), String> {
         let op = FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone() };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
-            return Err(self.halt(format!("工具授权记录未通过校验，拒绝落盘: {msg}")));
+            return Err(format!("工具授权记录未通过校验，未落盘: {msg}"));
         }
         if let Err(msg) = self.wal_append(snap, &op) {
             return Err(msg);
