@@ -1,0 +1,32 @@
+docker run --rm --platform linux/amd64 -v /Users/rong.zhu/Code/zhurong/rongos:/w -v $HOME/.cargo/registry:/usr/local/cargo/registry -w /w rongos/build sh -c 'rustup target add x86_64-unknown-linux-musl && cargo build -p agent-echo -p agent-longrun -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health -p agent-worker -p factory-toolbus --target x86_64-unknown-linux-musl --offline && cargo test --target x86_64-unknown-linux-musl --offline'
+info: component rust-std for target x86_64-unknown-linux-musl is up to date
+   Compiling abi v0.3.0 (/w/abi)
+   Compiling librongos v0.3.0 (/w/librongos)
+   Compiling factory-core v0.1.0 (/w/factory/core)
+   Compiling agent-longrun v0.3.0 (/w/agents/longrun)
+   Compiling agent-counter v0.3.0 (/w/agents/counter)
+   Compiling agent-worker v0.3.0 (/w/agents/worker)
+   Compiling agent-echo v0.3.0 (/w/agents/echo)
+   Compiling agent-llm-loop v0.3.0 (/w/agents/llm-loop)
+   Compiling agent-llm-demo v0.3.0 (/w/agents/llm-demo)
+   Compiling agent-health v0.3.0 (/w/agents/health)
+   Compiling factory-toolbus v0.1.0 (/w/factory/toolbus)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.15s
+   Compiling gateway v0.3.0 (/w/gateway)
+   Compiling agsh v0.3.0 (/w/agsh)
+   Compiling agentd v0.3.0 (/w/agentd)
+   Compiling factoryd v0.1.0 (/w/factory/daemon)
+   Compiling factory-toolbus v0.1.0 (/w/factory/toolbus)
+error[E0267]: `continue` inside of a closure
+   --> agentd/tests/p2_factory_real_mcp.rs:219:75
+    |
+218 |             std::thread::spawn(move || {
+    |                                ------- enclosing closure
+219 |                 let Some(caller) = factoryd::cred::peer_caller(&s) else { continue };
+    |                                                                           ^^^^^^^^ cannot `continue` inside of a closure
+
+For more information about this error, try `rustc --explain E0267`.
+error: could not compile `agentd` (test "p2_factory_real_mcp") due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+make: *** [test-cargo] Error 101
+exit=2

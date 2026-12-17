@@ -2,7 +2,7 @@
 
 > 日期：2026-12-17  
 > 审计对象：工作区中未提交的应用层实现（`factory/*`、底座 A1 增量、`agentd/tests/a1_labels_mounts.rs` 与 `p2_*`–`p5_*`、`deploy/tools.d/`）  
-> 代码基线：`master` HEAD `63ff042`，应用层改动全部未提交  
+> 代码基线：审计时为 `master` HEAD `63ff042`，应用层改动全部未提交；现已提交并合入本地 `master` `c799b0b`（未推送 origin），C1、C2 的修复状态见各自小节  
 > 结论：**NO-GO，应用层不具备生产发布条件**  
 > 关联文档：[生产级路线图（P1–P6）](../plans/2026-12-17-rongos-app-production-roadmap.md) · [应用层架构设计](../specs/2026-12-17-rongos-application-layer-design.md)
 
@@ -67,7 +67,7 @@
 
 **影响**：底座 M5 验收过的四层防线（路径防逃逸、降权、0600 密钥、零外网）被这条路径整体绕过，提示注入即可触发。
 
-**修复状态（2026-12-17，分支 `fix/c1-tool-proxy-capability-model`，未合并、未推送）**
+**修复状态（2026-12-17，分支 `fix/c1-tool-proxy-capability-model`，已合入本地 `master` `c799b0b`，未推送）**
 
 已修：
 
@@ -107,6 +107,43 @@
 - `factoryctl` 的角色来自环境变量 `RONGOS_ACTOR_ROLE`。
 
 **影响**：沙箱内 Agent 自称 Admin 即可创建空间、注册工具，审批门禁、晋升资产，还能派发任意 workspace 的 Agent。P1 门禁“消除任何绕过 RBAC 的写操作”与 P4 门禁“强制 RBAC”只在“自称角色”的层面成立。
+
+**修复状态（2026-12-17，分支 `fix/c2-control-plane-auth`，未合并、未推送）**
+
+已修：
+
+- UDS 的身份来自内核给出的对端 uid（Linux `SO_PEERCRED`，macOS/BSD `getpeereid`）。uid 0 为 `root`/Admin；其余 uid 查映射表（`RONGOS_FACTORY_ACTORS`，默认 `/etc/rongos/factory/actors.toml`）；未登记的 uid 没有任何控制面角色，一律 EPERM 并落审计。
+- Tool Proxy 必须有对端 pid 且与 `/proc/fs/agents/<aid>` 吻合，取不到 pid 也拒绝。未登记的 uid 仍可以用自己的 aid 走 Tool Proxy。
+- HTTP 改用 `Authorization: Bearer <令牌>`。令牌表只存 SHA-256（`RONGOS_FACTORY_TOKENS`，默认 `/etc/rongos/factory/tokens.toml`，文件权限必须是 0600），校验为常量时间比较。缺令牌或错令牌返回 401 并落审计。`X-Rongos-Actor` / `X-Rongos-Role` 不再被读取。
+- 免令牌的只有门户页面与 `/healthz`；`/metrics` 与全部 `/api/v1/*` 都要令牌。启动时同步校验：非 loopback 地址未设 `RONGOS_FACTORY_HTTP_PUBLIC=1` 则拒绝启动，令牌表为空则拒绝启动。
+- 请求体不再携带身份：`AuthenticatedRequest` 与 Admin 直通入口 `handle` 已删除，`WorkflowApproveGate` 的 `approver` 字段已删除，审批人由服务端用认证身份填写。
+- 新增 `TokenAdd`（仅 Admin）与 `factoryctl token add <actor> <role>`，令牌原文只在响应里出现一次。
+- 套接字：绑定期间 umask 收紧为 077，绑定后设为 0660 并把属组改为 `RONGOS_FACTORY_SOCK_GROUP`（默认 `rongos-agent`）；属组不存在或 `chown` 失败时退回 0600 并打印警告。
+- 门户页面改为令牌输入框（不写 `localStorage`），API 数据渲染统一经 `esc()` 转义，行内事件改用 `data-id`。`factoryctl` 与 worker 不再发送身份。
+
+验证（均为实际运行）：
+
+| 验证 | 结果 |
+|---|---|
+| macOS 本机：`factory-core`、`factory-toolbus`、`factoryd`、`agent-worker` | 58 个全部通过：`factory-core` 11，`factory-toolbus` 22（15 单元 + `health_check` 2 + `tool_binaries` 5），`factoryd` 21（18 单元 + C1 回归 1 + C2 回归 2），`agent-worker` 4 |
+| Linux 容器 `make test-cargo`（x86_64-unknown-linux-musl） | 160 个通过，0 失败，2 忽略，exit=0；含 C1、C2 回归与 `p2_*`–`p5_*` 五个集成测试 |
+| C2 回归 UDS（`factory/daemon/tests/c2_control_plane_auth.rs`） | 未登记 uid 的 `ToolRegister`（`/bin/sh` 写标记文件）→ `SpaceCreate` → `DispatchTask` → `WorkflowAdvance` → `ToolReload` → `LineLoadPack` 全部 EPERM，宿主没有产生标记文件；同一 uid 仍能用 aid=1 的 Tool Proxy 调用已授权工具；root 可以注册插件；映射表里的 Architect 不能建空间但能建工单 |
+| C2 回归 HTTP | `/healthz` 与门户页面免令牌 200；无令牌与错令牌 401；`/metrics` 无令牌 401；未知路径 404；`end_user` 令牌建空间 403；`admin` 令牌建空间 200；审计不含令牌原文 |
+
+日志在 `evidence/c2-make-test-cargo-2026-12-17.log`（通过）。第一次失败运行的日志保留为 `...-run1-continue-in-closure.log`（`p2_factory_real_mcp` 的监听线程在闭包里写了 `continue`，容器内编译失败）。
+
+说明：C2 回归的 UDS 部分用测试替身注入对端身份（模拟未登记的 uid），没有起真实的非 root 进程去连套接字；真实 `SO_PEERCRED` 路径由 `p2_factory_real_mcp` 里的 worker 覆盖。
+
+仍未解决：
+
+- 角色粒度等于系统用户：一个人要多个角色，需要多个系统用户或 sudo。factoryd 自身的 uid 不自动是 Admin。
+- 映射表里误登记了 Agent 的 uid，等于把控制面交给 Agent；factoryd 无法自行识别 Agent 的 uid，需要部署时保证。
+- HTTP 无 TLS：令牌在非 loopback 上明文传输，需前置 TLS 代理。
+- 两张表在启动时加载，改动后需重启。令牌只能签发，没有运行中的吊销接口。
+- 工具调用仍在服务锁内执行（H2）；连接读取无超时、每连接一线程（H3）。
+- C3、C4 未动。
+
+行为变化：`factoryctl` 不能再自选角色，角色取决于运行它的系统用户；非 root 用户默认无法访问控制面；没有令牌表时 HTTP 门户不启动；取不到对端 pid 的平台（macOS/BSD）上 Tool Proxy 不可用。
 
 ### C3 · 审批门禁不由流程强制
 
