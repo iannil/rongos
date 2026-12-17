@@ -566,9 +566,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
     }
 
-    fn record_audit(&mut self, rec: GovernanceAudit) {
-        let _ = self.audit_log.append("governance", &rec);
+    fn record_audit(&mut self, rec: GovernanceAudit) -> Result<(), String> {
+        if let Err(e) = self.audit_log.append("governance", &rec) {
+            let unpersisted = serde_json::to_string(&rec).unwrap_or_default();
+            return Err(self.halt(format!("审计写入失败: {e}；未落盘记录: {unpersisted}")));
+        }
         self.audits.push(rec);
+        Ok(())
     }
 
     pub fn efficiency_snapshot(&self) -> EfficiencySnapshot {
@@ -587,26 +591,30 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             };
             let Some(pid) = caller.pid else {
                 let msg = "无法取得对端 pid，Tool Proxy 拒绝".to_string();
-                self.record_audit(GovernanceAudit {
+                if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: format!("uid:{}", caller.uid),
                     actor_role: None,
                     action: Action::ToolManage,
                     target: format!("tool_proxy:aid={claimed_aid}"),
                     allowed: false,
                     reason: msg.clone(),
-                });
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
                 return FactoryResponse::Err { code: abi::EPERM, message: msg };
             };
             if !cred::verify_pid_owns_aid(&self.proc_dir, pid, claimed_aid) {
                 let msg = format!("SO_PEERCRED 防伪拦截: pid={pid} 冒充 aid={claimed_aid}");
-                self.record_audit(GovernanceAudit {
+                if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: format!("pid:{pid}"),
                     actor_role: None,
                     action: Action::ToolManage,
                     target: format!("tool_proxy:aid={claimed_aid}"),
                     allowed: false,
                     reason: msg.clone(),
-                });
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
                 return FactoryResponse::Err { code: abi::EPERM, message: msg };
             }
             return self.dispatch_inner(request, &format!("pid:{pid}"));
@@ -617,14 +625,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 let (action, target) = required_action(&request, &self.workflows)
                     .unwrap_or((Action::ToolManage, "control".into()));
                 let msg = format!("未登记的 uid={} 无权访问控制面", caller.uid);
-                self.record_audit(GovernanceAudit {
+                if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: format!("uid:{}", caller.uid),
                     actor_role: None,
                     action,
                     target,
                     allowed: false,
                     reason: msg.clone(),
-                });
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
                 FactoryResponse::Err { code: abi::EPERM, message: msg }
             }
         }
@@ -661,14 +671,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Some(identity) => Ok(identity),
             None => {
                 let msg = "缺少或无效的 Bearer 令牌".to_string();
-                self.record_audit(GovernanceAudit {
+                if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: "http-anon".into(),
                     actor_role: None,
                     action: Action::MetricsRead,
                     target: "http:auth".into(),
                     allowed: false,
                     reason: msg.clone(),
-                });
+                }) {
+                    return Err(e);
+                }
                 Err(msg)
             }
         }
@@ -677,24 +689,28 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     fn handle_as(&mut self, actor: &str, role: ActorRole, request: FactoryRequest) -> FactoryResponse {
         if let Some((action, target)) = required_action(&request, &self.workflows) {
             if let Err(msg) = authorize(role, action) {
-                self.record_audit(GovernanceAudit {
+                if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: actor.into(),
                     actor_role: Some(role),
                     action,
                     target,
                     allowed: false,
                     reason: msg.clone(),
-                });
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
                 return FactoryResponse::Err { code: abi::EPERM, message: msg };
             }
-            self.record_audit(GovernanceAudit {
+            if let Err(e) = self.record_audit(GovernanceAudit {
                 actor: actor.into(),
                 actor_role: Some(role),
                 action,
                 target,
                 allowed: true,
                 reason: "ok".into(),
-            });
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
         }
         self.dispatch_inner(request, actor)
     }
@@ -879,10 +895,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
 
             FactoryRequest::ToolProxy(preq) => {
-                let before = self.proxy.audit_log.len();
                 let resp = self.proxy.handle(&self.tools, preq);
-                for entry in &self.proxy.audit_log[before..] {
-                    let _ = self.audit_log.append("tool_proxy", entry);
+                for entry in self.proxy.drain_new_audit() {
+                    if let Err(e) = self.audit_log.append("tool_proxy", &entry) {
+                        let unpersisted = serde_json::to_string(&entry).unwrap_or_default();
+                        let msg = self.halt(format!("审计写入失败: {e}；未落盘记录: {unpersisted}"));
+                        return FactoryResponse::Err { code: abi::EIO, message: msg };
+                    }
                 }
                 FactoryResponse::ToolProxy(resp)
             }
@@ -890,25 +909,29 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::GovernanceCheck { actor, actor_role, action, target } => {
                 match authorize(actor_role, action) {
                     Ok(()) => {
-                        self.record_audit(GovernanceAudit {
+                        if let Err(e) = self.record_audit(GovernanceAudit {
                             actor,
                             actor_role: Some(actor_role),
                             action,
                             target,
                             allowed: true,
                             reason: "ok".into(),
-                        });
+                        }) {
+                            return FactoryResponse::Err { code: abi::EIO, message: e };
+                        }
                         FactoryResponse::Ok
                     }
                     Err(msg) => {
-                        self.record_audit(GovernanceAudit {
+                        if let Err(e) = self.record_audit(GovernanceAudit {
                             actor,
                             actor_role: Some(actor_role),
                             action,
                             target,
                             allowed: false,
                             reason: msg.clone(),
-                        });
+                        }) {
+                            return FactoryResponse::Err { code: abi::EIO, message: e };
+                        }
                         FactoryResponse::Err { code: abi::EPERM, message: msg }
                     }
                 }

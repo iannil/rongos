@@ -33,6 +33,9 @@ pub struct ToolAuditEntry {
     pub detail: String,
 }
 
+/// 内存审计列表的条数上限；超出丢最旧的。
+pub const AUDIT_MEM_CAP: usize = 1000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolExecError {
     Timeout(String),
@@ -347,6 +350,8 @@ pub struct ToolProxyEngine<E: ToolExecutor> {
     pub executor: E,
     pub grants: BTreeMap<Aid, ToolGrant>,
     pub audit_log: Vec<ToolAuditEntry>,
+    /// handle 之后尚未被调用方取走的审计条目
+    pending_audit: Vec<ToolAuditEntry>,
 }
 
 impl<E: ToolExecutor> ToolProxyEngine<E> {
@@ -355,7 +360,29 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
             executor,
             grants: BTreeMap::new(),
             audit_log: Vec::new(),
+            pending_audit: Vec::new(),
         }
+    }
+
+    /// 记一条审计：进内存列表（封顶）并排进待取队列。
+    fn record(&mut self, entry: ToolAuditEntry) {
+        self.audit_log.push(entry.clone());
+        if self.audit_log.len() > AUDIT_MEM_CAP {
+            let excess = self.audit_log.len() - AUDIT_MEM_CAP;
+            self.audit_log.drain(..excess);
+        }
+        self.pending_audit.push(entry);
+    }
+
+    /// 取走自上次调用以来 `handle` 新增的审计条目。
+    pub fn drain_new_audit(&mut self) -> Vec<ToolAuditEntry> {
+        std::mem::take(&mut self.pending_audit)
+    }
+
+    /// 启动时把磁盘日志尾部的条目装回内存列表；不进待取队列。
+    pub fn restore_audit(&mut self, entries: Vec<ToolAuditEntry>) {
+        let skip = entries.len().saturating_sub(AUDIT_MEM_CAP);
+        self.audit_log.extend(entries.into_iter().skip(skip));
     }
 
     pub fn grant(&mut self, aid: Aid, slots: impl IntoIterator<Item = String>, workspace: impl Into<PathBuf>) {
@@ -381,7 +408,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
         code: u16,
         message: String,
     ) -> ToolProxyResponse {
-        self.audit_log.push(ToolAuditEntry {
+        self.record(ToolAuditEntry {
             aid,
             slot: slot.to_string(),
             plugin_id: plugin_id.to_string(),
@@ -586,7 +613,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                         ("tool_error", msg.clone(), ToolProxyResponse::Err { code: abi::EINVAL, message: msg })
                     }
                 };
-                self.audit_log.push(ToolAuditEntry {
+                self.record(ToolAuditEntry {
                     aid,
                     slot,
                     plugin_id,
@@ -932,5 +959,40 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ToolExecError::Timeout(_)), "{err:?}");
         assert!(start.elapsed() < Duration::from_secs(5), "超时必须及时返回");
+    }
+
+    #[test]
+    fn new_audit_entries_are_queued_and_the_memory_list_is_capped() {
+        let mut reg = ToolRegistry::default();
+        reg.register(stdio_plugin(
+            "kb",
+            "kb.docs",
+            ToolRoot::Workspace,
+            vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
+        ))
+        .unwrap();
+        let mut proxy = ToolProxyEngine::new(MockExec);
+
+        // 未授权：每次被拒的调用各产生一条审计
+        for _ in 0..3 {
+            assert!(is_err(&invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({})), abi::EPERM));
+        }
+        let drained = proxy.drain_new_audit();
+        assert_eq!(drained.len(), 3, "三次拒绝应各排进一条待取审计");
+        assert!(drained.iter().all(|e| e.deny_reason == "ungranted"));
+        assert_eq!(proxy.audit_log.len(), 3, "内存列表保留已取走的条目");
+        assert!(proxy.drain_new_audit().is_empty(), "取走后队列清空");
+
+        proxy.restore_audit(drained);
+        assert_eq!(proxy.audit_log.len(), 6, "启动恢复的条目追加到内存列表");
+        assert!(proxy.drain_new_audit().is_empty(), "恢复的条目不进待取队列");
+
+        // 封顶：再产生 AUDIT_MEM_CAP + 10 条
+        for _ in 0..(AUDIT_MEM_CAP + 10) {
+            let _ = invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({}));
+        }
+        let _ = proxy.drain_new_audit();
+        assert_eq!(proxy.audit_log.len(), AUDIT_MEM_CAP, "内存列表封顶");
+        assert_eq!(proxy.audit_log[0].deny_reason, "ungranted");
     }
 }

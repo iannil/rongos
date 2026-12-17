@@ -133,10 +133,29 @@ fn wal_write_failure_returns_eio_and_stops_the_service() {
 fn every_persistence_call_site_handles_its_error() {
     let src = include_str!("../src/lib.rs");
     assert!(!src.contains("let _ = self.persist_wal"), "WAL 写入错误不得被吞");
-    for (name, needle) in [("persist_wal", "self.persist_wal(")] {
+    assert!(!src.contains("let _ = self.audit_log.append"), "审计写入错误不得被吞");
+    for (name, needle) in [
+        ("persist_wal", "self.persist_wal("),
+        ("record_audit", "self.record_audit("),
+        ("audit_log.append", "self.audit_log.append("),
+    ] {
         let total = src.matches(needle).count();
         let handled = src.lines().filter(|l| l.contains(needle) && l.contains("if let Err(")).count();
         assert!(total > 0, "{name} 应有调用点");
         assert_eq!(handled, total, "{name} 的每一处调用都必须与 if let Err( 在同一行");
     }
+}
+
+#[test]
+fn audit_write_failure_returns_eio_and_stops_the_service() {
+    let dir = tmp("audit-fail");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    // 服务启动后把审计日志换成同名目录：之后的追加必然失败。
+    std::fs::create_dir(dir.join("audit.jsonl")).unwrap();
+
+    let resp = call(&svc, FactoryRequest::SpaceCreate(space("dept-1")));
+    assert_eq!(err_code(&resp), abi::EIO, "审计写失败必须返回 EIO: {resp:?}");
+    let resp = call(&svc, FactoryRequest::SpaceList);
+    assert_eq!(err_code(&resp), abi::EIO, "停机后只读请求也必须被拒: {resp:?}");
 }

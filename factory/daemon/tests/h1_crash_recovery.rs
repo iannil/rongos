@@ -138,3 +138,18 @@ fn wal_write_failure_returns_eio_then_the_process_exits() {
     let stderr = stderr_of(&mut child);
     assert_eq!(status.code(), Some(1), "必须以退出码 1 结束（不是被信号杀死）: {status:?}\n{stderr}");
 }
+
+#[test]
+fn audit_write_failure_returns_eio_then_the_process_exits() {
+    let dir = tmp("audit-fail-stop");
+    let mut child = spawn_factoryd(&dir);
+    wait_ready(&dir);
+    std::fs::create_dir(dir.join("audit.jsonl")).unwrap();
+
+    let resp = call(&dir, FactoryRequest::SpaceCreate(space("dept-1")));
+    assert_eq!(err_code(&resp), abi::EIO, "审计写失败必须返回 EIO: {resp:?}");
+    let status = wait_exit(&mut child, 10);
+    let stderr = stderr_of(&mut child);
+    assert_eq!(status.code(), Some(1), "必须以退出码 1 结束: {status:?}\n{stderr}");
+    assert!(stderr.contains("未落盘记录"), "退出前应把没写进去的审计记录打印到 stderr: {stderr}");
+}
