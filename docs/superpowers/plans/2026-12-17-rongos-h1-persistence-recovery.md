@@ -2827,22 +2827,22 @@ git commit -m "test(factoryd): cover SIGKILL recovery with a real process and an
 
 任务 5 的评审发现一个先于本计划存在的缺陷：`grant_tools` / `revoke_tools` 先落盘再改内存，所以 `persist_wal` 传给 `FactoryWal::append` 的快照**不含**本次记录；而 `append` 先把记录写进 WAL，再用这份快照压缩并清空 WAL。于是当一条工具授权 / 撤销恰好触发压缩（生产阈值 32）时，它既不在快照里、又随 WAL 清空而消失——客户端收到了成功，记录却不在盘上。其余 17 个写入点都是先改内存再落盘，快照已含本次记录，不受影响。
 
-修法：把约定统一成“传给 `append` 的快照必须已经包含本次记录”。`append` 保持“先写记录、够数再压缩”的顺序（规格 §5 的崩溃表原样成立）；`grant_tools` / `revoke_tools` 先在快照副本上算出落盘后的 `tool_grants` 再落盘，仍是先落盘、后改内存。另外补上任务 5 评审的三条小项。
+修法：把约定统一成“传给 `append` 的快照必须已经包含本次记录”。`append` 保持“先写记录、够数再压缩”的顺序（规格 §5 的崩溃表原样成立）；`grant_tools` / `revoke_tools` 先在快照副本上重放本次记录再落盘，仍是先落盘、后改内存。另外补上任务 5 评审的三条小项（重启时打印作废授权条数、`AwaitingApproval` 恢复判定的测试、撤销记录落盘的断言）。
 
-> 修订记录：本任务第一版把 `append` 改成“先压缩、再写记录”。实现后复核发现，17 个先改内存的写入点会因此把同一条记录既压进快照又留在 WAL 里，重启重放时 `WorkflowUpdateStatus` / `WorkflowRecordArtifact` 这类 push 型记录会重复一条（实测 `history = ["a0","a1","a1","a2"]`）。本节是更正后的版本。
+> 修订记录：本任务第一版把 `append` 改成“先压缩、再写记录”。实现后复核发现，17 个先改内存的写入点会因此把同一条记录既压进快照又留在 WAL 里，重启重放时 `WorkflowUpdateStatus` / `WorkflowRecordArtifact` 这类 push 型记录会重复一条（实测 `history = ["a0","a1","a1","a2"]`）。本节是更正后的版本：两个 core 测试的压缩阈值（3 与 2）、daemon 测试对授权落盘位置的判定、`persist_wal` 的写法、`grant_tools` 走 `apply` 校验，均按第二轮实现与任务评审的小项定稿。
 
 **Files:**
-- Modify: `factory/core/src/wal.rs`（`append` 恢复为“先写后压缩”、2 个测试替换、保留撕裂尾行测试）
+- Modify: `factory/core/src/wal.rs`（`append` 恢复为“先写后压缩”、测试）
 - Modify: `factory/daemon/src/lib.rs`（`wal_append`；`grant_tools` / `revoke_tools` 传入含本次记录的快照）
-- Modify: `factory/daemon/tests/h1_persistence_fail_stop.rs`（追加 1 个测试；门禁测试加 `wal_append`）
+- Modify: `factory/daemon/tests/h1_persistence_fail_stop.rs`（追加 1 个测试；门禁测试加 `wal_append`；两处既有断言 / 注释修正）
 
 **Interfaces:**
 - Consumes: 任务 1–2 的 `FactoryWal::{new, load, append, compact, wal_path}`、`FactoryStateSnapshot`、`FactoryWalOp`；任务 5 的 `ToolGrantRecord` 与 `grant_tools` / `revoke_tools`；进程内测试现有的 `tmp` / `new_service` / `boot` / `call` / `space` 辅助。
 - Produces: `append` 的签名不变、约定为“`state` 已含 `op`”；daemon 私有方法 `wal_append(&mut self, snap: FactoryStateSnapshot, op: &FactoryWalOp) -> Result<(), String>`（后续任务不依赖）。
 
-- [ ] **Step 1: 替换两个 core 测试**
+- [ ] **Step 1: core 测试（定稿）**
 
-`factory/core/src/wal.rs` 的 `mod tests` 里，把 `append_compacts_before_writing_so_the_triggering_op_survives` 整个测试替换为：
+`factory/core/src/wal.rs` 的 `mod tests` 里要有下面三个测试（`Space` / `SpaceKind` / `Quota` / `StageEvent` / `Stage` / `work_item` 都已在测试模块里）。阈值按“先写后压缩”定：压缩在**写完**第 `compact_every` 条之后触发。
 
 ```rust
     #[test]
@@ -2850,7 +2850,7 @@ git commit -m "test(factoryd): cover SIGKILL recovery with a real process and an
         let dir = std::env::temp_dir().join(format!("rongos-fwal-order-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let snap_path = dir.join("factory.state.json");
-        let mut wal = FactoryWal::new(snap_path.clone(), 2);
+        let mut wal = FactoryWal::new(snap_path.clone(), 3);
         let mut state = FactoryStateSnapshot::default();
 
         let mk = |id: &str| Space {
@@ -2869,7 +2869,7 @@ git commit -m "test(factoryd): cover SIGKILL recovery with a real process and an
             wal.append(&state, &op).unwrap();
         }
 
-        // 第三次追加写完 dept-c 后 WAL 已有 2 行 → 压缩：快照含三条，WAL 清空。
+        // 第三次追加写完 dept-c 后 WAL 已有 3 行 → 压缩：快照含三条，WAL 清空。
         let snap_text = std::fs::read_to_string(&snap_path).expect("压缩必须写出快照");
         for id in ["dept-a", "dept-b", "dept-c"] {
             assert!(snap_text.contains(id), "快照必须含触发压缩的那条记录: {id}");
@@ -2877,7 +2877,7 @@ git commit -m "test(factoryd): cover SIGKILL recovery with a real process and an
         let wal_text = std::fs::read_to_string(wal.wal_path()).unwrap();
         assert!(wal_text.is_empty(), "压缩后 WAL 必须清空");
 
-        let recovered = FactoryWal::new(snap_path, 2).load().expect("加载应成功");
+        let recovered = FactoryWal::new(snap_path, 3).load().expect("加载应成功");
         for id in ["dept-a", "dept-b", "dept-c"] {
             assert!(recovered.spaces.get(id).is_some(), "{id} 重启后必须仍在");
         }
@@ -2903,24 +2903,20 @@ git commit -m "test(factoryd): cover SIGKILL recovery with a real process and an
             event,
         };
         state.apply(&op).unwrap(); // 先改内存
-        wal.append(&state, &op).unwrap(); // 再落盘：WAL 已有 1 行 → 写完这条后压缩
+        wal.append(&state, &op).unwrap(); // 再落盘：写完这条后达到阈值 → 压缩（快照含这条，WAL 清空）
 
         let recovered = FactoryWal::new(snap_path, 1).load().expect("加载应成功");
         let item = recovered.workflows.get("wf-push").unwrap();
         assert_eq!(item.history.len(), 1, "压缩后的重放不得把同一条记录再追加一遍");
         let _ = std::fs::remove_dir_all(&dir);
     }
-```
 
-把 `append_does_not_write_the_op_when_compaction_fails` 整个测试替换为：
-
-```rust
     #[test]
     fn append_reports_compaction_failure_with_the_op_on_disk() {
         let dir = std::env::temp_dir().join(format!("rongos-fwal-order-fail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let snap_path = dir.join("factory.state.json");
-        let mut wal = FactoryWal::new(snap_path.clone(), 1);
+        let mut wal = FactoryWal::new(snap_path.clone(), 2);
         let mut state = FactoryStateSnapshot::default();
 
         let mk = |id: &str| Space {
@@ -2946,22 +2942,23 @@ git commit -m "test(factoryd): cover SIGKILL recovery with a real process and an
         // 规格 §5 崩溃表第 2 行：旧快照 + WAL（两条记录 + 标记行）→ 全部重放，两条都在。
         let wal_text = std::fs::read_to_string(wal.wal_path()).unwrap();
         assert!(wal_text.contains("dept-a") && wal_text.contains("dept-b"), "记录已落盘，压缩失败不得回滚: {wal_text}");
-        let recovered = FactoryWal::new(snap_path, 1).load().expect("加载应成功");
+        let recovered = FactoryWal::new(snap_path, 2).load().expect("加载应成功");
         assert!(recovered.spaces.get("dept-a").is_some());
         assert!(recovered.spaces.get("dept-b").is_some(), "已写进 WAL 的记录重启后必须仍在");
         let _ = std::fs::remove_dir_all(&dir);
     }
 ```
 
-`a_torn_tail_does_not_swallow_the_next_appended_op` 保持不动。
+`a_torn_tail_does_not_swallow_the_next_appended_op` 里，`wal.append(&FactoryStateSnapshot::default(), &FactoryWalOp::SpaceCreate(sp)).unwrap();` 改为按约定传“已含本次记录”的状态：
 
-- [ ] **Step 2: 运行，确认三个 core 测试失败**
+```rust
+        let op = FactoryWalOp::SpaceCreate(sp);
+        let mut state = FactoryStateSnapshot::default();
+        state.apply(&op).unwrap();
+        wal.append(&state, &op).unwrap();
+```
 
-Run: `cargo test -p factory-core --offline wal::tests::append_ && cargo test -p factory-core --offline wal::tests::compaction_does_not_duplicate`
-
-Expected: 第一次运行里 `append_compacts_after_writing_with_the_op_in_the_snapshot` 失败（`压缩后 WAL 必须清空`：当前实现先压缩再写，WAL 里还留着 dept-c）、`append_reports_compaction_failure_with_the_op_on_disk` 失败（`记录已落盘，压缩失败不得回滚`：当前实现压缩失败时不写记录）；第二次运行里 `compaction_does_not_duplicate_a_pushed_record_on_replay` 失败（`history.len()` 为 2）。记录失败输出。
-
-- [ ] **Step 3: `append` 恢复为“先写记录、够数再压缩”**
+- [ ] **Step 2: `append`（core，定稿）**
 
 `factory/core/src/wal.rs`：把 `append` 整体替换为（`open_wal_for_append` 保留，导入不动）：
 
@@ -2990,7 +2987,7 @@ Expected: 第一次运行里 `append_compacts_after_writing_with_the_op_in_the_s
 
 不要改 `load`、`compact`、`open_wal_for_append`。
 
-- [ ] **Step 4: 写 daemon 侧测试，确认失败**
+- [ ] **Step 3: daemon 侧测试（定稿）**
 
 `factory/daemon/tests/h1_persistence_fail_stop.rs` 末尾追加（`RoleKind` 已在顶部导入）：
 
@@ -3026,26 +3023,41 @@ fn a_grant_that_triggers_compaction_is_not_lost() {
     };
     drop(svc);
 
-    // 快照 + WAL 的合并文本里必须恰好有一条这个 aid 的授权记录。
-    let mut durable = std::fs::read_to_string(dir.join("factory.state.json")).unwrap_or_default();
-    durable.push_str(&std::fs::read_to_string(&wal_path).unwrap_or_default());
-    let needle = format!("\"ToolGrant\":{{\"aid\":{aid}");
-    assert_eq!(durable.matches(&needle).count(), 1, "触发压缩的授权记录必须恰好落盘一次: {durable}");
+    // 这次授权必须真的触发了压缩，否则下面的断言在回归时会悄悄空转。
+    let snap_text = std::fs::read_to_string(dir.join("factory.state.json")).unwrap_or_default();
+    let wal_text = std::fs::read_to_string(&wal_path).unwrap_or_default();
+    assert!(wal_text.is_empty(), "第 32 条记录必须触发压缩并清空 WAL: {wal_text}");
+
+    // 授权要么在 WAL 里（未压缩），要么在快照的 tool_grants 里（已压缩），必须恰好在一处。
+    let snap: serde_json::Value = serde_json::from_str(&snap_text).unwrap_or(serde_json::Value::Null);
+    let in_snapshot = snap["tool_grants"].as_object().is_some_and(|m| m.contains_key(&aid.to_string()));
+    let in_wal = wal_text.matches(&format!("\"ToolGrant\":{{\"aid\":{aid}")).count();
+    assert_eq!(in_snapshot as usize + in_wal, 1, "触发压缩的授权记录必须恰好落盘一次: {snap_text}{wal_text}");
 }
 ```
 
-Run: `cargo test -p factoryd --offline --test h1_persistence_fail_stop a_grant_that_triggers_compaction_is_not_lost`
+同文件两处修正：
 
-Expected: FAIL —— `触发压缩的授权记录必须恰好落盘一次`：实际 0 条（授权行写进 WAL 后被压缩清空，快照里没有它）。记录失败输出。
+- `the_record_that_triggers_compaction_survives_a_restart` 的注释 `// daemon 的压缩阈值是 32：第 33 条记录会触发压缩。` 改为 `// daemon 的压缩阈值是 32：第 32 条记录触发压缩，第 33 条落在清空后的 WAL 里。`
+- `tool_grants_survive_restart_only_for_the_current_stage_agent` 里撤销记录的断言改为用 `aid` 拼出来：
 
-- [ ] **Step 5: daemon 侧实现**
+```rust
+    let wal_text = std::fs::read_to_string(dir.join("factory.state.wal.jsonl")).unwrap();
+    let revoke = format!("\"ToolRevoke\":{{\"aid\":{aid}}}");
+    assert!(wal_text.contains(&revoke), "撤销必须落进 WAL: {wal_text}");
+```
 
-`factory/daemon/src/lib.rs`：把 `persist_wal`、`grant_tools`、`revoke_tools` 三个方法整体替换为：
+- [ ] **Step 4: daemon 侧实现（定稿）**
+
+`factory/daemon/src/lib.rs`：把 `persist_wal`、`grant_tools`、`revoke_tools` 三个方法整体替换为（`ToolGrantRecord` 的导入若不再被引用则一并去掉）：
 
 ```rust
     fn persist_wal(&mut self, op: &FactoryWalOp) -> Result<(), String> {
         let snap = self.snapshot();
-        self.wal_append(snap, op)
+        if let Err(msg) = self.wal_append(snap, op) {
+            return Err(msg);
+        }
+        Ok(())
     }
 
     /// 把一条记录写进 WAL。`snap` 必须已经包含这条记录：调用点要么先改内存再落盘，
@@ -3057,12 +3069,16 @@ Expected: FAIL —— `触发压缩的授权记录必须恰好落盘一次`：�
         }
     }
 
-    /// 授予工具槽位：先落 WAL，再改内存。传给 WAL 的快照先在副本上加上这条授权——
-    /// `append` 要求快照已含本次记录，否则触发压缩的那条授权会丢。
+    /// 授予工具槽位：先落 WAL，再改内存。传给 WAL 的快照先在副本上重放这条授权——
+    /// `append` 要求快照已含本次记录，否则触发压缩的那条授权会丢；
+    /// 重放走的是与重启后重放相同的校验，被拒则拒绝落盘并停机。
     fn grant_tools(&mut self, aid: Aid, slots: Vec<String>, workspace: PathBuf) -> Result<(), String> {
+        let op = FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone() };
         let mut snap = self.snapshot();
-        snap.tool_grants.insert(aid, ToolGrantRecord { slots: slots.clone(), workspace: workspace.clone() });
-        if let Err(msg) = self.wal_append(snap, &FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone() }) {
+        if let Err(msg) = snap.apply(&op) {
+            return Err(self.halt(format!("工具授权记录未通过校验，拒绝落盘: {msg}")));
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
             return Err(msg);
         }
         self.proxy.grant(aid, slots, workspace);
@@ -3081,7 +3097,7 @@ Expected: FAIL —— `触发压缩的授权记录必须恰好落盘一次`：�
     }
 ```
 
-同文件 `every_persistence_call_site_handles_its_error` 所在的测试文件 `factory/daemon/tests/h1_persistence_fail_stop.rs` 里，把门禁的列表改为：
+`factory/daemon/tests/h1_persistence_fail_stop.rs` 里，把门禁的列表改为：
 
 ```rust
     for (name, needle) in [
@@ -3092,19 +3108,21 @@ Expected: FAIL —— `触发压缩的授权记录必须恰好落盘一次`：�
     ] {
 ```
 
+- [ ] **Step 5: 运行 core 与进程内测试**
+
 Run: `cargo test -p factory-core --offline wal::tests && cargo test -p factoryd --offline --test h1_persistence_fail_stop`
 
-Expected: core 19 个 WAL 测试、进程内 9 个测试全部通过，无警告（门禁计数：`persist_wal` 20、`wal_append` 3、`record_audit` 8、`audit_log.append` 2）。
+Expected: core 20 个 WAL 测试、进程内 9 个测试全部通过，无警告（门禁计数：`persist_wal` 20、`wal_append` 3、`record_audit` 8、`audit_log.append` 2）。
 
 - [ ] **Step 6: 运行全部本地测试**
 
 Run: `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline`
 
-Expected: 全部通过（124 个：123 + 进程内 1），无警告。
+Expected: 全部通过（125 个），无警告。
 
 - [ ] **Step 7: 提交**
 
 ```bash
 git add factory/core/src/wal.rs factory/daemon/src/lib.rs factory/daemon/tests/h1_persistence_fail_stop.rs
-git commit -m "fix(factory): compact with a snapshot that contains the record just written"
+git commit -m "fix(factory): validate tool grants before persisting and harden the compaction tests"
 ```
