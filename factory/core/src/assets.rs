@@ -3,6 +3,7 @@
 //! 支持关键词/标签检索与「分厂资产经质量验证回流总厂」晋升机制。
 
 use serde::{Deserialize, Serialize};
+use crate::ids::{is_safe_id, is_safe_rel_path, is_safe_version};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -40,13 +41,21 @@ pub struct AssetCatalog {
 }
 
 impl AssetCatalog {
-    pub fn register(&mut self, asset: AssetRecord) -> Result<(), String> {
-        if asset.id.is_empty() || asset.id.len() > 64 {
+    pub fn register(&mut self, mut asset: AssetRecord) -> Result<(), String> {
+        if !is_safe_id(&asset.id, 64) {
             return Err(format!("非法资产 ID: {:?}", asset.id));
         }
-        if asset.rel_path.is_empty() || asset.rel_path.contains("..") || asset.rel_path.starts_with('/') {
+        if !is_safe_version(&asset.version, 32) {
+            return Err(format!("非法资产版本: {:?}", asset.version));
+        }
+        if !is_safe_rel_path(&asset.rel_path, 8) {
             return Err(format!("非法共享资产相对路径: {:?}", asset.rel_path));
         }
+        if self.assets.contains_key(&asset.id) {
+            return Err(format!("资产已存在: {}", asset.id));
+        }
+        // 是否已晋升只能由 `promote` 决定，注册时一律为未晋升
+        asset.shared_verified = false;
         self.assets.insert(asset.id.clone(), asset);
         Ok(())
     }
@@ -145,5 +154,43 @@ mod tests {
         let found = cat.search(Some(AssetKind::Component), Some("uart"), true);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "comp-uart-driver");
+    }
+
+    #[test]
+    fn register_rejects_unsafe_fields_duplicates_and_self_verification() {
+        let mut cat = AssetCatalog::default();
+        let rec = |id: &str, version: &str, rel_path: &str| AssetRecord {
+            id: id.into(),
+            kind: AssetKind::Component,
+            name: "n".into(),
+            version: version.into(),
+            rel_path: rel_path.into(),
+            source_line: "component".into(),
+            shared_verified: true,
+            tags: vec![],
+        };
+        for (id, version, rel) in [
+            ("a\"b", "1.0.0", "components/a"),
+            ("a/b", "1.0.0", "components/a"),
+            ("..", "1.0.0", "components/a"),
+            ("comp-a", "1..0", "components/a"),
+            ("comp-a", "1 0", "components/a"),
+            ("comp-a", "1.0.0", "../etc"),
+            ("comp-a", "1.0.0", "/abs"),
+            ("comp-a", "1.0.0", "components/../a"),
+            ("comp-a", "1.0.0", ""),
+        ] {
+            assert!(
+                cat.register(rec(id, version, rel)).is_err(),
+                "应拒绝: {id:?} {version:?} {rel:?}"
+            );
+            assert!(cat.assets.is_empty(), "被拒的记录不得入库: {id:?}");
+        }
+
+        cat.register(rec("comp-a", "1.0.0", "components/comp-a")).unwrap();
+        assert!(!cat.assets["comp-a"].shared_verified, "注册不得自封已晋升");
+        assert!(cat.register(rec("comp-a", "1.0.0", "components/comp-a")).is_err(), "重复 ID 必须被拒");
+        assert_eq!(cat.assets.len(), 1);
+        assert!(cat.promote("comp-a").unwrap().shared_verified);
     }
 }
