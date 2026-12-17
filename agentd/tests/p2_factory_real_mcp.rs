@@ -273,7 +273,7 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
                 version: "0.1.0".into(),
                 transport: ToolTransport::McpStdio {
                     command: mcp_bin,
-                    args: vec!["--repo".into(), repo_dir.to_string_lossy().into_owned()],
+                    args: vec![],
                     env: BTreeMap::new(),
                     root: ToolRoot::Fixed(repo_dir.to_string_lossy().into_owned()),
                 },
