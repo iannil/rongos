@@ -245,9 +245,11 @@ stdio 探活在 `initialize` 之后增加一次 `tools/list`，核对服务端�
 - 派发校验：workspace 在 workspaces root 外、不存在、经符号链接指向 root 外，三种都被 `EINVAL` 拒绝。
 - 授权记录 workspace 后，同一插件对两个 aid 使用各自的根目录。
 
-**C1 回归集成测试（本机可跑）**
+**C1 回归集成测试**
 
-从 worker 视角经 UDS 依次发起 `run_tests`、越界路径、未声明方法，全部被拒并落审计。越界路径包括 root 外的绝对路径和另一个 Agent 的 workspace。合法的 `kb_search`、`arch_validate`、`secret_scan`、`emb_package_firmware` 仍成功。
+放在 `factory/daemon/tests/`，经真实 factoryd UDS 发起，macOS 与 Linux 都能跑。`agentd` 在 macOS 上无法编译，所以不走 agentd 的测试二进制。
+
+从 worker 视角依次发起 `run_tests`、越界路径、未声明方法，全部被拒并落审计。越界路径包括 root 外的绝对路径和另一个 Agent 的 workspace。合法的 `kb_search`、`arch_validate`、`secret_scan`、`emb_package_firmware` 仍成功。
 
 macOS 上 `cred::peer_cred` 返回 `None`，PID→AID 防伪不参与，这个测试只覆盖能力模型本身。
 
