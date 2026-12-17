@@ -898,7 +898,7 @@ mod tests {
             wal.append(&state, &op).unwrap();
         }
 
-        // 第三次追加写完 dept-c 后 WAL 已有 2 行 → 压缩：快照含三条，WAL 清空。
+        // 第三次追加写完 dept-c 后 WAL 已有 3 行 → 压缩：快照含三条，WAL 清空。
         let snap_text = std::fs::read_to_string(&snap_path).expect("压缩必须写出快照");
         for id in ["dept-a", "dept-b", "dept-c"] {
             assert!(snap_text.contains(id), "快照必须含触发压缩的那条记录: {id}");
@@ -932,7 +932,7 @@ mod tests {
             event,
         };
         state.apply(&op).unwrap(); // 先改内存
-        wal.append(&state, &op).unwrap(); // 再落盘：WAL 已有 1 行 → 写完这条后压缩
+        wal.append(&state, &op).unwrap(); // 再落盘：写完这条后达到阈值 → 压缩（快照含这条，WAL 清空）
 
         let recovered = FactoryWal::new(snap_path, 1).load().expect("加载应成功");
         let item = recovered.workflows.get("wf-push").unwrap();
@@ -997,7 +997,10 @@ mod tests {
             shared_assets: vec![],
             allowed_slots: vec![],
         };
-        wal.append(&FactoryStateSnapshot::default(), &FactoryWalOp::SpaceCreate(sp)).unwrap();
+        let op = FactoryWalOp::SpaceCreate(sp);
+        let mut state = FactoryStateSnapshot::default();
+        state.apply(&op).unwrap();
+        wal.append(&state, &op).unwrap();
 
         let recovered = FactoryWal::new(snap_path, 100).load().expect("半行不拒绝启动");
         assert!(recovered.spaces.get("dept-after").is_some(), "半行之后的记录不得被粘住吞掉");

@@ -213,7 +213,8 @@ fn tool_grants_survive_restart_only_for_the_current_stage_agent() {
     assert!(!svc.lock().unwrap().proxy.grants.contains_key(&aid), "旧 aid 的授权必须撤销");
     assert!(svc.lock().unwrap().proxy.grants.contains_key(&next));
     let wal_text = std::fs::read_to_string(dir.join("factory.state.wal.jsonl")).unwrap();
-    assert!(wal_text.contains("\"ToolRevoke\":{\"aid\":1}"), "撤销必须落进 WAL: {wal_text}");
+    let revoke = format!("\"ToolRevoke\":{{\"aid\":{aid}}}");
+    assert!(wal_text.contains(&revoke), "撤销必须落进 WAL: {wal_text}");
     drop(svc);
 
     // 再重启：只有新阶段 aid 的授权还在
@@ -257,7 +258,7 @@ fn the_record_that_triggers_compaction_survives_a_restart() {
     let dir = tmp("compact-order");
     let rt = SharedRuntime::default();
     let svc = boot(&dir, &rt);
-    // daemon 的压缩阈值是 32：第 33 条记录会触发压缩。
+    // daemon 的压缩阈值是 32：第 32 条记录触发压缩，第 33 条落在清空后的 WAL 里。
     for i in 0..33 {
         let resp = call(&svc, FactoryRequest::SpaceCreate(space(&format!("dept-{i}"))));
         assert!(matches!(resp, FactoryResponse::Ok), "第 {i} 条必须成功: {resp:?}");
@@ -339,13 +340,14 @@ fn a_grant_that_triggers_compaction_is_not_lost() {
     };
     drop(svc);
 
-    // 快照 + WAL 的合并文本里必须恰好有一条这个 aid 的授权记录。
-    // 同一条授权在盘上有两种形态：WAL 行 `"ToolGrant":{"aid":N,…}`，被压进快照后是
-    // `"tool_grants":{"N":{"slots":…}}`。两种都数，丢了是 0 条，两边都有是 2 条。
-    let mut durable = std::fs::read_to_string(dir.join("factory.state.json")).unwrap_or_default();
-    durable.push_str(&std::fs::read_to_string(&wal_path).unwrap_or_default());
-    let wal_form = format!("\"ToolGrant\":{{\"aid\":{aid}");
-    let snap_form = format!("\"{aid}\":{{\"slots\":");
-    let grants = durable.matches(&wal_form).count() + durable.matches(&snap_form).count();
-    assert_eq!(grants, 1, "触发压缩的授权记录必须恰好落盘一次: {durable}");
+    // 这次授权必须真的触发了压缩，否则下面的断言在回归时会悄悄空转。
+    let snap_text = std::fs::read_to_string(dir.join("factory.state.json")).unwrap_or_default();
+    let wal_text = std::fs::read_to_string(&wal_path).unwrap_or_default();
+    assert!(wal_text.is_empty(), "第 32 条记录必须触发压缩并清空 WAL: {wal_text}");
+
+    // 授权要么在 WAL 里（未压缩），要么在快照的 tool_grants 里（已压缩），必须恰好在一处。
+    let snap: serde_json::Value = serde_json::from_str(&snap_text).unwrap_or(serde_json::Value::Null);
+    let in_snapshot = snap["tool_grants"].as_object().is_some_and(|m| m.contains_key(&aid.to_string()));
+    let in_wal = wal_text.matches(&format!("\"ToolGrant\":{{\"aid\":{aid}")).count();
+    assert_eq!(in_snapshot as usize + in_wal, 1, "触发压缩的授权记录必须恰好落盘一次: {snap_text}{wal_text}");
 }
