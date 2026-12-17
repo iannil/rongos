@@ -284,12 +284,29 @@ impl ToolPlugin {
                     env,
                     std::time::Duration::from_millis(proxy::wall_limit_ms(self)),
                 ) {
-                    Ok(server_name) => ToolHealthReport {
-                        id: self.id.clone(),
-                        slot: self.slot.clone(),
-                        healthy: true,
-                        detail: format!("mcp_stdio ok ({server_name})"),
-                    },
+                    Ok((server_name, server_tools)) => {
+                        let missing: Vec<&str> = self
+                            .methods
+                            .iter()
+                            .map(|m| m.name.as_str())
+                            .filter(|n| !server_tools.contains(*n))
+                            .collect();
+                        if missing.is_empty() {
+                            ToolHealthReport {
+                                id: self.id.clone(),
+                                slot: self.slot.clone(),
+                                healthy: true,
+                                detail: format!("mcp_stdio ok ({server_name}, {} 个方法)", self.methods.len()),
+                            }
+                        } else {
+                            ToolHealthReport {
+                                id: self.id.clone(),
+                                slot: self.slot.clone(),
+                                healthy: false,
+                                detail: format!("服务端缺少已声明方法: {missing:?}"),
+                            }
+                        }
+                    }
                     Err(e) => ToolHealthReport {
                         id: self.id.clone(),
                         slot: self.slot.clone(),

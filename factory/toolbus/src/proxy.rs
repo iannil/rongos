@@ -176,13 +176,14 @@ fn with_stdio_session<T>(
     outcome.map_err(ToolExecError::Tool)
 }
 
-/// 对 mcp_stdio 二进制执行真实 MCP initialize 握手探活（不带 `--root`，不调用任何工具）。
+/// 对 mcp_stdio 二进制执行真实 MCP initialize + tools/list 探活（不带 `--root`，不调用任何工具）。
+/// 返回服务端名与 `tools/list` 的方法名集合。
 pub fn probe_mcp_stdio(
     command: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
     limit: Duration,
-) -> Result<String, String> {
+) -> Result<(String, BTreeSet<String>), String> {
     with_stdio_session(command, args, env, None, limit, |stdin, reader| {
         let init_req = serde_json::json!({
             "jsonrpc": "2.0",
@@ -195,14 +196,34 @@ pub fn probe_mcp_stdio(
             }
         });
         write_json_line(stdin, &init_req)?;
-        let resp = read_json_line(reader)?;
-        if let Some(err) = resp.get("error") {
+        let init_resp = read_json_line(reader)?;
+        if let Some(err) = init_resp.get("error") {
             return Err(format!("initialize 错误: {err}"));
         }
-        Ok(resp["result"]["serverInfo"]["name"]
+        let list_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
+        write_json_line(stdin, &list_req)?;
+        let list_resp = read_json_line(reader)?;
+        if let Some(err) = list_resp.get("error") {
+            return Err(format!("tools/list 错误: {err}"));
+        }
+        let tools: BTreeSet<String> = list_resp["result"]["tools"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t["name"].as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let name = init_resp["result"]["serverInfo"]["name"]
             .as_str()
             .unwrap_or("mcp-server")
-            .to_string())
+            .to_string();
+        Ok((name, tools))
     })
     .map_err(|e| e.to_string())
 }
