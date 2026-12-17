@@ -759,4 +759,27 @@ mod tests {
         assert!(recovered.spaces.get("dept-b").is_some(), "标记之后的记录必须重放");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn compaction_marker_and_snapshot_carry_the_same_id() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-sameid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        // 快照路径被一个目录占住：步骤 2 的 rename 必然失败，带 compaction_id 的临时文件留在原地。
+        std::fs::create_dir_all(&snap_path).unwrap();
+        let wal = FactoryWal::new(snap_path.clone(), 100);
+
+        assert!(wal.compact(&FactoryStateSnapshot::default()).is_err(), "rename 失败时 compact 必须返回 Err");
+
+        // 临时文件里是带 compaction_id 的快照，WAL 最后一行是标记行：两者必须是同一个 id。
+        let tmp = snap_path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let tmp_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&tmp).unwrap()).unwrap();
+        let bytes = std::fs::read(wal.wal_path()).unwrap();
+        let last = bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()).last().unwrap();
+        let marker: serde_json::Value = serde_json::from_slice(last).expect("最后一行必须是标记行");
+        let snap_id = tmp_json["compaction_id"].as_str().expect("快照必须带 compaction_id");
+        assert!(!snap_id.is_empty(), "快照的 compaction_id 不得为空");
+        assert_eq!(marker["__compacted__"].as_str(), Some(snap_id), "标记行与快照必须带同一个 id");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
