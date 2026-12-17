@@ -640,7 +640,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
     }
 
-    /// HTTP 入口：`authorization` 是完整的 `Authorization` 头。认证失败返回 `Err`，由调用方映射为 401。
+    /// HTTP 入口：`authorization` 是完整的 `Authorization` 头。认证失败返回 `Err`，由调用方映射为 401（审计写失败导致停机时为 503）。
     pub fn handle_http(
         &mut self,
         authorization: Option<&str>,

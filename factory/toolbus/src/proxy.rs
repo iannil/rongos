@@ -983,16 +983,53 @@ mod tests {
         assert_eq!(proxy.audit_log.len(), 3, "内存列表保留已取走的条目");
         assert!(proxy.drain_new_audit().is_empty(), "取走后队列清空");
 
+        // 放行的调用同样进待取队列：允许路径的审计不能漏。
+        proxy.grant(2, ["kb.docs".to_string()], std::env::temp_dir());
+        assert!(matches!(
+            invoke(&mut proxy, &reg, 2, "kb.docs", "kb_search", json!({})),
+            ToolProxyResponse::Result { ok: true, .. }
+        ));
+        let allowed = proxy.drain_new_audit();
+        assert_eq!(allowed.len(), 1, "放行的调用也要排进待取审计");
+        assert!(allowed[0].allowed && allowed[0].deny_reason.is_empty());
+        assert_eq!(proxy.audit_log.len(), 4, "内存列表再添一条");
+
         proxy.restore_audit(drained);
-        assert_eq!(proxy.audit_log.len(), 6, "启动恢复的条目追加到内存列表");
+        assert_eq!(proxy.audit_log.len(), 7, "启动恢复的条目追加到内存列表");
         assert!(proxy.drain_new_audit().is_empty(), "恢复的条目不进待取队列");
 
-        // 封顶：再产生 AUDIT_MEM_CAP + 10 条
-        for _ in 0..(AUDIT_MEM_CAP + 10) {
-            let _ = invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({}));
+        // 封顶：再产生 AUDIT_MEM_CAP + 10 条，aid 逐条不同，用来分辨丢的是哪一端。
+        // 此前内存列表已有 7 条，所以循环的第 11 条（aid 110）是封顶后的第一条。
+        for i in 0..(AUDIT_MEM_CAP + 10) {
+            let _ = invoke(&mut proxy, &reg, 100 + i as u32, "kb.docs", "kb_search", json!({}));
         }
         let _ = proxy.drain_new_audit();
         assert_eq!(proxy.audit_log.len(), AUDIT_MEM_CAP, "内存列表封顶");
+        assert_eq!(proxy.audit_log[0].aid, 110, "封顶丢最旧的");
         assert_eq!(proxy.audit_log[0].deny_reason, "ungranted");
+        assert_eq!(
+            proxy.audit_log[AUDIT_MEM_CAP - 1].aid,
+            100 + (AUDIT_MEM_CAP + 9) as u32,
+            "最新的必须保留"
+        );
+
+        // 启动恢复：一次给超过上限的批次，只保留最后 AUDIT_MEM_CAP 条。
+        let mut fresh = ToolProxyEngine::new(MockExec);
+        let many: Vec<ToolAuditEntry> = (0..(AUDIT_MEM_CAP as u32 + 5))
+            .map(|i| ToolAuditEntry {
+                aid: i,
+                slot: "kb.docs".into(),
+                plugin_id: "kb".into(),
+                method: "kb_search".into(),
+                args_sha256: String::new(),
+                allowed: false,
+                deny_reason: "ungranted".into(),
+                detail: String::new(),
+            })
+            .collect();
+        fresh.restore_audit(many);
+        assert_eq!(fresh.audit_log.len(), AUDIT_MEM_CAP, "恢复批次超过上限时截到上限");
+        assert_eq!(fresh.audit_log[0].aid, 5, "恢复时丢最旧的");
+        assert!(fresh.drain_new_audit().is_empty(), "恢复的条目不进待取队列");
     }
 }

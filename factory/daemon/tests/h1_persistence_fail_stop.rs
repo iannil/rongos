@@ -156,6 +156,7 @@ fn audit_write_failure_returns_eio_and_stops_the_service() {
 
     let resp = call(&svc, FactoryRequest::SpaceCreate(space("dept-1")));
     assert_eq!(err_code(&resp), abi::EIO, "审计写失败必须返回 EIO: {resp:?}");
+    assert!(svc.lock().unwrap().is_halted(), "审计写失败后服务必须停机");
     let resp = call(&svc, FactoryRequest::SpaceList);
     assert_eq!(err_code(&resp), abi::EIO, "停机后只读请求也必须被拒: {resp:?}");
 }
