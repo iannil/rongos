@@ -1,0 +1,31 @@
+# 总厂五态 MCP 工具链清单（由 cargo build -p factory-toolbus 产出真实二进制）
+# 部署后放置于 /etc/rongos/tools.d/，支持 factoryctl tool reload 热重载。
+# 契约：methods 必填；mcp_stdio 的 root 必须是 workspace 或绝对路径。
+
+id = "rongos-kb-docs"
+name = "总厂知识库全文检索（项目管理态）"
+stage = "project_mgmt"
+slot = "kb.docs"
+version = "0.2.0"
+
+[transport]
+kind = "mcp_stdio"
+command = "/usr/local/bin/rongos-mcp-tools"
+root = "/var/lib/rongos/shared/kb"
+
+[policy]
+read_only = true
+requires_approval = false
+default_wall_ms = 15000
+
+[[methods]]
+name = "kb_search"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+required = ["query"]
+additionalProperties = false
+
+[methods.args_schema.properties.query]
+type = "string"

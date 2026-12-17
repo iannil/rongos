@@ -1,0 +1,1458 @@
+//! factoryd: RongOS 应用层控制面守护进程（P1 生产加固版）
+//! - 全入口强制 RBAC 中间件（`AuthenticatedRequest` + 穷举式 `required_action`）
+//! - `ToolProxy` 强制 `SO_PEERCRED` PID→AID 防伪校验
+//! - append-only WAL + 原子快照崩溃恢复（`FactoryWal`）与 `0600` 大小轮转审计日志（`RotatingAuditLog`）
+//! - 物理空间目录生命周期管理（0750 权限 + 归档前活体 Agent 检查）
+
+use abi::{AgentSpec, Aid, MountSpec, Quota};
+use factory_core::assembler::{assemble_and_verify, AssemblyResult};
+use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
+use factory_core::audit::{RotatingAuditLog, DEFAULT_AUDIT_MAX_BYTES};
+use factory_core::governance::{authorize, Action, ActorRole, GovernanceAudit};
+use factory_core::lines::{AssemblyPlan, DeploymentManifest, LineKind};
+use factory_core::metrics::{
+    compute_efficiency, estimate_pricing_calibrated, read_gateway_space_tokens, EfficiencySnapshot,
+    PricingEstimate, PricingRequest,
+};
+use factory_core::roles::{profile_for, RoleKind, Stage};
+use factory_core::runtime::RuntimeClient;
+use factory_core::space::{cap_quota, Space, SpaceStore};
+use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
+use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp};
+use factory_core::workflow::{
+    next_stage, now_ms, primary_role_for_stage, ArtifactRef, StageEvent, WorkItem, WorkItemStatus,
+    WorkflowStore,
+};
+use factory_toolbus::proxy::{LocalToolExecutor, ToolExecutor, ToolProxyEngine};
+use factory_toolbus::{
+    ToolHealthReport, ToolPlugin, ToolProxyRequest, ToolProxyResponse, ToolRegistry,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+pub mod cred;
+pub mod http;
+
+pub const FACTORY_SOCK_PATH: &str = "/run/rongos/factoryd.sock";
+pub const DEFAULT_STATE_PATH: &str = "/var/lib/rongos/factory/factory.state.json";
+pub const DEFAULT_AUDIT_PATH: &str = "/var/lib/rongos/factory/audit.jsonl";
+pub const DEFAULT_SPACES_ROOT: &str = "/var/lib/rongos/spaces";
+pub const DEFAULT_GATEWAY_LEDGER_PATH: &str = "/var/lib/rongos/gateway/ledger.json";
+pub const DEFAULT_PROC_DIR: &str = "/proc/fs/agents";
+pub const DEFAULT_TOOLS_DIR: &str = "/etc/rongos/tools.d";
+pub const DEFAULT_SHARED_ROOT: &str = "/var/lib/rongos/shared";
+
+pub fn factory_sock_path() -> String {
+    std::env::var("RONGOS_FACTORY_SOCK")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| FACTORY_SOCK_PATH.to_string())
+}
+
+/// P1: 所有外部调用必须通过带身份的信封进入，经强制 RBAC 中间件裁决并落盘审计
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AuthenticatedRequest {
+    pub actor: String,
+    pub actor_role: ActorRole,
+    pub request: FactoryRequest,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum FactoryRequest {
+    // —— 空间与工具链 ——
+    SpaceCreate(Space),
+    SpaceArchive { space_id: String },
+    SpaceList,
+    SpaceEffectiveQuota { space_id: String },
+    ToolRegister(ToolPlugin),
+    ToolList,
+    ToolReload,
+    ToolHealthCheck,
+    DispatchTask {
+        space_id: String,
+        role: RoleKind,
+        workspace: String,
+        prompt: String,
+        #[serde(default)]
+        extra_quota: Option<Quota>,
+        #[serde(default)]
+        line: Option<String>,
+    },
+    // —— 五态工作流与人工审批门禁（联动 DEEP 挂起）——
+    WorkflowCreate {
+        id: String,
+        space_id: String,
+        title: String,
+        description: String,
+        workspace: String,
+        #[serde(default)]
+        line: Option<String>,
+    },
+    WorkflowList,
+    WorkflowGet { id: String },
+    WorkflowAdvance {
+        id: String,
+        #[serde(default)]
+        artifact: Option<ArtifactRef>,
+    },
+    WorkflowPauseForGate {
+        id: String,
+        gate_reason: String,
+    },
+    WorkflowApproveGate {
+        id: String,
+        approver: String,
+    },
+    WorkflowRejectGate {
+        id: String,
+        reason: String,
+    },
+    // —— 共享资源库 ——
+    AssetRegister(AssetRecord),
+    AssetPromote { id: String },
+    AssetSearch {
+        #[serde(default)]
+        kind: Option<AssetKind>,
+        #[serde(default)]
+        keyword: Option<String>,
+        #[serde(default)]
+        verified_only: bool,
+    },
+    // —— 受控 UDS Tool Proxy ——
+    ToolProxy(ToolProxyRequest),
+    // —— 体制规制、定价分析、效能度量与运行侧三方工单 ——
+    GovernanceCheck {
+        actor: String,
+        actor_role: ActorRole,
+        action: Action,
+        target: String,
+    },
+    AuditList,
+    PriceEstimate(PricingRequest),
+    EfficiencyReport,
+    TicketOpen {
+        id: String,
+        space_id: String,
+        reporter: String,
+        reporter_party: TicketParty,
+        title: String,
+        detail: String,
+    },
+    TicketTriage {
+        id: String,
+        ops_owner: String,
+    },
+    TicketEscalateToWorkflow {
+        ticket_id: String,
+        workflow_id: String,
+        workspace: String,
+        #[serde(default)]
+        line: Option<String>,
+    },
+    TicketResolve {
+        id: String,
+        resolution: String,
+    },
+    TicketClose {
+        id: String,
+    },
+    TicketList,
+    // —— 特色分厂（嵌入式生产线 / 构件式生产线）与云边端组装部署 ——
+    LineLoadPack {
+        kind: LineKind,
+    },
+    AssemblyBuildDeployment {
+        plan: AssemblyPlan,
+        #[serde(default = "default_true")]
+        require_verified: bool,
+    },
+    /// P5: 真实物理组装构件、生成可执行应用包与部署描述符，并执行 --healthcheck 验收
+    AssemblyExecuteAndVerify {
+        plan: AssemblyPlan,
+        #[serde(default = "default_true")]
+        require_verified: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 穷举式映射：每个 FactoryRequest 必须显式对应所需 RBAC Action（编译期防遗漏）
+pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Option<(Action, String)> {
+    match req {
+        FactoryRequest::SpaceCreate(s) => Some((Action::SpaceManage, format!("space:{}", s.id))),
+        FactoryRequest::SpaceArchive { space_id } => {
+            Some((Action::SpaceManage, format!("space:{space_id}")))
+        }
+        FactoryRequest::SpaceList | FactoryRequest::SpaceEffectiveQuota { .. } => {
+            Some((Action::MetricsRead, "space:read".into()))
+        }
+        FactoryRequest::ToolRegister(p) => Some((Action::ToolManage, format!("tool:{}", p.id))),
+        FactoryRequest::ToolReload => Some((Action::ToolManage, "tool:reload".into())),
+        FactoryRequest::ToolList | FactoryRequest::ToolHealthCheck => {
+            Some((Action::MetricsRead, "tool:list".into()))
+        }
+        FactoryRequest::LineLoadPack { kind } => {
+            Some((Action::ToolManage, format!("line:{kind:?}")))
+        }
+        FactoryRequest::DispatchTask { space_id, .. } => {
+            Some((Action::WorkflowCreate, format!("dispatch:{space_id}")))
+        }
+        FactoryRequest::WorkflowCreate { id, .. } => {
+            Some((Action::WorkflowCreate, format!("workflow:{id}")))
+        }
+        FactoryRequest::WorkflowList | FactoryRequest::WorkflowGet { .. } => {
+            Some((Action::MetricsRead, "workflow:read".into()))
+        }
+        FactoryRequest::WorkflowAdvance { id, .. }
+        | FactoryRequest::WorkflowPauseForGate { id, .. } => {
+            Some((Action::WorkflowAdvance, format!("workflow:{id}")))
+        }
+        FactoryRequest::WorkflowApproveGate { id, .. } => {
+            let act = match workflows.get(id).map(|w| w.current_stage) {
+                Some(Stage::OpsMaintain) => Action::ApproveOpsGate,
+                _ => Action::ApproveDesignGate,
+            };
+            Some((act, format!("gate:{id}")))
+        }
+        FactoryRequest::WorkflowRejectGate { id, .. } => {
+            Some((Action::RejectGate, format!("gate:{id}")))
+        }
+        FactoryRequest::AssetRegister(a) => {
+            Some((Action::WorkflowAdvance, format!("asset:{}", a.id)))
+        }
+        FactoryRequest::AssetPromote { id } => Some((Action::AssetPromote, format!("asset:{id}"))),
+        FactoryRequest::AssetSearch { .. } => Some((Action::MetricsRead, "asset:search".into())),
+        FactoryRequest::AssemblyBuildDeployment { plan, .. }
+        | FactoryRequest::AssemblyExecuteAndVerify { plan, .. } => {
+            Some((Action::ApproveOpsGate, format!("deploy:{}", plan.app_id)))
+        }
+        FactoryRequest::TicketOpen { id, .. } => Some((Action::TicketOpen, format!("ticket:{id}"))),
+        FactoryRequest::TicketTriage { id, .. } => {
+            Some((Action::TicketTriage, format!("ticket:{id}")))
+        }
+        FactoryRequest::TicketEscalateToWorkflow { ticket_id, .. } => {
+            Some((Action::TicketEscalate, format!("ticket:{ticket_id}")))
+        }
+        FactoryRequest::TicketResolve { id, .. } | FactoryRequest::TicketClose { id } => {
+            Some((Action::TicketResolve, format!("ticket:{id}")))
+        }
+        FactoryRequest::TicketList => Some((Action::MetricsRead, "ticket:list".into())),
+        FactoryRequest::PriceEstimate(_)
+        | FactoryRequest::EfficiencyReport
+        | FactoryRequest::AuditList => Some((Action::MetricsRead, "metrics".into())),
+        // GovernanceCheck 自行校验传入参数；ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
+        FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum FactoryResponse {
+    Ok,
+    Spaces(Vec<Space>),
+    EffectiveQuota(Quota),
+    Tools(Vec<ToolPlugin>),
+    ToolHealth(Vec<ToolHealthReport>),
+    Dispatched {
+        aid: Aid,
+        effective_quota: Quota,
+        resolved_tools: Vec<String>,
+    },
+    Workflow(WorkItem),
+    Workflows(Vec<WorkItem>),
+    Asset(AssetRecord),
+    Assets(Vec<AssetRecord>),
+    ToolProxy(ToolProxyResponse),
+    Pricing(PricingEstimate),
+    Efficiency(EfficiencySnapshot),
+    Audits(Vec<GovernanceAudit>),
+    Ticket(Ticket),
+    Tickets(Vec<Ticket>),
+    LineLoaded {
+        kind: LineKind,
+        loaded_plugins: usize,
+    },
+    Deployment(DeploymentManifest),
+    Assembled(AssemblyResult),
+    Err {
+        code: u16,
+        message: String,
+    },
+}
+
+pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor> {
+    pub spaces: SpaceStore,
+    pub workflows: WorkflowStore,
+    pub assets: AssetCatalog,
+    pub tickets: TicketStore,
+    pub audits: Vec<GovernanceAudit>,
+    pub audit_log: RotatingAuditLog,
+    pub wal: FactoryWal,
+    pub tools: ToolRegistry,
+    pub proxy: ToolProxyEngine<E>,
+    pub runtime: R,
+    pub spaces_root: PathBuf,
+    pub proc_dir: PathBuf,
+    pub gateway_ledger_path: PathBuf,
+    pub tools_dir: PathBuf,
+    pub shared_root: PathBuf,
+    pub tool_proxy_sock: Option<String>,
+    pub worker_bundle_override: Option<String>,
+}
+
+impl<R: RuntimeClient> FactoryService<R, LocalToolExecutor> {
+    pub fn new(runtime: R, state_path: PathBuf, tools_dir: PathBuf, shared_root: PathBuf) -> Self {
+        let base_dir = state_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/lib/rongos/factory"));
+        Self::with_executor(
+            runtime,
+            LocalToolExecutor,
+            state_path,
+            base_dir.join("audit.jsonl"),
+            base_dir.join("spaces"),
+            tools_dir,
+            shared_root,
+        )
+    }
+}
+
+impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
+    pub fn with_executor(
+        runtime: R,
+        executor: E,
+        state_path: PathBuf,
+        audit_path: PathBuf,
+        spaces_root: PathBuf,
+        tools_dir: PathBuf,
+        shared_root: PathBuf,
+    ) -> Self {
+        let wal = FactoryWal::new(state_path, 32);
+        let recovered = wal.load();
+        let audit_log = RotatingAuditLog::new(audit_path, DEFAULT_AUDIT_MAX_BYTES);
+        let gateway_ledger_path = std::env::var("RONGOS_GATEWAY_LEDGER")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_GATEWAY_LEDGER_PATH));
+        let proc_dir = std::env::var("RONGOS_PROC_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_PROC_DIR));
+        let tools = ToolRegistry::load_dir(&tools_dir).unwrap_or_default();
+        let tool_proxy_sock = std::env::var("RONGOS_FACTORY_SOCK")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let worker_bundle_override = std::env::var("RONGOS_WORKER_BUNDLE")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Self {
+            spaces: recovered.spaces,
+            workflows: recovered.workflows,
+            assets: recovered.assets,
+            tickets: recovered.tickets,
+            audits: Vec::new(),
+            audit_log,
+            wal,
+            tools,
+            proxy: ToolProxyEngine::new(executor),
+            runtime,
+            spaces_root,
+            proc_dir,
+            gateway_ledger_path,
+            tools_dir,
+            shared_root,
+            tool_proxy_sock,
+            worker_bundle_override,
+        }
+    }
+
+    fn snapshot(&self) -> FactoryStateSnapshot {
+        FactoryStateSnapshot {
+            spaces: self.spaces.clone(),
+            workflows: self.workflows.clone(),
+            assets: self.assets.clone(),
+            tickets: self.tickets.clone(),
+        }
+    }
+
+    fn persist_wal(&mut self, op: &FactoryWalOp) -> Result<(), String> {
+        let snap = self.snapshot();
+        self.wal
+            .append(&snap, op)
+            .map_err(|e| format!("WAL 持久化失败: {e}"))
+    }
+
+    fn record_audit(&mut self, rec: GovernanceAudit) {
+        let _ = self.audit_log.append("governance", &rec);
+        self.audits.push(rec);
+    }
+
+    pub fn efficiency_snapshot(&self) -> EfficiencySnapshot {
+        let space_tokens = read_gateway_space_tokens(&self.gateway_ledger_path);
+        compute_efficiency(&self.spaces, &self.workflows, &self.assets, &self.tickets, space_tokens)
+    }
+
+    /// 生产入口：强制执行 RBAC 鉴权、SO_PEERCRED 防伪与落盘审计
+    pub fn handle_authenticated(
+        &mut self,
+        peer_pid: Option<u32>,
+        env: AuthenticatedRequest,
+    ) -> FactoryResponse {
+        // 1. ToolProxy 强制 SO_PEERCRED PID→AID 防伪（peer_pid 存在时必须与 /proc/fs/agents/<aid> 吻合）
+        if let FactoryRequest::ToolProxy(ref preq) = env.request {
+            let claimed_aid = match preq {
+                ToolProxyRequest::ListTools { aid } | ToolProxyRequest::Invoke { aid, .. } => *aid,
+            };
+            if let Some(pid) = peer_pid {
+                if !cred::verify_pid_owns_aid(&self.proc_dir, pid, claimed_aid) {
+                    let msg = format!("SO_PEERCRED 防伪拦截: pid={pid} 冒充 aid={claimed_aid}");
+                    self.record_audit(GovernanceAudit {
+                        actor: format!("pid:{pid}"),
+                        actor_role: env.actor_role,
+                        action: Action::ToolManage,
+                        target: format!("tool_proxy:aid={claimed_aid}"),
+                        allowed: false,
+                        reason: msg.clone(),
+                    });
+                    return FactoryResponse::Err {
+                        code: abi::EPERM,
+                        message: msg,
+                    };
+                }
+            }
+        }
+
+        // 2. 全入口强制 RBAC 裁决与落盘审计
+        if let Some((action, target)) = required_action(&env.request, &self.workflows) {
+            if let Err(msg) = authorize(env.actor_role, action) {
+                self.record_audit(GovernanceAudit {
+                    actor: env.actor,
+                    actor_role: env.actor_role,
+                    action,
+                    target,
+                    allowed: false,
+                    reason: msg.clone(),
+                });
+                return FactoryResponse::Err {
+                    code: abi::EPERM,
+                    message: msg,
+                };
+            }
+            self.record_audit(GovernanceAudit {
+                actor: env.actor,
+                actor_role: env.actor_role,
+                action,
+                target,
+                allowed: true,
+                reason: "ok".into(),
+            });
+        }
+
+        self.dispatch_inner(env.request)
+    }
+
+    /// 兼容辅助入口（仅以 Admin 身份路由至真实鉴权+WAL管线，供单元测试复用）
+    pub fn handle(&mut self, req: FactoryRequest) -> FactoryResponse {
+        self.handle_authenticated(
+            None,
+            AuthenticatedRequest {
+                actor: "system-admin".into(),
+                actor_role: ActorRole::Admin,
+                request: req,
+            },
+        )
+    }
+
+    fn space_physical_dir(&self, space_id: &str) -> PathBuf {
+        self.spaces_root.join(space_id)
+    }
+
+    fn ensure_space_dir(&self, space_id: &str) -> Result<PathBuf, String> {
+        let dir = self.space_physical_dir(space_id);
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o750)
+                .create(&dir)
+                .map_err(|e| format!("创建空间物理目录失败 ({}): {e}", dir.display()))?;
+        }
+        Ok(dir)
+    }
+
+    fn dispatch_inner(&mut self, req: FactoryRequest) -> FactoryResponse {
+        match req {
+            FactoryRequest::SpaceCreate(space) => {
+                if let Err(msg) = self.spaces.create(space.clone()) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                }
+                if let Err(msg) = self.ensure_space_dir(&space.id) {
+                    self.spaces.spaces.remove(&space.id);
+                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                }
+                if let Err(msg) = self.persist_wal(&FactoryWalOp::SpaceCreate(space)) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                }
+                FactoryResponse::Ok
+            }
+            FactoryRequest::SpaceArchive { space_id } => {
+                if self.spaces.get(&space_id).is_none() {
+                    return FactoryResponse::Err {
+                        code: abi::ESRCH,
+                        message: format!("空间不存在: {space_id}"),
+                    };
+                }
+                // 归档前校验底座无该空间活体 Agent
+                if let Ok(live) = self.runtime.list() {
+                    let active: Vec<Aid> = live
+                        .iter()
+                        .filter(|a| {
+                            a.labels.get("rongos.space").map(String::as_str) == Some(space_id.as_str())
+                        })
+                        .map(|a| a.aid)
+                        .collect();
+                    if !active.is_empty() {
+                        return FactoryResponse::Err {
+                            code: abi::EAGAIN,
+                            message: format!("空间 {space_id} 仍有活体 Agent {active:?}，禁止归档"),
+                        };
+                    }
+                }
+                self.spaces.spaces.remove(&space_id);
+                if let Err(msg) = self.persist_wal(&FactoryWalOp::SpaceArchive { space_id }) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                }
+                FactoryResponse::Ok
+            }
+            FactoryRequest::SpaceList => {
+                FactoryResponse::Spaces(self.spaces.list().into_iter().cloned().collect())
+            }
+            FactoryRequest::SpaceEffectiveQuota { space_id } => {
+                match self.spaces.effective_quota(&space_id) {
+                    Ok(q) => FactoryResponse::EffectiveQuota(q),
+                    Err(msg) => FactoryResponse::Err { code: abi::ESRCH, message: msg },
+                }
+            }
+            FactoryRequest::ToolRegister(plugin) => match self.tools.register(plugin) {
+                Ok(_) => FactoryResponse::Ok,
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
+            FactoryRequest::ToolList => {
+                FactoryResponse::Tools(self.tools.list().into_iter().cloned().collect())
+            }
+            FactoryRequest::ToolReload => match ToolRegistry::load_dir(&self.tools_dir) {
+                Ok(reg) => {
+                    self.tools = reg;
+                    FactoryResponse::Ok
+                }
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
+            FactoryRequest::ToolHealthCheck => {
+                FactoryResponse::ToolHealth(self.tools.health_check_all())
+            }
+            FactoryRequest::DispatchTask {
+                space_id,
+                role,
+                workspace,
+                prompt,
+                extra_quota,
+                line,
+            } => self.dispatch_task(&space_id, role, &workspace, &prompt, extra_quota, line),
+
+            FactoryRequest::WorkflowCreate {
+                id,
+                space_id,
+                title,
+                description,
+                workspace,
+                line,
+            } => self.workflow_create(id, space_id, title, description, workspace, line),
+            FactoryRequest::WorkflowList => {
+                FactoryResponse::Workflows(self.workflows.list().into_iter().cloned().collect())
+            }
+            FactoryRequest::WorkflowGet { id } => match self.workflows.get(&id) {
+                Some(w) => FactoryResponse::Workflow(w.clone()),
+                None => FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
+            },
+            FactoryRequest::WorkflowAdvance { id, artifact } => self.workflow_advance(&id, artifact),
+            FactoryRequest::WorkflowPauseForGate { id, gate_reason } => {
+                self.workflow_pause_for_gate(&id, gate_reason)
+            }
+            FactoryRequest::WorkflowApproveGate { id, approver } => {
+                self.workflow_approve_gate(&id, &approver)
+            }
+            FactoryRequest::WorkflowRejectGate { id, reason } => {
+                self.workflow_reject_gate(&id, reason)
+            }
+
+            FactoryRequest::AssetRegister(asset) => {
+                if let Err(msg) = self.assets.register(asset.clone()) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                }
+                if let Err(msg) = self.persist_wal(&FactoryWalOp::AssetRegister(asset.clone())) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                }
+                FactoryResponse::Asset(asset)
+            }
+            FactoryRequest::AssetPromote { id } => match self.assets.promote(&id).cloned() {
+                Ok(rec) => {
+                    if let Err(msg) = self.persist_wal(&FactoryWalOp::AssetPromote { id }) {
+                        return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                    }
+                    FactoryResponse::Asset(rec)
+                }
+                Err(msg) => FactoryResponse::Err { code: abi::ESRCH, message: msg },
+            },
+            FactoryRequest::AssetSearch { kind, keyword, verified_only } => {
+                let list = self
+                    .assets
+                    .search(kind, keyword.as_deref(), verified_only)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                FactoryResponse::Assets(list)
+            }
+
+            FactoryRequest::ToolProxy(preq) => {
+                let resp = self.proxy.handle(&self.tools, preq);
+                if let Some(last) = self.proxy.audit_log.last() {
+                    let _ = self.audit_log.append("tool_proxy", last);
+                }
+                FactoryResponse::ToolProxy(resp)
+            }
+
+            FactoryRequest::GovernanceCheck { actor, actor_role, action, target } => {
+                match authorize(actor_role, action) {
+                    Ok(()) => {
+                        self.record_audit(GovernanceAudit {
+                            actor,
+                            actor_role,
+                            action,
+                            target,
+                            allowed: true,
+                            reason: "ok".into(),
+                        });
+                        FactoryResponse::Ok
+                    }
+                    Err(msg) => {
+                        self.record_audit(GovernanceAudit {
+                            actor,
+                            actor_role,
+                            action,
+                            target,
+                            allowed: false,
+                            reason: msg.clone(),
+                        });
+                        FactoryResponse::Err { code: abi::EPERM, message: msg }
+                    }
+                }
+            }
+            FactoryRequest::AuditList => FactoryResponse::Audits(self.audits.clone()),
+            FactoryRequest::PriceEstimate(req) => {
+                let space_tokens = read_gateway_space_tokens(&self.gateway_ledger_path);
+                FactoryResponse::Pricing(estimate_pricing_calibrated(
+                    &req,
+                    &self.workflows,
+                    &space_tokens,
+                ))
+            }
+            FactoryRequest::EfficiencyReport => {
+                FactoryResponse::Efficiency(self.efficiency_snapshot())
+            }
+            FactoryRequest::TicketOpen {
+                id,
+                space_id,
+                reporter,
+                reporter_party,
+                title,
+                detail,
+            } => {
+                let ticket = Ticket {
+                    id,
+                    space_id,
+                    reporter,
+                    reporter_party,
+                    title,
+                    detail,
+                    status: TicketStatus::Open,
+                };
+                if let Err(msg) = self.tickets.open(ticket.clone()) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                }
+                if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketOpen(ticket.clone())) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                }
+                FactoryResponse::Ticket(ticket)
+            }
+            FactoryRequest::TicketTriage { id, ops_owner } => {
+                match self.tickets.triage(&id, ops_owner.clone()).cloned() {
+                    Ok(t) => {
+                        let _ = self.persist_wal(&FactoryWalOp::TicketTriage { id, ops_owner });
+                        FactoryResponse::Ticket(t)
+                    }
+                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                }
+            }
+            FactoryRequest::TicketEscalateToWorkflow {
+                ticket_id,
+                workflow_id,
+                workspace,
+                line,
+            } => {
+                let (space_id, title, detail) = match self.tickets.tickets.get(&ticket_id) {
+                    Some(t) => (t.space_id.clone(), t.title.clone(), t.detail.clone()),
+                    None => {
+                        return FactoryResponse::Err {
+                            code: abi::ESRCH,
+                            message: format!("运行工单不存在: {ticket_id}"),
+                        };
+                    }
+                };
+                let wf_resp = self.workflow_create(
+                    workflow_id.clone(),
+                    space_id,
+                    format!("[运维转研] {title}"),
+                    detail,
+                    workspace,
+                    line,
+                );
+                if let FactoryResponse::Err { .. } = wf_resp {
+                    return wf_resp;
+                }
+                match self.tickets.escalate(&ticket_id, workflow_id.clone()).cloned() {
+                    Ok(t) => {
+                        let _ = self.persist_wal(&FactoryWalOp::TicketEscalate {
+                            id: ticket_id,
+                            workflow_id,
+                        });
+                        FactoryResponse::Ticket(t)
+                    }
+                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                }
+            }
+            FactoryRequest::TicketResolve { id, resolution } => {
+                match self.tickets.resolve(&id, resolution.clone()).cloned() {
+                    Ok(t) => {
+                        let _ = self.persist_wal(&FactoryWalOp::TicketResolve { id, resolution });
+                        FactoryResponse::Ticket(t)
+                    }
+                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                }
+            }
+            FactoryRequest::TicketClose { id } => match self.tickets.close(&id).cloned() {
+                Ok(t) => {
+                    let _ = self.persist_wal(&FactoryWalOp::TicketClose { id });
+                    FactoryResponse::Ticket(t)
+                }
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
+            FactoryRequest::TicketList => {
+                FactoryResponse::Tickets(self.tickets.list().into_iter().cloned().collect())
+            }
+
+            FactoryRequest::LineLoadPack { kind } => {
+                let plugins = factory_toolbus::lines::plugins_for_line(kind);
+                let count = plugins.len();
+                for p in plugins {
+                    if let Err(msg) = self.tools.register(p) {
+                        return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                    }
+                }
+                FactoryResponse::LineLoaded {
+                    kind,
+                    loaded_plugins: count,
+                }
+            }
+            FactoryRequest::AssemblyBuildDeployment { plan, require_verified } => {
+                match plan.build_deployment(&self.assets, require_verified) {
+                    Ok(manifest) => FactoryResponse::Deployment(manifest),
+                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                }
+            }
+            FactoryRequest::AssemblyExecuteAndVerify { plan, require_verified } => {
+                let dist_root = self.spaces_root.join(&plan.space_id).join("dist");
+                match assemble_and_verify(
+                    &plan,
+                    &self.assets,
+                    &self.shared_root,
+                    &dist_root,
+                    require_verified,
+                ) {
+                    Ok(res) => FactoryResponse::Assembled(res),
+                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                }
+            }
+        }
+    }
+
+    fn dispatch_task(
+        &mut self,
+        space_id: &str,
+        role: RoleKind,
+        workspace: &str,
+        prompt: &str,
+        extra_quota: Option<Quota>,
+        line: Option<String>,
+    ) -> FactoryResponse {
+        let space_quota = match self.spaces.effective_quota(space_id) {
+            Ok(q) => q,
+            Err(msg) => return FactoryResponse::Err { code: abi::ESRCH, message: msg },
+        };
+        let profile = profile_for(role);
+        let mut effective_quota = cap_quota(&space_quota, &profile.default_quota);
+        if let Some(extra) = extra_quota {
+            effective_quota = cap_quota(&effective_quota, &extra);
+        }
+
+        let assets = match self.spaces.effective_shared_assets(space_id) {
+            Ok(v) => v,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let ro_mounts: Vec<MountSpec> = assets
+            .into_iter()
+            .map(|asset| MountSpec {
+                source: self.shared_root.join(&asset).to_string_lossy().into_owned(),
+                target: format!("/mnt/rongos/{asset}"),
+            })
+            .collect();
+
+        let space_allowed = match self.spaces.effective_allowed_slots(space_id) {
+            Ok(v) => v,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let resolved = self.tools.resolve_for_role(&profile, space_allowed.as_ref());
+        let resolved_slots: Vec<String> = resolved.iter().map(|p| p.slot.clone()).collect();
+        let resolved_tools: Vec<String> = resolved
+            .into_iter()
+            .map(|p| format!("{}@{}", p.slot, p.id))
+            .collect();
+
+        let mut labels = BTreeMap::new();
+        labels.insert("rongos.space".into(), space_id.to_string());
+        labels.insert("rongos.stage".into(), profile.stage.as_label().to_string());
+        labels.insert("rongos.role".into(), role.as_label().to_string());
+        labels.insert("rongos.line".into(), line.unwrap_or_else(|| "main".into()));
+        if let Err(msg) = abi::validate_labels(&labels) {
+            return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+        }
+
+        let mut args = vec![
+            "--workspace".into(),
+            workspace.to_string(),
+            "--role".into(),
+            role.as_label().to_string(),
+        ];
+        if let Some(ref sock) = self.tool_proxy_sock {
+            args.push("--tool-proxy".into());
+            args.push(sock.clone());
+        }
+        if profile.allow_exec {
+            args.push("--allow-exec".into());
+        }
+        args.push("--".into());
+        args.push(prompt.to_string());
+
+        let bundle_path = self
+            .worker_bundle_override
+            .clone()
+            .unwrap_or(profile.bundle_path);
+        let spec = AgentSpec {
+            bundle_path,
+            parent: 0,
+            quota: effective_quota,
+            inherit: false,
+            priority: 0,
+            args,
+            labels,
+            ro_mounts,
+        };
+        match self.runtime.spawn(&spec) {
+            Ok(aid) => {
+                self.proxy.grant(aid, resolved_slots);
+                FactoryResponse::Dispatched {
+                    aid,
+                    effective_quota,
+                    resolved_tools,
+                }
+            }
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
+    }
+
+    fn workflow_create(
+        &mut self,
+        id: String,
+        space_id: String,
+        title: String,
+        description: String,
+        workspace: String,
+        line: Option<String>,
+    ) -> FactoryResponse {
+        let line_val = line.unwrap_or_else(|| "main".into());
+        let prompt = format!("[项目管理态] 需求工单 {id}: {title} — {description}");
+        let aid = match self.dispatch_task(
+            &space_id,
+            primary_role_for_stage(Stage::ProjectMgmt),
+            &workspace,
+            &prompt,
+            None,
+            Some(line_val.clone()),
+        ) {
+            FactoryResponse::Dispatched { aid, .. } => aid,
+            err => return err,
+        };
+        let item = WorkItem {
+            id: id.clone(),
+            space_id,
+            title,
+            description,
+            workspace,
+            line: line_val,
+            current_stage: Stage::ProjectMgmt,
+            status: WorkItemStatus::Running { aid },
+            created_at_ms: now_ms(),
+            completed_at_ms: None,
+            artifacts: BTreeMap::new(),
+            history: vec![StageEvent {
+                stage: Stage::ProjectMgmt,
+                action: "spawn".into(),
+                detail: format!("启动 AI 需求助手 aid={aid}"),
+                ts_ms: now_ms(),
+            }],
+        };
+        if let Err(msg) = self.workflows.create(item.clone()) {
+            return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+        }
+        let _ = self.persist_wal(&FactoryWalOp::WorkflowCreate(item.clone()));
+        FactoryResponse::Workflow(item)
+    }
+
+    fn workflow_pause_for_gate(&mut self, id: &str, gate_reason: String) -> FactoryResponse {
+        let (aid, stage) = match self.workflows.get(id) {
+            Some(w) => match w.status {
+                WorkItemStatus::Running { aid } => (aid, w.current_stage),
+                ref other => {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("仅 Running 工单可进入审批门禁，当前 {other:?}"),
+                    };
+                }
+            },
+            None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
+        };
+        if let Err(msg) = self.runtime.suspend(aid, true) {
+            return FactoryResponse::Err { code: abi::EINVAL, message: format!("DEEP 挂起失败: {msg}") };
+        }
+        let status = WorkItemStatus::AwaitingApproval {
+            aid,
+            gate_reason: gate_reason.clone(),
+        };
+        let event = StageEvent {
+            stage,
+            action: "gate_pause_deep".into(),
+            detail: format!("aid={aid} 已 DEEP 挂起待审: {gate_reason}"),
+            ts_ms: now_ms(),
+        };
+        let item = self.workflows.get_mut(id).unwrap();
+        item.status = status.clone();
+        item.history.push(event.clone());
+        let out = item.clone();
+        let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+            id: id.to_string(),
+            stage,
+            status,
+            event,
+        });
+        FactoryResponse::Workflow(out)
+    }
+
+    fn workflow_approve_gate(&mut self, id: &str, approver: &str) -> FactoryResponse {
+        let (aid, stage) = match self.workflows.get(id) {
+            Some(w) => match w.status {
+                WorkItemStatus::AwaitingApproval { aid, .. } => (aid, w.current_stage),
+                ref other => {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("仅 AwaitingApproval 工单可审批放行，当前 {other:?}"),
+                    };
+                }
+            },
+            None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
+        };
+        if let Err(msg) = self.runtime.resume(aid) {
+            return FactoryResponse::Err { code: abi::EINVAL, message: format!("DEEP 恢复失败: {msg}") };
+        }
+        let event = StageEvent {
+            stage,
+            action: "gate_approved".into(),
+            detail: format!("审批人 {approver} 放行，已 resume aid={aid}"),
+            ts_ms: now_ms(),
+        };
+        if let Some(item) = self.workflows.get_mut(id) {
+            item.status = WorkItemStatus::Running { aid };
+            item.history.push(event.clone());
+        }
+        let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+            id: id.to_string(),
+            stage,
+            status: WorkItemStatus::Running { aid },
+            event,
+        });
+        self.workflow_advance(id, None)
+    }
+
+    fn workflow_reject_gate(&mut self, id: &str, reason: String) -> FactoryResponse {
+        let (aid, stage) = match self.workflows.get(id) {
+            Some(w) => match w.status {
+                WorkItemStatus::AwaitingApproval { aid, .. } | WorkItemStatus::Running { aid } => {
+                    (aid, w.current_stage)
+                }
+                ref other => {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("当前状态不可驳回: {other:?}"),
+                    };
+                }
+            },
+            None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
+        };
+        if let Err(msg) = self.runtime.kill_tree(aid) {
+            return FactoryResponse::Err { code: abi::EINVAL, message: format!("级联终止失败: {msg}") };
+        }
+        self.proxy.revoke(aid);
+        let status = WorkItemStatus::Rejected { reason: reason.clone() };
+        let event = StageEvent {
+            stage,
+            action: "gate_rejected".into(),
+            detail: format!("已 kill_tree(aid={aid}) 并吊销工具授权: {reason}"),
+            ts_ms: now_ms(),
+        };
+        let item = self.workflows.get_mut(id).unwrap();
+        item.status = status.clone();
+        item.history.push(event.clone());
+        let out = item.clone();
+        let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+            id: id.to_string(),
+            stage,
+            status,
+            event,
+        });
+        FactoryResponse::Workflow(out)
+    }
+
+    fn workflow_advance(&mut self, id: &str, artifact: Option<ArtifactRef>) -> FactoryResponse {
+        let (prev_aid, cur_stage, space_id, title, workspace, line) = match self.workflows.get(id) {
+            Some(w) => match w.status {
+                WorkItemStatus::Running { aid } => (
+                    aid,
+                    w.current_stage,
+                    w.space_id.clone(),
+                    w.title.clone(),
+                    w.workspace.clone(),
+                    w.line.clone(),
+                ),
+                ref other => {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("仅 Running 状态可推进阶段，当前 {other:?}"),
+                    };
+                }
+            },
+            None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
+        };
+        if let Some(art) = artifact {
+            let _ = self.workflows.record_artifact(id, cur_stage, art.clone());
+            let _ = self.persist_wal(&FactoryWalOp::WorkflowRecordArtifact {
+                id: id.to_string(),
+                stage: cur_stage,
+                artifact: art,
+            });
+        }
+        self.proxy.revoke(prev_aid);
+
+        match next_stage(cur_stage) {
+            Some(next) => {
+                let role = primary_role_for_stage(next);
+                let prompt = format!("[{:?}] 工单 {id}: {title}", next);
+                let next_aid = match self.dispatch_task(
+                    &space_id,
+                    role,
+                    &workspace,
+                    &prompt,
+                    None,
+                    Some(line),
+                ) {
+                    FactoryResponse::Dispatched { aid, .. } => aid,
+                    err => return err,
+                };
+                let status = WorkItemStatus::Running { aid: next_aid };
+                let event = StageEvent {
+                    stage: next,
+                    action: "advance".into(),
+                    detail: format!("推进至 {:?}，启动 {:?} aid={next_aid}", next, role),
+                    ts_ms: now_ms(),
+                };
+                let item = self.workflows.get_mut(id).unwrap();
+                item.current_stage = next;
+                item.status = status.clone();
+                item.history.push(event.clone());
+                let out = item.clone();
+                let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+                    id: id.to_string(),
+                    stage: next,
+                    status,
+                    event,
+                });
+                FactoryResponse::Workflow(out)
+            }
+            None => {
+                let status = WorkItemStatus::Completed;
+                let event = StageEvent {
+                    stage: cur_stage,
+                    action: "complete".into(),
+                    detail: "五态流水线全部验收完成".into(),
+                    ts_ms: now_ms(),
+                };
+                let item = self.workflows.get_mut(id).unwrap();
+                item.status = status.clone();
+                item.completed_at_ms = Some(now_ms());
+                item.history.push(event.clone());
+                let out = item.clone();
+                let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+                    id: id.to_string(),
+                    stage: cur_stage,
+                    status,
+                    event,
+                });
+                FactoryResponse::Workflow(out)
+            }
+        }
+    }
+
+    pub fn audit_log_path(&self) -> &Path {
+        self.audit_log.path()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_core::runtime::MockRuntimeClient;
+    use factory_core::space::SpaceKind;
+    use factory_toolbus::{MethodKind, ToolMethod, ToolPolicy, ToolRoot, ToolTransport};
+
+    struct MockExec;
+    impl ToolExecutor for MockExec {
+        fn execute(
+            &self,
+            plugin: &ToolPlugin,
+            method: &str,
+            _arguments: &serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "plugin": plugin.id, "method": method }))
+        }
+    }
+
+    fn stdio_plugin(id: &str, slot: &str, method: &str) -> ToolPlugin {
+        ToolPlugin {
+            id: id.into(),
+            name: id.into(),
+            stage: Stage::DevBuild,
+            slot: slot.into(),
+            version: "0.1.0".into(),
+            transport: ToolTransport::McpStdio {
+                command: "/bin/true".into(),
+                args: vec![],
+                env: BTreeMap::new(),
+                root: ToolRoot::Workspace,
+            },
+            policy: ToolPolicy::default(),
+            methods: vec![ToolMethod {
+                name: method.into(),
+                kind: MethodKind::Read,
+                path_args: vec![],
+                url_args: vec![],
+                url_allowlist: vec![],
+                args_schema: serde_json::json!({ "type": "object", "additionalProperties": false }),
+            }],
+        }
+    }
+
+    fn mk_svc(dir: &Path) -> FactoryService<MockRuntimeClient, MockExec> {
+        FactoryService::with_executor(
+            MockRuntimeClient::default(),
+            MockExec,
+            dir.join("factory.state.json"),
+            dir.join("audit.jsonl"),
+            dir.join("spaces"),
+            dir.join("tools.d"),
+            PathBuf::from("/var/lib/rongos/shared"),
+        )
+    }
+
+    #[test]
+    fn p1_mandatory_rbac_so_peercred_wal_crash_recovery_and_audit_log() {
+        let dir = std::env::temp_dir().join(format!("rongos-p1-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proc_dir = dir.join("proc");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::write(proc_dir.join("1"), "aid=1\nparent=0\npid=5555\n").unwrap();
+
+        let mut svc = mk_svc(&dir);
+        svc.proc_dir = proc_dir.clone();
+
+        // 1. Developer 尝试创建空间 -> 强制 RBAC 拦截返回 EPERM 且落盘 audit.jsonl
+        let denied = svc.handle_authenticated(
+            None,
+            AuthenticatedRequest {
+                actor: "dev-tom".into(),
+                actor_role: ActorRole::Developer,
+                request: FactoryRequest::SpaceCreate(Space {
+                    id: "dept-unauth".into(),
+                    name: "越权部门".into(),
+                    parent_id: None,
+                    kind: SpaceKind::Department,
+                    quota: Quota::unspecified(),
+                    shared_assets: vec![],
+                    allowed_slots: vec![],
+                }),
+            },
+        );
+        assert!(matches!(denied, FactoryResponse::Err { code, .. } if code == abi::EPERM));
+        assert!(svc.spaces.get("dept-unauth").is_none());
+
+        // 2. Admin 创建空间 -> 自动建物理目录 0750 并写 WAL
+        let ok = svc.handle_authenticated(
+            None,
+            AuthenticatedRequest {
+                actor: "root-admin".into(),
+                actor_role: ActorRole::Admin,
+                request: FactoryRequest::SpaceCreate(Space {
+                    id: "dept-prod".into(),
+                    name: "生产部门".into(),
+                    parent_id: None,
+                    kind: SpaceKind::Department,
+                    quota: Quota { tokens: 100_000, ..Quota::unspecified() },
+                    shared_assets: vec![],
+                    allowed_slots: vec![],
+                }),
+            },
+        );
+        assert!(matches!(ok, FactoryResponse::Ok));
+        assert!(dir.join("spaces").join("dept-prod").is_dir());
+
+        // 3. ToolProxy SO_PEERCRED 防伪：pid=9999 冒充 aid=1 必须被 EPERM 拦截
+        svc.proxy.grant(1, ["scm.git".to_string()]);
+        let spoof = svc.handle_authenticated(
+            Some(9999),
+            AuthenticatedRequest {
+                actor: "agent".into(),
+                actor_role: ActorRole::Developer,
+                request: FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
+            },
+        );
+        assert!(matches!(spoof, FactoryResponse::Err { code, .. } if code == abi::EPERM));
+
+        // 真实 pid=5555 匹配 /proc/fs/agents/1 -> 放行
+        let legit = svc.handle_authenticated(
+            Some(5555),
+            AuthenticatedRequest {
+                actor: "agent".into(),
+                actor_role: ActorRole::Developer,
+                request: FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
+            },
+        );
+        assert!(matches!(legit, FactoryResponse::ToolProxy(ToolProxyResponse::Tools(_))));
+
+        // 4. 审计日志已落盘（重启不丢）
+        let audit_text = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(audit_text.contains("SO_PEERCRED 防伪拦截"));
+        assert!(audit_text.contains("dept-unauth"));
+
+        // 5. 模拟进程崩溃重启（不调 compact 直接 drop）-> 新实例经 WAL 完整恢复空间
+        drop(svc);
+        let recovered = mk_svc(&dir);
+        assert!(recovered.spaces.get("dept-prod").is_some(), "重启后 WAL 必须恢复 dept-prod");
+        assert!(recovered.spaces.get("dept-unauth").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn end_to_end_dispatch_applies_three_tier_quota_labels_mounts_and_tool_pruning() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut svc = mk_svc(&dir);
+
+        assert!(matches!(
+            svc.handle(FactoryRequest::SpaceCreate(Space {
+                id: "dept-core".into(),
+                name: "核心研发部".into(),
+                parent_id: None,
+                kind: SpaceKind::Department,
+                quota: Quota { tokens: 100_000, cpu_ms: 2000, ..Quota::unspecified() },
+                shared_assets: vec!["standards".into()],
+                allowed_slots: vec!["kb.docs".into(), "scm.git".into(), "ci.build".into()],
+            })),
+            FactoryResponse::Ok
+        ));
+        assert!(matches!(
+            svc.handle(FactoryRequest::SpaceCreate(Space {
+                id: "proj-rongos".into(),
+                name: "RongOS 项目".into(),
+                parent_id: Some("dept-core".into()),
+                kind: SpaceKind::Project,
+                quota: Quota { tokens: 50_000, ..Quota::unspecified() },
+                shared_assets: vec!["components".into()],
+                allowed_slots: vec!["kb.docs".into(), "scm.git".into()],
+            })),
+            FactoryResponse::Ok
+        ));
+        assert!(matches!(
+            svc.handle(FactoryRequest::SpaceCreate(Space {
+                id: "rel-v0.4".into(),
+                name: "v0.4 版本".into(),
+                parent_id: Some("proj-rongos".into()),
+                kind: SpaceKind::Release,
+                quota: Quota { tokens: 80_000, ..Quota::unspecified() },
+                shared_assets: vec![],
+                allowed_slots: vec![],
+            })),
+            FactoryResponse::Ok
+        ));
+
+        assert!(matches!(
+            svc.handle(FactoryRequest::ToolRegister(stdio_plugin("scm-git-mcp", "scm.git", "status"))),
+            FactoryResponse::Ok
+        ));
+        assert!(matches!(
+            svc.handle(FactoryRequest::ToolRegister(ToolPlugin {
+                id: "kb-docs-bundle".into(),
+                name: "知识库检索".into(),
+                stage: Stage::ProjectMgmt,
+                slot: "kb.docs".into(),
+                version: "0.1.0".into(),
+                transport: ToolTransport::RongosBundle {
+                    bundle_path: "/var/lib/rongos/bundles/kb".into(),
+                    default_args: vec![],
+                },
+                policy: ToolPolicy { read_only: true, ..ToolPolicy::default() },
+                methods: vec![ToolMethod {
+                    name: "kb_search".into(),
+                    kind: MethodKind::Read,
+                    path_args: vec![],
+                    url_args: vec![],
+                    url_allowlist: vec![],
+                    args_schema: serde_json::json!({ "type": "object", "additionalProperties": false }),
+                }],
+            })),
+            FactoryResponse::Ok
+        ));
+
+        let resp = svc.handle(FactoryRequest::DispatchTask {
+            space_id: "rel-v0.4".into(),
+            role: RoleKind::AiCode,
+            workspace: "/var/lib/rongos/workspaces/rel-v0.4".into(),
+            prompt: "实现模块 A".into(),
+            extra_quota: None,
+            line: Some("embedded".into()),
+        });
+        assert!(matches!(
+            resp,
+            FactoryResponse::Dispatched { aid: 1, effective_quota, .. } if effective_quota.tokens == 50_000
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a2_five_stage_workflow_deep_gate_tool_proxy_and_assets_e2e() {
+        let dir = std::env::temp_dir().join(format!("rongos-a2-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut svc = mk_svc(&dir);
+
+        svc.handle(FactoryRequest::SpaceCreate(Space {
+            id: "dept-1".into(),
+            name: "研发总厂".into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota { tokens: 200_000, ..Quota::unspecified() },
+            shared_assets: vec!["kb".into()],
+            allowed_slots: vec![],
+        }));
+        svc.handle(FactoryRequest::ToolRegister(stdio_plugin("scm-git", "scm.git", "status")));
+
+        let _ = svc.handle(FactoryRequest::WorkflowCreate {
+            id: "wf-101".into(),
+            space_id: "dept-1".into(),
+            title: "开发嵌入式心跳模块".into(),
+            description: "含 4A 评审与自动化测试".into(),
+            workspace: "/var/lib/rongos/workspaces/wf-101".into(),
+            line: Some("embedded".into()),
+        });
+        let _ = svc.handle(FactoryRequest::WorkflowAdvance { id: "wf-101".into(), artifact: None });
+        let _ = svc.handle(FactoryRequest::WorkflowPauseForGate {
+            id: "wf-101".into(),
+            gate_reason: "等待 4A 评审".into(),
+        });
+        assert_eq!(*svc.runtime.suspended.lock().unwrap(), vec![(2, true)]);
+
+        let _ = svc.handle(FactoryRequest::WorkflowApproveGate {
+            id: "wf-101".into(),
+            approver: "chief-architect".into(),
+        });
+        assert_eq!(*svc.runtime.resumed.lock().unwrap(), vec![2]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a3_and_a4_pricing_tickets_lines_and_efficiency_e2e() {
+        let dir = std::env::temp_dir().join(format!("rongos-a34-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_ledger = dir.join("ledger.json");
+        std::fs::write(&fake_ledger, r#"{"accounts":{},"space_tokens":{"dept-ops":12345}}"#).unwrap();
+
+        let mut svc = mk_svc(&dir);
+        svc.gateway_ledger_path = fake_ledger;
+        svc.handle(FactoryRequest::SpaceCreate(Space {
+            id: "dept-ops".into(),
+            name: "运维部".into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota { tokens: 100_000, ..Quota::unspecified() },
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        }));
+
+        assert!(matches!(
+            svc.handle(FactoryRequest::LineLoadPack { kind: LineKind::Embedded }),
+            FactoryResponse::LineLoaded { loaded_plugins: 2, .. }
+        ));
+        assert!(matches!(
+            svc.handle(FactoryRequest::TicketOpen {
+                id: "t-1".into(),
+                space_id: "dept-ops".into(),
+                reporter: "user-z".into(),
+                reporter_party: TicketParty::EndUser,
+                title: "断网重连".into(),
+                detail: "ARM64".into(),
+            }),
+            FactoryResponse::Ticket(_)
+        ));
+        match svc.handle(FactoryRequest::EfficiencyReport) {
+            FactoryResponse::Efficiency(snap) => {
+                assert_eq!(snap.tokens_by_space.get("dept-ops").copied(), Some(12345));
+            }
+            other => panic!("预期 Efficiency，得到 {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,23 @@
+id = "rongos-sec-scan"
+name = "代码安全与硬编码密钥扫描（开发构建态）"
+stage = "dev_build"
+slot = "sec.scan"
+version = "0.2.0"
+
+[transport]
+kind = "mcp_stdio"
+command = "/usr/local/bin/rongos-mcp-tools"
+root = "workspace"
+
+[policy]
+read_only = true
+requires_approval = false
+default_wall_ms = 30000
+
+[[methods]]
+name = "secret_scan"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false

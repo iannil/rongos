@@ -1,0 +1,28 @@
+id = "rongos-arch-validate"
+name = "4A 架构文档与 Mermaid 语法校验（架构设计态）"
+stage = "arch_design"
+slot = "arch.model"
+version = "0.2.0"
+
+[transport]
+kind = "mcp_stdio"
+command = "/usr/local/bin/rongos-mcp-tools"
+root = "workspace"
+
+[policy]
+read_only = true
+requires_approval = false
+default_wall_ms = 15000
+
+[[methods]]
+name = "arch_validate"
+kind = "read"
+path_args = ["path"]
+
+[methods.args_schema]
+type = "object"
+required = ["path"]
+additionalProperties = false
+
+[methods.args_schema.properties.path]
+type = "string"

@@ -23,6 +23,8 @@ pub enum ToolTransport {
         args: Vec<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
+        /// `workspace` 或绝对路径
+        root: ToolRoot,
     },
     McpHttp {
         url: String,
@@ -36,14 +38,62 @@ pub enum ToolTransport {
     },
 }
 
+/// mcp_stdio 的根目录：`workspace` 按 Agent 解析，固定路径对所有 Agent 相同。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolRoot {
+    Workspace,
+    Fixed(String),
+}
+
+impl Serialize for ToolRoot {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ToolRoot::Workspace => s.serialize_str("workspace"),
+            ToolRoot::Fixed(p) => s.serialize_str(p),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolRoot {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(if s == "workspace" {
+            ToolRoot::Workspace
+        } else {
+            ToolRoot::Fixed(s)
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MethodKind {
+    #[default]
+    Read,
+    Write,
+}
+
+/// 插件允许的一个方法。代理只放行这里声明的方法。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ToolMethod {
+    pub name: String,
+    #[serde(default)]
+    pub kind: MethodKind,
+    #[serde(default)]
+    pub path_args: Vec<String>,
+    #[serde(default)]
+    pub url_args: Vec<String>,
+    #[serde(default)]
+    pub url_allowlist: Vec<String>,
+    pub args_schema: serde_json::Value,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolPolicy {
     #[serde(default)]
     pub read_only: bool,
     #[serde(default)]
     pub requires_approval: bool,
-    #[serde(default)]
-    pub default_tokens: u64,
     #[serde(default)]
     pub default_wall_ms: u64,
 }
@@ -59,6 +109,9 @@ pub struct ToolPlugin {
     pub transport: ToolTransport,
     #[serde(default)]
     pub policy: ToolPolicy,
+    /// 允许的方法；不能为空
+    #[serde(default)]
+    pub methods: Vec<ToolMethod>,
 }
 
 impl ToolPlugin {
@@ -88,6 +141,49 @@ impl ToolPlugin {
                 return Err("rongos_bundle 必须指定 bundle_path".into());
             }
             _ => {}
+        }
+        if self.methods.is_empty() {
+            return Err(format!("插件 {} 未声明任何 methods", self.id));
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for m in &self.methods {
+            if m.name.is_empty() || !seen.insert(m.name.as_str()) {
+                return Err(format!("插件 {} 的方法名非法或重复: {:?}", self.id, m.name));
+            }
+            if self.policy.read_only && m.kind == MethodKind::Write {
+                return Err(format!("只读插件 {} 不得声明 write 方法 {}", self.id, m.name));
+            }
+            crate::schema::validate_schema(&m.args_schema)
+                .map_err(|e| format!("插件 {} 方法 {}: {e}", self.id, m.name))?;
+            let props = m.args_schema.get("properties").and_then(|p| p.as_object());
+            for name in m.path_args.iter().chain(m.url_args.iter()) {
+                let is_string = props
+                    .and_then(|p| p.get(name))
+                    .and_then(|s| s.get("type"))
+                    .and_then(|t| t.as_str())
+                    == Some("string");
+                if !is_string {
+                    return Err(format!(
+                        "插件 {} 方法 {}: path_args/url_args 的 {name} 必须在 args_schema.properties 中声明为 string",
+                        self.id, m.name
+                    ));
+                }
+            }
+            if !m.path_args.is_empty() && !matches!(self.transport, ToolTransport::McpStdio { .. }) {
+                return Err(format!("插件 {} 方法 {}: path_args 只能用于 mcp_stdio", self.id, m.name));
+            }
+            if !m.url_args.is_empty() && m.url_allowlist.is_empty() {
+                return Err(format!("插件 {} 方法 {}: url_args 非空时必须给 url_allowlist", self.id, m.name));
+            }
+        }
+        if let ToolTransport::McpStdio { root, .. } = &self.transport {
+            match root {
+                ToolRoot::Workspace => {}
+                ToolRoot::Fixed(p) if Path::new(p).is_absolute() => {}
+                ToolRoot::Fixed(p) => {
+                    return Err(format!("插件 {} 的 root 必须是 workspace 或绝对路径: {p:?}", self.id));
+                }
+            }
         }
         Ok(())
     }
@@ -173,7 +269,7 @@ impl ToolPlugin {
     /// RongosBundle 验证 manifest.toml 存在；McpHttp 验证 URL 格式。
     pub fn health_check(&self) -> ToolHealthReport {
         match &self.transport {
-            ToolTransport::McpStdio { command, args, env } => {
+            ToolTransport::McpStdio { command, args, env, .. } => {
                 if !Path::new(command).is_file() {
                     return ToolHealthReport {
                         id: self.id.clone(),
@@ -279,10 +375,19 @@ version = "0.1.0"
 kind = "mcp_stdio"
 command = "/usr/local/bin/mcp-server-git"
 args = ["--repo", "{workspace}"]
+root = "workspace"
 
 [policy]
 read_only = false
 default_wall_ms = 30000
+
+[[methods]]
+name = "status"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
 "#;
         let git_v2 = r#"
 id = "scm-gitlab-http"
@@ -298,6 +403,14 @@ auth_header_env = "GITLAB_MCP_TOKEN"
 
 [policy]
 read_only = false
+
+[[methods]]
+name = "status"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
 "#;
         let kb = r#"
 id = "kb-docs-bundle"
@@ -312,6 +425,14 @@ bundle_path = "/var/lib/rongos/bundles/kb-search"
 
 [policy]
 read_only = true
+
+[[methods]]
+name = "status"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
 "#;
 
         let mut reg = ToolRegistry::default();
@@ -337,5 +458,77 @@ read_only = true
         let code_tools = reg.resolve_for_role(&profile_for(RoleKind::AiCode), Some(&space_git));
         assert_eq!(code_tools.len(), 1);
         assert_eq!(code_tools[0].id, "scm-gitlab-http");
+    }
+
+    #[test]
+    fn registration_rejects_unsafe_manifests() {
+        let manifest = |transport_extra: &str, policy: &str, methods: &str| {
+            format!(
+                r#"
+id = "x"
+name = "x"
+stage = "dev_build"
+slot = "scm.git"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_stdio"
+command = "/bin/true"
+{transport_extra}
+
+[policy]
+{policy}
+
+{methods}
+"#
+            )
+        };
+        let read_method = "[[methods]]\nname = \"status\"\nkind = \"read\"\n\n[methods.args_schema]\ntype = \"object\"\nadditionalProperties = false\n";
+        let url_method = "[[methods]]\nname = \"probe\"\nkind = \"read\"\nurl_args = [\"url\"]\n\n[methods.args_schema]\ntype = \"object\"\nrequired = [\"url\"]\nadditionalProperties = false\n\n[methods.args_schema.properties.url]\ntype = \"string\"\n";
+
+        // 合法
+        ToolPlugin::from_toml_str(&manifest("root = \"workspace\"", "read_only = true", read_method)).unwrap();
+        ToolPlugin::from_toml_str(&manifest("root = \"/var/lib/rongos/shared/kb\"", "read_only = true", read_method)).unwrap();
+        // 缺 methods
+        assert!(ToolPlugin::from_toml_str(&manifest("root = \"workspace\"", "read_only = true", "")).is_err());
+        // 缺 root
+        assert!(ToolPlugin::from_toml_str(&manifest("", "read_only = true", read_method)).is_err());
+        // root 既不是 workspace 也不是绝对路径
+        assert!(ToolPlugin::from_toml_str(&manifest("root = \"relative/dir\"", "read_only = true", read_method)).is_err());
+        // 只读插件声明 write 方法
+        let write_method = read_method.replace("kind = \"read\"", "kind = \"write\"");
+        assert!(ToolPlugin::from_toml_str(&manifest("root = \"workspace\"", "read_only = true", &write_method)).is_err());
+        // schema 含不支持的关键字
+        let bad_schema = read_method.replace("additionalProperties = false", "additionalProperties = false\npattern = \"^a\"");
+        assert!(ToolPlugin::from_toml_str(&manifest("root = \"workspace\"", "read_only = true", &bad_schema)).is_err());
+        // path_args 指向未声明为 string 的参数
+        let bad_path = read_method.replace("kind = \"read\"", "kind = \"read\"\npath_args = [\"missing\"]");
+        assert!(ToolPlugin::from_toml_str(&manifest("root = \"workspace\"", "read_only = true", &bad_path)).is_err());
+        // url_args 非空但没有白名单
+        assert!(ToolPlugin::from_toml_str(&manifest("root = \"workspace\"", "read_only = true", url_method)).is_err());
+        // 带白名单后合法
+        let ok_url = url_method.replace("url_args = [\"url\"]", "url_args = [\"url\"]\nurl_allowlist = [\"http://127.0.0.1:9108/\"]");
+        ToolPlugin::from_toml_str(&manifest("root = \"workspace\"", "read_only = true", &ok_url)).unwrap();
+        // mcp_http 不允许 path_args
+        let http = r#"
+id = "h"
+name = "h"
+stage = "dev_build"
+slot = "scm.git"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_http"
+url = "https://mcp.internal.local/x"
+
+[[methods]]
+name = "status"
+path_args = ["p"]
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+"#;
+        assert!(ToolPlugin::from_toml_str(http).is_err());
     }
 }
