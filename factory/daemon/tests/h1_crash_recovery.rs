@@ -1,9 +1,18 @@
 //! H1 真实进程回归：拉起真实 factoryd，用 SIGKILL 打断，再重启核对恢复。
 
+use abi::{AgentInfo, AgentState, ExitReason, ExitStatus, Request, Response};
+use factory_core::assets::{AssetKind, AssetRecord};
+use factory_core::tickets::{TicketParty, TicketStatus};
+use factory_core::workflow::WorkItemStatus;
 use factoryd::{FactoryRequest, FactoryResponse};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 fn tmp(name: &str) -> PathBuf {
@@ -55,7 +64,7 @@ fn spawn_factoryd(dir: &Path) -> Child {
 fn wait_ready(dir: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if std::os::unix::net::UnixStream::connect(sock_path(dir)).is_ok() {
+        if UnixStream::connect(sock_path(dir)).is_ok() {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -65,7 +74,7 @@ fn wait_ready(dir: &Path) {
 
 #[allow(dead_code)]
 fn call(dir: &Path, req: FactoryRequest) -> FactoryResponse {
-    let mut s = std::os::unix::net::UnixStream::connect(sock_path(dir)).expect("连接 factoryd");
+    let mut s = UnixStream::connect(sock_path(dir)).expect("连接 factoryd");
     abi::write_msg(&mut s, &req).unwrap();
     abi::read_msg::<FactoryResponse>(&mut s).unwrap()
 }
@@ -152,4 +161,311 @@ fn audit_write_failure_returns_eio_then_the_process_exits() {
     let stderr = stderr_of(&mut child);
     assert_eq!(status.code(), Some(1), "必须以退出码 1 结束: {status:?}\n{stderr}");
     assert!(stderr.contains("未落盘记录"), "退出前应把没写进去的审计记录打印到 stderr: {stderr}");
+}
+
+/// tools.d 里的测试插件：槽位 kb.docs 同时在 AiReq 与 AiDesign 的白名单里。
+/// 传输用不可达 URL 的 mcp_http——宿主上永远不会有任何东西被执行。
+const PLUGIN_TOML: &str = r#"id = "kb-docs"
+name = "kb-docs"
+stage = "project_mgmt"
+slot = "kb.docs"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_http"
+url = "http://127.0.0.1:1/"
+
+[[methods]]
+name = "read"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+"#;
+
+/// 测试内的 agentd 替身：只实现 factoryd 用到的请求，状态全在内存。
+struct StubAgentd {
+    state: Arc<StubState>,
+}
+
+#[derive(Default)]
+struct StubState {
+    next_aid: AtomicU32,
+    agents: Mutex<BTreeMap<u32, AgentInfo>>,
+    released: Mutex<BTreeSet<u32>>,
+    cv: Condvar,
+}
+
+impl StubAgentd {
+    fn start(sock: &Path) -> Self {
+        let _ = std::fs::remove_file(sock);
+        let listener = UnixListener::bind(sock).expect("绑定 agentd 替身");
+        let state = Arc::new(StubState::default());
+        let st = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let st = st.clone();
+                std::thread::spawn(move || {
+                    let Ok(req) = abi::read_msg::<Request>(&mut s) else { return };
+                    let resp = st.respond(req);
+                    let _ = abi::write_msg(&mut s, &resp);
+                });
+            }
+        });
+        Self { state }
+    }
+
+    /// 放行对 `aid` 的 `Wait`：之后才连上的等待连接立即拿到退出状态。
+    fn release(&self, aid: u32) {
+        self.state.released.lock().unwrap().insert(aid);
+        self.state.cv.notify_all();
+    }
+}
+
+impl StubState {
+    fn info(&self, aid: u32) -> Option<AgentInfo> {
+        self.agents.lock().unwrap().get(&aid).cloned()
+    }
+
+    fn respond(&self, req: Request) -> Response {
+        match req {
+            Request::Spawn(_) => {
+                let aid = self.next_aid.fetch_add(1, Ordering::SeqCst) + 1;
+                self.agents.lock().unwrap().insert(
+                    aid,
+                    AgentInfo {
+                        aid,
+                        parent: 0,
+                        name: format!("stub-{aid}"),
+                        state: AgentState::Running,
+                        quota: abi::Quota::unspecified(),
+                        pid: None,
+                        exit: None,
+                        labels: BTreeMap::new(),
+                    },
+                );
+                Response::Spawned(aid)
+            }
+            Request::Wait { aid } => {
+                let mut released = self.released.lock().unwrap();
+                while !released.contains(&aid) {
+                    released = self.cv.wait(released).unwrap();
+                }
+                Response::Status(ExitStatus { code: Some(0), signal: None, reason: ExitReason::Normal })
+            }
+            Request::Info { aid } => match self.info(aid) {
+                Some(i) => Response::Info(i),
+                None => Response::Err { code: abi::ESRCH, message: "no such agent".into() },
+            },
+            Request::List => Response::List(vec![]),
+            Request::Logs { .. } => Response::Logs(String::new()),
+            Request::Suspend { .. }
+            | Request::Resume { .. }
+            | Request::Kill { .. }
+            | Request::Checkpoint { .. } => Response::Ok,
+        }
+    }
+}
+
+fn running_aid(resp: FactoryResponse) -> u32 {
+    match resp {
+        FactoryResponse::Workflow(item) => match item.status {
+            WorkItemStatus::Running { aid } => aid,
+            other => panic!("预期 Running，得到 {other:?}"),
+        },
+        other => panic!("预期 Workflow，得到 {other:?}"),
+    }
+}
+
+fn audits(resp: FactoryResponse) -> Vec<factory_core::governance::GovernanceAudit> {
+    match resp {
+        FactoryResponse::Audits(v) => v,
+        other => panic!("预期 Audits，得到 {other:?}"),
+    }
+}
+
+fn workflow_create(id: &str, ws: &Path) -> FactoryRequest {
+    FactoryRequest::WorkflowCreate {
+        id: id.into(),
+        space_id: "dept-1".into(),
+        title: "t".into(),
+        description: "d".into(),
+        workspace: ws.to_string_lossy().into_owned(),
+        line: None,
+    }
+}
+
+/// 快照与 WAL 的合并文本：压缩过也没关系，授权记录要么在快照里要么在 WAL 里。
+fn durable_text(dir: &Path) -> String {
+    let mut s = std::fs::read_to_string(dir.join("factory.state.json")).unwrap_or_default();
+    s.push_str(&std::fs::read_to_string(dir.join("factory.state.wal.jsonl")).unwrap_or_default());
+    s
+}
+
+fn wait_for_exit_recorded(dir: &Path, id: &str, aid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let FactoryResponse::Workflow(item) = call(dir, FactoryRequest::WorkflowGet { id: id.into() }) {
+            if item.last_exit.is_some_and(|e| e.aid == aid) {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("阶段 Agent aid={aid} 的退出状态在 10 秒内没有被记录");
+}
+
+#[test]
+fn state_grants_audits_and_watchers_survive_sigkill() {
+    let dir = tmp("recovery");
+    let ws = dir.join("workspaces").join("wf");
+    std::fs::write(dir.join("tools.d").join("kb-docs.toml"), PLUGIN_TOML).unwrap();
+    let stub = StubAgentd::start(&dir.join("agentd.sock"));
+
+    let mut child = spawn_factoryd(&dir);
+    wait_ready(&dir);
+
+    assert!(matches!(call(&dir, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+    let asset = AssetRecord {
+        id: "comp-a".into(),
+        kind: AssetKind::Component,
+        name: "comp-a".into(),
+        version: "1.0.0".into(),
+        rel_path: "components/comp-a".into(),
+        source_line: "component".into(),
+        shared_verified: false,
+        tags: vec![],
+    };
+    assert!(matches!(call(&dir, FactoryRequest::AssetRegister(asset)), FactoryResponse::Asset(_)));
+    assert!(matches!(call(&dir, FactoryRequest::AssetPromote { id: "comp-a".into() }), FactoryResponse::Asset(_)));
+    assert!(matches!(
+        call(
+            &dir,
+            FactoryRequest::TicketOpen {
+                id: "t-1".into(),
+                space_id: "dept-1".into(),
+                reporter: "bob".into(),
+                reporter_party: TicketParty::EndUser,
+                title: "t".into(),
+                detail: "d".into(),
+            }
+        ),
+        FactoryResponse::Ticket(_)
+    ));
+    assert!(matches!(
+        call(&dir, FactoryRequest::TicketTriage { id: "t-1".into(), ops_owner: "ops".into() }),
+        FactoryResponse::Ticket(_)
+    ));
+    assert!(matches!(
+        call(&dir, FactoryRequest::TicketResolve { id: "t-1".into(), resolution: "fixed".into() }),
+        FactoryResponse::Ticket(_)
+    ));
+    assert!(matches!(call(&dir, FactoryRequest::TicketClose { id: "t-1".into() }), FactoryResponse::Ticket(_)));
+    let aid = running_aid(call(&dir, workflow_create("wf-1", &ws)));
+    assert_eq!(aid, 1);
+    let audits_before = audits(call(&dir, FactoryRequest::AuditList));
+    assert!(!audits_before.is_empty());
+
+    // 第一次 kill -9
+    child.kill().expect("SIGKILL factoryd");
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "factoryd 应被 SIGKILL 终止: {status:?}");
+    drop(child);
+
+    let mut child = spawn_factoryd(&dir);
+    wait_ready(&dir);
+    // 审计列表必须在其它恢复核对之前读：每个带 RBAC 动作的请求（读请求走 MetricsRead）
+    // 都会追加一条审计，先读才能让“重载的条目 + 本次 AuditList 自己的一条”成立。
+    let audits_after = audits(call(&dir, FactoryRequest::AuditList));
+    assert_eq!(audits_after.len(), audits_before.len() + 1, "重载的条目 + 本次 AuditList 自己的一条");
+    assert_eq!(&audits_after[..audits_before.len()], &audits_before[..], "审计列表必须从磁盘重载");
+    match call(&dir, FactoryRequest::SpaceList) {
+        FactoryResponse::Spaces(v) => assert!(v.iter().any(|s| s.id == "dept-1"), "空间必须恢复"),
+        other => panic!("预期 Spaces，得到 {other:?}"),
+    }
+    match call(&dir, FactoryRequest::AssetSearch { kind: None, keyword: None, verified_only: true }) {
+        FactoryResponse::Assets(v) => assert_eq!(v.len(), 1, "已晋升资产必须恢复"),
+        other => panic!("预期 Assets，得到 {other:?}"),
+    }
+    match call(&dir, FactoryRequest::TicketList) {
+        FactoryResponse::Tickets(v) => assert_eq!(v[0].status, TicketStatus::Closed, "工单必须停在关闭态"),
+        other => panic!("预期 Tickets，得到 {other:?}"),
+    }
+    assert_eq!(running_aid(call(&dir, FactoryRequest::WorkflowGet { id: "wf-1".into() })), 1);
+    assert!(durable_text(&dir).contains("\"ToolGrant\":{\"aid\":1"), "授权记录必须落盘");
+
+    // 重启后等待线程已重接：放行后退出状态被记录
+    stub.release(1);
+    wait_for_exit_recorded(&dir, "wf-1", 1);
+
+    // 推进到下一阶段：旧 aid 撤销、新 aid 授权
+    let next = running_aid(call(&dir, FactoryRequest::WorkflowAdvance { id: "wf-1".into(), artifact: None }));
+    assert_eq!(next, 2);
+
+    // 第二次 kill -9
+    child.kill().expect("SIGKILL factoryd");
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "factoryd 应被 SIGKILL 终止: {status:?}");
+    drop(child);
+
+    let mut child = spawn_factoryd(&dir);
+    wait_ready(&dir);
+    assert_eq!(running_aid(call(&dir, FactoryRequest::WorkflowGet { id: "wf-1".into() })), 2);
+    let durable = durable_text(&dir);
+    assert!(durable.contains("\"ToolRevoke\":{\"aid\":1}"), "旧 aid 的撤销记录必须在: {durable}");
+    assert!(durable.contains("\"ToolGrant\":{\"aid\":2"), "新 aid 的授权记录必须在: {durable}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Linux 才有对端 pid（SO_PEERCRED），Tool Proxy 入口只在 Linux 可用。
+#[cfg(target_os = "linux")]
+#[test]
+fn restored_grant_is_visible_to_the_tool_proxy_after_sigkill() {
+    let dir = tmp("proxy-grant");
+    let ws = dir.join("workspaces").join("wf");
+    std::fs::write(dir.join("tools.d").join("kb-docs.toml"), PLUGIN_TOML).unwrap();
+    let _stub = StubAgentd::start(&dir.join("agentd.sock"));
+    let mut child = spawn_factoryd(&dir);
+    wait_ready(&dir);
+    assert!(matches!(call(&dir, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+    assert_eq!(running_aid(call(&dir, workflow_create("wf-1", &ws))), 1);
+    child.kill().expect("SIGKILL factoryd");
+    let _ = child.wait();
+    drop(child);
+
+    let mut child = spawn_factoryd(&dir);
+    wait_ready(&dir);
+    // 冒充对端 pid：把测试进程自己的 pid 写成 aid 1 与 aid 99 的属主
+    let my_pid = std::process::id();
+    for aid in [1, 99] {
+        std::fs::write(dir.join("proc").join(aid.to_string()), format!("aid={aid}\npid={my_pid}\n")).unwrap();
+    }
+    let invoke = |aid: u32| {
+        call(
+            &dir,
+            FactoryRequest::ToolProxy(factory_toolbus::ToolProxyRequest::Invoke {
+                aid,
+                slot: "kb.docs".into(),
+                method: "nope".into(),
+                arguments: serde_json::json!({}),
+            }),
+        )
+    };
+    match invoke(1) {
+        FactoryResponse::ToolProxy(factory_toolbus::ToolProxyResponse::Err { message, .. }) => {
+            assert!(message.contains("未声明方法"), "已恢复授权的 aid 应走到方法校验，而不是 ungranted: {message}");
+        }
+        other => panic!("预期 ToolProxy 拒绝，得到 {other:?}"),
+    }
+    match invoke(99) {
+        FactoryResponse::ToolProxy(factory_toolbus::ToolProxyResponse::Err { message, .. }) => {
+            assert!(message.contains("未获授权槽位"), "未授权 aid 应被 ungranted 拒绝: {message}");
+        }
+        other => panic!("预期 ToolProxy 拒绝，得到 {other:?}"),
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
