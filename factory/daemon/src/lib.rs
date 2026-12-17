@@ -379,6 +379,22 @@ enum GrantFailure {
     Persist(String),
 }
 
+/// 仍在跑的阶段 Agent：状态为 `Running`，或 `AwaitingApproval` 且没有记录过该 aid 的退出。
+/// 授权恢复（`with_executor`）与等待线程重接（`resume_watchers`）共用这一条判定。
+fn live_stage_aids(workflows: &WorkflowStore) -> BTreeSet<Aid> {
+    workflows
+        .list()
+        .into_iter()
+        .filter_map(|w| match w.status {
+            WorkItemStatus::Running { aid } => Some(aid),
+            WorkItemStatus::AwaitingApproval { aid, .. } if !w.last_exit.is_some_and(|e| e.aid == aid) => {
+                Some(aid)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E> {
     pub fn with_executor(
         runtime: R,
@@ -435,18 +451,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let tools = ToolRegistry::load_dir(&tools_dir).unwrap_or_default();
         // 恢复工具授权：只认工单——当前阶段 Agent 仍在 Running / AwaitingApproval 且没有已记录的退出。
         // 直接 DispatchTask 的授权与孤儿授权一律作废。
-        let live_aids: BTreeSet<Aid> = recovered
-            .workflows
-            .list()
-            .into_iter()
-            .filter_map(|w| match w.status {
-                WorkItemStatus::Running { aid } => Some(aid),
-                WorkItemStatus::AwaitingApproval { aid, .. } if !w.last_exit.is_some_and(|e| e.aid == aid) => {
-                    Some(aid)
-                }
-                _ => None,
-            })
-            .collect();
+        let live_aids = live_stage_aids(&recovered.workflows);
         let mut proxy = ToolProxyEngine::new(executor);
         proxy.restore_audit(tool);
         let mut dropped = 0usize;
@@ -541,6 +546,27 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
             }
         });
+    }
+
+    /// 重启后给仍在跑的阶段 Agent 重新起退出等待线程。
+    /// 判定与授权恢复共用 `live_stage_aids`；`watched` 集合保证不重复挂。
+    pub fn resume_watchers(&mut self) {
+        let live = live_stage_aids(&self.workflows);
+        let pending: Vec<(String, Aid)> = self
+            .workflows
+            .list()
+            .into_iter()
+            .filter_map(|w| {
+                let aid = match w.status {
+                    WorkItemStatus::Running { aid } | WorkItemStatus::AwaitingApproval { aid, .. } => aid,
+                    _ => return None,
+                };
+                live.contains(&aid).then(|| (w.id.clone(), aid))
+            })
+            .collect();
+        for (id, aid) in pending {
+            self.watch_stage_agent(&id, aid);
+        }
     }
 
     /// 把退出状态记到工单并写 WAL。只认当前阶段的 aid；aid 对不上、状态已终结或已有记录时丢弃。

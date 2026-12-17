@@ -93,7 +93,11 @@ fn main() {
     secure_socket(&sock_path);
 
     let svc = Arc::new(Mutex::new(svc));
-    svc.lock().unwrap().attach_watcher(&svc);
+    {
+        let mut g = svc.lock().unwrap();
+        g.attach_watcher(&svc);
+        g.resume_watchers();
+    }
     if let Ok(addr) = std::env::var("RONGOS_FACTORY_METRICS_ADDR") {
         if !addr.is_empty() {
             if let Err(e) = factoryd::http::spawn_portal_server(addr, svc.clone()) {

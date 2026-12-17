@@ -13,6 +13,7 @@ use factoryd::{FactoryRequest, FactoryResponse, FactoryService};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// 跨“重启”共享的底座替身：真实世界里 agentd 的 aid 不会因 factoryd 重启而重来，
 /// 所以同一个 `MockRuntimeClient` 要活过所有 `boot`。
@@ -485,4 +486,37 @@ fn tool_proxy_audit_entries_are_reloaded_from_disk() {
     assert_eq!(tool, vec![expected], "tool_proxy 记录必须从磁盘重载");
     let gov = audits(call(&svc, FactoryRequest::AuditList));
     assert_eq!(gov.len(), 2, "治理审计不受影响（建空间 1 条 + 本次 AuditList 1 条）");
+}
+
+#[test]
+fn watchers_are_re_attached_after_restart() {
+    let dir = tmp("watchers");
+    let ws = dir.join("workspaces").join("wf");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    assert!(matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+    let aid = running_aid(call(&svc, workflow_create("wf-1", &ws)));
+    drop(svc); // 模拟重启：旧服务连同它的等待线程一起消失
+
+    let svc = boot(&dir, &rt);
+    svc.lock().unwrap().resume_watchers();
+    rt.exit(aid, 0); // 唤醒两个等待线程：旧服务的升级弱引用失败后直接返回，新服务的写回工单
+
+    let mut recorded = false;
+    for _ in 0..40 {
+        if svc.lock().unwrap().workflows.get("wf-1").and_then(|w| w.last_exit).is_some_and(|e| e.aid == aid) {
+            recorded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(recorded, "重启后阶段 Agent 退出必须被重新接上的等待线程记录");
+    drop(svc);
+
+    let svc = boot(&dir, &rt);
+    assert_eq!(
+        svc.lock().unwrap().workflows.get("wf-1").unwrap().last_exit.map(|e| e.aid),
+        Some(aid),
+        "退出记录必须落盘"
+    );
 }
