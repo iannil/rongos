@@ -19,10 +19,18 @@ use std::time::Duration;
 /// 跨“重启”共享的底座替身：真实世界里 agentd 的 aid 不会因 factoryd 重启而重来，
 /// 所以同一个 `MockRuntimeClient` 要活过所有 `boot`。
 /// 第二个字段为 true 时 `spawn` 返回 aid 0（底座出故障；真实 agentd 从 1 开始分配）。
-/// 第三个字段是“每个 aid 接下来要依次返回的 `wait` 错误”：非空时 `wait` 先弹出一条 `Err`，
-/// 空了才委托给 `MockRuntimeClient`（阻塞到该 aid 退出）。
+/// 第三个字段是等待故障注入与调用记录，见 `WaitState`。
 #[derive(Clone, Default)]
-struct SharedRuntime(Arc<MockRuntimeClient>, bool, Arc<Mutex<BTreeMap<u32, Vec<String>>>>);
+struct SharedRuntime(Arc<MockRuntimeClient>, bool, Arc<Mutex<WaitState>>);
+
+/// `queued`：每个 aid 接下来要依次返回的 `wait` 错误，非空时 `wait` 先弹出一条 `Err`，
+/// 空了才委托给 `MockRuntimeClient`（阻塞到该 aid 退出）。
+/// `callers`：每个调用过 `wait` 的线程各记一次，用来断言终局错误没有被重试。
+#[derive(Default)]
+struct WaitState {
+    queued: BTreeMap<u32, Vec<String>>,
+    callers: Vec<std::thread::ThreadId>,
+}
 
 impl SharedRuntime {
     #[allow(dead_code)]
@@ -32,12 +40,22 @@ impl SharedRuntime {
 
     /// 给 `aid` 排上接下来依次返回的 `wait` 错误。
     fn fail_waits(&self, aid: u32, errs: Vec<String>) {
-        self.2.lock().unwrap().entry(aid).or_default().extend(errs);
+        self.2.lock().unwrap().queued.entry(aid).or_default().extend(errs);
+    }
+
+    /// 每个调用过 `wait` 的线程各调了几次。
+    fn wait_calls_by_thread(&self) -> std::collections::HashMap<std::thread::ThreadId, usize> {
+        let st = self.2.lock().unwrap();
+        let mut counts = std::collections::HashMap::new();
+        for id in &st.callers {
+            *counts.entry(*id).or_insert(0) += 1;
+        }
+        counts
     }
 
     /// `spawn` 一律返回 aid 0 的底座。
     fn spawning_zero_aid() -> Self {
-        Self(Arc::new(MockRuntimeClient::default()), true, Arc::new(Mutex::new(BTreeMap::new())))
+        Self(Arc::new(MockRuntimeClient::default()), true, Arc::new(Mutex::new(WaitState::default())))
     }
 }
 
@@ -69,8 +87,9 @@ impl RuntimeClient for SharedRuntime {
     fn wait(&self, aid: u32) -> Result<abi::ExitStatus, String> {
         // 先看排队的错误；委托给底座替身之前必须放开这把锁，否则阻塞中的等待线程会卡住 `fail_waits`。
         let queued = {
-            let mut q = self.2.lock().unwrap();
-            q.get_mut(&aid).filter(|errs| !errs.is_empty()).map(|errs| errs.remove(0))
+            let mut st = self.2.lock().unwrap();
+            st.callers.push(std::thread::current().id());
+            st.queued.get_mut(&aid).filter(|errs| !errs.is_empty()).map(|errs| errs.remove(0))
         };
         if let Some(msg) = queued {
             return Err(msg);
@@ -584,10 +603,18 @@ fn a_watcher_gives_up_when_the_agent_is_gone() {
     let svc = boot(&dir, &rt);
     svc.lock().unwrap().resume_watchers();
     rt.exit(aid, 0); // 旧服务的等待线程升级弱引用失败后直接返回
-    std::thread::sleep(Duration::from_millis(300));
+    // 睡 1 秒：若终局错误被拿来重试，第 2、3 次调用会在 200ms、600ms 后出现。
+    std::thread::sleep(Duration::from_millis(1000));
     let g = svc.lock().unwrap();
     assert!(g.workflows.get("wf-1").and_then(|w| w.last_exit).is_none(), "查无此 Agent 是终局错误，不得重试");
     assert!(!g.is_halted());
+
+    // 每个等待线程只调用一次 `wait`：旧线程取走一条终局错误或早已阻塞在替身里，新线程取走一条后放弃。
+    let calls = rt.wait_calls_by_thread();
+    assert!(!calls.is_empty(), "重接后的等待线程必须调用过 wait");
+    for (thread, n) in &calls {
+        assert_eq!(*n, 1, "终局错误不得重试：线程 {thread:?} 调用了 {n} 次 wait");
+    }
 }
 
 /// 停机后等待线程不得再写：停机那次请求的内存变更没有落盘，不能被后来的写入带进快照。

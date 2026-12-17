@@ -21,42 +21,48 @@ pub trait RuntimeClient: Send + Sync {
 #[derive(Default)]
 pub struct LocalLibrongosClient;
 
+/// `librongos::AbiError` 转成 `RuntimeClient` 的错误文本。
+/// `wait_error_is_transient` 依赖这里的 `{e:?}` 形状，改格式必须同步改它和它的测试。
+fn abi_error_text(e: librongos::AbiError) -> String {
+    format!("{e:?}")
+}
+
 impl RuntimeClient for LocalLibrongosClient {
     fn spawn(&self, spec: &AgentSpec) -> Result<Aid, String> {
-        librongos::spawn(spec).map_err(|e| format!("{e:?}"))
+        librongos::spawn(spec).map_err(abi_error_text)
     }
 
     fn suspend(&self, aid: Aid, deep: bool) -> Result<(), String> {
-        librongos::suspend(aid, deep).map_err(|e| format!("{e:?}"))
+        librongos::suspend(aid, deep).map_err(abi_error_text)
     }
 
     fn resume(&self, aid: Aid) -> Result<(), String> {
-        librongos::resume(aid).map_err(|e| format!("{e:?}"))
+        librongos::resume(aid).map_err(abi_error_text)
     }
 
     fn kill_tree(&self, aid: Aid) -> Result<(), String> {
-        librongos::kill_tree(aid).map_err(|e| format!("{e:?}"))
+        librongos::kill_tree(aid).map_err(abi_error_text)
     }
 
     fn info(&self, aid: Aid) -> Result<AgentInfo, String> {
-        librongos::info(aid).map_err(|e| format!("{e:?}"))
+        librongos::info(aid).map_err(abi_error_text)
     }
 
     fn list(&self) -> Result<Vec<AgentInfo>, String> {
-        librongos::list().map_err(|e| format!("{e:?}"))
+        librongos::list().map_err(abi_error_text)
     }
 
     fn logs(&self, aid: Aid, tail_lines: usize) -> Result<String, String> {
-        librongos::logs(aid, tail_lines).map_err(|e| format!("{e:?}"))
+        librongos::logs(aid, tail_lines).map_err(abi_error_text)
     }
 
     fn wait(&self, aid: Aid) -> Result<ExitStatus, String> {
-        librongos::wait(aid).map_err(|e| format!("{e:?}"))
+        librongos::wait(aid).map_err(abi_error_text)
     }
 }
 
 /// `wait` 的错误文本是否属于"底座暂时不可达"（连接失败、读写中断），值得重试。
-/// `LocalLibrongosClient` 把 `librongos::AbiError` 用 `{e:?}` 转成字符串：
+/// `LocalLibrongosClient` 经 `abi_error_text` 把 `librongos::AbiError` 用 `{e:?}` 转成字符串：
 /// `Io("…")` 是暂时性错误；`NoSuchAgent` / `Permission` / `Invalid` / `Again` 是终局错误。
 pub fn wait_error_is_transient(msg: &str) -> bool {
     msg.starts_with("Io(")
@@ -199,7 +205,8 @@ mod tests {
 
     #[test]
     fn wait_errors_are_split_into_transient_and_final() {
-        // `LocalLibrongosClient` 把 `librongos::AbiError` 用 `{e:?}` 转成字符串：五个变体都钉住。
+        // 走生产路径上的同一个转换函数 `abi_error_text`（`LocalLibrongosClient` 的每个方法都用它）：
+        // 五个变体都钉住。改了它的格式，这个测试必须失败。
         let cases = [
             (librongos::AbiError::Io("Connection refused".into()), true),
             (librongos::AbiError::NoSuchAgent, false),
@@ -208,7 +215,7 @@ mod tests {
             (librongos::AbiError::Again, false),
         ];
         for (e, transient) in cases {
-            let msg = format!("{e:?}");
+            let msg = abi_error_text(e);
             assert_eq!(wait_error_is_transient(&msg), transient, "{msg}");
         }
     }

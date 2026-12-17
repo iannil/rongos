@@ -48,7 +48,7 @@
 - 已停机后，`handle_uds` 与 `handle_http` 在入口一律拒绝，响应 `FactoryResponse::Err { code: abi::EIO, message }`（HTTP 503）；`authenticate_http` 返回 `Err(String)`，由 `http.rs` 转成 503。读请求同样拒绝，内存里没落盘的修改不会被任何人看到。
 - 进程退出：
   - UDS 连接线程：把响应写回客户端后检查 `is_halted()`，为真则 `exit(1)`。
-  - HTTP 连接线程：写完响应后同样检查并退出；`/healthz` 在已停机时返回 503。
+  - HTTP 连接线程：每个分支（`/`、`/index.html`、`/healthz`、`/metrics`、404、API）先看 `is_halted()`，已停机一律返回 503；写完响应后同样检查并退出。
   - 退出等待线程（`watch_stage_agent`）：`record_stage_exit` 写 WAL 失败后没有客户端可答，已停机且 `exit_on_halt` 为真时立即 `exit(1)`。
 - `exit_on_halt` 默认 false，只有 `main.rs` 调 `arm_fail_stop()` 打开。进程内测试不退出，可以断言“失败的请求返回 `EIO`，之后的请求也返回 `EIO`”。
 
@@ -64,10 +64,10 @@
 | 20 个 `persist_wal` 调用点 | 统一为 `if let Err(msg) = self.persist_wal(&op) { return FactoryResponse::Err { code: abi::EIO, message: msg }; }`；原 6 处的 `EINVAL` 改为 `EIO` |
 | 8 个 `record_audit` 调用点（`lib.rs:555, 567, 585, 623, 639, 649, 852, 863`） | 失败 → `EIO`；`authenticate_http` 仍返回 `Err(String)`，由 `http.rs` 见 `is_halted()` 转 503 |
 | Tool Proxy 分支（`lib.rs:840-847`） | `handle` 之后取走新条目逐条落盘；任一条失败 → `halt` + `EIO` |
-| `record_stage_exit` | 改为 `-> Result<(), String>`，把写 WAL 失败传出去 |
+| `record_stage_exit` | 改为 `-> Result<(), String>`，把写 WAL 失败传出去；已停机时什么都不写并返回 `Ok(())` |
 | `stage_outcome` | 改为 `-> Result<StageOutcome, String>`；4 个调用点（`lib.rs:1240, 1318, 1434, 1548`）把错误转成 `EIO` 响应 |
 | `workflow_advance` 产物分支 | `record_artifact` 的 `Err` → `EINVAL` 返回，不再丢弃 |
-| `http.rs` | `status_for_resp` 增加 `EIO → 503 Service Unavailable`；`/healthz`、`/metrics`、API 三处入口先看 `is_halted()`；写完响应后检查并 `exit(1)` |
+| `http.rs` | `status_for_resp` 增加 `EIO → 503 Service Unavailable`；每个分支（`/`、`/index.html`、`/healthz`、`/metrics`、404、API）先看 `is_halted()`，已停机回 503；写完响应后检查并 `exit(1)` |
 | `main.rs` | 每个连接 `write_msg` 之后检查 `is_halted()` 并 `exit(1)` |
 
 ### 3.3 防回归门禁
@@ -76,6 +76,7 @@
 
 - 不含 `let _ = self.persist_wal`，不含 `let _ = self.audit_log.append`；
 - 每一处 `self.persist_wal(`、`self.record_audit(`、`self.audit_log.append(` 调用都与 `if let Err(` 在同一行。
+- WAL 只能经 `wal_append` 写：`self.wal.append(` 恰好 1 处，`self.wal.compact(` 0 处。
 
 ## 4. 启动加载：读不出来就拒绝启动
 
@@ -266,7 +267,7 @@ for (aid, rec) in recovered.tool_grants {
 
 ### 9.4 真实进程（`factory/daemon/tests/h1_crash_recovery.rs`）
 
-- 用 `env!("CARGO_BIN_EXE_factoryd")` 拉起真实 factoryd，所有路径指到临时目录，不设 `RONGOS_FACTORY_METRICS_ADDR`。
+- 用 `env!("CARGO_BIN_EXE_factoryd")` 拉起真实 factoryd，所有路径指到临时目录，不设 `RONGOS_FACTORY_METRICS_ADDR`；只有 `metrics_halt_answers_503_then_the_process_exits` 设它（验证 `/metrics` 触发停机后进程退出）。
 - `actors.toml`：当前 uid 非 0 时写一条 `[[actor]] uid=… name="h1-test" role="admin"`，权限 0644。
 - `tools.d` 放一个能被该角色解析出的插件，使派发时 `resolved_slots` 非空；否则“已授权”与“未授权”在 Tool Proxy 上无法区分。
 - agentd 替身：测试内线程监听 `RONGOS_SOCK`，按 `abi::Request` 应答——`Spawn` → 递增 aid 的 `Spawned`；`Wait` → 阻塞到测试放行后回 `Status`；`Info` → `AgentInfo`；`List` → 空；`Suspend`/`Resume`/`Kill` → `Ok`；`Logs` → 空串。

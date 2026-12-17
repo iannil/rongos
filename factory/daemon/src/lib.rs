@@ -591,7 +591,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     /// 把退出状态记到工单并写 WAL。只认当前阶段的 aid；aid 对不上、状态已终结或已有记录时丢弃。
-    /// WAL 写失败返回 `Err`（服务已停机）。
+    /// 已停机时什么都不写并返回 `Ok(())`；WAL 写失败返回 `Err`（服务已停机）。
     fn record_stage_exit(&mut self, id: &str, aid: Aid, st: ExitStatus) -> Result<(), String> {
         self.watched.remove(&aid);
         // 已停机：不再写任何东西。停机那次请求的内存变更没有落盘，不能被后来的写入带进快照。
