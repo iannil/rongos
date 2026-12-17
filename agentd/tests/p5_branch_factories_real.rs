@@ -6,8 +6,8 @@
 //! 2. 特色分厂 (B) 构件式生产线 + 总厂公共资产复用：
 //!    - 在共享资源库物理目录创建 2 个真实可执行构件（biz-sensor + integ-mqtt）
 //!    - 注册资产并经总厂 AssetPromote 晋升（未晋升前正式组装被拒绝）
-//!    - 在另一项目空间下执行 AssemblyExecuteAndVerify -> 产出真实 run.sh + deployment.manifest.json
-//!      并真实执行 run.sh --healthcheck 返回 exit=0 与两构件签名输出
+//!    - 在另一项目空间下执行 AssemblyExecute -> 产出真实 run.sh + deployment.manifest.json
+//!      （宿主不执行产物；健康检查由受管 Agent 在沙箱内完成）
 
 use factory_core::assets::{AssetKind, AssetRecord};
 use factory_core::lines::{AssemblyPlan, DeployTarget, LineKind};
@@ -144,26 +144,16 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
 
     // 未晋升前禁止正式组装
     assert!(matches!(
-        svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssemblyExecuteAndVerify {
-            plan: plan.clone(),
-            require_verified: true,
-        }),
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssemblyExecute { plan: plan.clone() }),
         FactoryResponse::Err { code, .. } if code == abi::EINVAL
     ));
 
     // 经总厂晋升为公共资产后，在另一项目空间复用并真实组装 + 运行健康检查
     svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetPromote { id: "biz-sensor".into() });
     svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetPromote { id: "integ-mqtt".into() });
-    match svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssemblyExecuteAndVerify {
-        plan,
-        require_verified: true,
-    }) {
+    match svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssemblyExecute { plan }) {
         FactoryResponse::Assembled(res) => {
-            assert!(res.healthcheck_passed);
             assert!(res.manifest.ab_rollback);
-            assert!(res.healthcheck_output.contains("BIZ_SENSOR_OK:--healthcheck"));
-            assert!(res.healthcheck_output.contains("INTEG_MQTT_OK:--healthcheck"));
-            assert!(res.healthcheck_output.contains("app_healthy=edge-iot-hub"));
             assert!(PathBuf::from(&res.output_dir).join("deployment.manifest.json").is_file());
         }
         other => panic!("真实构件组装失败: {other:?}"),

@@ -7,7 +7,7 @@
 use abi::{AgentSpec, Aid, ExitStatus, MountSpec, Quota};
 use crate::auth::{ActorDirectory, TokenStore};
 use crate::cred::UdsCaller;
-use factory_core::assembler::{assemble_and_verify, AssemblyResult};
+use factory_core::assembler::{assemble, AssemblyResult};
 use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
 use factory_core::audit::{RotatingAuditLog, DEFAULT_AUDIT_MAX_BYTES};
 use factory_core::governance::{authorize, Action, ActorRole, GovernanceAudit};
@@ -172,16 +172,22 @@ pub enum FactoryRequest {
         #[serde(default = "default_true")]
         require_verified: bool,
     },
-    /// P5: 真实物理组装构件、生成可执行应用包与部署描述符，并执行 --healthcheck 验收
-    AssemblyExecuteAndVerify {
+    /// P5: 物理组装构件、生成入口脚本与部署描述符（只产出文件，不在宿主执行）
+    AssemblyExecute {
         plan: AssemblyPlan,
-        #[serde(default = "default_true")]
-        require_verified: bool,
     },
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// 组装错误到控制面错误码的映射：构件资产不存在是 ESRCH，其余是 EINVAL
+fn assembly_err(err: AssemblyError) -> FactoryResponse {
+    match err {
+        AssemblyError::NotFound(msg) => FactoryResponse::Err { code: abi::ESRCH, message: msg },
+        AssemblyError::Invalid(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+    }
 }
 
 /// 当前阶段 Agent 的状态判定结果
@@ -249,7 +255,7 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::AssetPromote { id } => Some((Action::AssetPromote, format!("asset:{id}"))),
         FactoryRequest::AssetSearch { .. } => Some((Action::MetricsRead, "asset:search".into())),
         FactoryRequest::AssemblyBuildDeployment { plan, .. }
-        | FactoryRequest::AssemblyExecuteAndVerify { plan, .. } => {
+        | FactoryRequest::AssemblyExecute { plan } => {
             Some((Action::ApproveOpsGate, format!("deploy:{}", plan.app_id)))
         }
         FactoryRequest::TicketOpen { id, .. } => Some((Action::TicketOpen, format!("ticket:{id}"))),
@@ -779,7 +785,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 if let Err(msg) = self.persist_wal(&FactoryWalOp::AssetRegister(asset.clone())) {
                     return FactoryResponse::Err { code: abi::EINVAL, message: msg };
                 }
-                FactoryResponse::Asset(asset)
+                let stored = self.assets.assets.get(&asset.id).cloned();
+                FactoryResponse::Asset(stored.unwrap_or(asset))
             }
             FactoryRequest::AssetPromote { id } => match self.assets.promote(&id).cloned() {
                 Ok(rec) => {
@@ -954,25 +961,22 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::AssemblyBuildDeployment { plan, require_verified } => {
                 match plan.build_deployment(&self.assets, require_verified) {
                     Ok(manifest) => FactoryResponse::Deployment(manifest),
-                    Err(AssemblyError::NotFound(msg)) => {
-                        FactoryResponse::Err { code: abi::ESRCH, message: msg }
-                    }
-                    Err(AssemblyError::Invalid(msg)) => {
-                        FactoryResponse::Err { code: abi::EINVAL, message: msg }
-                    }
+                    Err(err) => assembly_err(err),
                 }
             }
-            FactoryRequest::AssemblyExecuteAndVerify { plan, require_verified } => {
+            FactoryRequest::AssemblyExecute { plan } => {
                 let dist_root = self.spaces_root.join(&plan.space_id).join("dist");
-                match assemble_and_verify(
-                    &plan,
-                    &self.assets,
-                    &self.shared_root,
-                    &dist_root,
-                    require_verified,
-                ) {
+                if !dist_root.exists() {
+                    if let Err(e) = std::fs::DirBuilder::new().mode(0o750).create(&dist_root) {
+                        return FactoryResponse::Err {
+                            code: abi::EINVAL,
+                            message: format!("创建组装输出目录失败 ({}): {e}", dist_root.display()),
+                        };
+                    }
+                }
+                match assemble(&plan, &self.assets, &self.shared_root, &dist_root) {
                     Ok(res) => FactoryResponse::Assembled(res),
-                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                    Err(err) => assembly_err(err),
                 }
             }
         }

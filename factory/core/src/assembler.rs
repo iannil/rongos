@@ -1,124 +1,287 @@
-//! 特色分厂 (B) 真实构件组装与云边端部署打包执行器（P5）：
-//! - 校验构件库物理文件存在性与内容摘要
-//! - 真实组装产出可运行应用包（run.sh + components/ + deployment.manifest.json）
-//! - 真实拉起组装产物执行 --healthcheck 验证退出码为 0
+//! 特色分厂 (B) 构件组装与云边端部署打包（C4）：
+//! - 只产出文件，不执行任何命令（健康检查由受管 Agent 在沙箱内完成）
+//! - 复制构件不跟随符号链接，复制前后文件数与字节数一致
+//! - 先在临时目录组装，全部成功后原子替换旧产物
 
 use crate::assets::AssetCatalog;
-use crate::lines::{AssemblyPlan, DeploymentManifest};
+use crate::ids::{is_safe_id, is_safe_rel_path, is_safe_version};
+use crate::lines::{AssemblyError, AssemblyPlan, ComponentSummary, DeploymentManifest};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AssemblyResult {
     pub output_dir: String,
     pub manifest: DeploymentManifest,
-    pub healthcheck_passed: bool,
-    pub healthcheck_output: String,
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
-    std::fs::create_dir_all(dst)
-        .map_err(|e| format!("创建目标目录失败 ({}): {e}", dst.display()))?;
-    let mut count = 0usize;
-    let rd = std::fs::read_dir(src)
-        .map_err(|e| format!("读取构件源目录失败 ({}): {e}", src.display()))?;
-    for entry in rd.flatten() {
+/// 已通过校验的构件源目录
+struct Source {
+    id: String,
+    version: String,
+    dir: PathBuf,
+}
+
+/// 统计目录里的常规文件数与总字节数；遇到符号链接或特殊文件即报错
+fn scan_dir(root: &Path) -> Result<(u64, u64), String> {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let rd = std::fs::read_dir(root)
+        .map_err(|e| format!("读取目录失败 ({}): {e}", root.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("读取目录项失败 ({}): {e}", root.display()))?;
         let p = entry.path();
-        let target = dst.join(entry.file_name());
-        if p.is_dir() {
-            count += copy_dir_recursive(&p, &target)?;
-        } else if p.is_file() {
-            std::fs::copy(&p, &target)
-                .map_err(|e| format!("拷贝构件文件失败 ({}): {e}", p.display()))?;
-            count += 1;
+        let ft = std::fs::symlink_metadata(&p)
+            .map_err(|e| format!("读取文件属性失败 ({}): {e}", p.display()))?
+            .file_type();
+        if ft.is_dir() {
+            let (f, b) = scan_dir(&p)?;
+            files += f;
+            bytes += b;
+        } else if ft.is_file() {
+            files += 1;
+            bytes += entry
+                .metadata()
+                .map_err(|e| format!("读取文件属性失败 ({}): {e}", p.display()))?
+                .len();
+        } else {
+            return Err(format!("构件含符号链接或特殊文件，拒绝组装: {}", p.display()));
         }
     }
-    Ok(count)
+    Ok((files, bytes))
 }
 
-/// 真实执行构件组装、生成可执行入口与云边端部署描述符，并运行健康检查验收
-pub fn assemble_and_verify(
+/// 递归复制目录；只复制目录与常规文件，符号链接与特殊文件一律报错
+fn copy_dir_strict(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("创建目标目录失败 ({}): {e}", dst.display()))?;
+    let rd = std::fs::read_dir(src)
+        .map_err(|e| format!("读取构件源目录失败 ({}): {e}", src.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("读取目录项失败 ({}): {e}", src.display()))?;
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        let ft = std::fs::symlink_metadata(&p)
+            .map_err(|e| format!("读取文件属性失败 ({}): {e}", p.display()))?
+            .file_type();
+        if ft.is_dir() {
+            copy_dir_strict(&p, &target)?;
+        } else if ft.is_file() {
+            std::fs::copy(&p, &target)
+                .map_err(|e| format!("拷贝构件文件失败 ({}): {e}", p.display()))?;
+        } else {
+            return Err(format!("构件含符号链接或特殊文件，拒绝组装: {}", p.display()));
+        }
+    }
+    Ok(())
+}
+
+/// 物理组装构件、生成入口脚本与云边端部署描述符。只产出文件，不执行任何命令。
+pub fn assemble(
     plan: &AssemblyPlan,
     catalog: &AssetCatalog,
     shared_root: &Path,
     dist_root: &Path,
-    require_verified: bool,
-) -> Result<AssemblyResult, String> {
-    let manifest = plan.build_deployment(catalog, require_verified).map_err(|e| e.to_string())?;
-    let app_dir = dist_root.join(&plan.app_id);
-    if app_dir.exists() {
-        let _ = std::fs::remove_dir_all(&app_dir);
+) -> Result<AssemblyResult, AssemblyError> {
+    let mut manifest = plan.build_deployment(catalog, true)?;
+    let shared_canon = shared_root.canonicalize().map_err(|e| {
+        AssemblyError::Invalid(format!("共享资源库不可访问 ({}): {e}", shared_root.display()))
+    })?;
+    let dist_canon = dist_root.canonicalize().map_err(|e| {
+        AssemblyError::Invalid(format!("组装输出目录不可访问 ({}): {e}", dist_root.display()))
+    })?;
+    if !dist_canon.is_dir() {
+        return Err(AssemblyError::Invalid(format!(
+            "组装输出目录不是目录: {}",
+            dist_canon.display()
+        )));
     }
-    let comp_root = app_dir.join("components");
-    std::fs::create_dir_all(&comp_root)
-        .map_err(|e| format!("创建组装目录失败: {e}"))?;
 
-    let mut run_script = String::from("#!/bin/sh\nset -e\nMODE=\"${1:-run}\"\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n");
+    // 构件源目录：记录字段过白名单，物理目录是真实目录且仍在共享根内
+    let mut sources = Vec::with_capacity(plan.component_asset_ids.len());
     for id in &plan.component_asset_ids {
         let rec = catalog
             .assets
             .get(id)
-            .ok_or_else(|| format!("构件资产缺失: {id}"))?;
-        let src_dir = shared_root.join(&rec.rel_path);
-        if !src_dir.is_dir() {
-            return Err(format!(
-                "构件物理目录不存在 ({}): {}",
-                rec.id,
-                src_dir.display()
-            ));
+            .ok_or_else(|| AssemblyError::NotFound(format!("构件资产不存在: {id}")))?;
+        if rec.id != *id
+            || !is_safe_id(&rec.id, 64)
+            || !is_safe_version(&rec.version, 32)
+            || !is_safe_rel_path(&rec.rel_path, 8)
+        {
+            return Err(AssemblyError::Invalid(format!("资产记录含非法字段，拒绝组装: {id}")));
         }
-        let dst_dir = comp_root.join(&rec.id);
-        let copied = copy_dir_recursive(&src_dir, &dst_dir)?;
-        if copied == 0 {
-            return Err(format!("构件目录为空，禁止组装空构件: {}", rec.id));
+        let src = shared_canon.join(&rec.rel_path);
+        let ft = std::fs::symlink_metadata(&src)
+            .map_err(|e| {
+                AssemblyError::Invalid(format!("构件物理目录不存在 ({}): {e}", src.display()))
+            })?
+            .file_type();
+        if !ft.is_dir() {
+            return Err(AssemblyError::Invalid(format!(
+                "构件物理目录不存在或是符号链接: {}",
+                src.display()
+            )));
         }
-        let hook = dst_dir.join("hook.sh");
-        if hook.is_file() {
-            let _ = std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755));
-            run_script.push_str(&format!("sh \"$DIR/components/{}/hook.sh\" \"$MODE\"\n", rec.id));
+        let canon = src.canonicalize().map_err(|e| {
+            AssemblyError::Invalid(format!("构件物理目录不可访问 ({}): {e}", src.display()))
+        })?;
+        if canon == shared_canon || !canon.starts_with(&shared_canon) {
+            return Err(AssemblyError::Invalid(format!(
+                "构件目录越出共享资源库: {}",
+                src.display()
+            )));
+        }
+        sources.push(Source { id: rec.id.clone(), version: rec.version.clone(), dir: canon });
+    }
+
+    let app_dir = dist_canon.join(&plan.app_id);
+    let tmp = dist_canon.join(format!(".{}.tmp", plan.app_id));
+    let old = dist_canon.join(format!(".{}.old", plan.app_id));
+
+    // 上次运行在两次 rename 之间崩溃：把旧产物放回去
+    if std::fs::symlink_metadata(&old).is_ok() {
+        if std::fs::symlink_metadata(&app_dir).is_err() {
+            std::fs::rename(&old, &app_dir).map_err(|e| {
+                AssemblyError::Invalid(format!("恢复旧产物失败 ({}): {e}", old.display()))
+            })?;
         } else {
-            run_script.push_str(&format!("echo \"component_loaded={} version={}\"\n", rec.id, rec.version));
+            std::fs::remove_dir_all(&old).map_err(|e| {
+                AssemblyError::Invalid(format!("清理残留旧产物失败 ({}): {e}", old.display()))
+            })?;
         }
     }
-    run_script.push_str(&format!(
-        "echo \"app_healthy={} target={:?} ab_rollback={}\"\n",
-        plan.app_id, plan.target, manifest.ab_rollback
-    ));
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        std::fs::remove_dir_all(&tmp).map_err(|e| {
+            AssemblyError::Invalid(format!("清理残留临时目录失败 ({}): {e}", tmp.display()))
+        })?;
+    }
 
-    let entry_path: PathBuf = app_dir.join("run.sh");
-    std::fs::write(&entry_path, &run_script)
-        .map_err(|e| format!("写入 run.sh 失败: {e}"))?;
-    std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("设置 run.sh 可执行权限失败: {e}"))?;
-
-    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(app_dir.join("deployment.manifest.json"), manifest_json)
-        .map_err(|e| format!("写入 deployment.manifest.json 失败: {e}"))?;
-
-    // 真实拉起组装产物执行 --healthcheck 验收
-    let out = Command::new("/bin/sh")
-        .arg(&entry_path)
-        .arg("--healthcheck")
-        .output()
-        .map_err(|e| format!("执行组装产物健康检查失败: {e}"))?;
-    let passed = out.status.success();
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let combined = if stderr.is_empty() {
-        stdout
-    } else {
-        format!("{stdout}\n{stderr}")
+    // 在临时目录里组装
+    let built = (|| -> Result<Vec<ComponentSummary>, AssemblyError> {
+        let comp_root = tmp.join("components");
+        std::fs::create_dir_all(&comp_root).map_err(|e| {
+            AssemblyError::Invalid(format!("创建组装目录失败 ({}): {e}", comp_root.display()))
+        })?;
+        let mut summaries = Vec::with_capacity(sources.len());
+        let mut run_script = String::from(
+            "#!/bin/sh\nset -e\nMODE=\"${1:-run}\"\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n",
+        );
+        for src in &sources {
+            let (files, bytes) = scan_dir(&src.dir).map_err(AssemblyError::Invalid)?;
+            if files == 0 {
+                return Err(AssemblyError::Invalid(format!(
+                    "构件目录为空，禁止组装空构件: {}",
+                    src.id
+                )));
+            }
+            let dst = comp_root.join(&src.id);
+            copy_dir_strict(&src.dir, &dst).map_err(AssemblyError::Invalid)?;
+            let (copied_files, copied_bytes) = scan_dir(&dst).map_err(AssemblyError::Invalid)?;
+            if (copied_files, copied_bytes) != (files, bytes) {
+                return Err(AssemblyError::Invalid(format!(
+                    "构件复制前后不一致 ({}): 源 {files} 个文件 {bytes} 字节，目标 {copied_files} 个文件 {copied_bytes} 字节",
+                    src.id
+                )));
+            }
+            let hook = dst.join("hook.sh");
+            if hook.is_file() {
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).map_err(
+                    |e| {
+                        AssemblyError::Invalid(format!(
+                            "设置 hook.sh 可执行权限失败 ({}): {e}",
+                            hook.display()
+                        ))
+                    },
+                )?;
+                run_script.push_str(&format!(
+                    "sh \"$DIR/components/{}/hook.sh\" \"$MODE\"\n",
+                    src.id
+                ));
+            } else {
+                run_script.push_str(&format!(
+                    "echo \"component_loaded={} version={}\"\n",
+                    src.id, src.version
+                ));
+            }
+            summaries.push(ComponentSummary {
+                id: src.id.clone(),
+                version: src.version.clone(),
+                files,
+                bytes,
+            });
+        }
+        run_script.push_str(&format!(
+            "echo \"app_healthy={} target={:?} ab_rollback={}\"\n",
+            plan.app_id, plan.target, manifest.ab_rollback
+        ));
+        let entry = tmp.join("run.sh");
+        std::fs::write(&entry, &run_script).map_err(|e| {
+            AssemblyError::Invalid(format!("写入 run.sh 失败 ({}): {e}", entry.display()))
+        })?;
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).map_err(|e| {
+            AssemblyError::Invalid(format!("设置 run.sh 可执行权限失败 ({}): {e}", entry.display()))
+        })?;
+        Ok(summaries)
+    })();
+    let summaries = match built {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
     };
-    if !passed {
-        return Err(format!("组装产物健康检查失败: {combined}"));
+    manifest.components = summaries;
+
+    let wrote = (|| -> Result<(), AssemblyError> {
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| AssemblyError::Invalid(format!("序列化部署描述符失败: {e}")))?;
+        std::fs::write(tmp.join("deployment.manifest.json"), json)
+            .map_err(|e| AssemblyError::Invalid(format!("写入 deployment.manifest.json 失败: {e}")))
+    })();
+    if let Err(e) = wrote {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+
+    // 原子替换：旧产物先挪开，新产物就位后再删旧产物
+    let swapped = (|| -> Result<(), AssemblyError> {
+        match std::fs::symlink_metadata(&app_dir) {
+            Ok(md) => {
+                if !md.file_type().is_dir() {
+                    return Err(AssemblyError::Invalid(format!(
+                        "旧产物不是目录，拒绝替换: {}",
+                        app_dir.display()
+                    )));
+                }
+                std::fs::rename(&app_dir, &old).map_err(|e| {
+                    AssemblyError::Invalid(format!("移开旧产物失败 ({}): {e}", app_dir.display()))
+                })?;
+                if let Err(e) = std::fs::rename(&tmp, &app_dir) {
+                    let _ = std::fs::rename(&old, &app_dir);
+                    return Err(AssemblyError::Invalid(format!(
+                        "替换旧产物失败，已恢复 ({}): {e}",
+                        app_dir.display()
+                    )));
+                }
+                let _ = std::fs::remove_dir_all(&old);
+            }
+            Err(_) => {
+                std::fs::rename(&tmp, &app_dir).map_err(|e| {
+                    AssemblyError::Invalid(format!("就位组装产物失败 ({}): {e}", app_dir.display()))
+                })?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = swapped {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
     }
 
     Ok(AssemblyResult {
         output_dir: app_dir.to_string_lossy().into_owned(),
         manifest,
-        healthcheck_passed: true,
-        healthcheck_output: combined,
     })
 }
