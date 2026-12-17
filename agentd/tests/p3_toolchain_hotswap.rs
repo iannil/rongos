@@ -110,7 +110,8 @@ fn p3_real_toolchain_healthcheck_and_hot_swap() {
         tools_dir.clone(),
         dir.join("shared"),
         dir.clone(),
-    );
+    )
+    .expect("测试目录状态可加载");
     // Tool Proxy 需要对端 pid 与 aid 吻合：把 aid=1 映射到测试进程自身
     let proc_dir = dir.join("proc");
     std::fs::create_dir_all(&proc_dir).unwrap();

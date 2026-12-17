@@ -55,7 +55,8 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
         dir.join("tools.d"),
         dir.join("shared"),
         dir.clone(),
-    );
+    )
+    .expect("测试目录状态可加载");
     svc.gateway_ledger_path = fake_ledger;
     svc.tokens = factoryd::auth::TokenStore::from_entries(vec![
         (

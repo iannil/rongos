@@ -202,7 +202,8 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
         dir.join("tools.d"),
         dir.join("shared"),
         dir.clone(),
-    );
+    )
+    .expect("测试目录状态可加载");
     fsvc.proc_dir = proc_dir.clone();
     fsvc.gateway_ledger_path = ledger_path.clone();
     fsvc.tool_proxy_sock = Some(factory_sock.to_string_lossy().into_owned());

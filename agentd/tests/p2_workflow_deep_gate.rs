@@ -157,7 +157,8 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
         dir.join("tools.d"),
         dir.join("shared"),
         dir.clone(),
-    );
+    )
+    .expect("测试目录状态可加载");
     svc.proc_dir = proc_dir.clone();
     svc.gateway_ledger_path = ledger_path.clone();
     svc.worker_bundle_override = Some(worker_bundle);

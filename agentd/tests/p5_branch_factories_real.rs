@@ -47,7 +47,8 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
         dir.join("tools.d"),
         shared_root.clone(),
         dir.clone(),
-    );
+    )
+    .expect("测试目录状态可加载");
     // Tool Proxy 需要对端 pid 与 aid 吻合：把 aid=1 映射到测试进程自身
     let proc_dir = dir.join("proc");
     std::fs::create_dir_all(&proc_dir).unwrap();
