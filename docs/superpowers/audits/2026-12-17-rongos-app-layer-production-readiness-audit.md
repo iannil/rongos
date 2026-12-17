@@ -10,7 +10,7 @@
 
 ## 1. 结论
 
-**复核结论（基线 `54704d2`，详见第 10 节）**：仍是 NO-GO。C1–C4 四个阻断级缺陷已关闭；路线图 14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H1、H2（全局锁）、H3（连接）、H5 仍在，另有三处新发现（N1–N3）。
+**复核结论（基线 `54704d2`，详见第 10 节）**：仍是 NO-GO。C1–C4 四个阻断级缺陷已关闭；路线图 14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H2（全局锁）、H3（连接）、H5 仍在，另有三处新发现（N1–N3）；H1 已于 2026-12-18 在分支 `fix/h1-persistence-recovery` 关闭（未合入本地 `master`，未推送），见 10.9。
 
 **首轮结论（基线 `63ff042`）**：应用层未达到生产就绪。`factory/*` 是一套能跑通端到端演示的原型：五态流水线、DEEP 审批门禁，Tool Proxy、Web 门户都有真实进程参与的集成测试，本机 19 个单元测试全部通过。但它存在三个阻断级安全缺陷，持久化与并发方面有多处高危问题，运维交付（P6）完全未开始。路线图 P1–P5 的勾选与代码实际能力不符，已按本报告修订。
 
@@ -290,7 +290,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 
 ### 10.1 结论
 
-**仍是 NO-GO。** 控制面认证、审批门禁、组装路径的修复是真的，四个阻断级缺陷已不存在。但按路线图的发版铁律，14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H1、H2（全局锁）、H3（连接）、H5 仍在。差距不是“再补几个洞”：P3 的真实工具链、P4 的门户、P5 的可启动固件与部署引擎、P6 的安装、压测、红队都尚未实现。
+**仍是 NO-GO。** 控制面认证、审批门禁、组装路径的修复是真的，四个阻断级缺陷已不存在。但按路线图的发版铁律，14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H2（全局锁）、H3（连接）、H5 仍在；H1 已于 2026-12-18 在分支 `fix/h1-persistence-recovery` 关闭（未合入本地 `master`，未推送），见 10.9。差距不是“再补几个洞”：P3 的真实工具链、P4 的门户、P5 的可启动固件与部署引擎、P6 的安装、压测、红队都尚未实现。
 
 ### 10.2 范围与方法
 
@@ -326,7 +326,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 
 | 编号 | 复核状态 | 位置 |
 |---|---|---|
-| H1 | 仍在 | `factory/core/src/wal.rs:127`（快照损坏静默清空）；`factory/daemon/src/lib.rs:915` 等 14 处（吞掉 WAL 写入错误，首轮为 11 处）；`factory/toolbus/src/proxy.rs:348`（工具授权只在内存） |
+| H1 | 已修（分支 `fix/h1-persistence-recovery`，未合并；见 10.9） | 复核时的位置：`factory/core/src/wal.rs:127`（快照损坏静默清空）；`factory/daemon/src/lib.rs:915` 等 14 处（吞掉 WAL 写入错误，首轮为 11 处）；`factory/toolbus/src/proxy.rs:348`（工具授权只在内存） |
 | H2 | 部分修复 | stdio 超时与杀进程组已加（`factory/toolbus/src/proxy.rs:129`，默认 30 秒）；工具调用仍在全局服务锁内（`factory/daemon/src/main.rs:115`） |
 | H3 | 部分修复 | HTTP 认证与门户转义已修；连接无读超时（`factory/daemon/src/http.rs:20`）、每连接一线程且无上限（`factory/daemon/src/http.rs:124`）仍在 |
 | H4 | 已修 | 四项均已强制 |
@@ -365,10 +365,46 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 
 ### 10.8 发布前门槛（按顺序）
 
-1. H1：快照损坏报错而不是清空；处理 WAL 写入错误；工具授权与审计列表持久化；用真实 `kill -9` 做恢复测试。
+1. H1：快照损坏报错而不是清空；处理 WAL 写入错误；工具授权与审计列表持久化；用真实 `kill -9` 做恢复测试。—— 已修（分支 `fix/h1-persistence-recovery`，未合并），见 10.9。
 2. H2、H3：工具调用移出全局服务锁；HTTP 连接加超时与线程上限。
 3. N1–N3：`GovernanceCheck` 的审计记录用认证身份；`tools.d` 加载失败拒绝启动；`SpaceArchive` 在查询失败时拒绝归档。
 4. P1-1：补一次特权容器的 EROFS 实测并存档。
 5. P2：开沙箱跑一遍，跨 agentd 重启续跑，替换脚本上游。
 6. P3、P4、P5：接真实工具链、补门户、把固件与部署引擎做实；按修订后的 P5-2 在沙箱内做健康检查。
 7. P6：安装与 systemd、24h 压测、红队、双架构 CI，然后推送让 CI 真正跑一次。
+
+### 10.9 H1 修复（2026-12-18，分支 `fix/h1-persistence-recovery`）
+
+基线本地 `master` `3598ad4`，49 个提交，HEAD `8b37b9b`；未合入本地 `master`，未推送 origin。规格 `docs/superpowers/specs/2026-12-17-rongos-h1-persistence-recovery-design.md`，计划 `docs/superpowers/plans/2026-12-17-rongos-h1-persistence-recovery.md`。
+
+10.8 第 1 项的四条要求逐条对应：
+
+| 要求 | 现状 |
+|---|---|
+| 快照损坏报错而不是清空 | 快照读不出或解析失败时拒绝启动（`WalLoadError::SnapshotRead` / `SnapshotParse`），WAL 读不出同样拒绝启动；WAL 里的损坏行跳过并打印行号 |
+| 处理 WAL 写入错误 | 每一处 `persist_wal` / `wal_append` / `record_audit` / `audit_log.append` 都处理错误（源码门禁测试逐处检查）；持久化失败即停机，返回 `EIO`（HTTP 503），已停机的服务拒绝所有请求，进程以非零码退出 |
+| 工具授权与审计列表持久化 | `ToolGrant` / `ToolRevoke` 进 WAL，重启后只为仍在跑的阶段 Agent 恢复授权；治理审计与 Tool Proxy 审计从 `audit.jsonl` 尾部重载，内存列表封顶 |
+| 真实 `kill -9` 恢复测试 | `factory/daemon/tests/h1_crash_recovery.rs`：真实 factoryd 进程加 agentd 替身，5 条（macOS 4 条），覆盖状态、授权、审计列表与监视线程跨 SIGKILL 恢复 |
+
+同一分支上补齐的相关行为：
+
+- 压缩幂等：快照带 `compaction_id`，WAL 里写标记行，重放只认最后一条与快照匹配的标记。
+- WAL 撕裂尾行在追加前补换行。
+- 重启后重接阶段退出等待线程（`resume_watchers`）；底座暂时不可达时退避重试，终局错误放弃并打一行日志。
+- 停机后等待线程不再写。
+- HTTP 每个分支在已停机时回 503，并在写完响应后退出。
+
+验证：macOS 本机 `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline` 138 通过、0 失败、0 警告；容器 `make test-cargo` `exit=0`，241 通过、0 失败、2 忽略（日志 `docs/superpowers/audits/evidence/h1-fix-make-test-cargo-2026-12-17.log`，树 `f1586a6`）。整分支终审 0 Critical、1 Important、9 Minor；一轮修复后范围复审判定五项全修，无新增 Critical 或 Important。
+
+残余风险（规格 §10 的要点）：
+
+- spawn 成功但工单或授权记录未落盘即崩溃：底座上留下控制面不知道的 Agent，它在重启后没有授权。
+- Tool Proxy 的审计在工具执行之后写：触发停机的那次调用只出现在 stderr。
+- 停机期间已退出、超过底座 10 秒僵尸窗口的 Agent：重启后查不到退出状态，仍需人工重试或驳回。
+- WAL 文件首次创建后不 fsync 父目录：进程崩溃不受影响，断电时可能丢第一条记录。
+- 审计列表重启重载只读 `audit.jsonl`，不读轮转后的 `.1`；尾部窗口按行数取、不区分类型。
+- 授权恢复依赖 agentd 的 aid 不复用，而 aid 单调递增依赖 agentd 的运行时快照存活；快照丢失后 aid 可能被分配给另一个 Agent，暴露面限于工单登记为当前阶段 Agent 的 aid。
+- `token_add` 写 `tokens.toml` 失败仍返回 `EINVAL`、不停机；`AssetRegister` 回读为 `None` 时内存领先磁盘且不停机（实际不可达）；状态目录没有独占锁。
+- 真实进程测试里 factoryd 与测试同 uid 运行；Tool Proxy 黑盒只在 Linux 容器门禁里跑。
+
+偏离计划的一处：为让容器门禁重新编译通过，改了 agentd 的五个测试文件（`ad850c4`，只加 `.expect(...)`），agentd 生产代码未动。
