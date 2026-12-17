@@ -1146,6 +1146,15 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             },
             None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
         };
+        match self.stage_outcome(id, aid) {
+            StageOutcome::Running => {}
+            ref other => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("在途挂起只对运行中的阶段 Agent 有效，aid={aid} 当前 {other:?}；已退出的阶段请用 WorkflowAdvance 进入出口门禁"),
+                };
+            }
+        }
         if let Err(msg) = self.runtime.suspend(aid, true) {
             return FactoryResponse::Err { code: abi::EINVAL, message: format!("DEEP 挂起失败: {msg}") };
         }
@@ -1215,13 +1224,44 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             },
             None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
         };
-        if let Err(msg) = self.runtime.resume(aid) {
-            return FactoryResponse::Err { code: abi::EINVAL, message: format!("DEEP 恢复失败: {msg}") };
-        }
+        let resumed = match self.stage_outcome(id, aid) {
+            StageOutcome::Suspended => {
+                if let Err(msg) = self.runtime.resume(aid) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message: format!("DEEP 恢复失败: {msg}") };
+                }
+                true
+            }
+            StageOutcome::Exited(ex) if exit_is_ok(&ex) => false,
+            StageOutcome::Exited(ex) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!(
+                        "阶段 Agent aid={} 异常退出（code={:?}, signal={:?}, reason={:?}），不可放行，请驳回",
+                        ex.aid, ex.code, ex.signal, ex.reason
+                    ),
+                };
+            }
+            StageOutcome::Running => {
+                return FactoryResponse::Err {
+                    code: abi::EAGAIN,
+                    message: format!("阶段 Agent aid={aid} 仍在运行（挂起尚未生效），暂不能审批"),
+                };
+            }
+            StageOutcome::Unknown => {
+                return FactoryResponse::Err {
+                    code: abi::EAGAIN,
+                    message: format!("无法确认阶段 Agent aid={aid} 的退出状态，请驳回"),
+                };
+            }
+        };
         let event = StageEvent {
             stage,
             action: "gate_approved".into(),
-            detail: format!("审批人 {approver} 放行，已 resume aid={aid}"),
+            detail: if resumed {
+                format!("审批人 {approver} 放行，已 resume aid={aid}（在途挂起）")
+            } else {
+                format!("审批人 {approver} 放行阶段 {stage:?}（出口门禁）")
+            },
             ts_ms: now_ms(),
         };
         if let Some(item) = self.workflows.get_mut(id) {
@@ -1234,7 +1274,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             status: WorkItemStatus::Running { aid },
             event,
         });
-        self.workflow_advance(id, None)
+        if resumed {
+            return FactoryResponse::Workflow(self.workflows.get(id).unwrap().clone());
+        }
+        self.advance_to_next(id, aid)
     }
 
     fn workflow_reject_gate(&mut self, id: &str, reason: String) -> FactoryResponse {
@@ -1327,6 +1370,30 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     };
                 }
             }
+        }
+        if profile_for(primary_role_for_stage(cur_stage)).requires_approval {
+            let gate_name = if cur_stage == Stage::OpsMaintain { "运维门禁" } else { "设计门禁" };
+            let status = WorkItemStatus::AwaitingApproval {
+                aid: prev_aid,
+                gate_reason: format!("阶段 {cur_stage:?} 已完成，等待{gate_name}审批"),
+            };
+            let event = StageEvent {
+                stage: cur_stage,
+                action: "gate_reached".into(),
+                detail: format!("阶段 Agent aid={prev_aid} 正常退出，进入{gate_name}待审"),
+                ts_ms: now_ms(),
+            };
+            let item = self.workflows.get_mut(id).unwrap();
+            item.status = status.clone();
+            item.history.push(event.clone());
+            let out = item.clone();
+            let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+                id: id.to_string(),
+                stage: cur_stage,
+                status,
+                event,
+            });
+            return FactoryResponse::Workflow(out);
         }
         self.advance_to_next(id, prev_aid)
     }
@@ -1686,48 +1753,168 @@ mod tests {
 
     #[test]
     fn a2_five_stage_workflow_deep_gate_tool_proxy_and_assets_e2e() {
-        let dir = std::env::temp_dir().join(format!("rongos-a2-e2e-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut svc = mk_svc(&dir);
-        let ws = dir.join("workspaces").join("wf-101");
-        std::fs::create_dir_all(&ws).unwrap();
+        let (dir, mut svc, ws) = wf_env("a2-e2e");
+        svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::ToolRegister(stdio_plugin("scm-git", "scm.git", "status")),
+        );
 
-        svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
-            id: "dept-1".into(),
-            name: "研发总厂".into(),
-            parent_id: None,
-            kind: SpaceKind::Department,
-            quota: Quota { tokens: 200_000, ..Quota::unspecified() },
-            shared_assets: vec!["kb".into()],
-            allowed_slots: vec![],
-        }));
-        svc.handle_uds(UdsCaller::root(None), FactoryRequest::ToolRegister(stdio_plugin("scm-git", "scm.git", "status")));
-
-        let _ = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowCreate {
-            id: "wf-101".into(),
-            space_id: "dept-1".into(),
-            title: "开发嵌入式心跳模块".into(),
-            description: "含 4A 评审与自动化测试".into(),
-            workspace: ws.to_string_lossy().into_owned(),
-            line: Some("embedded".into()),
-        });
-        let _ = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "wf-101".into(), artifact: None });
-        let _ = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowPauseForGate {
-            id: "wf-101".into(),
-            gate_reason: "等待 4A 评审".into(),
-        });
-        assert_eq!(*svc.runtime.suspended.lock().unwrap(), vec![(2, true)]);
-
+        let aid1 = wf_create(&mut svc, "wf-101", "开发嵌入式心跳模块", "含 4A 评审与自动化测试", &ws, Some("embedded"));
+        svc.runtime.exit(aid1, 0);
         let _ = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowAdvance { id: "wf-101".into(), artifact: None },
+        );
+        let aid2 = match svc.workflows.get("wf-101").unwrap().status {
+            WorkItemStatus::Running { aid } => aid,
+            ref other => panic!("预期 Running，得到 {other:?}"),
+        };
+        assert_eq!(aid2, 2);
+
+        // 在途：DEEP 挂起 -> 待审
+        svc.runtime.set_state(aid2, abi::AgentState::Running);
+        let paused = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowPauseForGate { id: "wf-101".into(), gate_reason: "等待 4A 评审".into() },
+        );
+        assert!(
+            matches!(paused, FactoryResponse::Workflow(ref item) if matches!(item.status, WorkItemStatus::AwaitingApproval { .. })),
+            "{paused:?}"
+        );
+        assert_eq!(*svc.runtime.suspended.lock().unwrap(), vec![(aid2, true)]);
+
+        // 挂起生效后审批：只恢复，不推进、不派发新 Agent
+        svc.runtime.set_state(aid2, abi::AgentState::Suspended { deep: true });
+        let approved = svc.handle_uds(
             UdsCaller::root(None),
             FactoryRequest::WorkflowApproveGate { id: "wf-101".into() },
         );
-        assert_eq!(*svc.runtime.resumed.lock().unwrap(), vec![2]);
+        assert!(
+            matches!(approved, FactoryResponse::Workflow(ref item) if item.status == WorkItemStatus::Running { aid: aid2 }),
+            "{approved:?}"
+        );
+        assert_eq!(*svc.runtime.resumed.lock().unwrap(), vec![aid2]);
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(), 2, "在途审批不得派发新 Agent");
         let history = &svc.workflows.get("wf-101").unwrap().history;
         assert!(
             history.iter().any(|e| e.detail.contains("审批人 root")),
             "审批人必须是认证身份: {history:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_stages_enter_awaiting_approval_and_only_the_right_role_advances() {
+        let (dir, mut svc, ws) = wf_env("c3-gate");
+        svc.actors = ActorDirectory::from_entries(vec![
+            (1001, "dev-bob".into(), ActorRole::Developer),
+            (1002, "arch-alice".into(), ActorRole::Architect),
+        ])
+        .unwrap();
+        let advance = |svc: &mut FactoryService<MockRuntimeClient, MockExec>| {
+            svc.handle_uds(
+                UdsCaller::root(None),
+                FactoryRequest::WorkflowAdvance { id: "wf-1".into(), artifact: None },
+            )
+        };
+        let approve = |svc: &mut FactoryService<MockRuntimeClient, MockExec>, uid: u32| {
+            svc.handle_uds(
+                UdsCaller { uid, gid: uid, pid: None },
+                FactoryRequest::WorkflowApproveGate { id: "wf-1".into() },
+            )
+        };
+        let running_aid = |svc: &FactoryService<MockRuntimeClient, MockExec>| match svc.workflows.get("wf-1").unwrap().status {
+            WorkItemStatus::Running { aid } => aid,
+            ref other => panic!("预期 Running，得到 {other:?}"),
+        };
+
+        let aid1 = wf_create(&mut svc, "wf-1", "t", "d", &ws, None);
+        svc.runtime.exit(aid1, 0);
+        assert!(matches!(advance(&mut svc), FactoryResponse::Workflow(_)));
+        let aid2 = running_aid(&svc);
+        assert_eq!(svc.workflows.get("wf-1").unwrap().current_stage, Stage::ArchDesign);
+
+        // 架构设计态正常退出 -> 出口门禁，不派发新 Agent
+        svc.runtime.exit(aid2, 0);
+        let gated = advance(&mut svc);
+        assert!(
+            matches!(gated, FactoryResponse::Workflow(ref item) if matches!(item.status, WorkItemStatus::AwaitingApproval { aid, .. } if aid == aid2)),
+            "{gated:?}"
+        );
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(), 2, "门禁不得派发新 Agent");
+        assert!(svc.workflows.get("wf-1").unwrap().history.iter().any(|e| e.action == "gate_reached"));
+
+        // 待审时推进被拒
+        let again = advance(&mut svc);
+        assert!(matches!(again, FactoryResponse::Err { code, .. } if code == abi::EINVAL), "{again:?}");
+
+        // Developer 越权审批 -> EPERM；Architect 审批 -> 推进到开发构建态
+        let dev = approve(&mut svc, 1001);
+        assert!(matches!(dev, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{dev:?}");
+        match approve(&mut svc, 1002) {
+            FactoryResponse::Workflow(item) => {
+                assert_eq!(item.current_stage, Stage::DevBuild);
+                assert_eq!(item.status, WorkItemStatus::Running { aid: 3 });
+            }
+            other => panic!("Architect 审批应推进，得到 {other:?}"),
+        }
+
+        // 开发构建态、质量验证态不是门禁，正常退出即推进
+        for expected in [Stage::QualityVerify, Stage::OpsMaintain] {
+            let aid = running_aid(&svc);
+            svc.runtime.exit(aid, 0);
+            match advance(&mut svc) {
+                FactoryResponse::Workflow(item) => assert_eq!(item.current_stage, expected),
+                other => panic!("预期推进到 {expected:?}，得到 {other:?}"),
+            }
+        }
+
+        // 运维门禁：只有运维角色能放行
+        let aid5 = running_aid(&svc);
+        svc.runtime.exit(aid5, 0);
+        assert!(matches!(advance(&mut svc), FactoryResponse::Workflow(ref item) if matches!(item.status, WorkItemStatus::AwaitingApproval { .. })));
+        assert!(matches!(approve(&mut svc, 1001), FactoryResponse::Err { code, .. } if code == abi::EPERM));
+        assert!(matches!(approve(&mut svc, 1002), FactoryResponse::Err { code, .. } if code == abi::EPERM));
+        let done = approve(&mut svc, 0);
+        assert!(matches!(done, FactoryResponse::Workflow(ref item) if item.status == WorkItemStatus::Completed), "{done:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_needs_a_running_agent_and_approval_of_a_failed_stage_is_refused() {
+        let (dir, mut svc, ws) = wf_env("c3-pause");
+        let aid1 = wf_create(&mut svc, "wf-1", "t", "d", &ws, None);
+
+        // 已退出的 Agent 不能在途挂起
+        svc.runtime.exit(aid1, 0);
+        let late = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowPauseForGate { id: "wf-1".into(), gate_reason: "x".into() },
+        );
+        assert!(matches!(late, FactoryResponse::Err { code, .. } if code == abi::EINVAL), "{late:?}");
+        assert!(svc.runtime.suspended.lock().unwrap().is_empty());
+
+        // 在途挂起后 Agent 异常退出 -> 审批被拒，只能驳回
+        let _ = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "wf-1".into(), artifact: None });
+        let aid2 = match svc.workflows.get("wf-1").unwrap().status {
+            WorkItemStatus::Running { aid } => aid,
+            ref other => panic!("预期 Running，得到 {other:?}"),
+        };
+        svc.runtime.set_state(aid2, abi::AgentState::Running);
+        let _ = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowPauseForGate { id: "wf-1".into(), gate_reason: "等待评审".into() },
+        );
+        svc.runtime.exit(aid2, 9);
+        let refused = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowApproveGate { id: "wf-1".into() });
+        assert!(matches!(refused, FactoryResponse::Err { code, .. } if code == abi::EINVAL), "{refused:?}");
+        assert!(svc.runtime.resumed.lock().unwrap().is_empty());
+        assert!(matches!(
+            svc.workflows.get("wf-1").unwrap().status,
+            WorkItemStatus::AwaitingApproval { .. }
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
