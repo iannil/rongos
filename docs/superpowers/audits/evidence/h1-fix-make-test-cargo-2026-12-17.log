@@ -1,3 +1,4 @@
+# make test-cargo | run 2026-12-18 | tree ad850c4 (branch fix/h1-persistence-recovery, tracked tree clean) | command: { make test-cargo; echo "exit=$?"; }
 docker run --rm --platform linux/amd64 -v /Users/rong.zhu/Code/zhurong/rongos:/w -v $HOME/.cargo/registry:/usr/local/cargo/registry -w /w rongos/build sh -c 'rustup target add x86_64-unknown-linux-musl && cargo build -p agent-echo -p agent-longrun -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health -p agent-worker -p factory-toolbus --target x86_64-unknown-linux-musl --offline && cargo test --target x86_64-unknown-linux-musl --offline'
 info: component rust-std for target x86_64-unknown-linux-musl is up to date
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.41s
