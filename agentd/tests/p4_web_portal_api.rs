@@ -10,11 +10,18 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn http_call(port: u16, method: &str, path: &str, role: &str, body: Option<&str>) -> (u16, String) {
+fn http_call(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
     let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
     let payload = body.unwrap_or("");
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Rongos-Actor: tester\r\nX-Rongos-Role: {role}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default(),
         payload.len()
     );
     s.write_all(req.as_bytes()).unwrap();
@@ -50,6 +57,24 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
         dir.clone(),
     );
     svc.gateway_ledger_path = fake_ledger;
+    svc.tokens = factoryd::auth::TokenStore::from_entries(vec![
+        (
+            factory_toolbus::sha256::sha256_hex(b"admin-token"),
+            "tester".into(),
+            factory_core::governance::ActorRole::Admin,
+        ),
+        (
+            factory_toolbus::sha256::sha256_hex(b"dev-token"),
+            "tester".into(),
+            factory_core::governance::ActorRole::Developer,
+        ),
+        (
+            factory_toolbus::sha256::sha256_hex(b"user-token"),
+            "tester".into(),
+            factory_core::governance::ActorRole::EndUser,
+        ),
+    ])
+    .unwrap();
     // 预置 1 条带真实时间戳的历史已完成工单，验证 avg_lead_time_ms 与历史定价校准
     let t0 = now_ms().saturating_sub(5000);
     svc.workflows
@@ -78,25 +103,27 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
     std::thread::sleep(Duration::from_millis(50));
 
     // 1. GET / 返回真实 Web 门户 HTML
-    let (st, html) = http_call(port, "GET", "/", "end_user", None);
+    let (st, html) = http_call(port, "GET", "/", None, None);
     assert_eq!(st, 200);
     assert!(html.contains("RongOS 软件工厂"), "应返回门户 HTML");
 
     // 2. POST /api/v1/spaces：Developer 越权返回 403 Forbidden
     let space_json = r#"{"id":"dept-web","name":"Web部门","parent_id":null,"kind":"department","quota":{"cpu_ms":0,"mem_bytes":0,"wall_ms":0,"tokens":100000,"pids_max":0,"disk_bytes":0},"shared_assets":[],"allowed_slots":[]}"#;
-    let (st_deny, _) = http_call(port, "POST", "/api/v1/spaces", "developer", Some(space_json));
+    let (st_anon, _) = http_call(port, "POST", "/api/v1/spaces", None, Some(space_json));
+    assert_eq!(st_anon, 401, "无令牌必须返回 401");
+    let (st_deny, _) = http_call(port, "POST", "/api/v1/spaces", Some("dev-token"), Some(space_json));
     assert_eq!(st_deny, 403, "Developer 越权建空间必须返回 403");
 
     // Admin 创建空间成功，GET /api/v1/spaces 可查到
-    let (st_ok, _) = http_call(port, "POST", "/api/v1/spaces", "admin", Some(space_json));
+    let (st_ok, _) = http_call(port, "POST", "/api/v1/spaces", Some("admin-token"), Some(space_json));
     assert_eq!(st_ok, 200);
-    let (st_ls, ls_body) = http_call(port, "GET", "/api/v1/spaces", "end_user", None);
+    let (st_ls, ls_body) = http_call(port, "GET", "/api/v1/spaces", Some("user-token"), None);
     assert_eq!(st_ls, 200);
     assert!(ls_body.contains("dept-web"));
 
     // 3. POST /api/v1/price：验证历史账本校准生效（100k 基准与 40k 历史混合 = 70k）
     let price_req = r#"{"complexity":"medium","line":"main","reusable_assets":0,"unit_price_per_1k_tokens_cny":0.002}"#;
-    let (st_pr, pr_body) = http_call(port, "POST", "/api/v1/price", "end_user", Some(price_req));
+    let (st_pr, pr_body) = http_call(port, "POST", "/api/v1/price", Some("user-token"), Some(price_req));
     assert_eq!(st_pr, 200);
     let pr: serde_json::Value = serde_json::from_str(&pr_body).unwrap();
     assert_eq!(pr["Pricing"]["calibrated_from_history"], serde_json::json!(true));
@@ -104,13 +131,13 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
     assert_eq!(pr["Pricing"]["estimated_tokens"], serde_json::json!(70_000));
 
     // 4. GET /api/v1/efficiency 与 GET /metrics 校验真实平均交付周期与空间 Token
-    let (st_ef, ef_body) = http_call(port, "GET", "/api/v1/efficiency", "end_user", None);
+    let (st_ef, ef_body) = http_call(port, "GET", "/api/v1/efficiency", Some("user-token"), None);
     assert_eq!(st_ef, 200);
     let ef: serde_json::Value = serde_json::from_str(&ef_body).unwrap();
     assert_eq!(ef["Efficiency"]["avg_lead_time_ms"], serde_json::json!(5000));
     assert_eq!(ef["Efficiency"]["tokens_by_space"]["dept-web"], serde_json::json!(40000));
 
-    let (st_m, metrics) = http_call(port, "GET", "/metrics", "end_user", None);
+    let (st_m, metrics) = http_call(port, "GET", "/metrics", Some("user-token"), None);
     assert_eq!(st_m, 200);
     assert!(metrics.contains("rongos_factory_avg_lead_time_ms 5000"));
     assert!(metrics.contains("rongos_factory_space_tokens_total{space=\"dept-web\"} 40000"));

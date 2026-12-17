@@ -17,6 +17,7 @@ pub enum ActorRole {
 pub enum Action {
     SpaceManage,
     ToolManage,
+    TokenManage,
     WorkflowCreate,
     WorkflowAdvance,
     ApproveDesignGate,
@@ -33,7 +34,8 @@ pub enum Action {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct GovernanceAudit {
     pub actor: String,
-    pub actor_role: ActorRole,
+    /// None 表示未认证的调用方（未登记的 uid、认证失败的 HTTP 请求）。
+    pub actor_role: Option<ActorRole>,
     pub action: Action,
     pub target: String,
     pub allowed: bool,
@@ -92,5 +94,7 @@ mod tests {
         assert!(authorize(ActorRole::OpsEngineer, Action::ApproveOpsGate).is_ok());
         assert!(authorize(ActorRole::EndUser, Action::TicketOpen).is_ok());
         assert!(authorize(ActorRole::EndUser, Action::WorkflowCreate).is_err());
+        assert!(authorize(ActorRole::Admin, Action::TokenManage).is_ok());
+        assert!(authorize(ActorRole::Developer, Action::TokenManage).is_err());
     }
 }

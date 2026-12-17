@@ -1,14 +1,13 @@
 //! C1 回归：worker 视角经真实 factoryd UDS 调用 Tool Proxy。
 //! 越权槽位、未声明方法、越界路径、非法参数必须被拒并落审计；合法方法仍成功。
-//! macOS 上 `peer_cred` 返回 None，PID→AID 防伪不参与；Linux 上经 /proc 映射校验测试进程自身。
+//! macOS 上 getpeereid 取不到 pid，测试监听线程改用测试进程自身的 pid；Linux 上用真实 SO_PEERCRED。
 
-use factory_core::governance::ActorRole;
 use factory_core::roles::Stage;
 use factory_toolbus::{
     MethodKind, ToolMethod, ToolPlugin, ToolPolicy, ToolProxyRequest, ToolProxyResponse, ToolRoot,
     ToolTransport,
 };
-use factoryd::{AuthenticatedRequest, FactoryRequest, FactoryResponse, FactoryService};
+use factoryd::{cred::UdsCaller, FactoryRequest, FactoryResponse, FactoryService};
 use std::collections::BTreeMap;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -65,16 +64,12 @@ fn invoke(
     let mut s = UnixStream::connect(sock).unwrap();
     abi::write_msg(
         &mut s,
-        &AuthenticatedRequest {
-            actor: format!("agent-{aid}"),
-            actor_role: ActorRole::Developer,
-            request: FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
-                aid,
-                slot: slot.into(),
-                method: method.into(),
-                arguments,
-            }),
-        },
+        &FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
+            aid,
+            slot: slot.into(),
+            method: method.into(),
+            arguments,
+        }),
     )
     .unwrap();
     match abi::read_msg::<FactoryResponse>(&mut s).unwrap() {
@@ -180,7 +175,10 @@ fn c1_capability_model_blocks_escape_and_keeps_safe_tools_working() {
             )],
         ),
     ] {
-        assert!(matches!(svc.handle(FactoryRequest::ToolRegister(plugin)), FactoryResponse::Ok));
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::ToolRegister(plugin)),
+            FactoryResponse::Ok
+        ));
     }
     svc.proxy.grant(
         1,
@@ -198,9 +196,12 @@ fn c1_capability_model_blocks_escape_and_keeps_safe_tools_working() {
             let Ok(mut s) = stream else { continue };
             let svc = shared.clone();
             std::thread::spawn(move || {
-                let pid = factoryd::cred::peer_cred(&s).map(|c| c.pid);
-                let Ok(req) = abi::read_msg::<AuthenticatedRequest>(&mut s) else { return };
-                let resp = svc.lock().unwrap().handle_authenticated(pid, req);
+                let caller = match factoryd::cred::peer_caller(&s) {
+                    Some(c) if c.pid.is_some() => c,
+                    _ => UdsCaller::root(Some(std::process::id())),
+                };
+                let Ok(req) = abi::read_msg::<FactoryRequest>(&mut s) else { return };
+                let resp = svc.lock().unwrap().handle_uds(caller, req);
                 let _ = abi::write_msg(&mut s, &resp);
             });
         }

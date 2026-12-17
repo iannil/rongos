@@ -1,4 +1,4 @@
-//! Linux SO_PEERCRED 身份提取与 /proc/fs/agents/<aid> PID→AID 防伪反查（P1）
+//! Linux SO_PEERCRED / BSD getpeereid 身份提取（uid、gid、pid）与 /proc/fs/agents/<aid> PID→AID 防伪反查（C2）
 //! 与 gateway/src/cred.rs 同构：杜绝沙箱内 Agent 谎报 aid 盗用他人工具槽位。
 
 use abi::Aid;
@@ -47,43 +47,6 @@ pub fn peer_caller(stream: &UnixStream) -> Option<UdsCaller> {
     let (mut uid, mut gid) = (0u32, 0u32);
     let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
     (rc == 0).then_some(UdsCaller { uid, gid, pid: None })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PeerCred {
-    pub pid: u32,
-    pub uid: u32,
-    pub gid: u32,
-}
-
-#[cfg(target_os = "linux")]
-pub fn peer_cred(stream: &UnixStream) -> Option<PeerCred> {
-    use std::os::unix::io::AsRawFd;
-    let mut ucred = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut ucred as *mut libc::ucred as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if rc == 0 && ucred.pid > 0 {
-        Some(PeerCred {
-            pid: ucred.pid as u32,
-            uid: ucred.uid,
-            gid: ucred.gid,
-        })
-    } else {
-        None
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn peer_cred(_stream: &UnixStream) -> Option<PeerCred> {
-    None
 }
 
 /// 校验给定 pid 是否属于 /proc/fs/agents/<aid> 中的目标 aid

@@ -2,11 +2,12 @@
 //! - GET  /                     -> 内嵌 Web 可视化门户与大盘（factory/web/index.html）
 //! - GET  /healthz              -> 200 ok
 //! - GET  /metrics              -> Prometheus 文本指标
-//! - GET/POST /api/v1/...       -> 全部经 `handle_authenticated` 强制 RBAC 鉴权与审计落盘
+//! - GET/POST /api/v1/...       -> 全部经 Bearer 令牌认证 + 强制 RBAC 鉴权与审计落盘
+//!
+//! 免令牌的只有门户页面与 `/healthz`；`/metrics` 与全部 `/api/v1/*` 都要 `Authorization: Bearer <令牌>`。
 
-use crate::{AuthenticatedRequest, FactoryRequest, FactoryResponse, FactoryService};
-use factory_core::governance::ActorRole;
-use factory_core::metrics::{EfficiencySnapshot, PricingRequest};
+use crate::{FactoryRequest, FactoryResponse, FactoryService};
+use factory_core::metrics::PricingRequest;
 use factory_core::runtime::RuntimeClient;
 use factory_core::space::Space;
 use factory_toolbus::proxy::ToolExecutor;
@@ -16,17 +17,7 @@ use std::sync::{Arc, Mutex};
 
 const PORTAL_HTML: &str = include_str!("../../web/index.html");
 
-fn parse_role(s: &str) -> ActorRole {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "admin" => ActorRole::Admin,
-        "architect" => ActorRole::Architect,
-        "developer" => ActorRole::Developer,
-        "ops" | "ops_engineer" => ActorRole::OpsEngineer,
-        _ => ActorRole::EndUser,
-    }
-}
-
-fn read_http(stream: &mut std::net::TcpStream) -> (String, String, String, ActorRole, String) {
+fn read_http(stream: &mut std::net::TcpStream) -> (String, String, Option<String>, String) {
     let mut buf = [0u8; 4096];
     let mut got = Vec::new();
     let mut hdr_end = None;
@@ -46,7 +37,7 @@ fn read_http(stream: &mut std::net::TcpStream) -> (String, String, String, Actor
         }
     }
     let Some(end) = hdr_end else {
-        return (String::new(), String::new(), "anon".into(), ActorRole::EndUser, String::new());
+        return (String::new(), String::new(), None, String::new());
     };
     let hdrs = String::from_utf8_lossy(&got[..end]).into_owned();
     let mut lines = hdrs.lines();
@@ -56,16 +47,13 @@ fn read_http(stream: &mut std::net::TcpStream) -> (String, String, String, Actor
     let path = parts.next().unwrap_or("/").to_string();
 
     let mut cl: usize = 0;
-    let mut actor = "http-anon".to_string();
-    let mut role = ActorRole::EndUser;
+    let mut authorization = None;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 cl = v.trim().parse().unwrap_or(0).min(1024 * 1024);
-            } else if k.eq_ignore_ascii_case("x-rongos-actor") {
-                actor = v.trim().to_string();
-            } else if k.eq_ignore_ascii_case("x-rongos-role") {
-                role = parse_role(v);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                authorization = Some(v.trim().to_string());
             }
         }
     }
@@ -76,7 +64,7 @@ fn read_http(stream: &mut std::net::TcpStream) -> (String, String, String, Actor
         }
     }
     let body = String::from_utf8_lossy(&got[end..(end + cl).min(got.len())]).into_owned();
-    (method, path, actor, role, body)
+    (method, path, authorization, body)
 }
 
 fn write_http(stream: &mut std::net::TcpStream, status: &str, ctype: &str, body: &str) {
@@ -115,7 +103,7 @@ where
             let svc = svc.clone();
             std::thread::spawn(move || {
                 let mut s = stream;
-                let (method, path, actor, actor_role, body) = read_http(&mut s);
+                let (method, path, authorization, body) = read_http(&mut s);
                 match (method.as_str(), path.as_str()) {
                     ("GET", "/") | ("GET", "/index.html") => {
                         write_http(&mut s, "200 OK", "text/html; charset=utf-8", PORTAL_HTML);
@@ -126,8 +114,20 @@ where
                         return;
                     }
                     ("GET", "/metrics") => {
-                        let text = svc.lock().unwrap().efficiency_snapshot().render_prometheus();
-                        write_http(&mut s, "200 OK", "text/plain; version=0.0.4; charset=utf-8", &text);
+                        let mut g = svc.lock().unwrap();
+                        let text = match g.authenticate_http(authorization.as_deref()) {
+                            Ok(_) => Some(g.efficiency_snapshot().render_prometheus()),
+                            Err(msg) => {
+                                let body = serde_json::json!({ "error": msg }).to_string();
+                                drop(g);
+                                write_http(&mut s, "401 Unauthorized", "application/json", &body);
+                                return;
+                            }
+                        };
+                        drop(g);
+                        if let Some(text) = text {
+                            write_http(&mut s, "200 OK", "text/plain; version=0.0.4; charset=utf-8", &text);
+                        }
                         return;
                     }
                     _ => {}
@@ -147,7 +147,6 @@ where
                             .map_err(|e| e.to_string())
                             .map(|v| FactoryRequest::WorkflowApproveGate {
                                 id: v["id"].as_str().unwrap_or("").to_string(),
-                                approver: v["approver"].as_str().unwrap_or(&actor).to_string(),
                             })
                     }
                     ("POST", "/api/v1/workflows/reject") => {
@@ -178,49 +177,19 @@ where
                 };
 
                 let resp = match req {
-                    Ok(r) => svc.lock().unwrap().handle_authenticated(
-                        None,
-                        AuthenticatedRequest { actor, actor_role, request: r },
-                    ),
+                    Ok(r) => match svc.lock().unwrap().handle_http(authorization.as_deref(), r) {
+                        Ok(resp) => resp,
+                        Err(msg) => {
+                            let body = serde_json::json!({ "error": msg }).to_string();
+                            write_http(&mut s, "401 Unauthorized", "application/json", &body);
+                            return;
+                        }
+                    },
                     Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
                 };
                 let st = status_for_resp(&resp);
                 let out = serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into());
                 write_http(&mut s, st, "application/json", &out);
-            });
-        }
-    });
-}
-
-/// 兼容旧版只读指标入口
-pub fn spawn_http_server(
-    addr: String,
-    snapshot_fn: impl Fn() -> EfficiencySnapshot + Send + Sync + 'static,
-) {
-    let snapshot_fn = Arc::new(snapshot_fn);
-    std::thread::spawn(move || {
-        let Ok(listener) = TcpListener::bind(&addr) else { return };
-        for stream in listener.incoming().flatten() {
-            let snap_fn = snapshot_fn.clone();
-            std::thread::spawn(move || {
-                let mut s = stream;
-                let (_, path, _, _, _) = read_http(&mut s);
-                match path.as_str() {
-                    "/healthz" => write_http(&mut s, "200 OK", "text/plain; charset=utf-8", "ok\n"),
-                    "/metrics" => write_http(
-                        &mut s,
-                        "200 OK",
-                        "text/plain; version=0.0.4; charset=utf-8",
-                        &snap_fn().render_prometheus(),
-                    ),
-                    "/api/v1/efficiency" => write_http(
-                        &mut s,
-                        "200 OK",
-                        "application/json",
-                        &serde_json::to_string_pretty(&snap_fn()).unwrap_or_else(|_| "{}".into()),
-                    ),
-                    _ => write_http(&mut s, "404 Not Found", "text/plain; charset=utf-8", "not found\n"),
-                }
             });
         }
     });

@@ -1,8 +1,8 @@
 use abi::{read_msg, write_msg};
 use factory_core::runtime::LocalLibrongosClient;
 use factoryd::{
-    cred::peer_cred, factory_sock_path, AuthenticatedRequest, FactoryService, DEFAULT_SHARED_ROOT,
-    DEFAULT_STATE_PATH, DEFAULT_TOOLS_DIR, DEFAULT_WORKSPACES_ROOT,
+    cred::peer_caller, factory_sock_path, FactoryRequest, FactoryResponse, FactoryService,
+    DEFAULT_SHARED_ROOT, DEFAULT_STATE_PATH, DEFAULT_TOOLS_DIR, DEFAULT_WORKSPACES_ROOT,
 };
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -47,9 +47,18 @@ fn main() {
         let Ok(mut s) = stream else { continue };
         let svc = svc.clone();
         std::thread::spawn(move || {
-            let pid = peer_cred(&s).map(|c| c.pid);
-            let Ok(req) = read_msg::<AuthenticatedRequest>(&mut s) else { return };
-            let resp = svc.lock().unwrap().handle_authenticated(pid, req);
+            let Some(caller) = peer_caller(&s) else {
+                let _ = write_msg(
+                    &mut s,
+                    &FactoryResponse::Err {
+                        code: abi::EPERM,
+                        message: "无法取得对端身份".into(),
+                    },
+                );
+                return;
+            };
+            let Ok(req) = read_msg::<FactoryRequest>(&mut s) else { return };
+            let resp = svc.lock().unwrap().handle_uds(caller, req);
             let _ = write_msg(&mut s, &resp);
         });
     }

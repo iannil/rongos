@@ -12,12 +12,11 @@
 mod common;
 
 use common::{boot_server, write_bundle};
-use factory_core::governance::ActorRole;
 use factory_core::roles::{RoleKind, Stage};
 use factory_core::runtime::LocalLibrongosClient;
 use factory_core::space::{Space, SpaceKind};
 use factory_toolbus::{MethodKind, ToolMethod, ToolPlugin, ToolPolicy, ToolRoot, ToolTransport};
-use factoryd::{AuthenticatedRequest, FactoryRequest, FactoryResponse, FactoryService};
+use factoryd::{cred::UdsCaller, FactoryRequest, FactoryResponse, FactoryService};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -217,9 +216,9 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
             let Ok(mut s) = stream else { continue };
             let svc = shared_srv.clone();
             std::thread::spawn(move || {
-                let pid = factoryd::cred::peer_cred(&s).map(|c| c.pid);
-                let Ok(req) = abi::read_msg::<AuthenticatedRequest>(&mut s) else { return };
-                let resp = svc.lock().unwrap().handle_authenticated(pid, req);
+                let Some(caller) = factoryd::cred::peer_caller(&s) else { continue };
+                let Ok(req) = abi::read_msg::<FactoryRequest>(&mut s) else { return };
+                let resp = svc.lock().unwrap().handle_uds(caller, req);
                 let _ = abi::write_msg(&mut s, &resp);
             });
         }
@@ -229,7 +228,7 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
     {
         let mut g = shared_svc.lock().unwrap();
         assert!(matches!(
-            g.handle(FactoryRequest::SpaceCreate(Space {
+            g.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
                 id: "dept-p2".into(),
                 name: "P2 研发部".into(),
                 parent_id: None,
@@ -241,7 +240,7 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
             FactoryResponse::Ok
         ));
         assert!(matches!(
-            g.handle(FactoryRequest::SpaceCreate(Space {
+            g.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
                 id: "proj-p2".into(),
                 name: "P2 项目".into(),
                 parent_id: Some("dept-p2".into()),
@@ -253,7 +252,7 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
             FactoryResponse::Ok
         ));
         assert!(matches!(
-            g.handle(FactoryRequest::SpaceCreate(Space {
+            g.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
                 id: "rel-p2".into(),
                 name: "P2 版本".into(),
                 parent_id: Some("proj-p2".into()),
@@ -265,7 +264,7 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
             FactoryResponse::Ok
         ));
         assert!(matches!(
-            g.handle(FactoryRequest::ToolRegister(ToolPlugin {
+            g.handle_uds(UdsCaller::root(None), FactoryRequest::ToolRegister(ToolPlugin {
                 id: "scm-git-real".into(),
                 name: "Real MCP FS/Git".into(),
                 stage: Stage::DevBuild,
@@ -298,7 +297,7 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
 
     let aid = {
         let mut g = shared_svc.lock().unwrap();
-        match g.handle(FactoryRequest::DispatchTask {
+        match g.handle_uds(UdsCaller::root(None), FactoryRequest::DispatchTask {
             space_id: "rel-p2".into(),
             role: RoleKind::AiCode,
             workspace: ws.to_string_lossy().into_owned(),
@@ -337,11 +336,7 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
     let mut s = std::os::unix::net::UnixStream::connect(&factory_sock).unwrap();
     abi::write_msg(
         &mut s,
-        &AuthenticatedRequest {
-            actor: "spoof".into(),
-            actor_role: ActorRole::Developer,
-            request: FactoryRequest::ToolProxy(factory_toolbus::ToolProxyRequest::ListTools { aid }),
-        },
+        &FactoryRequest::ToolProxy(factory_toolbus::ToolProxyRequest::ListTools { aid }),
     )
     .unwrap();
     let spoof_resp: FactoryResponse = abi::read_msg(&mut s).unwrap();

@@ -1,40 +1,35 @@
 //! factoryctl: RongOS 应用层控制面轻量 CLI 客户端（连接 factoryd.sock）
+//! 身份由内核给出的对端 uid 决定，客户端不再自带身份。
 
 use abi::{read_msg, write_msg};
 use factory_core::governance::ActorRole;
 use factory_core::lines::LineKind;
 use factory_core::metrics::{Complexity, PricingRequest};
-use factoryd::{factory_sock_path, AuthenticatedRequest, FactoryRequest, FactoryResponse};
+use factoryd::{factory_sock_path, FactoryRequest, FactoryResponse};
 use std::os::unix::net::UnixStream;
 
-fn parse_role(s: &str) -> ActorRole {
+fn parse_role(s: &str) -> Option<ActorRole> {
     match s {
-        "admin" => ActorRole::Admin,
-        "architect" => ActorRole::Architect,
-        "developer" => ActorRole::Developer,
-        "ops" | "ops_engineer" => ActorRole::OpsEngineer,
-        _ => ActorRole::EndUser,
+        "admin" => Some(ActorRole::Admin),
+        "architect" => Some(ActorRole::Architect),
+        "developer" => Some(ActorRole::Developer),
+        "ops" | "ops_engineer" => Some(ActorRole::OpsEngineer),
+        "end_user" => Some(ActorRole::EndUser),
+        _ => None,
     }
 }
 
 fn call(req: FactoryRequest) -> Result<FactoryResponse, String> {
     let sock = factory_sock_path();
-    let actor = std::env::var("RONGOS_ACTOR").unwrap_or_else(|_| "cli-user".into());
-    let role_str = std::env::var("RONGOS_ACTOR_ROLE").unwrap_or_else(|_| "end_user".into());
-    let env = AuthenticatedRequest {
-        actor,
-        actor_role: parse_role(&role_str),
-        request: req,
-    };
     let mut s = UnixStream::connect(&sock)
         .map_err(|e| format!("无法连接 factoryd ({sock}): {e}"))?;
-    write_msg(&mut s, &env).map_err(|e| format!("发送请求失败: {e}"))?;
+    write_msg(&mut s, &req).map_err(|e| format!("发送请求失败: {e}"))?;
     read_msg::<FactoryResponse>(&mut s).map_err(|e| format!("读取响应失败: {e}"))
 }
 
 fn usage() {
     eprintln!(
-        "用法:\n  factoryctl space ls\n  factoryctl tool ls\n  factoryctl tool reload\n  factoryctl line load <embedded|component>\n  factoryctl workflow ls\n  factoryctl workflow approve <id> <approver>\n  factoryctl workflow reject <id> <reason>\n  factoryctl asset search [keyword]\n  factoryctl price <simple|medium|complex> <main|embedded|component> [reusable_assets]\n  factoryctl efficiency\n  factoryctl ticket ls"
+        "用法:\n  factoryctl space ls\n  factoryctl tool ls\n  factoryctl tool reload\n  factoryctl line load <embedded|component>\n  factoryctl workflow ls\n  factoryctl workflow approve <id>\n  factoryctl token add <actor> <admin|architect|developer|ops_engineer|end_user>\n  factoryctl workflow reject <id> <reason>\n  factoryctl asset search [keyword]\n  factoryctl price <simple|medium|complex> <main|embedded|component> [reusable_assets]\n  factoryctl efficiency\n  factoryctl ticket ls"
     );
 }
 
@@ -56,9 +51,13 @@ fn main() {
             FactoryRequest::LineLoadPack { kind: k }
         }
         ["workflow", "ls"] => FactoryRequest::WorkflowList,
-        ["workflow", "approve", id, approver] => FactoryRequest::WorkflowApproveGate {
-            id: (*id).to_string(),
-            approver: (*approver).to_string(),
+        ["workflow", "approve", id] => FactoryRequest::WorkflowApproveGate { id: (*id).to_string() },
+        ["token", "add", actor, role] => match parse_role(role) {
+            Some(role) => FactoryRequest::TokenAdd { actor: (*actor).to_string(), role },
+            None => {
+                eprintln!("未知角色: {role}");
+                std::process::exit(2);
+            }
         },
         ["workflow", "reject", id, reason] => FactoryRequest::WorkflowRejectGate {
             id: (*id).to_string(),
@@ -104,8 +103,11 @@ fn main() {
     };
 
     match call(req) {
+        Ok(FactoryResponse::Token { token }) => {
+            println!("令牌（仅显示一次，请妥善保存）:\n{token}");
+        }
         Ok(resp) => {
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
         }
         Err(e) => {
             eprintln!("error: {e}");

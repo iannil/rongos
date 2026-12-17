@@ -11,9 +11,25 @@
 
 use factory_core::runtime::LocalLibrongosClient;
 use factory_toolbus::{ToolProxyRequest, ToolProxyResponse};
-use factoryd::{FactoryRequest, FactoryResponse, FactoryService};
+use factoryd::{cred::UdsCaller, FactoryRequest, FactoryResponse, FactoryService};
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
+
+/// 只回 `/healthz` 的最小 HTTP 服务，充当 health_probe 的被探测端点。
+fn spawn_healthz_server(port: u16) {
+    std::thread::spawn(move || {
+        let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n",
+            );
+        }
+    });
+}
 
 fn mcp_tools_bin() -> String {
     #[cfg(target_arch = "aarch64")]
@@ -29,7 +45,9 @@ fn invoke(
     method: &str,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, u16> {
-    match svc.handle(FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
+    match svc.handle_uds(
+        UdsCaller::root(Some(std::process::id())),
+        FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
         aid: 1,
         slot: slot.into(),
         method: method.into(),
@@ -93,9 +111,18 @@ fn p3_real_toolchain_healthcheck_and_hot_swap() {
         dir.join("shared"),
         dir.clone(),
     );
+    // Tool Proxy 需要对端 pid 与 aid 吻合：把 aid=1 映射到测试进程自身
+    let proc_dir = dir.join("proc");
+    std::fs::create_dir_all(&proc_dir).unwrap();
+    std::fs::write(
+        proc_dir.join("1"),
+        format!("aid=1\nparent=0\npid={}\n", std::process::id()),
+    )
+    .unwrap();
+    svc.proc_dir = proc_dir;
 
     // 1. 真实健康检查：全部 4 个插件必须 healthy=true
-    match svc.handle(FactoryRequest::ToolHealthCheck) {
+    match svc.handle_uds(UdsCaller::root(None), FactoryRequest::ToolHealthCheck) {
         FactoryResponse::ToolHealth(reports) => {
             assert_eq!(reports.len(), 4);
             for r in &reports {
@@ -139,8 +166,7 @@ fn p3_real_toolchain_healthcheck_and_hot_swap() {
     );
 
     // health_probe：启动真实 factoryd HTTP /healthz 并探测
-    let snap = svc.efficiency_snapshot();
-    factoryd::http::spawn_http_server(format!("127.0.0.1:{probe_port}"), move || snap.clone());
+    spawn_healthz_server(probe_port);
     std::thread::sleep(Duration::from_millis(50));
     let r5 = invoke(
         &mut svc,
@@ -154,7 +180,10 @@ fn p3_real_toolchain_healthcheck_and_hot_swap() {
 
     // 5. 零停机热替换：更新 stage1-kb.toml 至 0.2.0 并 ToolReload，不重启服务立即生效
     write_toml("stage1-kb.toml", "kb-v2-hotswap", "project_mgmt", "kb.docs", "0.2.0", &ws_fixed, kb_methods);
-    assert!(matches!(svc.handle(FactoryRequest::ToolReload), FactoryResponse::Ok));
+    assert!(matches!(
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::ToolReload),
+        FactoryResponse::Ok
+    ));
     let active_kb = svc.tools.get_slot("kb.docs").unwrap();
     assert_eq!(active_kb.id, "kb-v2-hotswap");
     assert_eq!(active_kb.version, "0.2.0");

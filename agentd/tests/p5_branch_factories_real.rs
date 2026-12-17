@@ -13,7 +13,7 @@ use factory_core::assets::{AssetKind, AssetRecord};
 use factory_core::lines::{AssemblyPlan, DeployTarget, LineKind};
 use factory_core::runtime::LocalLibrongosClient;
 use factory_toolbus::{ToolProxyRequest, ToolProxyResponse};
-use factoryd::{FactoryRequest, FactoryResponse, FactoryService};
+use factoryd::{cred::UdsCaller, FactoryRequest, FactoryResponse, FactoryService};
 use std::path::PathBuf;
 
 fn target_debug_dir() -> PathBuf {
@@ -47,13 +47,22 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
         shared_root.clone(),
         dir.clone(),
     );
+    // Tool Proxy 需要对端 pid 与 aid 吻合：把 aid=1 映射到测试进程自身
+    let proc_dir = dir.join("proc");
+    std::fs::create_dir_all(&proc_dir).unwrap();
+    std::fs::write(
+        proc_dir.join("1"),
+        format!("aid=1\nparent=0\npid={}\n", std::process::id()),
+    )
+    .unwrap();
+    svc.proc_dir = proc_dir;
 
     // —— 1. 特色分厂 (A) 嵌入式生产线 ——
     assert!(matches!(
-        svc.handle(FactoryRequest::LineLoadPack { kind: LineKind::Embedded }),
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::LineLoadPack { kind: LineKind::Embedded }),
         FactoryResponse::LineLoaded { kind: LineKind::Embedded, loaded_plugins: 2 }
     ));
-    match svc.handle(FactoryRequest::ToolHealthCheck) {
+    match svc.handle_uds(UdsCaller::root(None), FactoryRequest::ToolHealthCheck) {
         FactoryResponse::ToolHealth(reports) => {
             assert_eq!(reports.len(), 2);
             for r in &reports {
@@ -66,7 +75,9 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     // 执行真实 ELF 架构校验 + A/B 固件打包（SHA256SUMS + ab-slot.json）
     std::fs::copy(&worker_elf, ws.join("worker")).unwrap();
     svc.proxy.grant(1, ["emb.sim".to_string()], ws.clone());
-    let fw_out = match svc.handle(FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
+    let fw_out = match svc.handle_uds(
+        UdsCaller::root(Some(std::process::id())),
+        FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
         aid: 1,
         slot: "emb.sim".into(),
         method: "emb_package_firmware".into(),
@@ -90,7 +101,7 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
 
     // —— 2. 特色分厂 (B) 构件式生产线 + 公共资产跨项目复用 ——
     assert!(matches!(
-        svc.handle(FactoryRequest::LineLoadPack { kind: LineKind::Component }),
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::LineLoadPack { kind: LineKind::Component }),
         FactoryResponse::LineLoaded { kind: LineKind::Component, loaded_plugins: 2 }
     ));
 
@@ -102,7 +113,7 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     std::fs::write(c1_dir.join("hook.sh"), "#!/bin/sh\necho \"BIZ_SENSOR_OK:$1\"\n").unwrap();
     std::fs::write(c2_dir.join("hook.sh"), "#!/bin/sh\necho \"INTEG_MQTT_OK:$1\"\n").unwrap();
 
-    svc.handle(FactoryRequest::AssetRegister(AssetRecord {
+    svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetRegister(AssetRecord {
         id: "biz-sensor".into(),
         kind: AssetKind::Component,
         name: "业务传感器构件".into(),
@@ -112,7 +123,7 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
         shared_verified: false,
         tags: vec!["edge".into()],
     }));
-    svc.handle(FactoryRequest::AssetRegister(AssetRecord {
+    svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetRegister(AssetRecord {
         id: "integ-mqtt".into(),
         kind: AssetKind::Component,
         name: "MQTT 集成构件".into(),
@@ -133,7 +144,7 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
 
     // 未晋升前禁止正式组装
     assert!(matches!(
-        svc.handle(FactoryRequest::AssemblyExecuteAndVerify {
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssemblyExecuteAndVerify {
             plan: plan.clone(),
             require_verified: true,
         }),
@@ -141,9 +152,9 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     ));
 
     // 经总厂晋升为公共资产后，在另一项目空间复用并真实组装 + 运行健康检查
-    svc.handle(FactoryRequest::AssetPromote { id: "biz-sensor".into() });
-    svc.handle(FactoryRequest::AssetPromote { id: "integ-mqtt".into() });
-    match svc.handle(FactoryRequest::AssemblyExecuteAndVerify {
+    svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetPromote { id: "biz-sensor".into() });
+    svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetPromote { id: "integ-mqtt".into() });
+    match svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssemblyExecuteAndVerify {
         plan,
         require_verified: true,
     }) {

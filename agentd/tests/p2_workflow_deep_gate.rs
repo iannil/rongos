@@ -16,7 +16,7 @@ use factory_core::roles::Stage;
 use factory_core::runtime::LocalLibrongosClient;
 use factory_core::space::{Space, SpaceKind};
 use factory_core::workflow::WorkItemStatus;
-use factoryd::{AuthenticatedRequest, FactoryRequest, FactoryResponse, FactoryService};
+use factoryd::{auth::ActorDirectory, cred::UdsCaller, FactoryRequest, FactoryResponse, FactoryService};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -160,9 +160,14 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
     svc.proc_dir = proc_dir.clone();
     svc.gateway_ledger_path = ledger_path.clone();
     svc.worker_bundle_override = Some(worker_bundle);
+    svc.actors = ActorDirectory::from_entries(vec![
+        (1001, "dev-bob".into(), ActorRole::Developer),
+        (1002, "arch-alice".into(), ActorRole::Architect),
+    ])
+    .unwrap();
 
     assert!(matches!(
-        svc.handle(FactoryRequest::SpaceCreate(Space {
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
             id: "dept-wf".into(),
             name: "五态验收部".into(),
             parent_id: None,
@@ -175,7 +180,7 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
     ));
 
     // Stage 1: ProjectMgmt (AiReq, aid=1)
-    let w1 = svc.handle(FactoryRequest::WorkflowCreate {
+    let w1 = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowCreate {
         id: "wf-real-1".into(),
         space_id: "dept-wf".into(),
         title: "五态全真闭环".into(),
@@ -193,7 +198,7 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
     assert_eq!(librongos::wait(aid1).unwrap().code, Some(0));
 
     // Stage 2: ArchDesign (AiDesign, aid=2) -> 在途触发真实 DEEP 深度挂起
-    let w2 = svc.handle(FactoryRequest::WorkflowAdvance {
+    let w2 = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance {
         id: "wf-real-1".into(),
         artifact: None,
     });
@@ -215,7 +220,7 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(matches!(
-        svc.handle(FactoryRequest::WorkflowPauseForGate {
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowPauseForGate {
             id: "wf-real-1".into(),
             gate_reason: "等待 4A 架构师评审".into(),
         }),
@@ -236,30 +241,16 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
     assert!(deeply_suspended, "aid={aid2} 应真实进入 SUSPENDED deep=1 且释放进程");
 
     // Developer 越权审批设计门禁 -> 强制 RBAC 拒绝 EPERM
-    let dev_try = svc.handle_authenticated(
-        None,
-        AuthenticatedRequest {
-            actor: "dev-bob".into(),
-            actor_role: ActorRole::Developer,
-            request: FactoryRequest::WorkflowApproveGate {
-                id: "wf-real-1".into(),
-                approver: "dev-bob".into(),
-            },
-        },
+    let dev_try = svc.handle_uds(
+        UdsCaller { uid: 1001, gid: 1001, pid: None },
+        FactoryRequest::WorkflowApproveGate { id: "wf-real-1".into() },
     );
     assert!(matches!(dev_try, FactoryResponse::Err { code, .. } if code == abi::EPERM));
 
     // Architect 正式审批放行 -> 触发真实 resume(aid2) 续跑，并推进至 Stage 3 DevBuild (aid=3)
-    let w3 = svc.handle_authenticated(
-        None,
-        AuthenticatedRequest {
-            actor: "arch-alice".into(),
-            actor_role: ActorRole::Architect,
-            request: FactoryRequest::WorkflowApproveGate {
-                id: "wf-real-1".into(),
-                approver: "arch-alice".into(),
-            },
-        },
+    let w3 = svc.handle_uds(
+        UdsCaller { uid: 1002, gid: 1002, pid: None },
+        FactoryRequest::WorkflowApproveGate { id: "wf-real-1".into() },
     );
     let aid3 = match w3 {
         FactoryResponse::Workflow(item) => {
@@ -281,7 +272,7 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
     assert_eq!(librongos::wait(aid3).unwrap().code, Some(0));
 
     // Stage 4: QualityVerify (aid=4) -> Stage 5: OpsMaintain (aid=5) -> Completed
-    let w4 = svc.handle(FactoryRequest::WorkflowAdvance { id: "wf-real-1".into(), artifact: None });
+    let w4 = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "wf-real-1".into(), artifact: None });
     let aid4 = match w4 {
         FactoryResponse::Workflow(item) => {
             assert_eq!(item.current_stage, Stage::QualityVerify);
@@ -291,7 +282,7 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
     };
     assert_eq!(librongos::wait(aid4).unwrap().code, Some(0));
 
-    let w5 = svc.handle(FactoryRequest::WorkflowAdvance { id: "wf-real-1".into(), artifact: None });
+    let w5 = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "wf-real-1".into(), artifact: None });
     let aid5 = match w5 {
         FactoryResponse::Workflow(item) => {
             assert_eq!(item.current_stage, Stage::OpsMaintain);
@@ -301,7 +292,7 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
     };
     assert_eq!(librongos::wait(aid5).unwrap().code, Some(0));
 
-    let done = svc.handle(FactoryRequest::WorkflowAdvance { id: "wf-real-1".into(), artifact: None });
+    let done = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "wf-real-1".into(), artifact: None });
     assert!(matches!(done, FactoryResponse::Workflow(ref item) if item.status == WorkItemStatus::Completed));
 
     // 校验 gateway 账本精准归集全部 5 态真实 Token（5 次成功完成 * 20 tokens = 100）

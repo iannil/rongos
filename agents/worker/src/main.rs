@@ -286,11 +286,7 @@ fn discover_proxy_tools(sock: &str) -> Vec<serde_json::Value> {
     let Ok(mut s) = std::os::unix::net::UnixStream::connect(sock) else {
         return Vec::new();
     };
-    let req = serde_json::json!({
-        "actor": format!("agent-{aid}"),
-        "actor_role": "developer",
-        "request": { "ToolProxy": { "ListTools": { "aid": aid } } }
-    });
+    let req = serde_json::json!({ "ToolProxy": { "ListTools": { "aid": aid } } });
     if abi::write_msg(&mut s, &req).is_err() {
         return Vec::new();
     }
@@ -312,16 +308,12 @@ fn invoke_tool_proxy(sock: &str, slot: &str, method: &str, arguments: &serde_jso
         Err(e) => return format!("error: 连接 ToolProxy ({sock}) 失败: {e}"),
     };
     let req = serde_json::json!({
-        "actor": format!("agent-{aid}"),
-        "actor_role": "developer",
-        "request": {
-            "ToolProxy": {
-                "Invoke": {
-                    "aid": aid,
-                    "slot": slot,
-                    "method": method,
-                    "arguments": arguments,
-                }
+        "ToolProxy": {
+            "Invoke": {
+                "aid": aid,
+                "slot": slot,
+                "method": method,
+                "arguments": arguments,
             }
         }
     });

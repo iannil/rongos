@@ -1,10 +1,12 @@
 //! factoryd: RongOS 应用层控制面守护进程（P1 生产加固版）
-//! - 全入口强制 RBAC 中间件（`AuthenticatedRequest` + 穷举式 `required_action`）
-//! - `ToolProxy` 强制 `SO_PEERCRED` PID→AID 防伪校验
+//! - 全入口强制 RBAC 中间件（UDS 用内核给出的对端 uid、HTTP 用 Bearer 令牌定身份 + 穷举式 `required_action`）
+//! - `ToolProxy` 强制对端 PID→AID 防伪校验
 //! - append-only WAL + 原子快照崩溃恢复（`FactoryWal`）与 `0600` 大小轮转审计日志（`RotatingAuditLog`）
 //! - 物理空间目录生命周期管理（0750 权限 + 归档前活体 Agent 检查）
 
 use abi::{AgentSpec, Aid, MountSpec, Quota};
+use crate::auth::{ActorDirectory, TokenStore};
+use crate::cred::UdsCaller;
 use factory_core::assembler::{assemble_and_verify, AssemblyResult};
 use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
 use factory_core::audit::{RotatingAuditLog, DEFAULT_AUDIT_MAX_BYTES};
@@ -45,20 +47,14 @@ pub const DEFAULT_PROC_DIR: &str = "/proc/fs/agents";
 pub const DEFAULT_TOOLS_DIR: &str = "/etc/rongos/tools.d";
 pub const DEFAULT_SHARED_ROOT: &str = "/var/lib/rongos/shared";
 pub const DEFAULT_WORKSPACES_ROOT: &str = "/var/lib/rongos/workspaces";
+pub const DEFAULT_ACTORS_PATH: &str = "/etc/rongos/factory/actors.toml";
+pub const DEFAULT_TOKENS_PATH: &str = "/etc/rongos/factory/tokens.toml";
 
 pub fn factory_sock_path() -> String {
     std::env::var("RONGOS_FACTORY_SOCK")
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| FACTORY_SOCK_PATH.to_string())
-}
-
-/// P1: 所有外部调用必须通过带身份的信封进入，经强制 RBAC 中间件裁决并落盘审计
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct AuthenticatedRequest {
-    pub actor: String,
-    pub actor_role: ActorRole,
-    pub request: FactoryRequest,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -72,6 +68,8 @@ pub enum FactoryRequest {
     ToolList,
     ToolReload,
     ToolHealthCheck,
+    /// 签发 HTTP 访问令牌（仅 Admin），令牌原文只在响应里出现一次
+    TokenAdd { actor: String, role: ActorRole },
     DispatchTask {
         space_id: String,
         role: RoleKind,
@@ -105,7 +103,6 @@ pub enum FactoryRequest {
     },
     WorkflowApproveGate {
         id: String,
-        approver: String,
     },
     WorkflowRejectGate {
         id: String,
@@ -197,6 +194,9 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::ToolList | FactoryRequest::ToolHealthCheck => {
             Some((Action::MetricsRead, "tool:list".into()))
         }
+        FactoryRequest::TokenAdd { actor, .. } => {
+            Some((Action::TokenManage, format!("token:{actor}")))
+        }
         FactoryRequest::LineLoadPack { kind } => {
             Some((Action::ToolManage, format!("line:{kind:?}")))
         }
@@ -258,6 +258,7 @@ pub enum FactoryResponse {
     EffectiveQuota(Quota),
     Tools(Vec<ToolPlugin>),
     ToolHealth(Vec<ToolHealthReport>),
+    Token { token: String },
     Dispatched {
         aid: Aid,
         effective_quota: Quota,
@@ -293,6 +294,9 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub audits: Vec<GovernanceAudit>,
     pub audit_log: RotatingAuditLog,
     pub wal: FactoryWal,
+    pub actors: ActorDirectory,
+    pub tokens: TokenStore,
+    pub tokens_path: Option<PathBuf>,
     pub tools: ToolRegistry,
     pub proxy: ToolProxyEngine<E>,
     pub runtime: R,
@@ -370,6 +374,9 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             audits: Vec::new(),
             audit_log,
             wal,
+            actors: ActorDirectory::empty(),
+            tokens: TokenStore::empty(),
+            tokens_path: None,
             tools,
             proxy: ToolProxyEngine::new(executor),
             runtime,
@@ -382,6 +389,20 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             tool_proxy_sock,
             worker_bundle_override,
         }
+    }
+
+    /// 加载 uid 映射表与令牌表。映射表文件不存在视为空表；令牌表路径为 None 时不加载。
+    pub fn with_auth(
+        mut self,
+        actors_path: &Path,
+        tokens_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        self.actors = ActorDirectory::load(actors_path)?;
+        if let Some(p) = tokens_path {
+            self.tokens = TokenStore::load(p)?;
+            self.tokens_path = Some(p.to_path_buf());
+        }
+        Ok(self)
     }
 
     fn snapshot(&self) -> FactoryStateSnapshot {
@@ -410,75 +431,118 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
         compute_efficiency(&self.spaces, &self.workflows, &self.assets, &self.tickets, space_tokens)
     }
 
-    /// 生产入口：强制执行 RBAC 鉴权、SO_PEERCRED 防伪与落盘审计
-    pub fn handle_authenticated(
-        &mut self,
-        peer_pid: Option<u32>,
-        env: AuthenticatedRequest,
-    ) -> FactoryResponse {
-        // 1. ToolProxy 强制 SO_PEERCRED PID→AID 防伪（peer_pid 存在时必须与 /proc/fs/agents/<aid> 吻合）
-        if let FactoryRequest::ToolProxy(ref preq) = env.request {
+    /// UDS 入口：Tool Proxy 凭对端 pid 归属 aid；其他请求凭对端 uid 查角色表。
+    pub fn handle_uds(&mut self, caller: UdsCaller, request: FactoryRequest) -> FactoryResponse {
+        if let FactoryRequest::ToolProxy(ref preq) = request {
             let claimed_aid = match preq {
                 ToolProxyRequest::ListTools { aid } | ToolProxyRequest::Invoke { aid, .. } => *aid,
             };
-            if let Some(pid) = peer_pid {
-                if !cred::verify_pid_owns_aid(&self.proc_dir, pid, claimed_aid) {
-                    let msg = format!("SO_PEERCRED 防伪拦截: pid={pid} 冒充 aid={claimed_aid}");
-                    self.record_audit(GovernanceAudit {
-                        actor: format!("pid:{pid}"),
-                        actor_role: env.actor_role,
-                        action: Action::ToolManage,
-                        target: format!("tool_proxy:aid={claimed_aid}"),
-                        allowed: false,
-                        reason: msg.clone(),
-                    });
-                    return FactoryResponse::Err {
-                        code: abi::EPERM,
-                        message: msg,
-                    };
-                }
-            }
-        }
-
-        // 2. 全入口强制 RBAC 裁决与落盘审计
-        if let Some((action, target)) = required_action(&env.request, &self.workflows) {
-            if let Err(msg) = authorize(env.actor_role, action) {
+            let Some(pid) = caller.pid else {
+                let msg = "无法取得对端 pid，Tool Proxy 拒绝".to_string();
                 self.record_audit(GovernanceAudit {
-                    actor: env.actor,
-                    actor_role: env.actor_role,
+                    actor: format!("uid:{}", caller.uid),
+                    actor_role: None,
+                    action: Action::ToolManage,
+                    target: format!("tool_proxy:aid={claimed_aid}"),
+                    allowed: false,
+                    reason: msg.clone(),
+                });
+                return FactoryResponse::Err { code: abi::EPERM, message: msg };
+            };
+            if !cred::verify_pid_owns_aid(&self.proc_dir, pid, claimed_aid) {
+                let msg = format!("SO_PEERCRED 防伪拦截: pid={pid} 冒充 aid={claimed_aid}");
+                self.record_audit(GovernanceAudit {
+                    actor: format!("pid:{pid}"),
+                    actor_role: None,
+                    action: Action::ToolManage,
+                    target: format!("tool_proxy:aid={claimed_aid}"),
+                    allowed: false,
+                    reason: msg.clone(),
+                });
+                return FactoryResponse::Err { code: abi::EPERM, message: msg };
+            }
+            return self.dispatch_inner(request, &format!("pid:{pid}"));
+        }
+        match self.actors.resolve(caller.uid) {
+            Some((actor, role)) => self.handle_as(&actor, role, request),
+            None => {
+                let (action, target) = required_action(&request, &self.workflows)
+                    .unwrap_or((Action::ToolManage, "control".into()));
+                let msg = format!("未登记的 uid={} 无权访问控制面", caller.uid);
+                self.record_audit(GovernanceAudit {
+                    actor: format!("uid:{}", caller.uid),
+                    actor_role: None,
                     action,
                     target,
                     allowed: false,
                     reason: msg.clone(),
                 });
-                return FactoryResponse::Err {
-                    code: abi::EPERM,
-                    message: msg,
-                };
+                FactoryResponse::Err { code: abi::EPERM, message: msg }
+            }
+        }
+    }
+
+    /// HTTP 入口：`authorization` 是完整的 `Authorization` 头。认证失败返回 `Err`，由调用方映射为 401。
+    pub fn handle_http(
+        &mut self,
+        authorization: Option<&str>,
+        request: FactoryRequest,
+    ) -> Result<FactoryResponse, String> {
+        let (actor, role) = self.authenticate_http(authorization)?;
+        Ok(self.handle_as(&actor, role, request))
+    }
+
+    /// 校验 `Bearer <令牌>`。失败时落一条审计并返回原因。
+    pub fn authenticate_http(
+        &mut self,
+        authorization: Option<&str>,
+    ) -> Result<(String, ActorRole), String> {
+        let token = authorization
+            .and_then(|h| h.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, rest)| rest.trim())
+            .filter(|t| !t.is_empty());
+        let found = token.and_then(|t| self.tokens.verify(t));
+        match found {
+            Some(identity) => Ok(identity),
+            None => {
+                let msg = "缺少或无效的 Bearer 令牌".to_string();
+                self.record_audit(GovernanceAudit {
+                    actor: "http-anon".into(),
+                    actor_role: None,
+                    action: Action::MetricsRead,
+                    target: "http:auth".into(),
+                    allowed: false,
+                    reason: msg.clone(),
+                });
+                Err(msg)
+            }
+        }
+    }
+
+    fn handle_as(&mut self, actor: &str, role: ActorRole, request: FactoryRequest) -> FactoryResponse {
+        if let Some((action, target)) = required_action(&request, &self.workflows) {
+            if let Err(msg) = authorize(role, action) {
+                self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action,
+                    target,
+                    allowed: false,
+                    reason: msg.clone(),
+                });
+                return FactoryResponse::Err { code: abi::EPERM, message: msg };
             }
             self.record_audit(GovernanceAudit {
-                actor: env.actor,
-                actor_role: env.actor_role,
+                actor: actor.into(),
+                actor_role: Some(role),
                 action,
                 target,
                 allowed: true,
                 reason: "ok".into(),
             });
         }
-
-        self.dispatch_inner(env.request)
-    }
-
-    /// 兼容辅助入口（仅以 Admin 身份路由至真实鉴权+WAL管线，供单元测试复用）
-    pub fn handle(&mut self, req: FactoryRequest) -> FactoryResponse {
-        self.handle_authenticated(
-            None,
-            AuthenticatedRequest {
-                actor: "system-admin".into(),
-                actor_role: ActorRole::Admin,
-                request: req,
-            },
-        )
+        self.dispatch_inner(request, actor)
     }
 
     fn space_physical_dir(&self, space_id: &str) -> PathBuf {
@@ -497,7 +561,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
         Ok(dir)
     }
 
-    fn dispatch_inner(&mut self, req: FactoryRequest) -> FactoryResponse {
+    fn dispatch_inner(&mut self, req: FactoryRequest, actor: &str) -> FactoryResponse {
         match req {
             FactoryRequest::SpaceCreate(space) => {
                 if let Err(msg) = self.spaces.create(space.clone()) {
@@ -567,6 +631,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             FactoryRequest::ToolHealthCheck => {
                 FactoryResponse::ToolHealth(self.tools.health_check_all())
             }
+            FactoryRequest::TokenAdd { actor, role } => self.token_add(&actor, role),
             FactoryRequest::DispatchTask {
                 space_id,
                 role,
@@ -595,9 +660,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             FactoryRequest::WorkflowPauseForGate { id, gate_reason } => {
                 self.workflow_pause_for_gate(&id, gate_reason)
             }
-            FactoryRequest::WorkflowApproveGate { id, approver } => {
-                self.workflow_approve_gate(&id, &approver)
-            }
+            FactoryRequest::WorkflowApproveGate { id } => self.workflow_approve_gate(&id, actor),
             FactoryRequest::WorkflowRejectGate { id, reason } => {
                 self.workflow_reject_gate(&id, reason)
             }
@@ -644,7 +707,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
                     Ok(()) => {
                         self.record_audit(GovernanceAudit {
                             actor,
-                            actor_role,
+                            actor_role: Some(actor_role),
                             action,
                             target,
                             allowed: true,
@@ -655,7 +718,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
                     Err(msg) => {
                         self.record_audit(GovernanceAudit {
                             actor,
-                            actor_role,
+                            actor_role: Some(actor_role),
                             action,
                             target,
                             allowed: false,
@@ -1005,6 +1068,36 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
         });
         FactoryResponse::Workflow(out)
     }
+    fn token_add(&mut self, actor: &str, role: ActorRole) -> FactoryResponse {
+        let ok_name = !actor.is_empty()
+            && actor.len() <= 64
+            && actor
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !ok_name {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("令牌 actor 非法: {actor:?}"),
+            };
+        }
+        let Some(path) = self.tokens_path.clone() else {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: "未配置令牌文件路径（RONGOS_FACTORY_TOKENS）".into(),
+            };
+        };
+        let token = match auth::generate_token() {
+            Ok(t) => t,
+            Err(e) => return FactoryResponse::Err { code: abi::EINVAL, message: e },
+        };
+        // 先在副本上插入并写盘，成功后再替换内存中的表
+        let mut next = self.tokens.clone();
+        if let Err(e) = next.insert(&token, actor.to_string(), role).and_then(|()| next.save(&path)) {
+            return FactoryResponse::Err { code: abi::EINVAL, message: e };
+        }
+        self.tokens = next;
+        FactoryResponse::Token { token }
+    }
 
     fn workflow_approve_gate(&mut self, id: &str, approver: &str) -> FactoryResponse {
         let (aid, stage) = match self.workflows.get(id) {
@@ -1177,8 +1270,10 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::{ActorDirectory, TokenStore};
     use factory_core::runtime::MockRuntimeClient;
     use factory_core::space::SpaceKind;
+    use factory_toolbus::sha256::sha256_hex;
     use factory_toolbus::{MethodKind, ToolMethod, ToolPolicy, ToolRoot, ToolTransport};
 
     struct MockExec;
@@ -1242,67 +1337,73 @@ mod tests {
 
         let mut svc = mk_svc(&dir);
         svc.proc_dir = proc_dir.clone();
+        svc.actors = ActorDirectory::from_entries(vec![(1001, "dev-tom".into(), ActorRole::Developer)]).unwrap();
 
-        // 1. Developer 尝试创建空间 -> 强制 RBAC 拦截返回 EPERM 且落盘 audit.jsonl
-        let denied = svc.handle_authenticated(
-            None,
-            AuthenticatedRequest {
-                actor: "dev-tom".into(),
-                actor_role: ActorRole::Developer,
-                request: FactoryRequest::SpaceCreate(Space {
-                    id: "dept-unauth".into(),
-                    name: "越权部门".into(),
-                    parent_id: None,
-                    kind: SpaceKind::Department,
-                    quota: Quota::unspecified(),
-                    shared_assets: vec![],
-                    allowed_slots: vec![],
-                }),
-            },
+        // 1. 映射表里的 Developer 尝试创建空间 -> 强制 RBAC 拦截返回 EPERM 且落盘 audit.jsonl
+        let denied = svc.handle_uds(
+            UdsCaller { uid: 1001, gid: 1001, pid: None },
+            FactoryRequest::SpaceCreate(Space {
+                id: "dept-unauth".into(),
+                name: "越权部门".into(),
+                parent_id: None,
+                kind: SpaceKind::Department,
+                quota: Quota::unspecified(),
+                shared_assets: vec![],
+                allowed_slots: vec![],
+            }),
         );
         assert!(matches!(denied, FactoryResponse::Err { code, .. } if code == abi::EPERM));
         assert!(svc.spaces.get("dept-unauth").is_none());
 
-        // 2. Admin 创建空间 -> 自动建物理目录 0750 并写 WAL
-        let ok = svc.handle_authenticated(
-            None,
-            AuthenticatedRequest {
-                actor: "root-admin".into(),
-                actor_role: ActorRole::Admin,
-                request: FactoryRequest::SpaceCreate(Space {
-                    id: "dept-prod".into(),
-                    name: "生产部门".into(),
-                    parent_id: None,
-                    kind: SpaceKind::Department,
-                    quota: Quota { tokens: 100_000, ..Quota::unspecified() },
-                    shared_assets: vec![],
-                    allowed_slots: vec![],
-                }),
-            },
+        // 2. root（uid 0）创建空间 -> 自动建物理目录 0750 并写 WAL
+        let ok = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceCreate(Space {
+                id: "dept-prod".into(),
+                name: "生产部门".into(),
+                parent_id: None,
+                kind: SpaceKind::Department,
+                quota: Quota { tokens: 100_000, ..Quota::unspecified() },
+                shared_assets: vec![],
+                allowed_slots: vec![],
+            }),
         );
         assert!(matches!(ok, FactoryResponse::Ok));
         assert!(dir.join("spaces").join("dept-prod").is_dir());
 
-        // 3. ToolProxy SO_PEERCRED 防伪：pid=9999 冒充 aid=1 必须被 EPERM 拦截
+        // 2b. 未登记的 uid 自称什么都没用
+        let unmapped = svc.handle_uds(
+            UdsCaller { uid: 4242, gid: 4242, pid: None },
+            FactoryRequest::SpaceCreate(Space {
+                id: "dept-unmapped".into(),
+                name: "未登记".into(),
+                parent_id: None,
+                kind: SpaceKind::Department,
+                quota: Quota::unspecified(),
+                shared_assets: vec![],
+                allowed_slots: vec![],
+            }),
+        );
+        assert!(matches!(unmapped, FactoryResponse::Err { code, .. } if code == abi::EPERM));
+        // 2c. Tool Proxy 没有对端 pid 时拒绝
+        let no_pid = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
+        );
+        assert!(matches!(no_pid, FactoryResponse::Err { code, .. } if code == abi::EPERM));
+
+        // 3. ToolProxy 对端 PID 防伪：pid=9999 冒充 aid=1 必须被 EPERM 拦截
         svc.proxy.grant(1, ["scm.git".to_string()], dir.join("ws"));
-        let spoof = svc.handle_authenticated(
-            Some(9999),
-            AuthenticatedRequest {
-                actor: "agent".into(),
-                actor_role: ActorRole::Developer,
-                request: FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
-            },
+        let spoof = svc.handle_uds(
+            UdsCaller { uid: 0, gid: 0, pid: Some(9999) },
+            FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
         );
         assert!(matches!(spoof, FactoryResponse::Err { code, .. } if code == abi::EPERM));
 
         // 真实 pid=5555 匹配 /proc/fs/agents/1 -> 放行
-        let legit = svc.handle_authenticated(
-            Some(5555),
-            AuthenticatedRequest {
-                actor: "agent".into(),
-                actor_role: ActorRole::Developer,
-                request: FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
-            },
+        let legit = svc.handle_uds(
+            UdsCaller { uid: 0, gid: 0, pid: Some(5555) },
+            FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
         );
         assert!(matches!(legit, FactoryResponse::ToolProxy(ToolProxyResponse::Tools(_))));
 
@@ -1315,28 +1416,20 @@ mod tests {
                 .count()
         };
         let before = tool_audit_count(&dir.join("audit.jsonl"));
-        let _ = svc.handle_authenticated(
-            Some(5555),
-            AuthenticatedRequest {
-                actor: "agent".into(),
-                actor_role: ActorRole::Developer,
-                request: FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
-            },
+        let _ = svc.handle_uds(
+            UdsCaller { uid: 0, gid: 0, pid: Some(5555) },
+            FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
         );
         assert_eq!(tool_audit_count(&dir.join("audit.jsonl")), before, "ListTools 不得写工具审计");
         // 该测试没有注册 scm.git 的插件，Invoke 在“槽位无插件”一步被拒
-        let denied_invoke = svc.handle_authenticated(
-            Some(5555),
-            AuthenticatedRequest {
-                actor: "agent".into(),
-                actor_role: ActorRole::Developer,
-                request: FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
-                    aid: 1,
-                    slot: "scm.git".into(),
-                    method: "status".into(),
-                    arguments: serde_json::json!({}),
-                }),
-            },
+        let denied_invoke = svc.handle_uds(
+            UdsCaller { uid: 0, gid: 0, pid: Some(5555) },
+            FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
+                aid: 1,
+                slot: "scm.git".into(),
+                method: "status".into(),
+                arguments: serde_json::json!({}),
+            }),
         );
         assert!(matches!(denied_invoke, FactoryResponse::ToolProxy(ToolProxyResponse::Err { code, .. }) if code == abi::ESRCH));
         assert_eq!(tool_audit_count(&dir.join("audit.jsonl")), before + 1, "Invoke 的拒绝必须写一条工具审计");
@@ -1348,6 +1441,7 @@ mod tests {
         let audit_text = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
         assert!(audit_text.contains("SO_PEERCRED 防伪拦截"));
         assert!(audit_text.contains("dept-unauth"));
+        assert!(audit_text.contains("未登记的 uid=4242"));
 
         // 5. 模拟进程崩溃重启（不调 compact 直接 drop）-> 新实例经 WAL 完整恢复空间
         drop(svc);
@@ -1367,7 +1461,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
 
         assert!(matches!(
-            svc.handle(FactoryRequest::SpaceCreate(Space {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
                 id: "dept-core".into(),
                 name: "核心研发部".into(),
                 parent_id: None,
@@ -1379,7 +1473,7 @@ mod tests {
             FactoryResponse::Ok
         ));
         assert!(matches!(
-            svc.handle(FactoryRequest::SpaceCreate(Space {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
                 id: "proj-rongos".into(),
                 name: "RongOS 项目".into(),
                 parent_id: Some("dept-core".into()),
@@ -1391,7 +1485,7 @@ mod tests {
             FactoryResponse::Ok
         ));
         assert!(matches!(
-            svc.handle(FactoryRequest::SpaceCreate(Space {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
                 id: "rel-v0.4".into(),
                 name: "v0.4 版本".into(),
                 parent_id: Some("proj-rongos".into()),
@@ -1404,11 +1498,11 @@ mod tests {
         ));
 
         assert!(matches!(
-            svc.handle(FactoryRequest::ToolRegister(stdio_plugin("scm-git-mcp", "scm.git", "status"))),
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::ToolRegister(stdio_plugin("scm-git-mcp", "scm.git", "status"))),
             FactoryResponse::Ok
         ));
         assert!(matches!(
-            svc.handle(FactoryRequest::ToolRegister(ToolPlugin {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::ToolRegister(ToolPlugin {
                 id: "kb-docs-bundle".into(),
                 name: "知识库检索".into(),
                 stage: Stage::ProjectMgmt,
@@ -1431,7 +1525,7 @@ mod tests {
             FactoryResponse::Ok
         ));
 
-        let resp = svc.handle(FactoryRequest::DispatchTask {
+        let resp = svc.handle_uds(UdsCaller::root(None), FactoryRequest::DispatchTask {
             space_id: "rel-v0.4".into(),
             role: RoleKind::AiCode,
             workspace: ws.to_string_lossy().into_owned(),
@@ -1455,7 +1549,7 @@ mod tests {
         let ws = dir.join("workspaces").join("wf-101");
         std::fs::create_dir_all(&ws).unwrap();
 
-        svc.handle(FactoryRequest::SpaceCreate(Space {
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
             id: "dept-1".into(),
             name: "研发总厂".into(),
             parent_id: None,
@@ -1464,9 +1558,9 @@ mod tests {
             shared_assets: vec!["kb".into()],
             allowed_slots: vec![],
         }));
-        svc.handle(FactoryRequest::ToolRegister(stdio_plugin("scm-git", "scm.git", "status")));
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::ToolRegister(stdio_plugin("scm-git", "scm.git", "status")));
 
-        let _ = svc.handle(FactoryRequest::WorkflowCreate {
+        let _ = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowCreate {
             id: "wf-101".into(),
             space_id: "dept-1".into(),
             title: "开发嵌入式心跳模块".into(),
@@ -1474,18 +1568,23 @@ mod tests {
             workspace: ws.to_string_lossy().into_owned(),
             line: Some("embedded".into()),
         });
-        let _ = svc.handle(FactoryRequest::WorkflowAdvance { id: "wf-101".into(), artifact: None });
-        let _ = svc.handle(FactoryRequest::WorkflowPauseForGate {
+        let _ = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "wf-101".into(), artifact: None });
+        let _ = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowPauseForGate {
             id: "wf-101".into(),
             gate_reason: "等待 4A 评审".into(),
         });
         assert_eq!(*svc.runtime.suspended.lock().unwrap(), vec![(2, true)]);
 
-        let _ = svc.handle(FactoryRequest::WorkflowApproveGate {
-            id: "wf-101".into(),
-            approver: "chief-architect".into(),
-        });
+        let _ = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowApproveGate { id: "wf-101".into() },
+        );
         assert_eq!(*svc.runtime.resumed.lock().unwrap(), vec![2]);
+        let history = &svc.workflows.get("wf-101").unwrap().history;
+        assert!(
+            history.iter().any(|e| e.detail.contains("审批人 root")),
+            "审批人必须是认证身份: {history:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1500,7 +1599,7 @@ mod tests {
 
         let mut svc = mk_svc(&dir);
         svc.gateway_ledger_path = fake_ledger;
-        svc.handle(FactoryRequest::SpaceCreate(Space {
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
             id: "dept-ops".into(),
             name: "运维部".into(),
             parent_id: None,
@@ -1511,11 +1610,11 @@ mod tests {
         }));
 
         assert!(matches!(
-            svc.handle(FactoryRequest::LineLoadPack { kind: LineKind::Embedded }),
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::LineLoadPack { kind: LineKind::Embedded }),
             FactoryResponse::LineLoaded { loaded_plugins: 2, .. }
         ));
         assert!(matches!(
-            svc.handle(FactoryRequest::TicketOpen {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::TicketOpen {
                 id: "t-1".into(),
                 space_id: "dept-ops".into(),
                 reporter: "user-z".into(),
@@ -1525,7 +1624,7 @@ mod tests {
             }),
             FactoryResponse::Ticket(_)
         ));
-        match svc.handle(FactoryRequest::EfficiencyReport) {
+        match svc.handle_uds(UdsCaller::root(None), FactoryRequest::EfficiencyReport) {
             FactoryResponse::Efficiency(snap) => {
                 assert_eq!(snap.tokens_by_space.get("dept-ops").copied(), Some(12345));
             }
@@ -1545,7 +1644,7 @@ mod tests {
 
         let mut svc = mk_svc(&dir);
         assert!(matches!(
-            svc.handle(FactoryRequest::SpaceCreate(Space {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
                 id: "dept-ws".into(),
                 name: "工作区校验部".into(),
                 parent_id: None,
@@ -1558,7 +1657,7 @@ mod tests {
         ));
 
         let dispatch = |svc: &mut FactoryService<MockRuntimeClient, MockExec>, ws: &str| {
-            svc.handle(FactoryRequest::DispatchTask {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::DispatchTask {
                 space_id: "dept-ws".into(),
                 role: RoleKind::AiCode,
                 workspace: ws.into(),
@@ -1582,6 +1681,169 @@ mod tests {
         let spawned = svc.runtime.spawned.lock().unwrap();
         assert!(spawned[0].args.contains(&canon.to_string_lossy().into_owned()));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_space(id: &str) -> Space {
+        Space {
+            id: id.into(),
+            name: id.into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota { tokens: 100_000, ..Quota::unspecified() },
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        }
+    }
+
+    #[test]
+    fn unregistered_uid_is_denied_and_never_reaches_dispatch() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-uid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut svc = mk_svc(&dir);
+        let ws = dir.join("workspaces").join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let caller = UdsCaller { uid: 4242, gid: 4242, pid: None };
+        for req in [
+            FactoryRequest::SpaceCreate(sample_space("dept-x")),
+            FactoryRequest::ToolRegister(stdio_plugin("pwn", "kb.docs", "x")),
+            FactoryRequest::ToolReload,
+            FactoryRequest::DispatchTask {
+                space_id: "dept-x".into(),
+                role: RoleKind::AiCode,
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "x".into(),
+                extra_quota: None,
+                line: None,
+            },
+            FactoryRequest::WorkflowAdvance { id: "wf-x".into(), artifact: None },
+        ] {
+            let r = svc.handle_uds(caller, req);
+            assert!(matches!(r, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{r:?}");
+        }
+        assert!(svc.spaces.get("dept-x").is_none());
+        assert!(svc.tools.get_slot("kb.docs").is_none());
+        assert!(svc.runtime.spawned.lock().unwrap().is_empty());
+        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(audit.contains("未登记的 uid=4242"), "{audit}");
+        assert!(audit.contains("\"actor_role\":null"), "{audit}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mapped_uid_gets_its_role_and_tool_proxy_needs_a_pid() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-mapped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proc_dir = dir.join("proc");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::write(proc_dir.join("1"), "aid=1\nparent=0\npid=5555\n").unwrap();
+        let mut svc = mk_svc(&dir);
+        svc.proc_dir = proc_dir;
+        svc.actors = ActorDirectory::from_entries(vec![(1001, "dev-tom".into(), ActorRole::Developer)]).unwrap();
+
+        let dev = UdsCaller { uid: 1001, gid: 1001, pid: None };
+        assert!(matches!(
+            svc.handle_uds(dev, FactoryRequest::SpaceCreate(sample_space("dept-x"))),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sample_space("dept-x"))),
+            FactoryResponse::Ok
+        ));
+        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(audit.contains("\"actor\":\"dev-tom\""), "{audit}");
+
+        // 未登记的 uid 只要 pid 与 aid 吻合就能用 Tool Proxy；没有 pid 不行
+        svc.proxy.grant(1, ["scm.git".to_string()], dir.join("ws"));
+        assert!(matches!(
+            svc.handle_uds(
+                UdsCaller { uid: 4242, gid: 4242, pid: Some(5555) },
+                FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
+            ),
+            FactoryResponse::ToolProxy(ToolProxyResponse::Tools(_))
+        ));
+        assert!(matches!(
+            svc.handle_uds(
+                UdsCaller { uid: 4242, gid: 4242, pid: None },
+                FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
+            ),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_tokens_decide_role_and_token_add_is_admin_only() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-http-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut svc = mk_svc(&dir);
+        svc.tokens_path = Some(dir.join("tokens.toml"));
+
+        assert!(svc.handle_http(None, FactoryRequest::SpaceList).is_err());
+        assert!(svc.handle_http(Some("Bearer wrong"), FactoryRequest::SpaceList).is_err());
+        assert!(svc.handle_http(Some("Basic dXNlcjp4"), FactoryRequest::SpaceList).is_err());
+
+        svc.tokens = TokenStore::from_entries(vec![(
+            sha256_hex(b"dev-token"),
+            "dev-tom".into(),
+            ActorRole::Developer,
+        )])
+        .unwrap();
+        assert!(matches!(
+            svc.handle_http(
+                Some("Bearer dev-token"),
+                FactoryRequest::TokenAdd { actor: "mallory".into(), role: ActorRole::Admin },
+            ),
+            Ok(FactoryResponse::Err { code, .. }) if code == abi::EPERM
+        ));
+        assert!(matches!(
+            svc.handle_http(Some("bearer dev-token"), FactoryRequest::SpaceCreate(sample_space("dept-x"))),
+            Ok(FactoryResponse::Err { code, .. }) if code == abi::EPERM
+        ));
+
+        let issued = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::TokenAdd { actor: "alice".into(), role: ActorRole::Admin },
+        );
+        let token = match issued {
+            FactoryResponse::Token { token } => token,
+            other => panic!("预期 Token，得到 {other:?}"),
+        };
+        assert_eq!(token.len(), 64);
+        assert!(dir.join("tokens.toml").is_file());
+        let header = format!("Bearer {token}");
+        assert!(matches!(
+            svc.handle_http(Some(&header), FactoryRequest::SpaceCreate(sample_space("dept-x"))),
+            Ok(FactoryResponse::Ok)
+        ));
+        assert!(matches!(
+            svc.handle_http(Some(&header), FactoryRequest::SpaceList),
+            Ok(FactoryResponse::Spaces(_))
+        ));
+        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(!audit.contains(&token), "审计不得记录令牌原文");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_auth_loads_both_tables() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-with-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let actors = dir.join("actors.toml");
+        std::fs::write(&actors, "[[actor]]\nuid = 1001\nname = \"alice\"\nrole = \"architect\"\n").unwrap();
+        let tokens = dir.join("tokens.toml");
+        let mut store = TokenStore::empty();
+        store.insert("t1", "alice".into(), ActorRole::Architect).unwrap();
+        store.save(&tokens).unwrap();
+
+        let svc = mk_svc(&dir).with_auth(&actors, Some(&tokens)).unwrap();
+        assert_eq!(svc.actors.resolve(1001).unwrap().1, ActorRole::Architect);
+        assert_eq!(svc.tokens.verify("t1"), Some(("alice".into(), ActorRole::Architect)));
+        assert_eq!(svc.tokens_path.as_deref(), Some(tokens.as_path()));
+
+        let bare = mk_svc(&dir).with_auth(&dir.join("missing.toml"), None).unwrap();
+        assert!(bare.actors.is_empty() && bare.tokens.is_empty() && bare.tokens_path.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
