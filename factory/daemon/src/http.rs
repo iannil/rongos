@@ -221,14 +221,25 @@ where
                 };
 
                 let resp = match req {
-                    Ok(r) => match svc.lock().unwrap().handle_http(authorization.as_deref(), r) {
-                        Ok(resp) => resp,
-                        Err(msg) => {
-                            let body = serde_json::json!({ "error": msg }).to_string();
-                            write_http(&mut s, "401 Unauthorized", "application/json", &body);
-                            return;
+                    Ok(r) => {
+                        let mut g = svc.lock().unwrap();
+                        match g.handle_http(authorization.as_deref(), r) {
+                            Ok(resp) => resp,
+                            Err(msg) => {
+                                // 认证失败时审计可能写失败并停机：已停机回 503，写完响应后退出。
+                                let halted = g.is_halted();
+                                let body = serde_json::json!({ "error": msg }).to_string();
+                                drop(g);
+                                if halted {
+                                    write_http(&mut s, "503 Service Unavailable", "application/json", &body);
+                                    exit_if_halted(&svc);
+                                } else {
+                                    write_http(&mut s, "401 Unauthorized", "application/json", &body);
+                                }
+                                return;
+                            }
                         }
-                    },
+                    }
                     Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
                 };
                 let st = status_for_resp(&resp);
