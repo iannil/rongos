@@ -619,9 +619,10 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             }
 
             FactoryRequest::ToolProxy(preq) => {
+                let before = self.proxy.audit_log.len();
                 let resp = self.proxy.handle(&self.tools, preq);
-                if let Some(last) = self.proxy.audit_log.last() {
-                    let _ = self.audit_log.append("tool_proxy", last);
+                for entry in &self.proxy.audit_log[before..] {
+                    let _ = self.audit_log.append("tool_proxy", entry);
                 }
                 FactoryResponse::ToolProxy(resp)
             }
@@ -873,7 +874,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
         };
         match self.runtime.spawn(&spec) {
             Ok(aid) => {
-                self.proxy.grant(aid, resolved_slots);
+                self.proxy.grant(aid, resolved_slots, workspace);
                 FactoryResponse::Dispatched {
                     aid,
                     effective_quota,
@@ -1153,7 +1154,8 @@ mod tests {
             plugin: &ToolPlugin,
             method: &str,
             _arguments: &serde_json::Value,
-        ) -> Result<serde_json::Value, String> {
+            _root: Option<&Path>,
+        ) -> Result<serde_json::Value, factory_toolbus::proxy::ToolExecError> {
             Ok(serde_json::json!({ "plugin": plugin.id, "method": method }))
         }
     }
@@ -1247,7 +1249,7 @@ mod tests {
         assert!(dir.join("spaces").join("dept-prod").is_dir());
 
         // 3. ToolProxy SO_PEERCRED 防伪：pid=9999 冒充 aid=1 必须被 EPERM 拦截
-        svc.proxy.grant(1, ["scm.git".to_string()]);
+        svc.proxy.grant(1, ["scm.git".to_string()], dir.join("ws"));
         let spoof = svc.handle_authenticated(
             Some(9999),
             AuthenticatedRequest {
@@ -1268,6 +1270,44 @@ mod tests {
             },
         );
         assert!(matches!(legit, FactoryResponse::ToolProxy(ToolProxyResponse::Tools(_))));
+
+        // ListTools 不写工具审计；Invoke 的拒绝写一条
+        let tool_audit_count = |p: &Path| {
+            std::fs::read_to_string(p)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("\"kind\":\"tool_proxy\""))
+                .count()
+        };
+        let before = tool_audit_count(&dir.join("audit.jsonl"));
+        let _ = svc.handle_authenticated(
+            Some(5555),
+            AuthenticatedRequest {
+                actor: "agent".into(),
+                actor_role: ActorRole::Developer,
+                request: FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
+            },
+        );
+        assert_eq!(tool_audit_count(&dir.join("audit.jsonl")), before, "ListTools 不得写工具审计");
+        // 该测试没有注册 scm.git 的插件，Invoke 在“槽位无插件”一步被拒
+        let denied_invoke = svc.handle_authenticated(
+            Some(5555),
+            AuthenticatedRequest {
+                actor: "agent".into(),
+                actor_role: ActorRole::Developer,
+                request: FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
+                    aid: 1,
+                    slot: "scm.git".into(),
+                    method: "status".into(),
+                    arguments: serde_json::json!({}),
+                }),
+            },
+        );
+        assert!(matches!(denied_invoke, FactoryResponse::ToolProxy(ToolProxyResponse::Err { code, .. }) if code == abi::ESRCH));
+        assert_eq!(tool_audit_count(&dir.join("audit.jsonl")), before + 1, "Invoke 的拒绝必须写一条工具审计");
+        assert!(std::fs::read_to_string(dir.join("audit.jsonl"))
+            .unwrap()
+            .contains("\"deny_reason\":\"no_plugin\""));
 
         // 4. 审计日志已落盘（重启不丢）
         let audit_text = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();

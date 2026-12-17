@@ -39,13 +39,13 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
 
     // 指向真实编译目录，确保 LinePack 零占位路径
     std::env::set_var("RONGOS_BIN_DIR", &bin_dir);
-    std::env::set_var("RONGOS_WORKSPACE", &ws);
 
     let mut svc = FactoryService::new(
         LocalLibrongosClient,
         dir.join("factory.state.json"),
         dir.join("tools.d"),
         shared_root.clone(),
+        dir.clone(),
     );
 
     // —— 1. 特色分厂 (A) 嵌入式生产线 ——
@@ -65,7 +65,7 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
 
     // 执行真实 ELF 架构校验 + A/B 固件打包（SHA256SUMS + ab-slot.json）
     std::fs::copy(&worker_elf, ws.join("worker")).unwrap();
-    svc.proxy.grant(1, ["emb.sim".to_string()]);
+    svc.proxy.grant(1, ["emb.sim".to_string()], ws.clone());
     let fw_out = match svc.handle(FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
         aid: 1,
         slot: "emb.sim".into(),
@@ -159,6 +159,5 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     }
 
     std::env::remove_var("RONGOS_BIN_DIR");
-    std::env::remove_var("RONGOS_WORKSPACE");
     let _ = std::fs::remove_dir_all(&dir);
 }

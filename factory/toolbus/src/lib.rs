@@ -278,7 +278,12 @@ impl ToolPlugin {
                         detail: format!("二进制不存在: {command}"),
                     };
                 }
-                match proxy::probe_mcp_stdio(command, args, env) {
+                match proxy::probe_mcp_stdio(
+                    command,
+                    args,
+                    env,
+                    std::time::Duration::from_millis(proxy::wall_limit_ms(self)),
+                ) {
                     Ok(server_name) => ToolHealthReport {
                         id: self.id.clone(),
                         slot: self.slot.clone(),

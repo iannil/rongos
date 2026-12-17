@@ -14,13 +14,6 @@ fn bin_path(name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
-fn default_root() -> String {
-    std::env::var("RONGOS_WORKSPACE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/var/lib/rongos/workspaces".into())
-}
-
 fn method(
     name: &str,
     kind: MethodKind,
@@ -39,19 +32,18 @@ fn method(
     }
 }
 
-fn stdio(command: String, root: String) -> ToolTransport {
+fn stdio(command: String) -> ToolTransport {
     ToolTransport::McpStdio {
         command,
-        args: vec!["--root".into(), root.clone()],
+        args: vec![],
         env: BTreeMap::new(),
-        root: ToolRoot::Fixed(root),
+        root: ToolRoot::Workspace,
     }
 }
 
 /// 特色分厂 (A) — ② 嵌入式生产线标准工具包
 pub fn embedded_line_plugins() -> Vec<ToolPlugin> {
     let tools_bin = bin_path("rongos-mcp-tools");
-    let root = default_root();
     vec![
         ToolPlugin {
             id: "emb-arch-validate".into(),
@@ -59,7 +51,7 @@ pub fn embedded_line_plugins() -> Vec<ToolPlugin> {
             stage: Stage::ArchDesign,
             slot: "emb.codegen".into(),
             version: "0.3.0".into(),
-            transport: stdio(tools_bin.clone(), root.clone()),
+            transport: stdio(tools_bin.clone()),
             policy: ToolPolicy { read_only: true, default_wall_ms: 60_000, ..ToolPolicy::default() },
             methods: vec![method(
                 "arch_validate",
@@ -79,7 +71,7 @@ pub fn embedded_line_plugins() -> Vec<ToolPlugin> {
             stage: Stage::OpsMaintain,
             slot: "emb.sim".into(),
             version: "0.3.0".into(),
-            transport: stdio(tools_bin, root),
+            transport: stdio(tools_bin),
             policy: ToolPolicy { read_only: false, default_wall_ms: 180_000, ..ToolPolicy::default() },
             methods: vec![method(
                 "emb_package_firmware",
@@ -100,7 +92,6 @@ pub fn embedded_line_plugins() -> Vec<ToolPlugin> {
 pub fn component_line_plugins() -> Vec<ToolPlugin> {
     let tools_bin = bin_path("rongos-mcp-tools");
     let git_bin = bin_path("mcp-fs-git");
-    let root = default_root();
     vec![
         ToolPlugin {
             id: "comp-repo-dev".into(),
@@ -110,9 +101,9 @@ pub fn component_line_plugins() -> Vec<ToolPlugin> {
             version: "0.3.0".into(),
             transport: ToolTransport::McpStdio {
                 command: git_bin,
-                args: vec!["--repo".into(), root.clone()],
+                args: vec![],
                 env: BTreeMap::new(),
-                root: ToolRoot::Fixed(root.clone()),
+                root: ToolRoot::Workspace,
             },
             policy: ToolPolicy { read_only: true, default_wall_ms: 60_000, ..ToolPolicy::default() },
             methods: vec![method(
@@ -133,7 +124,7 @@ pub fn component_line_plugins() -> Vec<ToolPlugin> {
             stage: Stage::OpsMaintain,
             slot: "comp.observe".into(),
             version: "0.3.0".into(),
-            transport: stdio(tools_bin, root),
+            transport: stdio(tools_bin),
             policy: ToolPolicy { read_only: true, default_wall_ms: 30_000, ..ToolPolicy::default() },
             methods: vec![method(
                 "health_probe",

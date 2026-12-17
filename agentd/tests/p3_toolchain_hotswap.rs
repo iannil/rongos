@@ -2,11 +2,12 @@
 //! 1. 加载 4 份指向真实编译产物 `rongos-mcp-tools` 的 tools.d/*.toml
 //! 2. 执行 ToolHealthCheck：全部 4 个插件通过真实 MCP initialize 探活
 //! 3. 逐态执行真实 MCP 工具调用：
-//!    - kb.docs:       kb_search 命中真实知识库文档
-//!    - arch.model:    arch_validate 拦截未闭合 Mermaid、放行合规 4A 文档
-//!    - sec.scan:      secret_scan 真实检出硬编码 sk- 密钥
-//!    - obs.telemetry: health_probe 真实探测 factoryd HTTP /healthz 返回 200
-//! 4. 零停机热替换：修改 stage1-kb.toml 版本至 0.2.0 并调用 ToolReload，无需重启服务立即生效
+//!    - kb.docs:       kb_search 命中真实知识库文档（固定 root）
+//!    - arch.model:    arch_validate 拦截未闭合 Mermaid、放行合规 4A 文档（workspace root）
+//!    - sec.scan:      secret_scan 真实检出硬编码 sk- 密钥（workspace root）
+//!    - obs.telemetry: health_probe 真实探测 factoryd HTTP /healthz 返回 200（workspace root）
+//! 4. 宿主侧不再有命令执行工具：run_tests 必须被拒
+//! 5. 零停机热替换：修改 stage1-kb.toml 版本至 0.2.0 并调用 ToolReload，无需重启服务立即生效
 
 use factory_core::runtime::LocalLibrongosClient;
 use factory_toolbus::{ToolProxyRequest, ToolProxyResponse};
@@ -20,6 +21,24 @@ fn mcp_tools_bin() -> String {
     #[cfg(target_arch = "x86_64")]
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-linux-musl/debug/");
     format!("{dir}rongos-mcp-tools")
+}
+
+fn invoke(
+    svc: &mut FactoryService<LocalLibrongosClient>,
+    slot: &str,
+    method: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, u16> {
+    match svc.handle(FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
+        aid: 1,
+        slot: slot.into(),
+        method: method.into(),
+        arguments,
+    })) {
+        FactoryResponse::ToolProxy(ToolProxyResponse::Result { ok: true, output }) => Ok(output),
+        FactoryResponse::ToolProxy(ToolProxyResponse::Err { code, .. }) => Err(code),
+        other => panic!("工具 {slot}/{method} 意外响应: {other:?}"),
+    }
 }
 
 #[test]
@@ -50,30 +69,29 @@ fn p3_real_toolchain_healthcheck_and_hot_swap() {
         l.local_addr().unwrap().port()
     };
 
-    // 写入覆盖四态的 4 份 tools.d/*.toml
-    let write_toml = |file: &str, id: &str, stage: &str, slot: &str, ver: &str, method: &str, extra: &str| {
+    let write_toml = |file: &str, id: &str, stage: &str, slot: &str, ver: &str, root: &str, methods: &str| {
         let body = format!(
-            "id = \"{id}\"\nname = \"{id}\"\nstage = \"{stage}\"\nslot = \"{slot}\"\nversion = \"{ver}\"\n\n[transport]\nkind = \"mcp_stdio\"\ncommand = \"{bin}\"\nargs = [\"--root\", \"{}\"]\nroot = \"{}\"\n\n[policy]\nread_only = true\ndefault_wall_ms = 15000\n\n[[methods]]\nname = \"{method}\"\nkind = \"read\"\n{extra}\n",
-            ws.display(),
-            ws.display()
+            "id = \"{id}\"\nname = \"{id}\"\nstage = \"{stage}\"\nslot = \"{slot}\"\nversion = \"{ver}\"\n\n[transport]\nkind = \"mcp_stdio\"\ncommand = \"{bin}\"\nroot = \"{root}\"\n\n[policy]\nread_only = true\ndefault_wall_ms = 15000\n\n{methods}\n"
         );
         std::fs::write(tools_dir.join(file), body).unwrap();
     };
-    let kb_extra = "url_args = []\n\n[methods.args_schema]\ntype = \"object\"\nrequired = [\"query\"]\nadditionalProperties = false\n\n[methods.args_schema.properties.query]\ntype = \"string\"\n";
-    let arch_extra = "path_args = [\"path\"]\n\n[methods.args_schema]\ntype = \"object\"\nrequired = [\"path\"]\nadditionalProperties = false\n\n[methods.args_schema.properties.path]\ntype = \"string\"\n";
-    let sec_extra = "[methods.args_schema]\ntype = \"object\"\nadditionalProperties = false\n";
-    let obs_extra = format!("url_args = [\"url\"]\nurl_allowlist = [\"http://127.0.0.1:{probe_port}/\"]\n\n[methods.args_schema]\ntype = \"object\"\nrequired = [\"url\"]\nadditionalProperties = false\n\n[methods.args_schema.properties.url]\ntype = \"string\"\n");
+    let kb_methods = "[[methods]]\nname = \"kb_search\"\nkind = \"read\"\n\n[methods.args_schema]\ntype = \"object\"\nrequired = [\"query\"]\nadditionalProperties = false\n\n[methods.args_schema.properties.query]\ntype = \"string\"\n";
+    let arch_methods = "[[methods]]\nname = \"arch_validate\"\nkind = \"read\"\npath_args = [\"path\"]\n\n[methods.args_schema]\ntype = \"object\"\nrequired = [\"path\"]\nadditionalProperties = false\n\n[methods.args_schema.properties.path]\ntype = \"string\"\n";
+    let sec_methods = "[[methods]]\nname = \"secret_scan\"\nkind = \"read\"\n\n[methods.args_schema]\ntype = \"object\"\nadditionalProperties = false\n";
+    let obs_methods = format!("[[methods]]\nname = \"health_probe\"\nkind = \"read\"\nurl_args = [\"url\"]\nurl_allowlist = [\"http://127.0.0.1:{probe_port}/\"]\n\n[methods.args_schema]\ntype = \"object\"\nrequired = [\"url\"]\nadditionalProperties = false\n\n[methods.args_schema.properties.url]\ntype = \"string\"\n");
 
-    write_toml("stage1-kb.toml", "kb-v1", "project_mgmt", "kb.docs", "0.1.0", "kb_search", kb_extra);
-    write_toml("stage2-arch.toml", "arch-v1", "arch_design", "arch.model", "0.1.0", "arch_validate", arch_extra);
-    write_toml("stage3-sec.toml", "sec-v1", "dev_build", "sec.scan", "0.1.0", "secret_scan", sec_extra);
-    write_toml("stage5-obs.toml", "obs-v1", "ops_maintain", "obs.telemetry", "0.1.0", "health_probe", &obs_extra);
+    let ws_fixed = ws.to_string_lossy().into_owned();
+    write_toml("stage1-kb.toml", "kb-v1", "project_mgmt", "kb.docs", "0.1.0", &ws_fixed, kb_methods);
+    write_toml("stage2-arch.toml", "arch-v1", "arch_design", "arch.model", "0.1.0", "workspace", arch_methods);
+    write_toml("stage3-sec.toml", "sec-v1", "dev_build", "sec.scan", "0.1.0", "workspace", sec_methods);
+    write_toml("stage5-obs.toml", "obs-v1", "ops_maintain", "obs.telemetry", "0.1.0", "workspace", &obs_methods);
 
     let mut svc = FactoryService::new(
         LocalLibrongosClient,
         dir.join("factory.state.json"),
         tools_dir.clone(),
         dir.join("shared"),
+        dir.clone(),
     );
 
     // 1. 真实健康检查：全部 4 个插件必须 healthy=true
@@ -87,7 +105,7 @@ fn p3_real_toolchain_healthcheck_and_hot_swap() {
         other => panic!("预期 ToolHealth: {other:?}"),
     }
 
-    // 授予测试 aid=1 全部槽位
+    // 授予测试 aid=1 全部槽位，workspace 为 ws
     svc.proxy.grant(
         1,
         [
@@ -96,49 +114,46 @@ fn p3_real_toolchain_healthcheck_and_hot_swap() {
             "sec.scan".to_string(),
             "obs.telemetry".to_string(),
         ],
+        ws.clone(),
     );
 
-    let snap = svc.efficiency_snapshot();
-    let mut invoke = |slot: &str, method: &str, arguments: serde_json::Value| -> serde_json::Value {
-        match svc.handle(FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
-            aid: 1,
-            slot: slot.into(),
-            method: method.into(),
-            arguments,
-        })) {
-            FactoryResponse::ToolProxy(ToolProxyResponse::Result { ok: true, output }) => output,
-            other => panic!("工具 {slot}/{method} 调用失败: {other:?}"),
-        }
-    };
-
-    // kb_search
-    let r1 = invoke("kb.docs", "kb_search", serde_json::json!({ "query": "零外网" }));
+    // kb_search（固定 root）
+    let r1 = invoke(&mut svc, "kb.docs", "kb_search", serde_json::json!({ "query": "零外网" })).expect("kb_search");
     assert!(r1["count"].as_u64().unwrap_or(0) >= 1, "kb_search: {r1}");
 
-    // arch_validate (合规通过 + 未闭合 Mermaid 拦截)
-    let r2_ok = invoke("arch.model", "arch_validate", serde_json::json!({ "path": "arch_good.md" }));
+    // arch_validate（合规通过 + 未闭合 Mermaid 拦截）
+    let r2_ok = invoke(&mut svc, "arch.model", "arch_validate", serde_json::json!({ "path": "arch_good.md" })).expect("arch_good");
     assert_eq!(r2_ok["passed"], serde_json::json!(true), "arch_good: {r2_ok}");
-    let r2_bad = invoke("arch.model", "arch_validate", serde_json::json!({ "path": "arch_bad.md" }));
+    let r2_bad = invoke(&mut svc, "arch.model", "arch_validate", serde_json::json!({ "path": "arch_bad.md" })).expect("arch_bad");
     assert_eq!(r2_bad["passed"], serde_json::json!(false), "arch_bad: {r2_bad}");
 
     // secret_scan 真实检出 sk- 泄露
-    let r3 = invoke("sec.scan", "secret_scan", serde_json::json!({}));
+    let r3 = invoke(&mut svc, "sec.scan", "secret_scan", serde_json::json!({})).expect("secret_scan");
     assert_eq!(r3["clean"], serde_json::json!(false), "应检出 leak.env 密钥: {r3}");
     assert!(r3["findings_count"].as_u64().unwrap_or(0) >= 1);
 
+    // run_tests 已移除：宿主侧不再有命令执行工具
+    assert_eq!(
+        invoke(&mut svc, "sec.scan", "run_tests", serde_json::json!({ "command": "echo PASS-P3 && exit 0" })),
+        Err(abi::EPERM)
+    );
+
     // health_probe：启动真实 factoryd HTTP /healthz 并探测
+    let snap = svc.efficiency_snapshot();
     factoryd::http::spawn_http_server(format!("127.0.0.1:{probe_port}"), move || snap.clone());
     std::thread::sleep(Duration::from_millis(50));
     let r5 = invoke(
+        &mut svc,
         "obs.telemetry",
         "health_probe",
         serde_json::json!({ "url": format!("http://127.0.0.1:{probe_port}/healthz") }),
-    );
+    )
+    .expect("health_probe");
     assert_eq!(r5["healthy"], serde_json::json!(true), "health_probe: {r5}");
     assert_eq!(r5["status"], serde_json::json!(200));
 
-    // 4. 零停机热替换：更新 stage1-kb.toml 至 0.2.0 并 ToolReload，不重启服务立即生效
-    write_toml("stage1-kb.toml", "kb-v2-hotswap", "project_mgmt", "kb.docs", "0.2.0", "kb_search", kb_extra);
+    // 5. 零停机热替换：更新 stage1-kb.toml 至 0.2.0 并 ToolReload，不重启服务立即生效
+    write_toml("stage1-kb.toml", "kb-v2-hotswap", "project_mgmt", "kb.docs", "0.2.0", &ws_fixed, kb_methods);
     assert!(matches!(svc.handle(FactoryRequest::ToolReload), FactoryResponse::Ok));
     let active_kb = svc.tools.get_slot("kb.docs").unwrap();
     assert_eq!(active_kb.id, "kb-v2-hotswap");

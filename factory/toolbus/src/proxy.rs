@@ -1,36 +1,63 @@
-//! 受控 UDS Tool Proxy 引擎（P2 生产级）：
+//! 受控 UDS Tool Proxy 引擎：
 //! - 完整 MCP stdio JSON-RPC 2.0 握手（initialize → notifications/initialized → tools/call）
-//! - 真实 mcp_http JSON-RPC 2.0 HTTP POST 传输（支持从 0600 文件或环境变量加载 Bearer Token）
-//! - 按 aid 强制槽位白名单校验、审批门禁拦截与全量审计
+//! - 真实 mcp_http JSON-RPC 2.0 HTTP POST 传输（支持从环境变量加载 Bearer Token）
+//! - 按 aid 强制槽位、方法、参数 schema、路径与 URL 校验，带超时执行并全量审计
 
-use crate::{ToolPlugin, ToolProxyRequest, ToolProxyResponse, ToolRegistry, ToolTransport};
+use crate::{ToolPlugin, ToolProxyRequest, ToolProxyResponse, ToolRegistry, ToolRoot, ToolTransport};
 use abi::Aid;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
+const DEFAULT_WALL_MS: u64 = 30_000;
+const REAP_GRACE_MS: u64 = 2_000;
+
+/// 工具调用的审计记录。`allowed` 表示是否通过全部执行前校验；
+/// `deny_reason` 非空表示失败原因，成功时为空串。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ToolAuditEntry {
     pub aid: Aid,
     pub slot: String,
     pub plugin_id: String,
     pub method: String,
+    /// 请求里原始参数对象序列化后的 SHA-256，不记录原文
+    pub args_sha256: String,
     pub allowed: bool,
+    pub deny_reason: String,
     pub detail: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolExecError {
+    Timeout(String),
+    Tool(String),
+}
+
+impl std::fmt::Display for ToolExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ToolExecError::Timeout(m) | ToolExecError::Tool(m) => f.write_str(m),
+        }
+    }
+}
+
 pub trait ToolExecutor: Send + Sync {
+    /// `root` 是本次调用解析出的根目录（mcp_stdio 必填），其他传输忽略。
     fn execute(
         &self,
         plugin: &ToolPlugin,
         method: &str,
         arguments: &serde_json::Value,
-    ) -> Result<serde_json::Value, String>;
+        root: Option<&Path>,
+    ) -> Result<serde_json::Value, ToolExecError>;
 }
 
-/// 生产级 MCP 执行器：支持完整 MCP stdio 握手与 mcp_http JSON-RPC 2.0
+/// 生产级 MCP 执行器：MCP stdio 握手与 mcp_http JSON-RPC 2.0
 #[derive(Default)]
 pub struct LocalToolExecutor;
 
@@ -53,47 +80,131 @@ fn read_json_line(r: &mut impl BufRead) -> Result<serde_json::Value, String> {
     serde_json::from_str(line.trim()).map_err(|e| format!("解析 MCP JSON-RPC 响应失败: {e}"))
 }
 
-/// P3: 对 mcp_stdio 二进制执行真实 MCP initialize 握手探活
-pub fn probe_mcp_stdio(
+/// 限时：`policy.default_wall_ms`，0 表示 30000 毫秒。
+pub fn wall_limit_ms(plugin: &ToolPlugin) -> u64 {
+    if plugin.policy.default_wall_ms > 0 {
+        plugin.policy.default_wall_ms
+    } else {
+        DEFAULT_WALL_MS
+    }
+}
+
+fn reap_with_grace(child: &Mutex<Child>) {
+    let deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
+    loop {
+        {
+            let mut c = child.lock().unwrap();
+            match c.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 在限时内运行一次 MCP stdio 会话。`f` 负责 JSON-RPC 往返，握手与调用共用一个限时；
+/// 超时由看门狗线程杀子进程并回收，返回后无论成败都关闭 stdin 并在宽限期内回收。
+fn with_stdio_session<T>(
     command: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
-) -> Result<String, String> {
+    root: Option<&Path>,
+    limit: Duration,
+    f: impl FnOnce(&mut ChildStdin, &mut BufReader<ChildStdout>) -> Result<T, String>,
+) -> Result<T, ToolExecError> {
     let mut cmd = Command::new(command);
     cmd.args(args)
+        .env_clear()
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(root) = root {
+        cmd.arg("--root").arg(root);
+    }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("启动 MCP stdio 探活失败 ({command}): {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("无法获取 stdin")?;
-    let stdout = child.stdout.take().ok_or("无法获取 stdout")?;
+        .map_err(|e| ToolExecError::Tool(format!("启动 MCP stdio 进程失败 ({command}): {e}")))?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ToolExecError::Tool("无法获取 MCP stdin".into()));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ToolExecError::Tool("无法获取 MCP stdout".into()));
+    };
     let mut reader = BufReader::new(stdout);
 
-    let init_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "rongos-healthcheck", "version": "0.1.0" }
-        }
-    });
-    write_json_line(&mut stdin, &init_req)?;
-    let resp = read_json_line(&mut reader)?;
-    drop(stdin);
-    let _ = child.wait();
-    if let Some(err) = resp.get("error") {
-        return Err(format!("initialize 错误: {err}"));
+    let child = Arc::new(Mutex::new(child));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    {
+        let child = child.clone();
+        let timed_out = timed_out.clone();
+        std::thread::spawn(move || {
+            if done_rx.recv_timeout(limit).is_err() {
+                timed_out.store(true, Ordering::SeqCst);
+                let mut c = child.lock().unwrap();
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        });
     }
-    let name = resp["result"]["serverInfo"]["name"]
-        .as_str()
-        .unwrap_or("mcp-server")
-        .to_string();
-    Ok(name)
+
+    let outcome = f(&mut stdin, &mut reader);
+    drop(stdin);
+    let _ = done_tx.send(());
+    reap_with_grace(&child);
+
+    let timeout_msg = format!("MCP stdio 调用超时 ({} ms)", limit.as_millis());
+    if timed_out.load(Ordering::SeqCst) {
+        return Err(ToolExecError::Timeout(timeout_msg));
+    }
+    outcome.map_err(ToolExecError::Tool)
+}
+
+/// 对 mcp_stdio 二进制执行真实 MCP initialize 握手探活（不带 `--root`，不调用任何工具）。
+pub fn probe_mcp_stdio(
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    limit: Duration,
+) -> Result<String, String> {
+    with_stdio_session(command, args, env, None, limit, |stdin, reader| {
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "rongos-healthcheck", "version": "0.1.0" }
+            }
+        });
+        write_json_line(stdin, &init_req)?;
+        let resp = read_json_line(reader)?;
+        if let Some(err) = resp.get("error") {
+            return Err(format!("initialize 错误: {err}"));
+        }
+        Ok(resp["result"]["serverInfo"]["name"]
+            .as_str()
+            .unwrap_or("mcp-server")
+            .to_string())
+    })
+    .map_err(|e| e.to_string())
 }
 
 impl ToolExecutor for LocalToolExecutor {
@@ -102,78 +213,56 @@ impl ToolExecutor for LocalToolExecutor {
         plugin: &ToolPlugin,
         method: &str,
         arguments: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
+        root: Option<&Path>,
+    ) -> Result<serde_json::Value, ToolExecError> {
         match &plugin.transport {
             ToolTransport::McpStdio { command, args, env, .. } => {
-                let mut cmd = Command::new(command);
-                cmd.args(args)
-                    .envs(env)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
-                let mut child = cmd
-                    .spawn()
-                    .map_err(|e| format!("启动 MCP stdio 进程失败 ({command}): {e}"))?;
-
-                let mut stdin = child.stdin.take().ok_or("无法获取 MCP stdin")?;
-                let stdout = child.stdout.take().ok_or("无法获取 MCP stdout")?;
-                let mut reader = BufReader::new(stdout);
-
-                // 1. MCP 标准 initialize 握手
-                let init_req = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": { "name": "rongos-factoryd", "version": "0.1.0" }
+                let root = root.ok_or_else(|| ToolExecError::Tool("mcp_stdio 调用缺少 root".into()))?;
+                let limit = Duration::from_millis(wall_limit_ms(plugin));
+                with_stdio_session(command, args, env, Some(root), limit, |stdin, reader| {
+                    // 1. MCP 标准 initialize 握手
+                    let init_req = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": { "name": "rongos-factoryd", "version": "0.1.0" }
+                        }
+                    });
+                    write_json_line(stdin, &init_req)?;
+                    let init_resp = read_json_line(reader)?;
+                    if let Some(err) = init_resp.get("error") {
+                        return Err(format!("MCP initialize 失败: {err}"));
                     }
-                });
-                write_json_line(&mut stdin, &init_req)?;
-                let init_resp = read_json_line(&mut reader)?;
-                if let Some(err) = init_resp.get("error") {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("MCP initialize 失败: {err}"));
-                }
 
-                // 2. MCP notifications/initialized
-                let notif = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/initialized",
-                    "params": {}
-                });
-                write_json_line(&mut stdin, &notif)?;
+                    // 2. MCP notifications/initialized
+                    let notif = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/initialized",
+                        "params": {}
+                    });
+                    write_json_line(stdin, &notif)?;
 
-                // 3. MCP tools/call
-                let call_req = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": method,
-                        "arguments": arguments,
+                    // 3. MCP tools/call
+                    let call_req = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": { "name": method, "arguments": arguments }
+                    });
+                    write_json_line(stdin, &call_req)?;
+                    let call_resp = read_json_line(reader)?;
+                    if let Some(err) = call_resp.get("error") {
+                        return Err(format!("MCP tools/call 返回错误: {err}"));
                     }
-                });
-                write_json_line(&mut stdin, &call_req)?;
-                let call_resp = read_json_line(&mut reader)?;
-                drop(stdin);
-                let _ = child.wait();
-
-                if let Some(err) = call_resp.get("error") {
-                    return Err(format!("MCP tools/call 返回错误: {err}"));
-                }
-                Ok(call_resp.get("result").cloned().unwrap_or(call_resp))
+                    Ok(call_resp.get("result").cloned().unwrap_or(call_resp))
+                })
             }
             ToolTransport::McpHttp { url, auth_header_env } => {
-                let timeout_ms = if plugin.policy.default_wall_ms > 0 {
-                    plugin.policy.default_wall_ms
-                } else {
-                    30_000
-                };
                 let agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_millis(timeout_ms)))
+                    .timeout_global(Some(Duration::from_millis(wall_limit_ms(plugin))))
                     .build()
                     .new_agent();
                 let mut req = agent.post(url).header("Content-Type", "application/json");
@@ -190,31 +279,39 @@ impl ToolExecutor for LocalToolExecutor {
                     "method": "tools/call",
                     "params": { "name": method, "arguments": arguments }
                 });
-                let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-                let mut resp = req
-                    .send(body_str.as_bytes())
-                    .map_err(|e| format!("MCP HTTP 调用失败 ({url}): {e}"))?;
+                let body_str = serde_json::to_string(&body).map_err(|e| ToolExecError::Tool(e.to_string()))?;
+                let mut resp = req.send(body_str.as_bytes()).map_err(|e| match e {
+                    ureq::Error::Timeout(_) => ToolExecError::Timeout(format!("MCP HTTP 调用超时 ({url})")),
+                    other => ToolExecError::Tool(format!("MCP HTTP 调用失败 ({url}): {other}")),
+                })?;
                 let text = resp
                     .body_mut()
                     .read_to_string()
-                    .map_err(|e| format!("读取 MCP HTTP 响应失败: {e}"))?;
+                    .map_err(|e| ToolExecError::Tool(format!("读取 MCP HTTP 响应失败: {e}")))?;
                 let val: serde_json::Value = serde_json::from_str(&text)
-                    .map_err(|e| format!("解析 MCP HTTP 响应失败: {e}"))?;
+                    .map_err(|e| ToolExecError::Tool(format!("解析 MCP HTTP 响应失败: {e}")))?;
                 if let Some(err) = val.get("error") {
-                    return Err(format!("MCP HTTP 返回错误: {err}"));
+                    return Err(ToolExecError::Tool(format!("MCP HTTP 返回错误: {err}")));
                 }
                 Ok(val.get("result").cloned().unwrap_or(val))
             }
-            ToolTransport::RongosBundle { bundle_path, .. } => Err(format!(
+            ToolTransport::RongosBundle { bundle_path, .. } => Err(ToolExecError::Tool(format!(
                 "rongos_bundle ({bundle_path}) 应通过 agentd 子 Agent 沙箱拉起执行"
-            )),
+            ))),
         }
     }
 }
 
+/// 一个 Agent 的工具授权：槽位集合与它的 workspace。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolGrant {
+    pub slots: BTreeSet<String>,
+    pub workspace: PathBuf,
+}
+
 pub struct ToolProxyEngine<E: ToolExecutor> {
     pub executor: E,
-    pub grants: BTreeMap<Aid, BTreeSet<String>>,
+    pub grants: BTreeMap<Aid, ToolGrant>,
     pub audit_log: Vec<ToolAuditEntry>,
 }
 
@@ -227,93 +324,245 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
         }
     }
 
-    pub fn grant(&mut self, aid: Aid, slots: impl IntoIterator<Item = String>) {
-        self.grants.insert(aid, slots.into_iter().collect());
+    pub fn grant(&mut self, aid: Aid, slots: impl IntoIterator<Item = String>, workspace: impl Into<PathBuf>) {
+        self.grants.insert(
+            aid,
+            ToolGrant { slots: slots.into_iter().collect(), workspace: workspace.into() },
+        );
     }
 
     pub fn revoke(&mut self, aid: Aid) {
         self.grants.remove(&aid);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn deny(
+        &mut self,
+        aid: Aid,
+        slot: &str,
+        plugin_id: &str,
+        method: &str,
+        args_sha256: &str,
+        reason: &str,
+        code: u16,
+        message: String,
+    ) -> ToolProxyResponse {
+        self.audit_log.push(ToolAuditEntry {
+            aid,
+            slot: slot.to_string(),
+            plugin_id: plugin_id.to_string(),
+            method: method.to_string(),
+            args_sha256: args_sha256.to_string(),
+            allowed: false,
+            deny_reason: reason.to_string(),
+            detail: message.clone(),
+        });
+        ToolProxyResponse::Err { code, message }
+    }
+
     pub fn handle(&mut self, registry: &ToolRegistry, req: ToolProxyRequest) -> ToolProxyResponse {
         match req {
             ToolProxyRequest::ListTools { aid } => {
-                let Some(allowed) = self.grants.get(&aid) else {
+                let Some(grant) = self.grants.get(&aid) else {
                     return ToolProxyResponse::Tools(vec![]);
                 };
-                let tools = allowed
+                let tools = grant
+                    .slots
                     .iter()
                     .filter_map(|slot| registry.get_slot(slot).cloned())
                     .collect();
                 ToolProxyResponse::Tools(tools)
             }
             ToolProxyRequest::Invoke { aid, slot, method, arguments } => {
-                let authorized = self
-                    .grants
-                    .get(&aid)
-                    .map(|set| set.contains(&slot))
-                    .unwrap_or(false);
-                if !authorized {
-                    self.audit_log.push(ToolAuditEntry {
-                        aid,
-                        slot: slot.clone(),
-                        plugin_id: String::new(),
-                        method,
-                        allowed: false,
-                        detail: "slot not granted to aid".into(),
-                    });
-                    return ToolProxyResponse::Err {
-                        code: abi::EPERM,
-                        message: format!("越权调用: aid={aid} 未获授权槽位 {slot}"),
-                    };
-                }
-                let Some(plugin) = registry.get_slot(&slot) else {
-                    return ToolProxyResponse::Err {
-                        code: abi::ESRCH,
-                        message: format!("槽位 {slot} 当前无已注册插件"),
-                    };
-                };
-                if plugin.policy.requires_approval {
-                    self.audit_log.push(ToolAuditEntry {
-                        aid,
-                        slot: slot.clone(),
-                        plugin_id: plugin.id.clone(),
-                        method,
-                        allowed: false,
-                        detail: "requires human approval gate".into(),
-                    });
-                    return ToolProxyResponse::Err {
-                        code: abi::EPERM,
-                        message: format!("工具 {} 需经人工审批门禁放行", plugin.id),
-                    };
-                }
-                match self.executor.execute(plugin, &method, &arguments) {
-                    Ok(output) => {
-                        self.audit_log.push(ToolAuditEntry {
+                let args_sha256 = crate::sha256::sha256_hex(
+                    serde_json::to_string(&arguments).unwrap_or_default().as_bytes(),
+                );
+
+                // 1. 槽位授权
+                let workspace = match self.grants.get(&aid) {
+                    Some(g) if g.slots.contains(&slot) => g.workspace.clone(),
+                    _ => {
+                        return self.deny(
                             aid,
-                            slot,
-                            plugin_id: plugin.id.clone(),
-                            method,
-                            allowed: true,
-                            detail: "ok".into(),
-                        });
-                        ToolProxyResponse::Result { ok: true, output }
+                            &slot,
+                            "",
+                            &method,
+                            &args_sha256,
+                            "ungranted",
+                            abi::EPERM,
+                            format!("越权调用: aid={aid} 未获授权槽位 {slot}"),
+                        );
                     }
-                    Err(msg) => {
-                        self.audit_log.push(ToolAuditEntry {
-                            aid,
-                            slot,
-                            plugin_id: plugin.id.clone(),
-                            method,
-                            allowed: true,
-                            detail: format!("exec error: {msg}"),
-                        });
-                        ToolProxyResponse::Err {
-                            code: abi::EINVAL,
-                            message: msg,
+                };
+
+                // 2. 槽位有已注册插件
+                let Some(plugin) = registry.get_slot(&slot) else {
+                    return self.deny(
+                        aid,
+                        &slot,
+                        "",
+                        &method,
+                        &args_sha256,
+                        "no_plugin",
+                        abi::ESRCH,
+                        format!("槽位 {slot} 当前无已注册插件"),
+                    );
+                };
+                let plugin_id = plugin.id.clone();
+
+                // 3. 审批门禁
+                if plugin.policy.requires_approval {
+                    return self.deny(
+                        aid,
+                        &slot,
+                        &plugin_id,
+                        &method,
+                        &args_sha256,
+                        "requires_approval",
+                        abi::EPERM,
+                        format!("工具 {plugin_id} 需经人工审批门禁放行"),
+                    );
+                }
+
+                // 4. 方法已声明
+                let Some(m) = plugin.methods.iter().find(|m| m.name == method) else {
+                    return self.deny(
+                        aid,
+                        &slot,
+                        &plugin_id,
+                        &method,
+                        &args_sha256,
+                        "undeclared_method",
+                        abi::EPERM,
+                        format!("插件 {plugin_id} 未声明方法 {method}"),
+                    );
+                };
+
+                // 5. 参数通过 schema
+                if let Err(e) = crate::schema::validate_args(&m.args_schema, &arguments) {
+                    return self.deny(
+                        aid,
+                        &slot,
+                        &plugin_id,
+                        &method,
+                        &args_sha256,
+                        "schema",
+                        abi::EINVAL,
+                        format!("参数不合 schema: {e}"),
+                    );
+                }
+
+                // 解析本次调用的 root（mcp_stdio 必有）
+                let root: Option<PathBuf> = match &plugin.transport {
+                    ToolTransport::McpStdio { root: ToolRoot::Workspace, .. } => Some(workspace),
+                    ToolTransport::McpStdio { root: ToolRoot::Fixed(p), .. } => Some(PathBuf::from(p)),
+                    _ => None,
+                };
+                let root = match root {
+                    Some(r) => match r.canonicalize() {
+                        Ok(c) => Some(c),
+                        Err(_) => {
+                            return self.deny(
+                                aid,
+                                &slot,
+                                &plugin_id,
+                                &method,
+                                &args_sha256,
+                                "root_unavailable",
+                                abi::EPERM,
+                                format!("根目录不可用: {}", r.display()),
+                            );
+                        }
+                    },
+                    None => None,
+                };
+
+                // 6. path_args 约束到 root 内，通过后替换为规范路径
+                let mut sanitized = arguments.clone();
+                if let Some(root) = &root {
+                    for name in &m.path_args {
+                        let Some(v) = arguments.get(name).and_then(|v| v.as_str()) else {
+                            return self.deny(
+                                aid,
+                                &slot,
+                                &plugin_id,
+                                &method,
+                                &args_sha256,
+                                "schema",
+                                abi::EINVAL,
+                                format!("路径参数 {name} 必须是字符串"),
+                            );
+                        };
+                        match crate::pathconf::confine_path(root, v) {
+                            Ok(p) => {
+                                sanitized[name.as_str()] =
+                                    serde_json::Value::String(p.to_string_lossy().into_owned());
+                            }
+                            Err(e) => {
+                                return self.deny(
+                                    aid,
+                                    &slot,
+                                    &plugin_id,
+                                    &method,
+                                    &args_sha256,
+                                    "path_escape",
+                                    abi::EPERM,
+                                    e,
+                                );
+                            }
                         }
                     }
                 }
+
+                // 7. url_args 按前缀匹配白名单
+                for name in &m.url_args {
+                    let Some(v) = arguments.get(name).and_then(|v| v.as_str()) else {
+                        return self.deny(
+                            aid,
+                            &slot,
+                            &plugin_id,
+                            &method,
+                            &args_sha256,
+                            "schema",
+                            abi::EINVAL,
+                            format!("URL 参数 {name} 必须是字符串"),
+                        );
+                    };
+                    if !m.url_allowlist.iter().any(|p| v.starts_with(p.as_str())) {
+                        return self.deny(
+                            aid,
+                            &slot,
+                            &plugin_id,
+                            &method,
+                            &args_sha256,
+                            "url_not_allowed",
+                            abi::EPERM,
+                            format!("URL 不在白名单: {v}"),
+                        );
+                    }
+                }
+
+                // 8. 带超时执行，参数用替换后的副本
+                let (deny_reason, detail, result) = match self.executor.execute(plugin, &method, &sanitized, root.as_deref()) {
+                    Ok(output) => ("", "ok".to_string(), ToolProxyResponse::Result { ok: true, output }),
+                    Err(ToolExecError::Timeout(msg)) => {
+                        ("timeout", msg.clone(), ToolProxyResponse::Err { code: abi::EINVAL, message: msg })
+                    }
+                    Err(ToolExecError::Tool(msg)) => {
+                        ("tool_error", msg.clone(), ToolProxyResponse::Err { code: abi::EINVAL, message: msg })
+                    }
+                };
+                self.audit_log.push(ToolAuditEntry {
+                    aid,
+                    slot,
+                    plugin_id,
+                    method,
+                    args_sha256,
+                    allowed: true,
+                    deny_reason: deny_reason.to_string(),
+                    detail,
+                });
+                result
             }
         }
     }
@@ -324,6 +573,8 @@ mod tests {
     use super::*;
     use crate::{MethodKind, ToolMethod, ToolPolicy, ToolRoot};
     use factory_core::roles::Stage;
+    use serde_json::json;
+    use std::sync::Mutex;
 
     struct MockExec;
     impl ToolExecutor for MockExec {
@@ -332,100 +583,320 @@ mod tests {
             plugin: &ToolPlugin,
             method: &str,
             arguments: &serde_json::Value,
-        ) -> Result<serde_json::Value, String> {
-            Ok(serde_json::json!({
+            root: Option<&Path>,
+        ) -> Result<serde_json::Value, ToolExecError> {
+            Ok(json!({
                 "plugin": plugin.id,
                 "method": method,
                 "args": arguments,
+                "root": root.map(|p| p.to_string_lossy().into_owned()),
             }))
         }
+    }
+
+    struct RecordingExec {
+        calls: Mutex<Vec<(String, serde_json::Value, Option<PathBuf>)>>,
+    }
+    impl ToolExecutor for RecordingExec {
+        fn execute(
+            &self,
+            _plugin: &ToolPlugin,
+            method: &str,
+            arguments: &serde_json::Value,
+            root: Option<&Path>,
+        ) -> Result<serde_json::Value, ToolExecError> {
+            self.calls.lock().unwrap().push((
+                method.to_string(),
+                arguments.clone(),
+                root.map(Path::to_path_buf),
+            ));
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    fn schema(props: serde_json::Value, required: &[&str]) -> serde_json::Value {
+        json!({ "type": "object", "required": required, "additionalProperties": false, "properties": props })
+    }
+
+    fn method(
+        name: &str,
+        kind: MethodKind,
+        path_args: &[&str],
+        url_args: &[&str],
+        url_allowlist: &[&str],
+        args_schema: serde_json::Value,
+    ) -> ToolMethod {
+        ToolMethod {
+            name: name.into(),
+            kind,
+            path_args: path_args.iter().map(|s| s.to_string()).collect(),
+            url_args: url_args.iter().map(|s| s.to_string()).collect(),
+            url_allowlist: url_allowlist.iter().map(|s| s.to_string()).collect(),
+            args_schema,
+        }
+    }
+
+    fn stdio_plugin(id: &str, slot: &str, root: ToolRoot, methods: Vec<ToolMethod>) -> ToolPlugin {
+        ToolPlugin {
+            id: id.into(),
+            name: id.into(),
+            stage: Stage::DevBuild,
+            slot: slot.into(),
+            version: "0.1.0".into(),
+            transport: ToolTransport::McpStdio {
+                command: "/bin/true".into(),
+                args: vec![],
+                env: BTreeMap::new(),
+                root,
+            },
+            policy: ToolPolicy::default(),
+            methods,
+        }
+    }
+
+    fn invoke<E: ToolExecutor>(
+        proxy: &mut ToolProxyEngine<E>,
+        reg: &ToolRegistry,
+        aid: Aid,
+        slot: &str,
+        method: &str,
+        arguments: serde_json::Value,
+    ) -> ToolProxyResponse {
+        proxy.handle(
+            reg,
+            ToolProxyRequest::Invoke { aid, slot: slot.into(), method: method.into(), arguments },
+        )
+    }
+
+    fn is_err(resp: &ToolProxyResponse, code: u16) -> bool {
+        matches!(resp, ToolProxyResponse::Err { code: c, .. } if *c == code)
+    }
+
+    fn reasons<E: ToolExecutor>(proxy: &ToolProxyEngine<E>) -> Vec<&str> {
+        proxy.audit_log.iter().map(|e| e.deny_reason.as_str()).collect()
     }
 
     #[test]
     fn proxy_enforces_grants_approval_gate_and_audits() {
         let mut reg = ToolRegistry::default();
-        reg.register(ToolPlugin {
-            id: "scm-git".into(),
-            name: "Git".into(),
-            stage: Stage::DevBuild,
-            slot: "scm.git".into(),
-            version: "0.1.0".into(),
-            transport: ToolTransport::McpStdio {
-                command: "/bin/true".into(),
-                args: vec![],
-                env: BTreeMap::new(),
-                root: ToolRoot::Workspace,
-            },
-            policy: ToolPolicy::default(),
-            methods: vec![ToolMethod {
-                name: "status".into(),
-                kind: MethodKind::Read,
-                path_args: vec![],
-                url_args: vec![],
-                url_allowlist: vec![],
-                args_schema: serde_json::json!({ "type": "object", "additionalProperties": false }),
-            }],
-        })
+        reg.register(stdio_plugin(
+            "scm-git",
+            "scm.git",
+            ToolRoot::Workspace,
+            vec![method("status", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
+        ))
         .unwrap();
-        reg.register(ToolPlugin {
-            id: "ops-deploy".into(),
-            name: "Deploy".into(),
-            stage: Stage::OpsMaintain,
-            slot: "ops.deploy".into(),
-            version: "0.1.0".into(),
-            transport: ToolTransport::McpStdio {
-                command: "/bin/true".into(),
-                args: vec![],
-                env: BTreeMap::new(),
-                root: ToolRoot::Workspace,
-            },
-            policy: ToolPolicy { requires_approval: true, ..ToolPolicy::default() },
-            methods: vec![ToolMethod {
-                name: "rollout".into(),
-                kind: MethodKind::Read,
-                path_args: vec![],
-                url_args: vec![],
-                url_allowlist: vec![],
-                args_schema: serde_json::json!({ "type": "object", "additionalProperties": false }),
-            }],
-        })
-        .unwrap();
+        let mut gated = stdio_plugin(
+            "ops-deploy",
+            "ops.deploy",
+            ToolRoot::Workspace,
+            vec![method("rollout", MethodKind::Write, &[], &[], &[], schema(json!({}), &[]))],
+        );
+        gated.policy.requires_approval = true;
+        reg.register(gated).unwrap();
 
         let mut proxy = ToolProxyEngine::new(MockExec);
-        proxy.grant(10, ["scm.git".to_string(), "ops.deploy".to_string()]);
+        proxy.grant(10, ["scm.git".to_string(), "ops.deploy".to_string(), "nope.x".to_string()], std::env::temp_dir());
 
-        let ok = proxy.handle(
-            &reg,
-            ToolProxyRequest::Invoke {
-                aid: 10,
-                slot: "scm.git".into(),
-                method: "status".into(),
-                arguments: serde_json::json!({}),
-            },
-        );
+        let ok = invoke(&mut proxy, &reg, 10, "scm.git", "status", json!({}));
         assert!(matches!(ok, ToolProxyResponse::Result { ok: true, .. }));
+        let denied = invoke(&mut proxy, &reg, 99, "scm.git", "status", json!({}));
+        assert!(is_err(&denied, abi::EPERM));
+        let gated = invoke(&mut proxy, &reg, 10, "ops.deploy", "rollout", json!({}));
+        assert!(is_err(&gated, abi::EPERM));
+        let no_plugin = invoke(&mut proxy, &reg, 10, "nope.x", "status", json!({}));
+        assert!(is_err(&no_plugin, abi::ESRCH));
+        assert_eq!(reasons(&proxy), ["", "ungranted", "requires_approval", "no_plugin"]);
+        assert!(proxy.audit_log.iter().all(|e| e.args_sha256.len() == 64));
+    }
 
-        let denied = proxy.handle(
-            &reg,
-            ToolProxyRequest::Invoke {
-                aid: 99,
-                slot: "scm.git".into(),
-                method: "status".into(),
-                arguments: serde_json::json!({}),
-            },
-        );
-        assert!(matches!(denied, ToolProxyResponse::Err { code, .. } if code == abi::EPERM));
+    #[test]
+    fn undeclared_method_and_schema_violations_are_denied() {
+        let mut reg = ToolRegistry::default();
+        reg.register(stdio_plugin(
+            "kb",
+            "kb.docs",
+            ToolRoot::Workspace,
+            vec![method(
+                "kb_search",
+                MethodKind::Read,
+                &[],
+                &[],
+                &[],
+                schema(json!({ "query": { "type": "string" } }), &["query"]),
+            )],
+        ))
+        .unwrap();
+        let mut proxy = ToolProxyEngine::new(MockExec);
+        proxy.grant(1, ["kb.docs".to_string()], std::env::temp_dir());
 
-        let gated = proxy.handle(
-            &reg,
-            ToolProxyRequest::Invoke {
-                aid: 10,
-                slot: "ops.deploy".into(),
-                method: "rollout".into(),
-                arguments: serde_json::json!({}),
-            },
+        assert!(is_err(&invoke(&mut proxy, &reg, 1, "kb.docs", "run_tests", json!({ "command": "id" })), abi::EPERM));
+        assert!(is_err(&invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({})), abi::EINVAL));
+        assert!(is_err(&invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({ "query": "x", "cmd": "id" })), abi::EINVAL));
+        assert!(is_err(&invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({ "query": 1 })), abi::EINVAL));
+        assert!(matches!(invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({ "query": "x" })), ToolProxyResponse::Result { ok: true, .. }));
+        assert_eq!(reasons(&proxy), ["undeclared_method", "schema", "schema", "schema", ""]);
+    }
+
+    #[test]
+    fn path_args_are_confined_and_replaced_with_canonical_path() {
+        let base = std::env::temp_dir().join(format!("rongos-proxy-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/doc.md"), "ok").unwrap();
+        std::fs::write(base.join("outside.md"), "secret").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.md"), root.join("link")).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let mut reg = ToolRegistry::default();
+        reg.register(stdio_plugin(
+            "arch",
+            "arch.model",
+            ToolRoot::Workspace,
+            vec![method(
+                "arch_validate",
+                MethodKind::Read,
+                &["path"],
+                &[],
+                &[],
+                schema(json!({ "path": { "type": "string" } }), &["path"]),
+            )],
+        ))
+        .unwrap();
+        let mut proxy = ToolProxyEngine::new(RecordingExec { calls: Mutex::new(vec![]) });
+        proxy.grant(1, ["arch.model".to_string()], root.clone());
+
+        assert!(matches!(invoke(&mut proxy, &reg, 1, "arch.model", "arch_validate", json!({ "path": "sub/doc.md" })), ToolProxyResponse::Result { ok: true, .. }));
+        {
+            let calls = proxy.executor.calls.lock().unwrap();
+            assert_eq!(calls[0].1["path"], json!(root.join("sub/doc.md").to_string_lossy()));
+            assert_eq!(calls[0].2, Some(root.clone()));
+        }
+        for bad in ["/etc/hosts", "../outside.md", base.join("outside.md").to_str().unwrap(), "link"] {
+            assert!(is_err(&invoke(&mut proxy, &reg, 1, "arch.model", "arch_validate", json!({ "path": bad })), abi::EPERM), "{bad}");
+        }
+        assert!(is_err(&invoke(&mut proxy, &reg, 1, "arch.model", "arch_validate", json!({ "path": 5 })), abi::EINVAL));
+        assert_eq!(reasons(&proxy), ["", "path_escape", "path_escape", "path_escape", "path_escape", "schema"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn url_args_must_match_allowlist_prefix() {
+        let mut reg = ToolRegistry::default();
+        reg.register(stdio_plugin(
+            "obs",
+            "obs.telemetry",
+            ToolRoot::Workspace,
+            vec![method(
+                "health_probe",
+                MethodKind::Read,
+                &[],
+                &["url"],
+                &["http://127.0.0.1:9108/"],
+                schema(json!({ "url": { "type": "string" } }), &["url"]),
+            )],
+        ))
+        .unwrap();
+        let mut proxy = ToolProxyEngine::new(MockExec);
+        proxy.grant(1, ["obs.telemetry".to_string()], std::env::temp_dir());
+
+        assert!(matches!(invoke(&mut proxy, &reg, 1, "obs.telemetry", "health_probe", json!({ "url": "http://127.0.0.1:9108/healthz" })), ToolProxyResponse::Result { ok: true, .. }));
+        assert!(is_err(&invoke(&mut proxy, &reg, 1, "obs.telemetry", "health_probe", json!({ "url": "http://169.254.169.254/latest/meta-data/" })), abi::EPERM));
+        assert!(is_err(&invoke(&mut proxy, &reg, 1, "obs.telemetry", "health_probe", json!({ "url": "http://127.0.0.1:9109/healthz" })), abi::EPERM));
+        assert_eq!(reasons(&proxy), ["", "url_not_allowed", "url_not_allowed"]);
+    }
+
+    #[test]
+    fn root_resolves_per_grant_and_missing_root_is_denied() {
+        let base = std::env::temp_dir().join(format!("rongos-proxy-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws_a = base.join("a");
+        let ws_b = base.join("b");
+        let kb = base.join("kb");
+        for d in [&ws_a, &ws_b, &kb] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (ws_a, ws_b, kb) = (ws_a.canonicalize().unwrap(), ws_b.canonicalize().unwrap(), kb.canonicalize().unwrap());
+
+        let mut reg = ToolRegistry::default();
+        reg.register(stdio_plugin(
+            "sec",
+            "sec.scan",
+            ToolRoot::Workspace,
+            vec![method("secret_scan", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
+        ))
+        .unwrap();
+        reg.register(stdio_plugin(
+            "kb",
+            "kb.docs",
+            ToolRoot::Fixed(kb.to_string_lossy().into_owned()),
+            vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
+        ))
+        .unwrap();
+        let mut proxy = ToolProxyEngine::new(RecordingExec { calls: Mutex::new(vec![]) });
+        proxy.grant(1, ["sec.scan".to_string(), "kb.docs".to_string()], ws_a.clone());
+        proxy.grant(2, ["sec.scan".to_string()], ws_b.clone());
+        proxy.grant(3, ["sec.scan".to_string()], base.join("missing"));
+
+        invoke(&mut proxy, &reg, 1, "sec.scan", "secret_scan", json!({}));
+        invoke(&mut proxy, &reg, 2, "sec.scan", "secret_scan", json!({}));
+        invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({}));
+        assert!(is_err(&invoke(&mut proxy, &reg, 3, "sec.scan", "secret_scan", json!({})), abi::EPERM));
+        {
+            let calls = proxy.executor.calls.lock().unwrap();
+            assert_eq!(calls[0].2, Some(ws_a.clone()));
+            assert_eq!(calls[1].2, Some(ws_b.clone()));
+            assert_eq!(calls[2].2, Some(kb.clone()));
+        }
+        assert_eq!(reasons(&proxy).last(), Some(&"root_unavailable"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_tools_does_not_write_audit() {
+        let mut reg = ToolRegistry::default();
+        reg.register(stdio_plugin(
+            "kb",
+            "kb.docs",
+            ToolRoot::Workspace,
+            vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
+        ))
+        .unwrap();
+        let mut proxy = ToolProxyEngine::new(MockExec);
+        proxy.grant(1, ["kb.docs".to_string()], std::env::temp_dir());
+        let resp = proxy.handle(&reg, ToolProxyRequest::ListTools { aid: 1 });
+        match resp {
+            ToolProxyResponse::Tools(tools) => {
+                assert_eq!(tools.len(), 1);
+                assert_eq!(tools[0].methods[0].name, "kb_search");
+            }
+            other => panic!("预期 Tools: {other:?}"),
+        }
+        assert!(proxy.audit_log.is_empty());
+    }
+
+    #[test]
+    fn stdio_call_times_out_and_kills_child() {
+        let mut plugin = stdio_plugin(
+            "slow",
+            "x.slow",
+            ToolRoot::Fixed("/tmp".into()),
+            vec![method("noop", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
         );
-        assert!(matches!(gated, ToolProxyResponse::Err { code, .. } if code == abi::EPERM));
-        assert_eq!(proxy.audit_log.len(), 3);
+        // 执行器会追加 `--root /tmp`，`sleep` 遇到多余参数会立刻退出，所以套一层 sh
+        plugin.transport = ToolTransport::McpStdio {
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "/bin/sleep 30".into()],
+            env: BTreeMap::new(),
+            root: ToolRoot::Fixed("/tmp".into()),
+        };
+        plugin.policy.default_wall_ms = 300;
+        let start = Instant::now();
+        let err = LocalToolExecutor
+            .execute(&plugin, "noop", &json!({}), Some(Path::new("/tmp")))
+            .unwrap_err();
+        assert!(matches!(err, ToolExecError::Timeout(_)), "{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(5), "超时必须及时返回");
     }
 }
