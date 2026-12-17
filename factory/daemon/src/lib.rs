@@ -26,7 +26,7 @@ use factory_core::workflow::{
     next_stage, now_ms, primary_role_for_stage, AgentExit, ArtifactRef, StageEvent, WorkItem,
     WorkItemStatus, WorkflowStore,
 };
-use factory_toolbus::proxy::{LocalToolExecutor, ToolExecutor, ToolProxyEngine};
+use factory_toolbus::proxy::{LocalToolExecutor, ToolAuditEntry, ToolExecutor, ToolProxyEngine, AUDIT_MEM_CAP};
 use factory_toolbus::{
     ToolHealthReport, ToolPlugin, ToolProxyRequest, ToolProxyResponse, ToolRegistry,
 };
@@ -51,6 +51,9 @@ pub const DEFAULT_SHARED_ROOT: &str = "/var/lib/rongos/shared";
 pub const DEFAULT_WORKSPACES_ROOT: &str = "/var/lib/rongos/workspaces";
 pub const DEFAULT_ACTORS_PATH: &str = "/etc/rongos/factory/actors.toml";
 pub const DEFAULT_TOKENS_PATH: &str = "/etc/rongos/factory/tokens.toml";
+
+/// 启动时从审计日志尾部读回的最大行数。
+const AUDIT_TAIL_LINES: usize = 2 * AUDIT_MEM_CAP;
 
 pub fn factory_sock_path() -> String {
     std::env::var("RONGOS_FACTORY_SOCK")
@@ -390,6 +393,34 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let wal = FactoryWal::new(state_path, 32);
         let recovered = wal.load().map_err(|e| e.to_string())?;
         let audit_log = RotatingAuditLog::new(audit_path, DEFAULT_AUDIT_MAX_BYTES);
+        let lines = audit_log
+            .read_tail(AUDIT_TAIL_LINES)
+            .map_err(|e| format!("读取审计日志 {} 失败: {e}", audit_log.path().display()))?;
+        let (mut gov, mut tool) = (Vec::new(), Vec::new());
+        let mut skipped = 0usize;
+        for line in lines {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                skipped += 1;
+                continue;
+            };
+            let kind = v.get("kind").and_then(|k| k.as_str());
+            let record = v.get("record").cloned().unwrap_or(serde_json::Value::Null);
+            match kind {
+                Some("governance") => match serde_json::from_value::<GovernanceAudit>(record) {
+                    Ok(r) => gov.push(r),
+                    Err(_) => skipped += 1,
+                },
+                Some("tool_proxy") => match serde_json::from_value::<ToolAuditEntry>(record) {
+                    Ok(r) => tool.push(r),
+                    Err(_) => skipped += 1,
+                },
+                _ => {}
+            }
+        }
+        if skipped > 0 {
+            eprintln!("factoryd: 审计日志有 {skipped} 行无法解析，已跳过");
+        }
+        keep_last(&mut gov, AUDIT_MEM_CAP);
         let gateway_ledger_path = std::env::var("RONGOS_GATEWAY_LEDGER")
             .ok()
             .filter(|s| !s.is_empty())
@@ -416,6 +447,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             })
             .collect();
         let mut proxy = ToolProxyEngine::new(executor);
+        proxy.restore_audit(tool);
         let mut dropped = 0usize;
         for (aid, rec) in recovered.tool_grants {
             if live_aids.contains(&aid) {
@@ -438,7 +470,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             workflows: recovered.workflows,
             assets: recovered.assets,
             tickets: recovered.tickets,
-            audits: Vec::new(),
+            audits: gov,
             audit_log,
             wal,
             actors: ActorDirectory::empty(),
@@ -654,6 +686,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return Err(self.halt(format!("审计写入失败: {e}；未落盘记录: {unpersisted}")));
         }
         self.audits.push(rec);
+        keep_last(&mut self.audits, AUDIT_MEM_CAP);
         Ok(())
     }
 
@@ -1876,6 +1909,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     pub fn audit_log_path(&self) -> &Path {
         self.audit_log.path()
+    }
+}
+
+/// 保留最后 `cap` 条（由旧到新）。
+fn keep_last<T>(v: &mut Vec<T>, cap: usize) {
+    if v.len() > cap {
+        v.drain(..v.len() - cap);
     }
 }
 

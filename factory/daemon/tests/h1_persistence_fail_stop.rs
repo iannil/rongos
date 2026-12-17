@@ -1,11 +1,13 @@
 //! H1 回归：状态损坏拒绝启动、持久化失败即停、授权与审计列表跨重启保留、监视线程重接。
 
+use factory_core::governance::{Action, ActorRole};
 use factory_core::roles::RoleKind;
 use factory_core::roles::Stage;
 use factory_core::runtime::{MockRuntimeClient, RuntimeClient};
 use factory_core::space::{Space, SpaceKind};
 use factory_core::wal::{FactoryStateSnapshot, ToolGrantRecord};
 use factory_core::workflow::{AgentExit, WorkItem, WorkItemStatus};
+use factory_toolbus::proxy::AUDIT_MEM_CAP;
 use factoryd::cred::UdsCaller;
 use factoryd::{FactoryRequest, FactoryResponse, FactoryService};
 use std::collections::BTreeMap;
@@ -385,4 +387,62 @@ fn a_grant_rejected_by_validation_fails_the_dispatch_without_halting() {
         matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-2"))), FactoryResponse::Ok),
         "服务照常可用"
     );
+}
+
+fn audits(resp: FactoryResponse) -> Vec<factory_core::governance::GovernanceAudit> {
+    match resp {
+        FactoryResponse::Audits(v) => v,
+        other => panic!("预期 Audits，得到 {other:?}"),
+    }
+}
+
+#[test]
+fn governance_audit_list_is_reloaded_from_disk() {
+    let dir = tmp("audit-reload");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    assert!(matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+    let before = audits(call(&svc, FactoryRequest::AuditList));
+    assert!(!before.is_empty(), "建空间应落一条 allow 审计");
+    drop(svc);
+
+    let svc = boot(&dir, &rt);
+    let after = audits(call(&svc, FactoryRequest::AuditList));
+    assert_eq!(after.len(), before.len() + 1, "重载的条目 + 本次 AuditList 自己的一条");
+    assert_eq!(&after[..before.len()], &before[..], "重启后审计列表必须从 audit.jsonl 重载");
+}
+
+#[test]
+fn audit_list_is_capped_at_the_memory_limit() {
+    let dir = tmp("audit-cap");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    for i in 0..(AUDIT_MEM_CAP + 5) {
+        let resp = call(
+            &svc,
+            FactoryRequest::GovernanceCheck {
+                actor: "a".into(),
+                actor_role: ActorRole::Admin,
+                action: Action::SpaceManage,
+                target: format!("space:{i}"),
+            },
+        );
+        assert!(matches!(resp, FactoryResponse::Ok));
+    }
+    let list = audits(call(&svc, FactoryRequest::AuditList));
+    assert_eq!(list.len(), AUDIT_MEM_CAP, "内存列表不得超过上限");
+    assert_eq!(list.last().unwrap().target, "metrics", "最新一条在末尾");
+    drop(svc);
+
+    let svc = boot(&dir, &rt);
+    let reloaded = audits(call(&svc, FactoryRequest::AuditList));
+    assert_eq!(reloaded.len(), AUDIT_MEM_CAP, "重载后同样封顶");
+}
+
+#[test]
+fn unreadable_audit_log_makes_construction_fail() {
+    let dir = tmp("audit-unreadable");
+    std::fs::create_dir(dir.join("audit.jsonl")).unwrap();
+    let err = new_service(&dir, &SharedRuntime::default()).err().expect("审计日志读不出必须让构造失败");
+    assert!(err.contains("audit.jsonl"), "错误文本应带路径: {err}");
 }

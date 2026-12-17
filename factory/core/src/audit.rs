@@ -69,17 +69,25 @@ impl RotatingAuditLog {
         f.sync_data()
     }
 
-    pub fn read_tail(&self, max_lines: usize) -> Vec<String> {
+    /// 读回文件最后 `max_lines` 行（由旧到新）。文件不存在视为空；其他读错误返回 `Err`。
+    /// 按字节读并逐行 lossy 解码：半行里的多字节字符不会让整个文件读不出。
+    /// 空行不计入（文件以换行结尾时切出来的最后一段是空的）。
+    pub fn read_tail(&self, max_lines: usize) -> std::io::Result<Vec<String>> {
         let _g = self.lock.lock().unwrap();
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return Vec::new();
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
-        let lines: Vec<String> = text.lines().map(ToString::to_string).collect();
-        if lines.len() <= max_lines {
-            lines
-        } else {
-            lines[lines.len() - max_lines..].to_vec()
+        let mut lines: Vec<String> = bytes
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect();
+        if lines.len() > max_lines {
+            lines.drain(..lines.len() - max_lines);
         }
+        Ok(lines)
     }
 }
 
@@ -105,8 +113,31 @@ mod tests {
             PathBuf::from(format!("{}.1", path.display())).exists(),
             "超过 max_bytes 必须触发轮转"
         );
-        let tail = log.read_tail(5);
+        let tail = log.read_tail(5).unwrap();
         assert!(!tail.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_reports_unreadable_files_and_tolerates_torn_utf8() {
+        let dir = std::env::temp_dir().join(format!("rongos-audit-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("audit.jsonl");
+        let log = RotatingAuditLog::new(path.clone(), 1024);
+        assert!(log.read_tail(10).unwrap().is_empty(), "文件不存在视为空");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"{\"ok\":1}\n").unwrap();
+        assert_eq!(log.read_tail(10).unwrap(), vec!["{\"ok\":1}".to_string()], "结尾的换行不产生空行");
+
+        std::fs::write(&path, b"{\"ok\":1}\n{\"torn\":\"\xe4\xbd").unwrap();
+        let tail = log.read_tail(10).expect("半行里的多字节字符不得让整个文件读不出");
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0], "{\"ok\":1}");
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(log.read_tail(10).is_err(), "存在但读不出必须返回 Err");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
