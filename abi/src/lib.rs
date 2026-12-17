@@ -10,6 +10,7 @@ pub type Aid = u32;
 /// errno 对齐(未来内核语义)
 pub const EPERM: u16 = 1;
 pub const ESRCH: u16 = 3;
+pub const EIO: u16 = 5;
 pub const EAGAIN: u16 = 11;
 pub const EINVAL: u16 = 22;
 /// M11:操作已取消(Linux ECANCELED=125)

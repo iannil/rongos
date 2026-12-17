@@ -339,6 +339,10 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     watcher: Option<Weak<Mutex<FactoryService<R, E>>>>,
     /// 已挂退出等待线程的 aid
     watched: BTreeSet<Aid>,
+    /// 已停机的原因；非空时所有请求一律返回 EIO
+    halted: Option<String>,
+    /// 为真时，退出等待线程在停机后立即结束进程（只有 main.rs 打开）
+    exit_on_halt: bool,
 }
 
 impl<R: RuntimeClient + 'static> FactoryService<R, LocalToolExecutor> {
@@ -421,6 +425,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             worker_bundle_override,
             watcher: None,
             watched: BTreeSet::new(),
+            halted: None,
+            exit_on_halt: false,
         })
     }
 
@@ -458,7 +464,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             let Some(svc) = weak.upgrade() else { return };
             let mut g = svc.lock().unwrap();
             match result {
-                Ok(st) => g.record_stage_exit(&id, aid, st),
+                Ok(st) => {
+                    let halted = g.record_stage_exit(&id, aid, st).is_err();
+                    if halted && g.exit_on_halt {
+                        eprintln!("factoryd: 持久化失败，退出等待线程结束进程");
+                        std::process::exit(1);
+                    }
+                }
                 Err(_) => {
                     g.watched.remove(&aid);
                 }
@@ -467,15 +479,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     /// 把退出状态记到工单并写 WAL。只认当前阶段的 aid；aid 对不上、状态已终结或已有记录时丢弃。
-    fn record_stage_exit(&mut self, id: &str, aid: Aid, st: ExitStatus) {
+    /// WAL 写失败返回 `Err`（服务已停机）。
+    fn record_stage_exit(&mut self, id: &str, aid: Aid, st: ExitStatus) -> Result<(), String> {
         self.watched.remove(&aid);
-        let Some(w) = self.workflows.get(id) else { return };
+        let Some(w) = self.workflows.get(id) else { return Ok(()) };
         let current = match w.status {
             WorkItemStatus::Running { aid: cur } | WorkItemStatus::AwaitingApproval { aid: cur, .. } => cur,
-            _ => return,
+            _ => return Ok(()),
         };
         if current != aid || w.last_exit.is_some_and(|e| e.aid == aid) {
-            return;
+            return Ok(());
         }
         let exit = AgentExit { aid, code: st.code, signal: st.signal, reason: st.reason };
         if let Some(item) = self.workflows.get_mut(id) {
@@ -485,36 +498,37 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             id: id.to_string(),
             exit: Some(exit),
         }) {
-            eprintln!("factoryd: 记录阶段 Agent aid={aid} 退出状态失败: {msg}");
+            return Err(msg);
         }
+        Ok(())
     }
 
     /// 当前阶段 Agent 的状态：优先读已记录的退出状态，其次问底座。
-    fn stage_outcome(&mut self, id: &str, aid: Aid) -> StageOutcome {
+    fn stage_outcome(&mut self, id: &str, aid: Aid) -> Result<StageOutcome, String> {
         if let Some(ex) = self.workflows.get(id).and_then(|w| w.last_exit) {
             if ex.aid == aid {
-                return StageOutcome::Exited(ex);
+                return Ok(StageOutcome::Exited(ex));
             }
         }
         match self.runtime.info(aid) {
             Ok(info) => match info.state {
                 abi::AgentState::Zombie => match info.exit {
                     Some(st) => {
-                        self.record_stage_exit(id, aid, st);
+                        self.record_stage_exit(id, aid, st)?;
                         match self.workflows.get(id).and_then(|w| w.last_exit) {
-                            Some(ex) if ex.aid == aid => StageOutcome::Exited(ex),
-                            _ => StageOutcome::Unknown,
+                            Some(ex) if ex.aid == aid => Ok(StageOutcome::Exited(ex)),
+                            _ => Ok(StageOutcome::Unknown),
                         }
                     }
-                    None => StageOutcome::Unknown,
+                    None => Ok(StageOutcome::Unknown),
                 },
-                abi::AgentState::Suspended { deep: true } => StageOutcome::Suspended,
+                abi::AgentState::Suspended { deep: true } => Ok(StageOutcome::Suspended),
                 _ => {
                     self.watch_stage_agent(id, aid);
-                    StageOutcome::Running
+                    Ok(StageOutcome::Running)
                 }
             },
-            Err(_) => StageOutcome::Unknown,
+            Err(_) => Ok(StageOutcome::Unknown),
         }
     }
 
@@ -528,11 +542,28 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
     }
 
+    /// 打开“停机即退出”：退出等待线程没有客户端可答，停机后直接结束进程。
+    pub fn arm_fail_stop(&mut self) {
+        self.exit_on_halt = true;
+    }
+
+    pub fn is_halted(&self) -> bool {
+        self.halted.is_some()
+    }
+
+    /// 持久化失败后的统一入口：记录原因并拒绝后续所有请求。
+    fn halt(&mut self, msg: String) -> String {
+        eprintln!("factoryd: {msg}；服务停止接受请求");
+        self.halted = Some(msg.clone());
+        msg
+    }
+
     fn persist_wal(&mut self, op: &FactoryWalOp) -> Result<(), String> {
         let snap = self.snapshot();
-        self.wal
-            .append(&snap, op)
-            .map_err(|e| format!("WAL 持久化失败: {e}"))
+        match self.wal.append(&snap, op) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.halt(format!("WAL 持久化失败: {e}"))),
+        }
     }
 
     fn record_audit(&mut self, rec: GovernanceAudit) {
@@ -547,6 +578,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// UDS 入口：Tool Proxy 凭对端 pid 归属 aid；其他请求凭对端 uid 查角色表。
     pub fn handle_uds(&mut self, caller: UdsCaller, request: FactoryRequest) -> FactoryResponse {
+        if let Some(msg) = &self.halted {
+            return FactoryResponse::Err { code: abi::EIO, message: format!("服务已停机: {msg}") };
+        }
         if let FactoryRequest::ToolProxy(ref preq) = request {
             let claimed_aid = match preq {
                 ToolProxyRequest::ListTools { aid } | ToolProxyRequest::Invoke { aid, .. } => *aid,
@@ -602,6 +636,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         authorization: Option<&str>,
         request: FactoryRequest,
     ) -> Result<FactoryResponse, String> {
+        if let Some(msg) = &self.halted {
+            return Ok(FactoryResponse::Err { code: abi::EIO, message: format!("服务已停机: {msg}") });
+        }
         let (actor, role) = self.authenticate_http(authorization)?;
         Ok(self.handle_as(&actor, role, request))
     }
@@ -611,6 +648,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         &mut self,
         authorization: Option<&str>,
     ) -> Result<(String, ActorRole), String> {
+        if let Some(msg) = &self.halted {
+            return Err(format!("服务已停机: {msg}"));
+        }
         let token = authorization
             .and_then(|h| h.split_once(' '))
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
@@ -706,7 +746,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     return FactoryResponse::Err { code: abi::EINVAL, message: msg };
                 }
                 if let Err(msg) = self.persist_wal(&FactoryWalOp::SpaceCreate(space)) {
-                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
                 }
                 FactoryResponse::Ok
             }
@@ -735,7 +775,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 self.spaces.spaces.remove(&space_id);
                 if let Err(msg) = self.persist_wal(&FactoryWalOp::SpaceArchive { space_id }) {
-                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
                 }
                 FactoryResponse::Ok
             }
@@ -815,14 +855,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     }
                 };
                 if let Err(msg) = self.persist_wal(&FactoryWalOp::AssetRegister(stored.clone())) {
-                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
                 }
                 FactoryResponse::Asset(stored)
             }
             FactoryRequest::AssetPromote { id } => match self.assets.promote(&id).cloned() {
                 Ok(rec) => {
                     if let Err(msg) = self.persist_wal(&FactoryWalOp::AssetPromote { id }) {
-                        return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                        return FactoryResponse::Err { code: abi::EIO, message: msg };
                     }
                     FactoryResponse::Asset(rec)
                 }
@@ -906,14 +946,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     return FactoryResponse::Err { code: abi::EINVAL, message: msg };
                 }
                 if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketOpen(ticket.clone())) {
-                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
                 }
                 FactoryResponse::Ticket(ticket)
             }
             FactoryRequest::TicketTriage { id, ops_owner } => {
                 match self.tickets.triage(&id, ops_owner.clone()).cloned() {
                     Ok(t) => {
-                        let _ = self.persist_wal(&FactoryWalOp::TicketTriage { id, ops_owner });
+                        if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketTriage { id, ops_owner }) {
+                            return FactoryResponse::Err { code: abi::EIO, message: msg };
+                        }
                         FactoryResponse::Ticket(t)
                     }
                     Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
@@ -947,10 +989,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 match self.tickets.escalate(&ticket_id, workflow_id.clone()).cloned() {
                     Ok(t) => {
-                        let _ = self.persist_wal(&FactoryWalOp::TicketEscalate {
+                        if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketEscalate {
                             id: ticket_id,
                             workflow_id,
-                        });
+                        }) {
+                            return FactoryResponse::Err { code: abi::EIO, message: msg };
+                        }
                         FactoryResponse::Ticket(t)
                     }
                     Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
@@ -959,7 +1003,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::TicketResolve { id, resolution } => {
                 match self.tickets.resolve(&id, resolution.clone()).cloned() {
                     Ok(t) => {
-                        let _ = self.persist_wal(&FactoryWalOp::TicketResolve { id, resolution });
+                        if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketResolve { id, resolution }) {
+                            return FactoryResponse::Err { code: abi::EIO, message: msg };
+                        }
                         FactoryResponse::Ticket(t)
                     }
                     Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
@@ -967,7 +1013,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             FactoryRequest::TicketClose { id } => match self.tickets.close(&id).cloned() {
                 Ok(t) => {
-                    let _ = self.persist_wal(&FactoryWalOp::TicketClose { id });
+                    if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketClose { id }) {
+                        return FactoryResponse::Err { code: abi::EIO, message: msg };
+                    }
                     FactoryResponse::Ticket(t)
                 }
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
@@ -1220,7 +1268,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Err(msg) = self.workflows.create(item.clone()) {
             return FactoryResponse::Err { code: abi::EINVAL, message: msg };
         }
-        let _ = self.persist_wal(&FactoryWalOp::WorkflowCreate(item.clone()));
+        if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowCreate(item.clone())) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
         self.watch_stage_agent(&id, aid);
         FactoryResponse::Workflow(item)
     }
@@ -1238,7 +1288,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             },
             None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
         };
-        match self.stage_outcome(id, aid) {
+        let outcome = match self.stage_outcome(id, aid) {
+            Ok(o) => o,
+            Err(msg) => return FactoryResponse::Err { code: abi::EIO, message: msg },
+        };
+        match outcome {
             StageOutcome::Running => {}
             ref other => {
                 return FactoryResponse::Err {
@@ -1264,12 +1318,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         item.status = status.clone();
         item.history.push(event.clone());
         let out = item.clone();
-        let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+        if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
             id: id.to_string(),
             stage,
             status,
             event,
-        });
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
         FactoryResponse::Workflow(out)
     }
     fn token_add(&mut self, actor: &str, role: ActorRole) -> FactoryResponse {
@@ -1316,7 +1372,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             },
             None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
         };
-        let resumed = match self.stage_outcome(id, aid) {
+        let outcome = match self.stage_outcome(id, aid) {
+            Ok(o) => o,
+            Err(msg) => return FactoryResponse::Err { code: abi::EIO, message: msg },
+        };
+        let resumed = match outcome {
             StageOutcome::Suspended => {
                 if let Err(msg) = self.runtime.resume(aid) {
                     return FactoryResponse::Err { code: abi::EINVAL, message: format!("DEEP 恢复失败: {msg}") };
@@ -1360,12 +1420,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             item.status = WorkItemStatus::Running { aid };
             item.history.push(event.clone());
         }
-        let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+        if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
             id: id.to_string(),
             stage,
             status: WorkItemStatus::Running { aid },
             event,
-        });
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
         if resumed {
             return FactoryResponse::Workflow(self.workflows.get(id).unwrap().clone());
         }
@@ -1402,12 +1464,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         item.status = status.clone();
         item.history.push(event.clone());
         let out = item.clone();
-        let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+        if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
             id: id.to_string(),
             stage,
             status,
             event,
-        });
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
         FactoryResponse::Workflow(out)
     }
 
@@ -1425,14 +1489,22 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
         };
         if let Some(art) = artifact {
-            let _ = self.workflows.record_artifact(id, cur_stage, art.clone());
-            let _ = self.persist_wal(&FactoryWalOp::WorkflowRecordArtifact {
+            if let Err(msg) = self.workflows.record_artifact(id, cur_stage, art.clone()) {
+                return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+            }
+            if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowRecordArtifact {
                 id: id.to_string(),
                 stage: cur_stage,
                 artifact: art,
-            });
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: msg };
+            }
         }
-        match self.stage_outcome(id, prev_aid) {
+        let outcome = match self.stage_outcome(id, prev_aid) {
+            Ok(o) => o,
+            Err(msg) => return FactoryResponse::Err { code: abi::EIO, message: msg },
+        };
+        match outcome {
             StageOutcome::Running => {
                 return FactoryResponse::Err {
                     code: abi::EAGAIN,
@@ -1479,12 +1551,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             item.status = status.clone();
             item.history.push(event.clone());
             let out = item.clone();
-            let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+            if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
                 id: id.to_string(),
                 stage: cur_stage,
                 status,
                 event,
-            });
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: msg };
+            }
             return FactoryResponse::Workflow(out);
         }
         self.advance_to_next(id, prev_aid)
@@ -1546,7 +1620,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             },
             None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
         };
-        match self.stage_outcome(id, old_aid) {
+        let outcome = match self.stage_outcome(id, old_aid) {
+            Ok(o) => o,
+            Err(msg) => return FactoryResponse::Err { code: abi::EIO, message: msg },
+        };
+        match outcome {
             StageOutcome::Running | StageOutcome::Suspended => {
                 if let Err(msg) = self.runtime.kill_tree(old_aid) {
                     return FactoryResponse::Err {
@@ -1561,7 +1639,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Some(item) = self.workflows.get_mut(id) {
             item.last_exit = None;
         }
-        let _ = self.persist_wal(&FactoryWalOp::WorkflowRecordExit { id: id.to_string(), exit: None });
+        if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowRecordExit { id: id.to_string(), exit: None }) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
 
         let role = primary_role_for_stage(stage);
         let prompt = self.stage_prompt(id, stage, Some((old_aid, "上一次尝试")));
@@ -1580,12 +1660,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         item.status = status.clone();
         item.history.push(event.clone());
         let out = item.clone();
-        let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+        if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
             id: id.to_string(),
             stage,
             status,
             event,
-        });
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
         self.watch_stage_agent(id, new_aid);
         FactoryResponse::Workflow(out)
     }
@@ -1630,12 +1712,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 item.status = status.clone();
                 item.history.push(event.clone());
                 let out = item.clone();
-                let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+                if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
                     id: id.to_string(),
                     stage: next,
                     status,
                     event,
-                });
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                }
                 self.watch_stage_agent(id, next_aid);
                 FactoryResponse::Workflow(out)
             }
@@ -1652,12 +1736,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 item.completed_at_ms = Some(now_ms());
                 item.history.push(event.clone());
                 let out = item.clone();
-                let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+                if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
                     id: id.to_string(),
                     stage: cur_stage,
                     status,
                     event,
-                });
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                }
                 FactoryResponse::Workflow(out)
             }
         }

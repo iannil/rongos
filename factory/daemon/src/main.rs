@@ -70,10 +70,11 @@ fn main() {
         eprintln!("factoryd: 加载状态失败: {e}");
         std::process::exit(1);
     });
-    let svc = svc.with_auth(&actors_path, Some(&tokens_path)).unwrap_or_else(|e| {
+    let mut svc = svc.with_auth(&actors_path, Some(&tokens_path)).unwrap_or_else(|e| {
         eprintln!("factoryd: 加载身份表失败: {e}");
         std::process::exit(1);
     });
+    svc.arm_fail_stop();
 
     if let Some(dir) = sock_path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -118,8 +119,16 @@ fn main() {
                 return;
             };
             let Ok(req) = read_msg::<FactoryRequest>(&mut s) else { return };
-            let resp = svc.lock().unwrap().handle_uds(caller, req);
+            let (resp, halted) = {
+                let mut g = svc.lock().unwrap();
+                let resp = g.handle_uds(caller, req);
+                (resp, g.is_halted())
+            };
             let _ = write_msg(&mut s, &resp);
+            if halted {
+                eprintln!("factoryd: 持久化失败，停止服务");
+                std::process::exit(1);
+            }
         });
     }
 }

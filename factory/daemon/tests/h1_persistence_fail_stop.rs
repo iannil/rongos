@@ -111,3 +111,32 @@ fn service_construction_refuses_corrupt_snapshot() {
     assert!(err.contains("factory.state.json"), "错误文本应带路径: {err}");
     assert!(!dir.join("factory.state.wal.jsonl").exists(), "加载失败不得创建状态文件");
 }
+
+#[test]
+fn wal_write_failure_returns_eio_and_stops_the_service() {
+    let dir = tmp("wal-fail");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    // 服务启动后把 WAL 文件换成同名目录：之后的追加必然失败（root 与非 root 都一样）。
+    let wal_path = dir.join("factory.state.wal.jsonl");
+    assert!(!wal_path.exists(), "启动时还没有 WAL 文件");
+    std::fs::create_dir(&wal_path).unwrap();
+
+    let resp = call(&svc, FactoryRequest::SpaceCreate(space("dept-1")));
+    assert_eq!(err_code(&resp), abi::EIO, "WAL 写失败必须返回 EIO: {resp:?}");
+    assert!(svc.lock().unwrap().is_halted());
+    let resp = call(&svc, FactoryRequest::SpaceList);
+    assert_eq!(err_code(&resp), abi::EIO, "停机后只读请求也必须被拒: {resp:?}");
+}
+
+#[test]
+fn every_persistence_call_site_handles_its_error() {
+    let src = include_str!("../src/lib.rs");
+    assert!(!src.contains("let _ = self.persist_wal"), "WAL 写入错误不得被吞");
+    for (name, needle) in [("persist_wal", "self.persist_wal(")] {
+        let total = src.matches(needle).count();
+        let handled = src.lines().filter(|l| l.contains(needle) && l.contains("if let Err(")).count();
+        assert!(total > 0, "{name} 应有调用点");
+        assert_eq!(handled, total, "{name} 的每一处调用都必须与 if let Err( 在同一行");
+    }
+}

@@ -77,11 +77,22 @@ fn write_http(stream: &mut std::net::TcpStream, status: &str, ctype: &str, body:
 
 fn status_for_resp(resp: &FactoryResponse) -> &'static str {
     match resp {
+        FactoryResponse::Err { code, .. } if *code == abi::EIO => "503 Service Unavailable",
         FactoryResponse::Err { code, .. } if *code == abi::EPERM => "403 Forbidden",
         FactoryResponse::Err { code, .. } if *code == abi::EAGAIN => "409 Conflict",
         FactoryResponse::Err { code, .. } if *code == abi::ESRCH => "404 Not Found",
         FactoryResponse::Err { .. } => "400 Bad Request",
         _ => "200 OK",
+    }
+}
+
+/// 停机后结束进程：HTTP 线程已经把 503 应答写回客户端。
+fn exit_if_halted<R: RuntimeClient + 'static, E: ToolExecutor + 'static>(
+    svc: &Arc<Mutex<FactoryService<R, E>>>,
+) {
+    if svc.lock().unwrap().is_halted() {
+        eprintln!("factoryd: 持久化失败，停止服务");
+        std::process::exit(1);
     }
 }
 
@@ -133,7 +144,12 @@ where
                         return;
                     }
                     ("GET", "/healthz") => {
-                        write_http(&mut s, "200 OK", "text/plain; charset=utf-8", "ok\n");
+                        let halted = svc.lock().unwrap().is_halted();
+                        if halted {
+                            write_http(&mut s, "503 Service Unavailable", "text/plain; charset=utf-8", "halted\n");
+                        } else {
+                            write_http(&mut s, "200 OK", "text/plain; charset=utf-8", "ok\n");
+                        }
                         return;
                     }
                     ("GET", "/metrics") => {
@@ -141,9 +157,14 @@ where
                         let text = match g.authenticate_http(authorization.as_deref()) {
                             Ok(_) => Some(g.efficiency_snapshot().render_prometheus()),
                             Err(msg) => {
+                                let halted = g.is_halted();
                                 let body = serde_json::json!({ "error": msg }).to_string();
                                 drop(g);
-                                write_http(&mut s, "401 Unauthorized", "application/json", &body);
+                                if halted {
+                                    write_http(&mut s, "503 Service Unavailable", "application/json", &body);
+                                } else {
+                                    write_http(&mut s, "401 Unauthorized", "application/json", &body);
+                                }
                                 return;
                             }
                         };
@@ -213,6 +234,7 @@ where
                 let st = status_for_resp(&resp);
                 let out = serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into());
                 write_http(&mut s, st, "application/json", &out);
+                exit_if_halted(&svc);
             });
         }
     });
@@ -241,6 +263,7 @@ mod tests {
         assert_eq!(status_for_resp(&err(abi::EPERM)), "403 Forbidden");
         assert_eq!(status_for_resp(&err(abi::ESRCH)), "404 Not Found");
         assert_eq!(status_for_resp(&err(abi::EINVAL)), "400 Bad Request");
+        assert_eq!(status_for_resp(&err(abi::EIO)), "503 Service Unavailable");
         assert_eq!(status_for_resp(&FactoryResponse::Ok), "200 OK");
     }
 

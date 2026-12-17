@@ -105,3 +105,36 @@ fn corrupt_snapshot_makes_factoryd_refuse_to_start() {
     assert!(!sock_path(&dir).exists(), "加载失败时不得留下套接字");
     assert!(!dir.join("factory.state.wal.jsonl").exists(), "加载失败时不得创建 WAL");
 }
+
+fn space(id: &str) -> factory_core::space::Space {
+    factory_core::space::Space {
+        id: id.into(),
+        name: id.into(),
+        parent_id: None,
+        kind: factory_core::space::SpaceKind::Department,
+        quota: abi::Quota { tokens: 200_000, ..abi::Quota::unspecified() },
+        shared_assets: vec![],
+        allowed_slots: vec![],
+    }
+}
+
+fn err_code(resp: &FactoryResponse) -> u16 {
+    match resp {
+        FactoryResponse::Err { code, .. } => *code,
+        other => panic!("预期 Err，得到 {other:?}"),
+    }
+}
+
+#[test]
+fn wal_write_failure_returns_eio_then_the_process_exits() {
+    let dir = tmp("fail-stop");
+    let mut child = spawn_factoryd(&dir);
+    wait_ready(&dir);
+    std::fs::create_dir(dir.join("factory.state.wal.jsonl")).unwrap();
+
+    let resp = call(&dir, FactoryRequest::SpaceCreate(space("dept-1")));
+    assert_eq!(err_code(&resp), abi::EIO, "WAL 写失败必须返回 EIO: {resp:?}");
+    let status = wait_exit(&mut child, 10);
+    let stderr = stderr_of(&mut child);
+    assert_eq!(status.code(), Some(1), "必须以退出码 1 结束（不是被信号杀死）: {status:?}\n{stderr}");
+}
