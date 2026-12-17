@@ -4,7 +4,7 @@
 //! - append-only WAL + 原子快照崩溃恢复（`FactoryWal`）与 `0600` 大小轮转审计日志（`RotatingAuditLog`）
 //! - 物理空间目录生命周期管理（0750 权限 + 归档前活体 Agent 检查）
 
-use abi::{AgentSpec, Aid, MountSpec, Quota};
+use abi::{AgentSpec, Aid, ExitStatus, MountSpec, Quota};
 use crate::auth::{ActorDirectory, TokenStore};
 use crate::cred::UdsCaller;
 use factory_core::assembler::{assemble_and_verify, AssemblyResult};
@@ -22,17 +22,18 @@ use factory_core::space::{cap_quota, Space, SpaceStore};
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
 use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp};
 use factory_core::workflow::{
-    next_stage, now_ms, primary_role_for_stage, ArtifactRef, StageEvent, WorkItem, WorkItemStatus,
-    WorkflowStore,
+    next_stage, now_ms, primary_role_for_stage, AgentExit, ArtifactRef, StageEvent, WorkItem,
+    WorkItemStatus, WorkflowStore,
 };
 use factory_toolbus::proxy::{LocalToolExecutor, ToolExecutor, ToolProxyEngine};
 use factory_toolbus::{
     ToolHealthReport, ToolPlugin, ToolProxyRequest, ToolProxyResponse, ToolRegistry,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
 pub mod auth;
 pub mod cred;
@@ -179,6 +180,20 @@ fn default_true() -> bool {
     true
 }
 
+/// 当前阶段 Agent 的状态判定结果
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageOutcome {
+    Running,
+    Suspended,
+    Exited(AgentExit),
+    Unknown,
+}
+
+/// 正常退出：退出码 0 且没有信号
+fn exit_is_ok(exit: &AgentExit) -> bool {
+    exit.code == Some(0) && exit.signal.is_none()
+}
+
 /// 穷举式映射：每个 FactoryRequest 必须显式对应所需 RBAC Action（编译期防遗漏）
 pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Option<(Action, String)> {
     match req {
@@ -299,7 +314,7 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub tokens_path: Option<PathBuf>,
     pub tools: ToolRegistry,
     pub proxy: ToolProxyEngine<E>,
-    pub runtime: R,
+    pub runtime: Arc<R>,
     pub spaces_root: PathBuf,
     pub proc_dir: PathBuf,
     pub gateway_ledger_path: PathBuf,
@@ -308,9 +323,13 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub workspaces_root: PathBuf,
     pub tool_proxy_sock: Option<String>,
     pub worker_bundle_override: Option<String>,
+    /// 指向服务自身的弱引用，供阶段退出等待线程回写退出状态
+    watcher: Option<Weak<Mutex<FactoryService<R, E>>>>,
+    /// 已挂退出等待线程的 aid
+    watched: BTreeSet<Aid>,
 }
 
-impl<R: RuntimeClient> FactoryService<R, LocalToolExecutor> {
+impl<R: RuntimeClient + 'static> FactoryService<R, LocalToolExecutor> {
     pub fn new(
         runtime: R,
         state_path: PathBuf,
@@ -335,7 +354,7 @@ impl<R: RuntimeClient> FactoryService<R, LocalToolExecutor> {
     }
 }
 
-impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
+impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E> {
     pub fn with_executor(
         runtime: R,
         executor: E,
@@ -379,7 +398,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             tokens_path: None,
             tools,
             proxy: ToolProxyEngine::new(executor),
-            runtime,
+            runtime: Arc::new(runtime),
             spaces_root,
             proc_dir,
             gateway_ledger_path,
@@ -388,6 +407,8 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             workspaces_root,
             tool_proxy_sock,
             worker_bundle_override,
+            watcher: None,
+            watched: BTreeSet::new(),
         }
     }
 
@@ -403,6 +424,86 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             self.tokens_path = Some(p.to_path_buf());
         }
         Ok(self)
+    }
+
+    /// 让阶段退出等待线程能把退出状态写回本服务。
+    /// main 与集成测试在构造 `Arc<Mutex<FactoryService>>` 之后调用一次；不调用时没有等待线程，
+    /// 退出状态退化为请求时用 `info` 兜底（底座只保留 10 秒僵尸记录）。
+    pub fn attach_watcher(&mut self, svc: &Arc<Mutex<Self>>) {
+        self.watcher = Some(Arc::downgrade(svc));
+    }
+
+    /// 为阶段 Agent 起一个阻塞等待线程。`wait` 返回后短暂持锁，把退出状态写进工单。
+    fn watch_stage_agent(&mut self, id: &str, aid: Aid) {
+        let Some(weak) = self.watcher.clone() else { return };
+        if !self.watched.insert(aid) {
+            return;
+        }
+        let runtime = self.runtime.clone();
+        let id = id.to_string();
+        std::thread::spawn(move || {
+            let result = runtime.wait(aid);
+            let Some(svc) = weak.upgrade() else { return };
+            let mut g = svc.lock().unwrap();
+            match result {
+                Ok(st) => g.record_stage_exit(&id, aid, st),
+                Err(_) => {
+                    g.watched.remove(&aid);
+                }
+            }
+        });
+    }
+
+    /// 把退出状态记到工单并写 WAL。只认当前阶段的 aid；aid 对不上、状态已终结或已有记录时丢弃。
+    fn record_stage_exit(&mut self, id: &str, aid: Aid, st: ExitStatus) {
+        self.watched.remove(&aid);
+        let Some(w) = self.workflows.get(id) else { return };
+        let current = match w.status {
+            WorkItemStatus::Running { aid: cur } | WorkItemStatus::AwaitingApproval { aid: cur, .. } => cur,
+            _ => return,
+        };
+        if current != aid || w.last_exit.is_some_and(|e| e.aid == aid) {
+            return;
+        }
+        let exit = AgentExit { aid, code: st.code, signal: st.signal, reason: st.reason };
+        if let Some(item) = self.workflows.get_mut(id) {
+            item.last_exit = Some(exit);
+        }
+        if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowRecordExit {
+            id: id.to_string(),
+            exit: Some(exit),
+        }) {
+            eprintln!("factoryd: 记录阶段 Agent aid={aid} 退出状态失败: {msg}");
+        }
+    }
+
+    /// 当前阶段 Agent 的状态：优先读已记录的退出状态，其次问底座。
+    fn stage_outcome(&mut self, id: &str, aid: Aid) -> StageOutcome {
+        if let Some(ex) = self.workflows.get(id).and_then(|w| w.last_exit) {
+            if ex.aid == aid {
+                return StageOutcome::Exited(ex);
+            }
+        }
+        match self.runtime.info(aid) {
+            Ok(info) => match info.state {
+                abi::AgentState::Zombie => match info.exit {
+                    Some(st) => {
+                        self.record_stage_exit(id, aid, st);
+                        match self.workflows.get(id).and_then(|w| w.last_exit) {
+                            Some(ex) if ex.aid == aid => StageOutcome::Exited(ex),
+                            _ => StageOutcome::Unknown,
+                        }
+                    }
+                    None => StageOutcome::Unknown,
+                },
+                abi::AgentState::Suspended { deep: true } => StageOutcome::Suspended,
+                _ => {
+                    self.watch_stage_agent(id, aid);
+                    StageOutcome::Running
+                }
+            },
+            Err(_) => StageOutcome::Unknown,
+        }
     }
 
     fn snapshot(&self) -> FactoryStateSnapshot {
@@ -1028,6 +1129,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             return FactoryResponse::Err { code: abi::EINVAL, message: msg };
         }
         let _ = self.persist_wal(&FactoryWalOp::WorkflowCreate(item.clone()));
+        self.watch_stage_agent(&id, aid);
         FactoryResponse::Workflow(item)
     }
 
@@ -1175,16 +1277,9 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
     }
 
     fn workflow_advance(&mut self, id: &str, artifact: Option<ArtifactRef>) -> FactoryResponse {
-        let (prev_aid, cur_stage, space_id, title, workspace, line) = match self.workflows.get(id) {
+        let (prev_aid, cur_stage) = match self.workflows.get(id) {
             Some(w) => match w.status {
-                WorkItemStatus::Running { aid } => (
-                    aid,
-                    w.current_stage,
-                    w.space_id.clone(),
-                    w.title.clone(),
-                    w.workspace.clone(),
-                    w.line.clone(),
-                ),
+                WorkItemStatus::Running { aid } => (aid, w.current_stage),
                 ref other => {
                     return FactoryResponse::Err {
                         code: abi::EINVAL,
@@ -1202,6 +1297,52 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
                 artifact: art,
             });
         }
+        match self.stage_outcome(id, prev_aid) {
+            StageOutcome::Running => {
+                return FactoryResponse::Err {
+                    code: abi::EAGAIN,
+                    message: format!("阶段 Agent aid={prev_aid} 仍在运行，不能推进"),
+                };
+            }
+            StageOutcome::Suspended => {
+                return FactoryResponse::Err {
+                    code: abi::EAGAIN,
+                    message: format!("阶段 Agent aid={prev_aid} 处于 DEEP 挂起，需审批恢复后才能推进"),
+                };
+            }
+            StageOutcome::Unknown => {
+                return FactoryResponse::Err {
+                    code: abi::EAGAIN,
+                    message: format!("无法确认阶段 Agent aid={prev_aid} 的退出状态（factoryd 停机期间退出或底座已回收），请重试或驳回"),
+                };
+            }
+            StageOutcome::Exited(ex) => {
+                if !exit_is_ok(&ex) {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!(
+                            "阶段 Agent aid={} 异常退出（code={:?}, signal={:?}, reason={:?}），可重试或驳回",
+                            ex.aid, ex.code, ex.signal, ex.reason
+                        ),
+                    };
+                }
+            }
+        }
+        self.advance_to_next(id, prev_aid)
+    }
+
+    /// 吊销上一阶段的工具授权并进入下一阶段；运维态之后收口为 Completed。
+    fn advance_to_next(&mut self, id: &str, prev_aid: Aid) -> FactoryResponse {
+        let (cur_stage, space_id, title, workspace, line) = match self.workflows.get(id) {
+            Some(w) => (
+                w.current_stage,
+                w.space_id.clone(),
+                w.title.clone(),
+                w.workspace.clone(),
+                w.line.clone(),
+            ),
+            None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
+        };
         self.proxy.revoke(prev_aid);
 
         match next_stage(cur_stage) {
@@ -1237,6 +1378,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
                     status,
                     event,
                 });
+                self.watch_stage_agent(id, next_aid);
                 FactoryResponse::Workflow(out)
             }
             None => {
@@ -1695,6 +1837,98 @@ mod tests {
             shared_assets: vec![],
             allowed_slots: vec![],
         }
+    }
+
+    /// 建一个带工作区的临时环境：返回 (目录, 服务, 工作区路径)
+    fn wf_env(name: &str) -> (PathBuf, FactoryService<MockRuntimeClient, MockExec>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rongos-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("workspaces").join("wf");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut svc = mk_svc(&dir);
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sample_space("dept-1"))),
+            FactoryResponse::Ok
+        ));
+        (dir, svc, ws)
+    }
+
+    fn wf_create(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        id: &str,
+        title: &str,
+        description: &str,
+        ws: &Path,
+        line: Option<&str>,
+    ) -> Aid {
+        let resp = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowCreate {
+                id: id.into(),
+                space_id: "dept-1".into(),
+                title: title.into(),
+                description: description.into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                line: line.map(str::to_string),
+            },
+        );
+        match resp {
+            FactoryResponse::Workflow(item) => match item.status {
+                WorkItemStatus::Running { aid } => aid,
+                other => panic!("预期 Running，得到 {other:?}"),
+            },
+            other => panic!("WorkflowCreate 失败: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn advance_requires_a_normal_stage_exit() {
+        let (dir, mut svc, ws) = wf_env("c3-exit");
+        let aid = wf_create(&mut svc, "wf-1", "t", "d", &ws, None);
+        let advance = |svc: &mut FactoryService<MockRuntimeClient, MockExec>| {
+            svc.handle_uds(
+                UdsCaller::root(None),
+                FactoryRequest::WorkflowAdvance { id: "wf-1".into(), artifact: None },
+            )
+        };
+        let is_eagain =
+            |r: &FactoryResponse| matches!(r, FactoryResponse::Err { code, .. } if *code == abi::EAGAIN);
+
+        // 状态未知（底座查不到）-> EAGAIN
+        let unknown = advance(&mut svc);
+        assert!(is_eagain(&unknown), "{unknown:?}");
+
+        // 仍在运行 / DEEP 挂起 -> EAGAIN
+        for state in [abi::AgentState::Running, abi::AgentState::Suspended { deep: true }] {
+            svc.runtime.set_state(aid, state);
+            let busy = advance(&mut svc);
+            assert!(is_eagain(&busy), "{state:?} 应被拒: {busy:?}");
+        }
+
+        // 异常退出 -> EINVAL，写明退出码
+        svc.runtime.exit(aid, 2);
+        let bad = advance(&mut svc);
+        assert!(matches!(bad, FactoryResponse::Err { code, ref message } if code == abi::EINVAL && message.contains("异常退出") && message.contains("code=Some(2)")), "{bad:?}");
+
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(), 1, "被拒的推进不得派发新 Agent");
+        assert_eq!(svc.workflows.get("wf-1").unwrap().current_stage, Stage::ProjectMgmt);
+
+        // 正常退出 -> 推进（换一个工单：退出记录按 aid 绑定，同一个 aid 只记一次）
+        let aid2 = wf_create(&mut svc, "wf-2", "t", "d", &ws, None);
+        svc.runtime.exit(aid2, 0);
+        let ok = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowAdvance { id: "wf-2".into(), artifact: None },
+        );
+        match ok {
+            FactoryResponse::Workflow(item) => {
+                assert_eq!(item.current_stage, Stage::ArchDesign);
+                assert_eq!(item.status, WorkItemStatus::Running { aid: 3 });
+            }
+            other => panic!("预期推进成功，得到 {other:?}"),
+        }
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
