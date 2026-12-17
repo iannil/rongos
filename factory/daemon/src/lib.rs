@@ -21,7 +21,7 @@ use factory_core::roles::{profile_for, RoleKind, Stage};
 use factory_core::runtime::RuntimeClient;
 use factory_core::space::{cap_quota, Space, SpaceStore};
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
-use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp};
+use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp, ToolGrantRecord};
 use factory_core::workflow::{
     next_stage, now_ms, primary_role_for_stage, AgentExit, ArtifactRef, StageEvent, WorkItem,
     WorkItemStatus, WorkflowStore,
@@ -395,6 +395,26 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_PROC_DIR));
         let tools = ToolRegistry::load_dir(&tools_dir).unwrap_or_default();
+        // 恢复工具授权：只认工单——当前阶段 Agent 仍在 Running / AwaitingApproval 且没有已记录的退出。
+        // 直接 DispatchTask 的授权与孤儿授权一律作废。
+        let live_aids: BTreeSet<Aid> = recovered
+            .workflows
+            .list()
+            .into_iter()
+            .filter_map(|w| match w.status {
+                WorkItemStatus::Running { aid } => Some(aid),
+                WorkItemStatus::AwaitingApproval { aid, .. } if !w.last_exit.is_some_and(|e| e.aid == aid) => {
+                    Some(aid)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut proxy = ToolProxyEngine::new(executor);
+        for (aid, rec) in recovered.tool_grants {
+            if live_aids.contains(&aid) {
+                proxy.grant(aid, rec.slots, rec.workspace);
+            }
+        }
         let tool_proxy_sock = std::env::var("RONGOS_FACTORY_SOCK")
             .ok()
             .filter(|s| !s.is_empty());
@@ -413,7 +433,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             tokens: TokenStore::empty(),
             tokens_path: None,
             tools,
-            proxy: ToolProxyEngine::new(executor),
+            proxy,
             runtime: Arc::new(runtime),
             spaces_root,
             proc_dir,
@@ -538,6 +558,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             workflows: self.workflows.clone(),
             assets: self.assets.clone(),
             tickets: self.tickets.clone(),
+            tool_grants: self
+                .proxy
+                .grants
+                .iter()
+                .map(|(aid, g)| {
+                    (*aid, ToolGrantRecord { slots: g.slots.iter().cloned().collect(), workspace: g.workspace.clone() })
+                })
+                .collect(),
             compaction_id: None,
         }
     }
@@ -564,6 +592,24 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Ok(()) => Ok(()),
             Err(e) => Err(self.halt(format!("WAL 持久化失败: {e}"))),
         }
+    }
+
+    /// 授予工具槽位：先落 WAL，再改内存。
+    fn grant_tools(&mut self, aid: Aid, slots: Vec<String>, workspace: PathBuf) -> Result<(), String> {
+        if let Err(msg) = self.persist_wal(&FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone() }) {
+            return Err(msg);
+        }
+        self.proxy.grant(aid, slots, workspace);
+        Ok(())
+    }
+
+    /// 撤销工具槽位：先落 WAL，再改内存。
+    fn revoke_tools(&mut self, aid: Aid) -> Result<(), String> {
+        if let Err(msg) = self.persist_wal(&FactoryWalOp::ToolRevoke { aid }) {
+            return Err(msg);
+        }
+        self.proxy.revoke(aid);
+        Ok(())
     }
 
     fn record_audit(&mut self, rec: GovernanceAudit) -> Result<(), String> {
@@ -1133,6 +1179,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Ok(p) => p,
             Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
         };
+        if workspace_canon.to_str().is_none() {
+            return FactoryResponse::Err { code: abi::EINVAL, message: "workspace 路径不是合法 UTF-8".into() };
+        }
         let mut effective_quota = cap_quota(&space_quota, &profile.default_quota);
         if let Some(extra) = extra_quota {
             effective_quota = cap_quota(&effective_quota, &extra);
@@ -1235,12 +1284,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         match self.runtime.spawn(&spec) {
             Ok(aid) => {
-                self.proxy.grant(aid, resolved_slots, workspace_canon);
-                FactoryResponse::Dispatched {
-                    aid,
-                    effective_quota,
-                    resolved_tools,
+                if let Err(msg) = self.grant_tools(aid, resolved_slots, workspace_canon) {
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
                 }
+                FactoryResponse::Dispatched { aid, effective_quota, resolved_tools }
             }
             Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
         }
@@ -1475,7 +1522,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Err(msg) = self.runtime.kill_tree(aid) {
             return FactoryResponse::Err { code: abi::EINVAL, message: format!("级联终止失败: {msg}") };
         }
-        self.proxy.revoke(aid);
+        if let Err(msg) = self.revoke_tools(aid) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
         let status = WorkItemStatus::Rejected { reason: reason.clone() };
         let event = StageEvent {
             stage,
@@ -1658,7 +1707,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             StageOutcome::Exited(_) | StageOutcome::Unknown => {}
         }
-        self.proxy.revoke(old_aid);
+        if let Err(msg) = self.revoke_tools(old_aid) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
         if let Some(item) = self.workflows.get_mut(id) {
             item.last_exit = None;
         }
@@ -1706,7 +1757,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             ),
             None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
         };
-        self.proxy.revoke(prev_aid);
+        if let Err(msg) = self.revoke_tools(prev_aid) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
 
         match next_stage(cur_stage) {
             Some(next) => {

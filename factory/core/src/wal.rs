@@ -7,7 +7,9 @@ use crate::space::{Space, SpaceStore};
 use crate::tickets::{Ticket, TicketStore};
 use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
 use crate::roles::Stage;
+use abi::Aid;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -40,12 +42,22 @@ fn fsync_parent(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 一条工具授权的持久化形态。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ToolGrantRecord {
+    pub slots: Vec<String>,
+    pub workspace: PathBuf,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FactoryStateSnapshot {
     pub spaces: SpaceStore,
     pub workflows: WorkflowStore,
     pub assets: AssetCatalog,
     pub tickets: TicketStore,
+    /// 各 aid 的工具授权；旧快照没有这个字段。
+    #[serde(default)]
+    pub tool_grants: BTreeMap<Aid, ToolGrantRecord>,
     /// 产生本快照的那次压缩的 ID；旧快照没有这个字段。
     #[serde(default)]
     pub compaction_id: Option<String>,
@@ -79,6 +91,10 @@ pub enum FactoryWalOp {
     TicketEscalate { id: String, workflow_id: String },
     TicketResolve { id: String, resolution: String },
     TicketClose { id: String },
+    /// 授予 aid 工具槽位（slots 为空表示该 aid 不被授予任何槽位）
+    ToolGrant { aid: Aid, slots: Vec<String>, workspace: PathBuf },
+    /// 撤销 aid 的全部工具授权
+    ToolRevoke { aid: Aid },
 }
 
 impl FactoryStateSnapshot {
@@ -130,6 +146,22 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::TicketClose { id } => {
                 self.tickets.close(id)?;
+            }
+            FactoryWalOp::ToolGrant { aid, slots, workspace } => {
+                if *aid == 0 {
+                    return Err("工具授权的 aid 不能为 0".into());
+                }
+                if slots.iter().any(|s| s.is_empty()) {
+                    return Err(format!("工具授权 aid={aid} 含空槽位"));
+                }
+                if !workspace.is_absolute() {
+                    return Err(format!("工具授权 aid={aid} 的 workspace 不是绝对路径: {}", workspace.display()));
+                }
+                self.tool_grants
+                    .insert(*aid, ToolGrantRecord { slots: slots.clone(), workspace: workspace.clone() });
+            }
+            FactoryWalOp::ToolRevoke { aid } => {
+                self.tool_grants.remove(aid);
             }
         }
         Ok(())
@@ -787,6 +819,39 @@ mod tests {
         let snap_id = tmp_json["compaction_id"].as_str().expect("快照必须带 compaction_id");
         assert!(!snap_id.is_empty(), "快照的 compaction_id 不得为空");
         assert_eq!(marker["__compacted__"].as_str(), Some(snap_id), "标记行与快照必须带同一个 id");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_grant_records_replay_and_are_validated() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let state = FactoryStateSnapshot::default();
+
+        wal.append(&state, &FactoryWalOp::ToolGrant { aid: 7, slots: vec!["kb.docs".into()], workspace: PathBuf::from("/w/7") }).unwrap();
+        wal.append(&state, &FactoryWalOp::ToolGrant { aid: 8, slots: vec![], workspace: PathBuf::from("/w/8") }).unwrap();
+        wal.append(&state, &FactoryWalOp::ToolRevoke { aid: 7 }).unwrap();
+        let recovered = FactoryWal::new(snap_path.clone(), 100).load().unwrap();
+        assert!(recovered.tool_grants.get(&7).is_none(), "撤销后不得残留");
+        assert_eq!(recovered.tool_grants.get(&8).unwrap().workspace, PathBuf::from("/w/8"));
+
+        let mut snap = FactoryStateSnapshot::default();
+        assert!(snap.apply(&FactoryWalOp::ToolGrant { aid: 0, slots: vec![], workspace: PathBuf::from("/w") }).is_err());
+        assert!(snap.apply(&FactoryWalOp::ToolGrant { aid: 1, slots: vec!["".into()], workspace: PathBuf::from("/w") }).is_err());
+        assert!(snap.apply(&FactoryWalOp::ToolGrant { aid: 1, slots: vec![], workspace: PathBuf::from("relative") }).is_err());
+        assert!(snap.tool_grants.is_empty(), "被拒绝的授权不得进入状态");
+
+        // 旧快照（没有 tool_grants / compaction_id）必须可读：写到一个没有 WAL 的新路径上，
+        // 否则上面留下的 WAL 会被重放进来。
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        v.as_object_mut().unwrap().remove("tool_grants");
+        v.as_object_mut().unwrap().remove("compaction_id");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
+        assert!(old.tool_grants.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

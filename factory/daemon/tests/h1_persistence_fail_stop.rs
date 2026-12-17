@@ -1,7 +1,9 @@
 //! H1 回归：状态损坏拒绝启动、持久化失败即停、授权与审计列表跨重启保留、监视线程重接。
 
+use factory_core::roles::RoleKind;
 use factory_core::runtime::{MockRuntimeClient, RuntimeClient};
 use factory_core::space::{Space, SpaceKind};
+use factory_core::workflow::WorkItemStatus;
 use factoryd::cred::UdsCaller;
 use factoryd::{FactoryRequest, FactoryResponse, FactoryService};
 use std::path::{Path, PathBuf};
@@ -159,4 +161,87 @@ fn audit_write_failure_returns_eio_and_stops_the_service() {
     assert!(svc.lock().unwrap().is_halted(), "审计写失败后服务必须停机");
     let resp = call(&svc, FactoryRequest::SpaceList);
     assert_eq!(err_code(&resp), abi::EIO, "停机后只读请求也必须被拒: {resp:?}");
+}
+
+fn workflow_create(id: &str, ws: &Path) -> FactoryRequest {
+    FactoryRequest::WorkflowCreate {
+        id: id.into(),
+        space_id: "dept-1".into(),
+        title: "t".into(),
+        description: "d".into(),
+        workspace: ws.to_string_lossy().into_owned(),
+        line: None,
+    }
+}
+
+fn running_aid(resp: FactoryResponse) -> u32 {
+    match resp {
+        FactoryResponse::Workflow(item) => match item.status {
+            WorkItemStatus::Running { aid } => aid,
+            other => panic!("预期 Running，得到 {other:?}"),
+        },
+        other => panic!("预期 Workflow，得到 {other:?}"),
+    }
+}
+
+#[test]
+fn tool_grants_survive_restart_only_for_the_current_stage_agent() {
+    let dir = tmp("grants");
+    let ws = dir.join("workspaces").join("wf");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    assert!(matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+    let aid = running_aid(call(&svc, workflow_create("wf-1", &ws)));
+    assert_eq!(aid, 1);
+    assert!(svc.lock().unwrap().proxy.grants.contains_key(&aid));
+    drop(svc);
+
+    // 重启：在跑阶段的授权必须恢复
+    let svc = boot(&dir, &rt);
+    assert!(svc.lock().unwrap().proxy.grants.contains_key(&aid), "在跑阶段的授权必须恢复");
+    assert_eq!(svc.lock().unwrap().proxy.grants.len(), 1, "不应恢复其他 aid");
+
+    // 让阶段 Agent 正常退出，再推进到下一阶段：旧 aid 撤销、新 aid 授权。
+    // 重启后的服务没有等待线程，退出状态由 stage_outcome 的 Zombie 分支写回。
+    rt.exit(aid, 0);
+    let next = running_aid(call(&svc, FactoryRequest::WorkflowAdvance { id: "wf-1".into(), artifact: None }));
+    assert_eq!(next, 2, "共享底座替身的新 spawn 拿到新的 aid");
+    assert!(!svc.lock().unwrap().proxy.grants.contains_key(&aid), "旧 aid 的授权必须撤销");
+    assert!(svc.lock().unwrap().proxy.grants.contains_key(&next));
+    drop(svc);
+
+    // 再重启：只有新阶段 aid 的授权还在
+    let svc = boot(&dir, &rt);
+    assert!(!svc.lock().unwrap().proxy.grants.contains_key(&aid));
+    assert!(svc.lock().unwrap().proxy.grants.contains_key(&next), "新阶段 aid 的授权必须恢复");
+    assert_eq!(svc.lock().unwrap().proxy.grants.len(), 1);
+}
+
+#[test]
+fn direct_dispatch_grants_are_not_restored() {
+    let dir = tmp("grants-direct");
+    let ws = dir.join("workspaces").join("wf");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    assert!(matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+    let resp = call(
+        &svc,
+        FactoryRequest::DispatchTask {
+            space_id: "dept-1".into(),
+            role: RoleKind::AiReq,
+            workspace: ws.to_string_lossy().into_owned(),
+            prompt: "p".into(),
+            extra_quota: None,
+            line: None,
+        },
+    );
+    let aid = match resp {
+        FactoryResponse::Dispatched { aid, .. } => aid,
+        other => panic!("预期 Dispatched，得到 {other:?}"),
+    };
+    assert!(svc.lock().unwrap().proxy.grants.contains_key(&aid));
+    drop(svc);
+
+    let svc = boot(&dir, &rt);
+    assert!(svc.lock().unwrap().proxy.grants.is_empty(), "不经工单的授权重启后作废");
 }
