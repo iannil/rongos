@@ -1894,7 +1894,8 @@ fn in_flight_pause_approval_only_resumes_and_exit_gate_follows() {
         FactoryRequest::WorkflowPauseForGate { id: "wf-1".into(), gate_reason: "等待 4A 架构师评审".into() },
     ));
     assert!(matches!(paused.status, WorkItemStatus::AwaitingApproval { aid, .. } if aid == aid2));
-    assert_eq!(err_code(&call(&svc, 0, advance("wf-1"))), abi::EAGAIN, "挂起中不得推进");
+    // 工单已待审：推进被拒（EINVAL，先审批）。Agent 挂起但工单仍为 Running 时才是 EAGAIN。
+    assert_eq!(err_code(&call(&svc, 0, advance("wf-1"))), abi::EINVAL, "待审期间不得推进");
     assert_eq!(err_code(&call(&svc, 1001, approve("wf-1"))), abi::EPERM);
 
     // 审批只恢复：不推进、不派发新 Agent
