@@ -60,7 +60,7 @@
 
 - [ ] **Step 1: 写失败的测试（core）**
 
-在 `factory/core/src/wal.rs` 的 `mod tests` 里，把现有三个测试中的每一处 `FactoryWal::new(snap_path, 100).load()`（约 237、271、276、307 行）改成 `.load().expect("加载应成功")`，然后追加三个测试：
+在 `factory/core/src/wal.rs` 的 `mod tests` 里，把现有三个测试中的每一处 `FactoryWal::new(snap_path, 100).load()`（约 237、271、276、307 行）改成 `.load().expect("加载应成功")`，然后追加四个测试：
 
 ```rust
     #[test]
@@ -163,6 +163,45 @@
         assert!(recovered.spaces.get("dept-utf8").is_some(), "损坏行之前的记录必须恢复");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn load_skips_a_line_with_invalid_utf8_inside_a_string() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-load-badutf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let mk = |id: &str, name: &str| Space {
+            id: id.into(),
+            name: name.into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota::unspecified(),
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        };
+        let good = mk("dept-good", "好");
+        state.spaces.create(good.clone()).unwrap();
+        wal.append(&state, &FactoryWalOp::SpaceCreate(good)).unwrap();
+
+        // 第二行结构完整，但 name 里的 "部"（E9 83 A8）被改坏成 E9 83 FF：
+        // 整行不再是合法 UTF-8，必须跳过，不能带替换字符重放。
+        let mut line = serde_json::to_string(&FactoryWalOp::SpaceCreate(mk("dept-bad", "部门")))
+            .unwrap()
+            .into_bytes();
+        let pos = line.windows(3).position(|w| w == [0xE9, 0x83, 0xA8]).expect("序列化结果里应有“部”的 UTF-8");
+        line[pos + 2] = 0xFF;
+        line.push(b'\n');
+        let mut f = OpenOptions::new().append(true).open(wal.wal_path()).unwrap();
+        f.write_all(&line).unwrap();
+        drop(f);
+
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("单行损坏不拒绝启动");
+        assert!(recovered.spaces.get("dept-good").is_some(), "损坏行之前的记录必须恢复");
+        assert!(recovered.spaces.get("dept-bad").is_none(), "含非法 UTF-8 的行必须跳过");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 ```
 
 - [ ] **Step 2: 运行，确认失败**
@@ -203,7 +242,7 @@ impl std::fmt::Display for WalLoadError {
 ```rust
     /// 加载快照并重放 WAL。
     /// 快照或 WAL 不存在视为空；存在但读不出 / 解析不了返回 `Err`（调用方拒绝启动）；
-    /// WAL 中损坏或被当前校验拒绝的单行跳过并打印行号。
+    /// WAL 中损坏（含非法 UTF-8）、截断或被当前校验拒绝的单行跳过并打印行号。
     pub fn load(&self) -> Result<FactoryStateSnapshot, WalLoadError> {
         let mut snap = match std::fs::read_to_string(&self.snapshot_path) {
             Ok(text) => serde_json::from_str::<FactoryStateSnapshot>(&text).map_err(|source| {
@@ -214,19 +253,18 @@ impl std::fmt::Display for WalLoadError {
                 return Err(WalLoadError::SnapshotRead { path: self.snapshot_path.clone(), source })
             }
         };
-        // 按字节读、逐行 lossy 解码：尾行在多字节字符中间被截断时只损坏这一行，不得让整个 WAL 读不出。
+        // WAL 按字节读、逐行严格解析：某一行不是合法 UTF-8（截断或损坏）只影响这一行，
+        // 不会被替换字符带进状态；只有真正的 I/O 错误才算 WalRead。
         let bytes = match std::fs::read(&self.wal_path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(snap),
             Err(source) => return Err(WalLoadError::WalRead { path: self.wal_path.clone(), source }),
         };
-        let text = String::from_utf8_lossy(&bytes);
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+        for (idx, line) in bytes.split(|b| *b == b'\n').enumerate() {
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
-            match serde_json::from_str::<FactoryWalOp>(trimmed) {
+            match serde_json::from_slice::<FactoryWalOp>(line) {
                 Ok(op) => {
                     if let Err(msg) = snap.apply(&op) {
                         eprintln!("factoryd: WAL 第 {} 行被当前校验拒绝，跳过: {msg}", idx + 1);
@@ -244,7 +282,7 @@ impl std::fmt::Display for WalLoadError {
 - [ ] **Step 4: 运行 core 测试，确认通过**
 
 Run: `cargo test -p factory-core --offline wal::tests`
-Expected: PASS（7 个测试）。
+Expected: PASS（8 个测试）。
 
 - [ ] **Step 5: 让 daemon 构造返回 `Result`（此时还没有测试，先让树能编译）**
 
@@ -561,7 +599,7 @@ fn corrupt_snapshot_makes_factoryd_refuse_to_start() {
 - [ ] **Step 9: 运行全部本地测试**
 
 Run: `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline`
-Expected: 全部通过（基线 95 个 + 本任务新增 6 个：core 4、进程内 1、真实进程 1；`h1_crash_recovery` 会由 cargo 自动构建 `factoryd` 可执行文件）。
+Expected: 全部通过（基线 95 个 + 本任务新增 7 个：core 5、进程内 1、真实进程 1；`h1_crash_recovery` 会由 cargo 自动构建 `factoryd` 可执行文件）。
 
 - [ ] **Step 10: 提交**
 
@@ -819,29 +857,28 @@ pub struct FactoryStateSnapshot {
     }
 ```
 
-`load` 里把 `for (idx, line) in text.lines().enumerate() {` 这一段循环替换为（先定位起点、跳过标记行）：
+`load` 里把 `for (idx, line) in bytes.split(|b| *b == b'\n').enumerate() {` 这一段循环替换为（先定位起点、跳过标记行；仍然是按字节逐行严格解析）：
 
 ```rust
-        let lines: Vec<&str> = text.lines().collect();
+        let lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
         // 只重放“与快照同 ID 的最后一个标记”之后的行；找不到标记就全部重放。
         let start = match &snap.compaction_id {
             None => 0,
             Some(id) => lines
                 .iter()
                 .rposition(|l| {
-                    serde_json::from_str::<CompactionMarker>(l.trim()).is_ok_and(|m| &m.id == id)
+                    serde_json::from_slice::<CompactionMarker>(l).is_ok_and(|m| &m.id == id)
                 })
                 .map_or(0, |i| i + 1),
         };
         for (idx, line) in lines.iter().enumerate().skip(start) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
-            if serde_json::from_str::<CompactionMarker>(trimmed).is_ok() {
+            if serde_json::from_slice::<CompactionMarker>(line).is_ok() {
                 continue; // 标记行永不进入 apply
             }
-            match serde_json::from_str::<FactoryWalOp>(trimmed) {
+            match serde_json::from_slice::<FactoryWalOp>(line) {
                 Ok(op) => {
                     if let Err(msg) = snap.apply(&op) {
                         eprintln!("factoryd: WAL 第 {} 行被当前校验拒绝，跳过: {msg}", idx + 1);
