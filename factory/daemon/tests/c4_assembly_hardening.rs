@@ -52,7 +52,8 @@ fn new_service(dir: &Path) -> FactoryService<FakeRuntime> {
         dir.join("tools.d"),
         dir.join("shared"),
         dir.join("workspaces"),
-    );
+    )
+    .expect("测试目录状态可加载");
     svc.actors = ActorDirectory::from_entries(vec![
         (DEV, "dev-bob".into(), ActorRole::Developer),
         (ARCH, "arch-alice".into(), ActorRole::Architect),

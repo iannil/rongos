@@ -151,7 +151,8 @@ fn unregistered_uid_cannot_reach_host_commands_but_keeps_its_tool_proxy() {
         dir.join("tools.d"),
         dir.join("shared"),
         dir.join("workspaces"),
-    );
+    )
+    .expect("测试目录状态可加载");
     svc.proc_dir = proc_dir;
     let svc = Arc::new(Mutex::new(svc));
 
@@ -306,6 +307,7 @@ fn http_requires_a_valid_token_and_enforces_its_role() {
         dir.join("shared"),
         dir.join("workspaces"),
     )
+    .expect("测试目录状态可加载")
     .with_auth(&dir.join("actors.toml"), Some(&tokens_path))
     .unwrap();
     let port = {

@@ -106,6 +106,28 @@ impl FactoryStateSnapshot {
     }
 }
 
+/// 加载状态失败的原因。三种情况都拒绝启动：快照读不出、快照解析不了、WAL 读不出。
+#[derive(Debug)]
+pub enum WalLoadError {
+    SnapshotRead { path: PathBuf, source: std::io::Error },
+    SnapshotParse { path: PathBuf, source: serde_json::Error },
+    WalRead { path: PathBuf, source: std::io::Error },
+}
+
+impl std::fmt::Display for WalLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SnapshotRead { path, source } => {
+                write!(f, "读取状态快照 {} 失败: {source}", path.display())
+            }
+            Self::SnapshotParse { path, source } => {
+                write!(f, "解析状态快照 {} 失败: {source}", path.display())
+            }
+            Self::WalRead { path, source } => write!(f, "读取 WAL {} 失败: {source}", path.display()),
+        }
+    }
+}
+
 pub struct FactoryWal {
     snapshot_path: PathBuf,
     wal_path: PathBuf,
@@ -124,30 +146,41 @@ impl FactoryWal {
         }
     }
 
-    pub fn load(&self) -> FactoryStateSnapshot {
-        let mut snap = std::fs::read_to_string(&self.snapshot_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<FactoryStateSnapshot>(&s).ok())
-            .unwrap_or_default();
-        if let Ok(text) = std::fs::read_to_string(&self.wal_path) {
-            for (idx, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+    /// 加载快照并重放 WAL。
+    /// 快照或 WAL 不存在视为空；存在但读不出 / 解析不了返回 `Err`（调用方拒绝启动）；
+    /// WAL 中损坏或被当前校验拒绝的单行跳过并打印行号。
+    pub fn load(&self) -> Result<FactoryStateSnapshot, WalLoadError> {
+        let mut snap = match std::fs::read_to_string(&self.snapshot_path) {
+            Ok(text) => serde_json::from_str::<FactoryStateSnapshot>(&text).map_err(|source| {
+                WalLoadError::SnapshotParse { path: self.snapshot_path.clone(), source }
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FactoryStateSnapshot::default(),
+            Err(source) => {
+                return Err(WalLoadError::SnapshotRead { path: self.snapshot_path.clone(), source })
+            }
+        };
+        let text = match std::fs::read_to_string(&self.wal_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(snap),
+            Err(source) => return Err(WalLoadError::WalRead { path: self.wal_path.clone(), source }),
+        };
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<FactoryWalOp>(trimmed) {
+                Ok(op) => {
+                    if let Err(msg) = snap.apply(&op) {
+                        eprintln!("factoryd: WAL 第 {} 行被当前校验拒绝，跳过: {msg}", idx + 1);
+                    }
                 }
-                match serde_json::from_str::<FactoryWalOp>(trimmed) {
-                    Ok(op) => {
-                        if let Err(msg) = snap.apply(&op) {
-                            eprintln!("factoryd: WAL 第 {} 行被当前校验拒绝，跳过: {msg}", idx + 1);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("factoryd: WAL 第 {} 行损坏或截断({e}), 跳过", idx + 1);
-                    }
+                Err(e) => {
+                    eprintln!("factoryd: WAL 第 {} 行损坏或截断({e}), 跳过", idx + 1);
                 }
             }
         }
-        snap
+        Ok(snap)
     }
 
     pub fn append(&mut self, state: &FactoryStateSnapshot, op: &FactoryWalOp) -> std::io::Result<()> {
@@ -234,7 +267,7 @@ mod tests {
         let mut f = OpenOptions::new().append(true).open(wal.wal_path()).unwrap();
         f.write_all(b"{\"SpaceCreate\":{\"id\":\"broken-half-line").unwrap();
 
-        let recovered = FactoryWal::new(snap_path, 100).load();
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
         assert!(recovered.spaces.get("dept-p1").is_some(), "已提交 WAL 必须完整恢复");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -268,12 +301,12 @@ mod tests {
         let exit = AgentExit { aid: 4, code: Some(2), signal: None, reason: ExitReason::Normal };
         wal.append(&state, &FactoryWalOp::WorkflowRecordExit { id: "wf-exit".into(), exit: Some(exit) })
             .unwrap();
-        let recovered = FactoryWal::new(snap_path.clone(), 100).load();
+        let recovered = FactoryWal::new(snap_path.clone(), 100).load().expect("加载应成功");
         assert_eq!(recovered.workflows.get("wf-exit").unwrap().last_exit, Some(exit));
 
         wal.append(&state, &FactoryWalOp::WorkflowRecordExit { id: "wf-exit".into(), exit: None })
             .unwrap();
-        let cleared = FactoryWal::new(snap_path, 100).load();
+        let cleared = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
         assert_eq!(cleared.workflows.get("wf-exit").unwrap().last_exit, None, "None 用于重试时清除旧记录");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -304,11 +337,80 @@ mod tests {
         let wal = FactoryWal::new(snap_path.clone(), 100);
         std::fs::write(wal.wal_path(), format!("{}\n", serde_json::to_string(&op).unwrap())).unwrap();
 
-        let recovered = FactoryWal::new(snap_path, 100).load();
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
         assert!(
             recovered.assets.assets.get("../evil").is_none(),
             "被当前校验拒绝的记录不得进入状态"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_returns_empty_state_when_snapshot_is_missing() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-load-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let recovered = FactoryWal::new(dir.join("factory.state.json"), 100)
+            .load()
+            .expect("快照不存在应视为空状态");
+        assert!(recovered.spaces.list().is_empty());
+        assert!(recovered.workflows.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_corrupt_or_unreadable_snapshot() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-load-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("factory.state.json");
+
+        std::fs::write(&snap_path, "{\"spaces\":").unwrap();
+        let err = FactoryWal::new(snap_path.clone(), 100).load().unwrap_err();
+        assert!(matches!(err, WalLoadError::SnapshotParse { .. }), "解析失败必须是 SnapshotParse，得到 {err:?}");
+
+        std::fs::write(&snap_path, "").unwrap();
+        let err = FactoryWal::new(snap_path.clone(), 100).load().unwrap_err();
+        assert!(matches!(err, WalLoadError::SnapshotParse { .. }), "空文件必须是 SnapshotParse，得到 {err:?}");
+
+        std::fs::remove_file(&snap_path).unwrap();
+        std::fs::create_dir(&snap_path).unwrap();
+        let err = FactoryWal::new(snap_path, 100).load().unwrap_err();
+        assert!(matches!(err, WalLoadError::SnapshotRead { .. }), "读不出必须是 SnapshotRead，得到 {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_unreadable_wal_but_tolerates_corrupt_lines() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-load-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("factory.state.json");
+
+        let wal = FactoryWal::new(snap_path.clone(), 100);
+        std::fs::create_dir(wal.wal_path()).unwrap();
+        let err = FactoryWal::new(snap_path.clone(), 100).load().unwrap_err();
+        assert!(matches!(err, WalLoadError::WalRead { .. }), "WAL 读不出必须是 WalRead，得到 {err:?}");
+        std::fs::remove_dir(wal.wal_path()).unwrap();
+
+        let mut state = FactoryStateSnapshot::default();
+        let sp = Space {
+            id: "dept-load".into(),
+            name: "load".into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota::unspecified(),
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        };
+        state.spaces.create(sp.clone()).unwrap();
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        wal.append(&state, &FactoryWalOp::SpaceCreate(sp)).unwrap();
+        let mut f = OpenOptions::new().append(true).open(wal.wal_path()).unwrap();
+        f.write_all(b"{\"SpaceCreate\":{\"id\":\"half").unwrap();
+        drop(f);
+
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("单行损坏不拒绝启动");
+        assert!(recovered.spaces.get("dept-load").is_some(), "损坏行之前的记录必须恢复");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -55,6 +55,26 @@ fn secure_socket(path: &std::path::Path) {
 fn main() {
     let sock = factory_sock_path();
     let sock_path = PathBuf::from(&sock);
+
+    // 先加载状态与身份表：加载失败时不得留下套接字，也不得改动任何状态文件。
+    let actors_path = env_path("RONGOS_FACTORY_ACTORS", DEFAULT_ACTORS_PATH);
+    let tokens_path = env_path("RONGOS_FACTORY_TOKENS", DEFAULT_TOKENS_PATH);
+    let svc = FactoryService::new(
+        LocalLibrongosClient,
+        env_path("RONGOS_FACTORY_STATE", DEFAULT_STATE_PATH),
+        env_path("RONGOS_TOOLS_DIR", DEFAULT_TOOLS_DIR),
+        env_path("RONGOS_SHARED_ROOT", DEFAULT_SHARED_ROOT),
+        env_path("RONGOS_WORKSPACES_ROOT", DEFAULT_WORKSPACES_ROOT),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("factoryd: 加载状态失败: {e}");
+        std::process::exit(1);
+    });
+    let svc = svc.with_auth(&actors_path, Some(&tokens_path)).unwrap_or_else(|e| {
+        eprintln!("factoryd: 加载身份表失败: {e}");
+        std::process::exit(1);
+    });
+
     if let Some(dir) = sock_path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -71,20 +91,6 @@ fn main() {
     unsafe { libc::umask(old_umask) };
     secure_socket(&sock_path);
 
-    let actors_path = env_path("RONGOS_FACTORY_ACTORS", DEFAULT_ACTORS_PATH);
-    let tokens_path = env_path("RONGOS_FACTORY_TOKENS", DEFAULT_TOKENS_PATH);
-    let svc = FactoryService::new(
-        LocalLibrongosClient,
-        env_path("RONGOS_FACTORY_STATE", DEFAULT_STATE_PATH),
-        env_path("RONGOS_TOOLS_DIR", DEFAULT_TOOLS_DIR),
-        env_path("RONGOS_SHARED_ROOT", DEFAULT_SHARED_ROOT),
-        env_path("RONGOS_WORKSPACES_ROOT", DEFAULT_WORKSPACES_ROOT),
-    )
-    .with_auth(&actors_path, Some(&tokens_path))
-    .unwrap_or_else(|e| {
-        eprintln!("factoryd: 加载身份表失败: {e}");
-        std::process::exit(1);
-    });
     let svc = Arc::new(Mutex::new(svc));
     svc.lock().unwrap().attach_watcher(&svc);
     if let Ok(addr) = std::env::var("RONGOS_FACTORY_METRICS_ADDR") {

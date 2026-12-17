@@ -160,6 +160,7 @@ fn new_service(dir: &Path) -> FactoryService<FakeRuntime> {
         dir.join("shared"),
         dir.join("workspaces"),
     )
+    .expect("测试目录状态可加载")
 }
 
 fn tmp(name: &str) -> PathBuf {

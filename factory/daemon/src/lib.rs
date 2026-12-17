@@ -348,7 +348,7 @@ impl<R: RuntimeClient + 'static> FactoryService<R, LocalToolExecutor> {
         tools_dir: PathBuf,
         shared_root: PathBuf,
         workspaces_root: PathBuf,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let base_dir = state_path
             .parent()
             .map(PathBuf::from)
@@ -376,9 +376,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         tools_dir: PathBuf,
         shared_root: PathBuf,
         workspaces_root: PathBuf,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let wal = FactoryWal::new(state_path, 32);
-        let recovered = wal.load();
+        let recovered = wal.load().map_err(|e| e.to_string())?;
         let audit_log = RotatingAuditLog::new(audit_path, DEFAULT_AUDIT_MAX_BYTES);
         let gateway_ledger_path = std::env::var("RONGOS_GATEWAY_LEDGER")
             .ok()
@@ -397,7 +397,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let worker_bundle_override = std::env::var("RONGOS_WORKER_BUNDLE")
             .ok()
             .filter(|s| !s.is_empty());
-        Self {
+        Ok(Self {
             spaces: recovered.spaces,
             workflows: recovered.workflows,
             assets: recovered.assets,
@@ -421,7 +421,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             worker_bundle_override,
             watcher: None,
             watched: BTreeSet::new(),
-        }
+        })
     }
 
     /// 加载 uid 映射表与令牌表。映射表文件不存在视为空表；令牌表路径为 None 时不加载。
@@ -1725,6 +1725,7 @@ mod tests {
             dir.join("shared"),
             dir.join("workspaces"),
         )
+        .expect("测试目录状态可加载")
     }
 
     #[test]

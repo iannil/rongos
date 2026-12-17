@@ -127,7 +127,8 @@ fn c1_capability_model_blocks_escape_and_keeps_safe_tools_working() {
         dir.join("tools.d"),
         dir.join("shared"),
         dir.clone(),
-    );
+    )
+    .expect("测试目录状态可加载");
     svc.proc_dir = proc_dir;
 
     let str_schema = |name: &str| {
