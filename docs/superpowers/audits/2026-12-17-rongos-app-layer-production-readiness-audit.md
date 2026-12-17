@@ -194,7 +194,7 @@
 
 ### C4 · 组装脚本注入与宿主执行
 
-**修复状态（2026-12-17，分支 `fix/c4-assembly-script-injection`，基线 `fix/c3-approval-gate-enforcement` `c208a7c`，未合并、未推送）**
+**修复状态（2026-12-17，分支 `fix/c4-assembly-script-injection`，基线 `fix/c3-approval-gate-enforcement` `c208a7c`；已合入本地 `fix/c3-approval-gate-enforcement`（`68b2d85`），未推送）**
 
 已修：
 
