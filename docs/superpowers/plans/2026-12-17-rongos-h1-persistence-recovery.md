@@ -682,11 +682,17 @@ git commit -m "feat(factory-core): refuse to start on unreadable or corrupt stat
         state.apply(&status_op).unwrap();
         wal.append(&state, &status_op).unwrap();
 
-        // 压缩前先把 WAL 内容存下来，再压缩，然后把旧内容写回去：
-        // 等价于“快照已 rename、WAL 还没来得及清空”时被 kill -9。
+        // 压缩前先把 WAL 内容存下来；压缩后把“旧记录 + 标记行”写回去：
+        // 等价于“标记已落盘、快照已 rename、WAL 还没来得及清空”时被 kill -9（规格 §5 崩溃表第 3 行）。
+        // 标记行按规格的格式从快照里的 compaction_id 重建——compact 的公开接口不暴露它写下的那一行。
         let stale = std::fs::read(wal.wal_path()).unwrap();
         wal.compact(&state).unwrap();
-        std::fs::write(wal.wal_path(), &stale).unwrap();
+        let snap_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snap_path).unwrap()).unwrap();
+        let id = snap_json["compaction_id"].as_str().expect("压缩后的快照必须带 compaction_id");
+        let mut crashed = stale;
+        crashed.extend_from_slice(format!("{{\"__compacted__\":\"{id}\"}}\n").as_bytes());
+        std::fs::write(wal.wal_path(), &crashed).unwrap();
 
         let recovered = FactoryWal::new(snap_path, 100).load().expect("标记命中时只重放标记之后的行");
         let w = recovered.workflows.get("wf-compact").unwrap();
@@ -851,7 +857,7 @@ pub struct FactoryStateSnapshot {
         fsync_parent(&self.snapshot_path)?;
 
         // 步骤 3：清空 WAL（失败要报错，不吞）
-        let mut wf = OpenOptions::new().write(true).truncate(true).open(&self.wal_path)?;
+        let wf = OpenOptions::new().write(true).truncate(true).open(&self.wal_path)?;
         wf.sync_all()?;
         Ok(())
     }
