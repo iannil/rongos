@@ -91,6 +91,7 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
             completed_at_ms: Some(t0 + 5000),
             artifacts: BTreeMap::new(),
             history: vec![],
+            last_exit: None,
         })
         .unwrap();
 

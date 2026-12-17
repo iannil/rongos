@@ -6,7 +6,7 @@
 //! 审批通过后 `resume` 或推进下一态，驳回则 `kill_tree` 级联清理。
 
 use crate::roles::{RoleKind, Stage};
-use abi::Aid;
+use abi::{Aid, ExitReason};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -46,6 +46,15 @@ pub struct StageEvent {
     pub ts_ms: u64,
 }
 
+/// 阶段 Agent 的退出记录（按 aid 绑定：aid 与当前阶段不符时视为没有记录）
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentExit {
+    pub aid: Aid,
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub reason: ExitReason,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct WorkItem {
     pub id: String,
@@ -57,6 +66,9 @@ pub struct WorkItem {
     pub line: String,
     pub current_stage: Stage,
     pub status: WorkItemStatus,
+    /// 当前阶段 Agent 的退出状态
+    #[serde(default)]
+    pub last_exit: Option<AgentExit>,
     #[serde(default)]
     pub created_at_ms: u64,
     #[serde(default)]
@@ -194,10 +206,22 @@ mod tests {
                 completed_at_ms: None,
                 artifacts: BTreeMap::new(),
                 history: vec![],
+                last_exit: None,
             })
             .unwrap();
         store.save(&path).unwrap();
         assert_eq!(WorkflowStore::load(&path).unwrap(), store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_item_without_last_exit_deserialises_and_with_exit_round_trips() {
+        let legacy = r#"{"id":"req-002","space_id":"s","title":"t","description":"d","workspace":"/w","line":"main","current_stage":"project_mgmt","status":{"running":{"aid":3}}}"#;
+        let mut item: WorkItem = serde_json::from_str(legacy).unwrap();
+        assert_eq!(item.last_exit, None, "旧状态文件没有 last_exit 时必须默认为 None");
+
+        item.last_exit = Some(AgentExit { aid: 3, code: Some(0), signal: None, reason: ExitReason::Normal });
+        let text = serde_json::to_string(&item).unwrap();
+        assert_eq!(serde_json::from_str::<WorkItem>(&text).unwrap(), item);
     }
 }

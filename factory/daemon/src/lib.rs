@@ -1022,6 +1022,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
                 detail: format!("启动 AI 需求助手 aid={aid}"),
                 ts_ms: now_ms(),
             }],
+            last_exit: None,
         };
         if let Err(msg) = self.workflows.create(item.clone()) {
             return FactoryResponse::Err { code: abi::EINVAL, message: msg };

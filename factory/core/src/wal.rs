@@ -5,7 +5,7 @@
 use crate::assets::{AssetCatalog, AssetRecord};
 use crate::space::{Space, SpaceStore};
 use crate::tickets::{Ticket, TicketStore};
-use crate::workflow::{ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
+use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
 use crate::roles::Stage;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
@@ -37,6 +37,11 @@ pub enum FactoryWalOp {
         stage: Stage,
         artifact: ArtifactRef,
     },
+    /// 记录或清除（`exit: None`）当前阶段 Agent 的退出状态
+    WorkflowRecordExit {
+        id: String,
+        exit: Option<AgentExit>,
+    },
     AssetRegister(AssetRecord),
     AssetPromote { id: String },
     TicketOpen(Ticket),
@@ -67,6 +72,11 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::WorkflowRecordArtifact { id, stage, artifact } => {
                 let _ = self.workflows.record_artifact(id, *stage, artifact.clone());
+            }
+            FactoryWalOp::WorkflowRecordExit { id, exit } => {
+                if let Some(w) = self.workflows.get_mut(id) {
+                    w.last_exit = *exit;
+                }
             }
             FactoryWalOp::AssetRegister(a) => {
                 let _ = self.assets.register(a.clone());
@@ -189,7 +199,9 @@ impl FactoryWal {
 mod tests {
     use super::*;
     use crate::space::SpaceKind;
-    use abi::Quota;
+    use abi::{ExitReason, Quota};
+    use crate::workflow::AgentExit;
+    use std::collections::BTreeMap;
 
     #[test]
     fn wal_recovers_uncompacted_ops_and_tolerates_truncated_tail() {
@@ -217,6 +229,45 @@ mod tests {
 
         let recovered = FactoryWal::new(snap_path, 100).load();
         assert!(recovered.spaces.get("dept-p1").is_some(), "已提交 WAL 必须完整恢复");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_replays_stage_exit_records_including_clears() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let item = WorkItem {
+            id: "wf-exit".into(),
+            space_id: "s".into(),
+            title: "t".into(),
+            description: "d".into(),
+            workspace: "/w".into(),
+            line: "main".into(),
+            current_stage: Stage::ArchDesign,
+            status: WorkItemStatus::Running { aid: 4 },
+            created_at_ms: 0,
+            completed_at_ms: None,
+            artifacts: BTreeMap::new(),
+            history: vec![],
+            last_exit: None,
+        };
+        state.workflows.create(item.clone()).unwrap();
+        wal.append(&state, &FactoryWalOp::WorkflowCreate(item)).unwrap();
+
+        let exit = AgentExit { aid: 4, code: Some(2), signal: None, reason: ExitReason::Normal };
+        wal.append(&state, &FactoryWalOp::WorkflowRecordExit { id: "wf-exit".into(), exit: Some(exit) })
+            .unwrap();
+        let recovered = FactoryWal::new(snap_path.clone(), 100).load();
+        assert_eq!(recovered.workflows.get("wf-exit").unwrap().last_exit, Some(exit));
+
+        wal.append(&state, &FactoryWalOp::WorkflowRecordExit { id: "wf-exit".into(), exit: None })
+            .unwrap();
+        let cleared = FactoryWal::new(snap_path, 100).load();
+        assert_eq!(cleared.workflows.get("wf-exit").unwrap().last_exit, None, "None 用于重试时清除旧记录");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
