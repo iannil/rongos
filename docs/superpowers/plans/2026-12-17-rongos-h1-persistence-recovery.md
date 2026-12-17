@@ -1090,7 +1090,7 @@ fn wal_write_failure_returns_eio_then_the_process_exits() {
 
 - [ ] **Step 3: 运行，确认失败**
 
-Run: `cargo test -p factoryd --offline --test h1_persistence --test h1_crash_recovery`
+Run: `cargo test -p factoryd --offline --test h1_persistence_fail_stop --test h1_crash_recovery`
 Expected: FAIL —— 编译错误（`abi::EIO`、`is_halted` 不存在）。
 
 - [ ] **Step 4: 实现停机机制**
@@ -1476,7 +1476,7 @@ fn audit_write_failure_returns_eio_then_the_process_exits() {
 
 - [ ] **Step 2: 运行，确认失败**
 
-Run: `cargo test -p factory-toolbus --offline proxy::tests::new_audit_entries_are_queued_and_the_memory_list_is_capped` 与 `cargo test -p factoryd --offline --test h1_persistence --test h1_crash_recovery`
+Run: `cargo test -p factory-toolbus --offline proxy::tests::new_audit_entries_are_queued_and_the_memory_list_is_capped` 与 `cargo test -p factoryd --offline --test h1_persistence_fail_stop --test h1_crash_recovery`
 Expected: FAIL —— 编译错误（`AUDIT_MEM_CAP`、`drain_new_audit`、`restore_audit` 不存在；门禁测试计数为 0）。
 
 - [ ] **Step 3: 实现 toolbus 待取队列与封顶**
@@ -1850,7 +1850,7 @@ fn direct_dispatch_grants_are_not_restored() {
 
 - [ ] **Step 2: 运行，确认失败**
 
-Run: `cargo test -p factory-core --offline wal::tests::tool_grant_records_replay_and_are_validated` 与 `cargo test -p factoryd --offline --test h1_persistence`
+Run: `cargo test -p factory-core --offline wal::tests::tool_grant_records_replay_and_are_validated` 与 `cargo test -p factoryd --offline --test h1_persistence_fail_stop`
 Expected: FAIL —— 编译错误（`ToolGrant`、`tool_grants` 不存在）。
 
 - [ ] **Step 3: core 加授权记录、两条 op 与校验**
@@ -2118,7 +2118,7 @@ fn unreadable_audit_log_makes_construction_fail() {
 
 - [ ] **Step 2: 运行，确认失败**
 
-Run: `cargo test -p factory-core --offline audit::tests` 与 `cargo test -p factoryd --offline --test h1_persistence`
+Run: `cargo test -p factory-core --offline audit::tests` 与 `cargo test -p factoryd --offline --test h1_persistence_fail_stop`
 Expected: FAIL —— `governance_audit_list_is_reloaded_from_disk` 断言失败（重载后只有 1 条）；`unreadable_audit_log_makes_construction_fail` 失败（构造成功）。
 
 - [ ] **Step 3: core 的 `read_tail` 返回 `io::Result` 并按字节读**
@@ -2274,7 +2274,7 @@ fn watchers_are_re_attached_after_restart() {
 
 - [ ] **Step 2: 运行，确认失败**
 
-Run: `cargo test -p factoryd --offline --test h1_persistence watchers_are_re_attached_after_restart`
+Run: `cargo test -p factoryd --offline --test h1_persistence_fail_stop watchers_are_re_attached_after_restart`
 Expected: FAIL —— 编译错误（`resume_watchers` 不存在）。
 
 - [ ] **Step 3: 实现 `resume_watchers` 并在 `main.rs` 调用**
