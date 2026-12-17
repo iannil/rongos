@@ -816,7 +816,7 @@ pub struct FactoryStateSnapshot {
 }
 ```
 
-把整个 `pub fn compact(&self, state: &FactoryStateSnapshot) -> std::io::Result<()> { … }`（175-198 行）替换为：
+把整个 `pub fn compact(&self, state: &FactoryStateSnapshot) -> std::io::Result<()> { … }`（按函数签名定位；任务 1 之后它在 `append` 之后、约 210 行起）替换为：
 
 ```rust
     /// 压缩：先把标记行追加进 WAL，再原子替换快照，最后清空 WAL。
@@ -899,7 +899,7 @@ pub struct FactoryStateSnapshot {
 - [ ] **Step 5: 运行全部本地测试**
 
 Run: `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline`
-Expected: 全部通过（新增 3 个 core 测试）。
+Expected: 全部通过（新增 4 个 core 测试）。
 
 - [ ] **Step 6: 提交**
 
