@@ -94,7 +94,7 @@
 - 代理侧规范化路径与工具打开文件之间存在 TOCTOU 窗口。工具侧会再查一次，但两次检查之间文件可以被替换。
 - fixed root 的内容对所有 Agent 可见。
 - H2 的全局锁未动：工具调用仍在服务锁内执行。
-- C2、C3 未动。CI 仍不构建 `factory-toolbus`。
+- C2、C3 已修（见各自小节），C4 未动。CI 仍不构建 `factory-toolbus`。
 
 行为变化：workspace 传 `RONGOS_WORKSPACES_ROOT` 本身会被 factoryd 拒绝，必须用其下的子目录。
 
@@ -141,7 +141,7 @@
 - HTTP 无 TLS：令牌在非 loopback 上明文传输，需前置 TLS 代理。
 - 两张表在启动时加载，改动后需重启。令牌只能签发，没有运行中的吊销接口。
 - 工具调用仍在服务锁内执行（H2）；连接读取无超时、每连接一线程（H3）。
-- C3、C4 未动。
+- C3 已修（见 C3 小节），C4 未动。
 
 行为变化：`factoryctl` 不能再自选角色，角色取决于运行它的系统用户；非 root 用户默认无法访问控制面；没有令牌表时 HTTP 门户不启动；取不到对端 pid 的平台（macOS/BSD）上 Tool Proxy 不可用。
 
@@ -154,6 +154,43 @@
 - 阶段提示只有工单 ID 与标题（`lib.rs:1081`），不含描述、产物与前序上下文。
 
 **影响**：Developer 角色可以把工单推进到 Completed，不经过任何门禁，也不要求 Agent 做过任何事。P2 测试通过是因为测试脚本自己调用 `WorkflowPauseForGate` 并逐个等待 Agent。
+
+**修复状态（2026-12-17，分支 `fix/c3-approval-gate-enforcement`，基线 `fix/c2-control-plane-auth` `fa3b7aa`，未合并、未推送）**
+
+已修：
+
+- `workflow_advance` 先判定当前阶段 Agent 的状态：仍在运行、处于 DEEP 挂起、退出状态未知时返回 `EAGAIN`（HTTP 409）；异常退出返回 `EINVAL` 并写明退出码、信号与原因；只有正常退出（退出码 0 且无信号）才能推进。
+- 门禁阶段（`RoleProfile.requires_approval`：架构设计态、运行维护态）在 Agent 正常退出后转入 `AwaitingApproval`（出口门禁），不派发新 Agent。审批仍按阶段映射到 `ApproveDesignGate` / `ApproveOpsGate`，Admin 也只能审批、不能跳过。
+- 审批语义分开：在途挂起的 Agent 只 `resume` 回 `Running`，不再顺手推进；已正常退出的出口门禁才推进到下一阶段；异常退出或状态未知时拒绝放行。
+- 在途挂起（`WorkflowPauseForGate`）只对运行中的 Agent 有效，已退出的阶段改走出口门禁。
+- 新增 `WorkflowRetryStage`（权限同推进，`factoryctl workflow retry <id>`）：终止旧 Agent、吊销工具授权、清除退出记录，用同一阶段提示重新派发；待审时不允许重试。
+- 阶段提示含需求描述、产线、已登记产物与上一阶段 Agent 的日志尾部（最后 40 行、最多 4000 字符）；重试时带上一次尝试的日志尾部。
+- 退出状态由 factoryd 自己采集：每次派发阶段 Agent 后起一个阻塞 `wait` 线程，Agent 退出时把退出状态写进工单的 `last_exit` 与 WAL（新 op `WorkflowRecordExit`），重启后经 WAL 恢复。请求路径优先读该记录，没有时用 `info` 兜底。
+
+验证（均为实际运行）：
+
+| 验证 | 结果 |
+|---|---|
+| macOS 本机：`factory-core`、`factory-toolbus`、`factoryd`、`agent-worker` | 72 个全部通过：`factory-core` 14，`factory-toolbus` 22（15 单元 + `health_check` 2 + `tool_binaries` 5），`factoryd` 32（23 单元 + C1 回归 1 + C2 回归 2 + C3 回归 6），`agent-worker` 4 |
+| Linux 容器 `make test-cargo`（x86_64-unknown-linux-musl） | 174 个通过，0 失败，2 忽略，exit=0；含 C1、C2、C3 回归与 `p2_*`–`p5_*` 五个集成测试 |
+| C3 回归（`factory/daemon/tests/c3_gate_enforcement.rs`，带等待线程的 FakeRuntime） | 运行中推进被拒且不派发新 Agent；非门禁阶段推进后的提示含描述、产物与上一阶段日志尾部；设计门禁只有 Architect 能放行，运维门禁只有 OpsEngineer 能放行，Developer 与越权角色 EPERM；异常退出后重试得到同阶段新 aid；待审期间审批只 `resume`；重启后门禁状态与退出记录经 WAL 恢复 |
+| 真实环境（`agentd/tests/p2_workflow_deep_gate.rs`，容器内） | 真实 agentd + gateway + factoryd + worker：五阶段逐个正常退出后推进；架构设计态在途真实 DEEP 挂起 → 审批只恢复 → 从 checkpoint 续跑并正常退出 → 出口门禁 → 审批 → 下一阶段；运维门禁由 OpsEngineer 放行后 `Completed`；网关按空间归集全部五态 Token |
+
+日志在 `evidence/c3-make-test-cargo-2026-12-17.log`（通过）。
+
+说明：底座 agentd 只在 Agent 退出后保留 10 秒僵尸记录，且 `wait` 一次即回收、退出状态不落盘，所以 factoryd 必须自己起等待线程保存退出状态。等待线程的 `wait` 会回收底座的僵尸记录，外部不要再对阶段 Agent 调 `librongos::wait`，应读工单的 `last_exit`。
+
+仍未解决：
+
+- factoryd 停机期间退出的阶段 Agent 查不到退出状态，只能重试或驳回。
+- 每个在跑工单多一个阻塞线程（factoryd 与 agentd 各一个）。
+- 门禁只审“Agent 正常退出加人工放行”，不校验产物内容；自动化质量门禁没有接入。
+- 上一阶段的日志尾部进入下一阶段的提示，跨阶段提示注入的风险本来就存在，这里只做截断。
+- 异常退出后工单仍显示 `Running`，要推进或重试时才知道失败了。
+- 推进仍由人或外部调度触发，没有自动推进。
+- C4 未动；H2、H3 未动。
+
+行为变化：阶段 Agent 未正常退出时 `WorkflowAdvance` 返回 `EAGAIN`（HTTP 409）或 `EINVAL`；门禁阶段正常退出后必须先审批；审批不再自动推进到下一阶段；`p2_workflow_deep_gate` 改为轮询工单的退出记录，不再自己 `wait`。
 
 ## 5. 高危问题
 
