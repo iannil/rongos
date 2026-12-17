@@ -5,6 +5,50 @@ use abi::Aid;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+/// UDS 对端身份：内核给出的 uid/gid，Linux 上还有 pid。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdsCaller {
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: Option<u32>,
+}
+
+impl UdsCaller {
+    /// root 身份，供测试与本地工具显式使用。
+    pub const fn root(pid: Option<u32>) -> Self {
+        Self { uid: 0, gid: 0, pid }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn peer_caller(stream: &UnixStream) -> Option<UdsCaller> {
+    use std::os::unix::io::AsRawFd;
+    let mut ucred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut ucred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (rc == 0 && ucred.pid > 0).then_some(UdsCaller {
+        uid: ucred.uid,
+        gid: ucred.gid,
+        pid: Some(ucred.pid as u32),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn peer_caller(stream: &UnixStream) -> Option<UdsCaller> {
+    use std::os::unix::io::AsRawFd;
+    let (mut uid, mut gid) = (0u32, 0u32);
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    (rc == 0).then_some(UdsCaller { uid, gid, pid: None })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerCred {
     pub pid: u32,
@@ -74,5 +118,19 @@ mod tests {
         assert!(!verify_pid_owns_aid(&dir, 4242, 8));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_caller_reads_kernel_identity() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let caller = peer_caller(&a).expect("应取到对端身份");
+        // SAFETY: geteuid 无副作用。
+        let me = unsafe { libc::geteuid() };
+        assert_eq!(caller.uid, me);
+        if cfg!(target_os = "linux") {
+            assert!(caller.pid.is_some_and(|p| p > 0));
+        } else {
+            assert_eq!(caller.pid, None);
+        }
     }
 }
