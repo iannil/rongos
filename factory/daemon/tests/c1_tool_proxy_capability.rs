@@ -14,15 +14,16 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// 测试二进制位于 <target>/<triple>/debug/deps/，上两级即 debug 目录。
+/// 工具二进制与测试二进制同在 debug 目录下，但测试二进制可能位于 `debug/deps/`，
+/// 也可能更深（如 `debug/build/<pkg>/<hash>/out/`），所以逐级向上找到放有工具二进制的目录。
 fn bin_dir() -> PathBuf {
-    std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
+    let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors().skip(1) {
+        if dir.join("rongos-mcp-tools").is_file() {
+            return dir.to_path_buf();
+        }
+    }
+    panic!("找不到 rongos-mcp-tools，先运行 cargo build -p factory-toolbus（自 {} 向上查找）", exe.display());
 }
 
 fn method(name: &str, kind: MethodKind, path_args: &[&str], args_schema: serde_json::Value) -> ToolMethod {
