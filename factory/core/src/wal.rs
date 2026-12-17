@@ -681,4 +681,82 @@ mod tests {
         assert!(!dir.join("factory.state.json").exists(), "标记没写成功就不得替换快照");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn compaction_marker_is_on_disk_when_the_snapshot_step_fails() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let sp = Space {
+            id: "dept-m".into(),
+            name: "m".into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota::unspecified(),
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        };
+        state.spaces.create(sp.clone()).unwrap();
+        wal.append(&state, &FactoryWalOp::SpaceCreate(sp)).unwrap();
+
+        // 让步骤 2 失败：临时文件路径被一个目录占住（以写方式打开目录会失败）。
+        // 规格 §5 的步骤顺序要求此时标记行已经在 WAL 里——这是整个幂等性的写入侧。
+        let tmp = snap_path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(wal.compact(&state).is_err(), "快照写不进去时 compact 必须返回 Err");
+        assert!(!snap_path.exists(), "步骤 2 失败时不得留下快照");
+
+        // 标记行是 WAL 的最后一行，id 非空。
+        let bytes = std::fs::read(wal.wal_path()).unwrap();
+        let last = bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()).last().unwrap();
+        let marker: serde_json::Value = serde_json::from_slice(last).expect("最后一行必须是标记行");
+        assert!(
+            marker["__compacted__"].as_str().is_some_and(|id| !id.is_empty()),
+            "标记行必须带非空 id"
+        );
+
+        // 旧快照没有 id：标记不匹配，全部重放（规格 §5 崩溃表第 2 行）。
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("标记不匹配时全部重放");
+        assert!(recovered.spaces.get("dept-m").is_some(), "标记之前的记录必须重放");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_marker_with_a_different_id_does_not_stop_replay() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-othermarker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let mk = |id: &str| Space {
+            id: id.into(),
+            name: id.into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota::unspecified(),
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        };
+        let a = mk("dept-a");
+        state.spaces.create(a.clone()).unwrap();
+        wal.append(&state, &FactoryWalOp::SpaceCreate(a)).unwrap();
+        wal.compact(&state).unwrap(); // 快照带 compaction_id = X，WAL 清空
+
+        // WAL 里出现一条 id 不同的标记行，后面跟着一条新记录：
+        // 快照的 id 在 WAL 里找不到匹配标记，必须全部重放。
+        let b = mk("dept-b");
+        let mut content = b"{\"__compacted__\":\"1999-1-0\"}\n".to_vec();
+        content.extend_from_slice(serde_json::to_string(&FactoryWalOp::SpaceCreate(b)).unwrap().as_bytes());
+        content.push(b'\n');
+        std::fs::write(wal.wal_path(), &content).unwrap();
+
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("id 不匹配的标记不得让加载失败");
+        assert!(recovered.spaces.get("dept-a").is_some(), "快照里的记录必须在");
+        assert!(recovered.spaces.get("dept-b").is_some(), "标记之后的记录必须重放");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
