@@ -2,6 +2,7 @@
 //! 遵循 0 感知 min 封顶语义（与 agentd inherit=true 一致）与原子落盘纪律。
 
 use abi::Quota;
+use crate::ids::is_safe_id;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -36,14 +37,6 @@ pub struct SpaceStore {
     pub spaces: BTreeMap<String, Space>,
 }
 
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 48
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
-}
-
 fn min_nonzero_u32(a: u32, b: u32) -> u32 {
     match (a, b) {
         (0, x) | (x, 0) => x,
@@ -71,14 +64,14 @@ pub fn cap_quota(parent: &Quota, child: &Quota) -> Quota {
 
 impl SpaceStore {
     pub fn create(&mut self, space: Space) -> Result<(), String> {
-        if !valid_id(&space.id) {
+        if !is_safe_id(&space.id, 48) {
             return Err(format!("非法空间 ID: {:?}", space.id));
         }
         if self.spaces.contains_key(&space.id) {
             return Err(format!("空间已存在: {}", space.id));
         }
         for asset in &space.shared_assets {
-            if !valid_id(asset) {
+            if !is_safe_id(asset, 48) {
                 return Err(format!("非法共享资产名: {asset:?}"));
             }
         }
@@ -271,5 +264,20 @@ mod tests {
         let loaded = SpaceStore::load(&path).unwrap();
         assert_eq!(loaded, store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_ids_and_shared_asset_names_reject_traversal() {
+        let mut store = SpaceStore::default();
+        for bad in ["..", ".", "a/b", "a..b", "A", "a b", "a\"b"] {
+            assert!(
+                store.create(mk_space(bad, None, SpaceKind::Department, 1000)).is_err(),
+                "应拒绝空间 ID: {bad:?}"
+            );
+            let mut sp = mk_space("dept-ok", None, SpaceKind::Department, 1000);
+            sp.shared_assets = vec![bad.into()];
+            assert!(store.create(sp).is_err(), "应拒绝共享资产名: {bad:?}");
+        }
+        assert!(store.create(mk_space("dept-ok", None, SpaceKind::Department, 1000)).is_ok());
     }
 }
