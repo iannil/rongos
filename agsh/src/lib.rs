@@ -257,6 +257,8 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
                 inherit: o.inherit,
                 priority: 0,
                 args: o.args,
+                labels: std::collections::BTreeMap::new(),
+                ro_mounts: vec![],
             };
             let aid = librongos::spawn(&spec).map_err(fmt_err)?;
             println!("spawned aid={aid}");
@@ -341,6 +343,8 @@ fn run_cmd(cmd: &str) -> Result<bool, String> {
                 inherit: false,
                 priority: 0,
                 args: worker_args,
+                labels: std::collections::BTreeMap::new(),
+                ro_mounts: vec![],
             };
             let aid = librongos::spawn(&spec).map_err(fmt_err)?;
             println!("task aid={aid}");
@@ -690,6 +694,7 @@ mod tests {
         let info = abi::AgentInfo {
             aid: 1, parent: 0, name: "x".into(), state: abi::AgentState::Running,
             quota: abi::Quota { cpu_ms: 1, mem_bytes: 2, wall_ms: 3, tokens: 130, ..abi::Quota::unspecified() }, pid: None, exit: None,
+            labels: std::collections::BTreeMap::new(),
         };
         assert!(fmt_info(&info).contains("tokens=130"));
     }

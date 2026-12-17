@@ -375,6 +375,7 @@ mod tests {
             abi::write_msg(&mut c, &abi::Response::List(vec![abi::AgentInfo {
                 aid: 7, parent: 0, name: "x".into(), state: abi::AgentState::Running,
                 quota: abi::Quota::default(), pid: Some(42), exit: None,
+                labels: std::collections::BTreeMap::new(),
             }])).unwrap();
         });
         let got = list().unwrap();

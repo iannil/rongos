@@ -2,6 +2,7 @@
 //! 当前经 librongos → UDS → agentd 模拟;内核化后本文件的函数签名即 syscall 原型。
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 pub type Aid = u32;
@@ -75,7 +76,47 @@ impl Quota {
     }
 }
 
+/// A1:Agent 元数据标签与只读挂载约束上限
+pub const MAX_LABELS: usize = 16;
+pub const MAX_LABEL_KEY_LEN: usize = 32;
+pub const MAX_LABEL_VAL_LEN: usize = 128;
+pub const MAX_RO_MOUNTS: usize = 8;
+
+/// 校验 labels 合法性,防止 /proc 键值视图注入或审计日志折行破坏。
+pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), String> {
+    if labels.len() > MAX_LABELS {
+        return Err(format!("labels 数量超限: {} > {MAX_LABELS}", labels.len()));
+    }
+    for (k, v) in labels {
+        if k.is_empty() || k.len() > MAX_LABEL_KEY_LEN {
+            return Err(format!("非法 label 键长度: {k:?}"));
+        }
+        if !k
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err(format!("非法 label 键字符(仅允许 [a-z0-9_.-]): {k:?}"));
+        }
+        if v.len() > MAX_LABEL_VAL_LEN {
+            return Err(format!("label {k} 值长度超限: {} > {MAX_LABEL_VAL_LEN}", v.len()));
+        }
+        if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!("label {k} 值包含非法控制字符"));
+        }
+    }
+    Ok(())
+}
+
+/// A1:受控只读挂载声明(由 agentd 在 CLONE_NEWNS 内以 MS_BIND + MS_RDONLY 执行)
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MountSpec {
+    /// 宿主机共享资源路径(必须位于 RONGOS_SHARED_ROOT 内)
+    pub source: String,
+    /// 沙箱内挂载点(必须位于 /mnt/rongos/ 前缀内)
+    pub target: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentSpec {
     pub bundle_path: String,
     /// 父 agent;0 = 挂靠 init(M1 恒为 0,父子语义 M2 启用)
@@ -87,6 +128,12 @@ pub struct AgentSpec {
     pub priority: i32,
     /// 传给入口可执行文件的参数
     pub args: Vec<String>,
+    /// A1:应用层元数据标签(如 rongos.space / rongos.stage / rongos.role),透传至 /proc、审计与 gateway
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// A1:受控只读绑定挂载列表(共享资源库/构件库零拷贝只读挂载)
+    #[serde(default)]
+    pub ro_mounts: Vec<MountSpec>,
 }
 
 /// agent 的生命周期状态
@@ -143,6 +190,9 @@ pub struct AgentInfo {
     pub quota: Quota,
     pub pid: Option<u32>,
     pub exit: Option<ExitStatus>,
+    /// A1:透传的元数据标签
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -187,7 +237,14 @@ pub struct LlmMessage {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum GatewayRequest {
     /// spawn/adopt 后开户:declared 为解析后的声明值(0=不限);幂等(已有户头不覆盖)
-    Register { aid: Aid, parent: Aid, declared: u64 },
+    Register {
+        aid: Aid,
+        parent: Aid,
+        declared: u64,
+        /// A1:透传标签,用于按空间/项目/角色归集 token 消耗
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+    },
     /// 直杀/树杀/wall 超时后注销(fire-and-forget;残户无害,aid 单调不复用)
     Unregister { aid: Aid },
     /// LLM 调用:余额≤0 拒绝(EAGAIN);响应后按 usage 扣账。
@@ -306,6 +363,8 @@ mod tests {
             inherit: false,
             priority: 0,
             args: vec!["hi".into()],
+            labels: BTreeMap::new(),
+            ro_mounts: vec![],
         });
         let mut buf = Vec::new();
         write_msg(&mut buf, &req).unwrap();
@@ -408,9 +467,9 @@ mod tests {
 
         // Register 帧
         let mut buf = Vec::new();
-        write_msg(&mut buf, &GatewayRequest::Register { aid: 3, parent: 0, declared: 130 }).unwrap();
+        write_msg(&mut buf, &GatewayRequest::Register { aid: 3, parent: 0, declared: 130, labels: BTreeMap::new() }).unwrap();
         let back: GatewayRequest = read_msg(&mut buf.as_slice()).unwrap();
-        assert!(matches!(back, GatewayRequest::Register { aid: 3, parent: 0, declared: 130 }));
+        assert!(matches!(back, GatewayRequest::Register { aid: 3, parent: 0, declared: 130, ref labels } if labels.is_empty()));
 
         // Quota.tokens serde default:v0.2 旧帧(无 tokens)必须仍可反序列化且缺省 0
         let legacy = br#"{"cpu_ms":500,"mem_bytes":1024,"wall_ms":0}"#;
@@ -485,5 +544,60 @@ mod tests {
             GatewayResponse::LlmDone { ref text, input_tokens: 12, output_tokens: 5, ref tool_calls, cancelled: true }
             if text == "hello" && tool_calls.len() == 1
         ));
+    }
+
+    #[test]
+    fn a1_labels_and_ro_mounts_compat_and_validation() {
+        // 旧版 AgentSpec / AgentInfo / Register 帧(无 labels/ro_mounts)必须向后兼容
+        let legacy_spec = br#"{"bundle_path":"/agents/echo","parent":0,"quota":{"cpu_ms":1000,"mem_bytes":1024,"wall_ms":0},"inherit":false,"priority":0,"args":[]}"#;
+        let spec: AgentSpec = serde_json::from_slice(legacy_spec).unwrap();
+        assert!(spec.labels.is_empty());
+        assert!(spec.ro_mounts.is_empty());
+
+        let legacy_reg = br#"{"Register":{"aid":9,"parent":0,"declared":500}}"#;
+        let reg: GatewayRequest = serde_json::from_slice(legacy_reg).unwrap();
+        assert!(matches!(reg, GatewayRequest::Register { aid: 9, parent: 0, declared: 500, ref labels } if labels.is_empty()));
+
+        // 新字段往返
+        let mut labels = BTreeMap::new();
+        labels.insert("rongos.space".into(), "rel-v0.4".into());
+        labels.insert("rongos.role".into(), "ai-code".into());
+        assert!(validate_labels(&labels).is_ok());
+
+        let spec = AgentSpec {
+            bundle_path: "/agents/worker".into(),
+            parent: 0,
+            quota: Quota::default(),
+            inherit: true,
+            priority: 0,
+            args: vec![],
+            labels: labels.clone(),
+            ro_mounts: vec![MountSpec {
+                source: "/var/lib/rongos/shared/kb".into(),
+                target: "/mnt/rongos/kb".into(),
+            }],
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &Request::Spawn(spec)).unwrap();
+        let back: Request = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(
+            back,
+            Request::Spawn(ref s) if s.labels == labels && s.ro_mounts.len() == 1 && s.ro_mounts[0].target == "/mnt/rongos/kb"
+        ));
+
+        // 校验拒绝非法键/值/数量
+        let mut bad_key = BTreeMap::new();
+        bad_key.insert("BadKey".into(), "ok".into());
+        assert!(validate_labels(&bad_key).is_err());
+
+        let mut bad_val = BTreeMap::new();
+        bad_val.insert("rongos.space".into(), "a\nb".into());
+        assert!(validate_labels(&bad_val).is_err());
+
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_LABELS {
+            too_many.insert(format!("k{i}"), "v".into());
+        }
+        assert!(validate_labels(&too_many).is_err());
     }
 }

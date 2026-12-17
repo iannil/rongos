@@ -20,6 +20,7 @@ fn full_m2_family() {
         inherit,
         priority: 0,
         args,
+        ..Default::default()
     };
 
     // —— 父子 spawn + 继承 min(spec §6)——

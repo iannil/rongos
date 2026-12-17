@@ -376,7 +376,7 @@ define test_cargo_recipe
 	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR):/w \
 	  -v $$HOME/.cargo/registry:/usr/local/cargo/registry -w /w $(A_$(1)_IMAGE) sh -c \
 	  'rustup target add $(A_$(1)_TARGET) \
-	   && cargo build -p agent-echo -p agent-longrun -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health -p agent-worker --target $(A_$(1)_TARGET) --offline \
+	   && cargo build -p agent-echo -p agent-longrun -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health -p agent-worker -p factory-toolbus --target $(A_$(1)_TARGET) --offline \
 	   && cargo test --target $(A_$(1)_TARGET) --offline'
 endef
 

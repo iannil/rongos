@@ -196,6 +196,7 @@ mod tests {
         AgentInfo {
             aid, parent: 0, name: "x".into(), state: AgentState::Running,
             quota: Quota::unspecified(), pid: Some(100), exit: None,
+            labels: std::collections::BTreeMap::new(),
         }
     }
 

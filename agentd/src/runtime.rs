@@ -2,8 +2,9 @@
 //! agentd 在同一次启动内崩溃重启时,借助 runtime.json 原子快照重新接管仍在运行的
 //! agent 进程及其 cgroup,避免崩溃后活体 agent 失管。
 
-use abi::{Aid, AgentState, Quota};
+use abi::{Aid, AgentState, MountSpec, Quota};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,10 @@ pub struct RuntimeEntry {
     pub bundle_path: String,
     #[serde(default)]
     pub privileged: bool,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ro_mounts: Vec<MountSpec>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -106,6 +111,8 @@ mod tests {
                 args: vec!["--fast".into()],
                 bundle_path: "/agents/counter".into(),
                 privileged: false,
+                labels: BTreeMap::new(),
+                ro_mounts: vec![],
             }],
         };
         save_runtime(&path, &snap).unwrap();

@@ -167,6 +167,8 @@ mod tests {
             bundle_path: String::new(),
             adopted: false,
             privileged,
+            labels: std::collections::BTreeMap::new(),
+            ro_mounts: vec![],
         }
     }
 

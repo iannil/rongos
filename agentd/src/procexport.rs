@@ -16,12 +16,15 @@ pub fn sync(proc_dir: &Path, agents: &[AgentInfo]) {
         let name = a.aid.to_string();
         live.insert(name.clone());
         let state_s = a.state.to_string();
-        let text = format!(
+        let mut text = format!(
             "aid={}\nparent={}\nname={}\nstate={}\npid={}\nquota=(cpu_ms={},mem_bytes={},wall_ms={},tokens={})\n",
             a.aid, a.parent, a.name, state_s,
             a.pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into()),
             a.quota.cpu_ms, a.quota.mem_bytes, a.quota.wall_ms, a.quota.tokens,
         );
+        for (k, v) in &a.labels {
+            text.push_str(&format!("label.{k}={v}\n"));
+        }
         let seq = SYNC_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = proc_dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
         if std::fs::write(&tmp, text).is_ok() {
@@ -58,6 +61,7 @@ mod tests {
         let mk = |aid, state| AgentInfo {
             aid, parent: 0, name: "x".into(), state,
             quota: abi::Quota::default(), pid: None, exit: None,
+            labels: std::collections::BTreeMap::new(),
         };
         sync(&dir, &[mk(1, abi::AgentState::Suspended { deep: true }), mk(2, abi::AgentState::Running)]);
         assert!(std::fs::read_to_string(dir.join("1")).unwrap().contains("state=SUSPENDED deep=1"));

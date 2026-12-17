@@ -1,0 +1,22 @@
+//! RongOS 应用层核心领域模型（A1–A3）：
+//! - 多级空间模型（部门空间 / 项目空间 / 版本空间）与配额逐级封顶
+//! - 五态与六类 AI 助手角色模板
+//! - 五态工作流引擎（含 DEEP 挂起人工审批门禁）
+//! - 共享资源库目录（五类公共资产与分厂资产回流晋升）
+//! - 体制规制底座（RBAC 权限裁决与合规审计）
+//! - 需求定价评估与研发效能度量引擎（含 Prometheus 导出）
+//! - 运行侧三方协同工单闭环（用户 ↔ 运维保障中心 ↔ 研制单位）
+//! - 面向底座 `librongos` 的 `RuntimeClient` 抽象边界
+
+pub mod assembler;
+pub mod assets;
+pub mod audit;
+pub mod governance;
+pub mod lines;
+pub mod metrics;
+pub mod roles;
+pub mod runtime;
+pub mod space;
+pub mod tickets;
+pub mod wal;
+pub mod workflow;

@@ -21,6 +21,7 @@ fn full_m1_lifecycle() {
         inherit: false,
         priority: 0,
         args,
+        ..Default::default()
     };
 
     // —— spawn / info / list ——

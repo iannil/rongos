@@ -38,6 +38,8 @@ fn m6_disk_quota_and_crash_readopt() {
                 args: vec!["30".into()],
                 bundle_path: sleep_bundle.clone(),
                 privileged: false,
+                labels: Default::default(),
+                ro_mounts: vec![],
             }],
         },
     )
@@ -62,7 +64,7 @@ fn m6_disk_quota_and_crash_readopt() {
         quota: Quota { disk_bytes: 32, pids_max: 16, ..Quota::unspecified() },
         inherit: false,
         priority: 0,
-        args: vec!["30".into()],
+        args: vec!["30".into()], ..Default::default()
     })
     .unwrap();
     assert!(aid >= 8, "alloc_aid 必须越过已接管的 aid=7,得到 {aid}");

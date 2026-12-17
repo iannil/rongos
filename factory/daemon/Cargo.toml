@@ -1,0 +1,13 @@
+[package]
+name = "factoryd"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+abi.workspace = true
+factory-core = { path = "../core" }
+factory-toolbus = { path = "../toolbus" }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

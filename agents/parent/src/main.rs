@@ -12,6 +12,8 @@ fn main() {
             inherit: true,
             priority: 0,
             args: vec![],
+            labels: std::collections::BTreeMap::new(),
+            ro_mounts: vec![],
         };
         match librongos::spawn(&spec) {
             Ok(a) => kids.push(a),

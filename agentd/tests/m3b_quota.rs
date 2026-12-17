@@ -33,7 +33,7 @@ fn m3b_quota_full_chain() {
         quota: abi::Quota { tokens: 130, ..abi::Quota::unspecified() },
         inherit: false,
         priority: 0,
-        args: vec!["hello".into()],
+        args: vec!["hello".into()], ..Default::default()
     }).unwrap();
     let st1 = librongos::wait(aid1).unwrap();
     assert!(matches!(st1.reason, abi::ExitReason::Normal), "{st1:?}");
@@ -49,7 +49,7 @@ fn m3b_quota_full_chain() {
         quota: abi::Quota { tokens: 110, ..abi::Quota::unspecified() },
         inherit: false,
         priority: 0,
-        args: vec![],
+        args: vec![], ..Default::default()
     }).unwrap();
     // tick1 完成的铁证 = 账本见 -10(Register 落 110 → 末笔透支扣 120;账本落盘在
     // 响应前同步完成)。此刻 agent 必在 500ms tick 间隙且 handler 已装(tick1 已跑完),

@@ -17,3 +17,6 @@ toml = { workspace = true }
 [dev-dependencies]
 librongos = { workspace = true }
 gateway = { path = "../gateway" }
+factory-core = { path = "../factory/core" }
+factory-toolbus = { path = "../factory/toolbus" }
+factoryd = { path = "../factory/daemon" }

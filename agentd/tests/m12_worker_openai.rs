@@ -184,6 +184,7 @@ fn m12_worker_openai_tool_loop_and_budget_stop() {
             "--".into(),
             "Read input.txt and write report.txt".into(),
         ],
+        ..Default::default()
     })
     .unwrap();
     let st1 = librongos::wait(aid1).unwrap();
@@ -210,6 +211,7 @@ fn m12_worker_openai_tool_loop_and_budget_stop() {
             "--".into(),
             "Low budget test".into(),
         ],
+        ..Default::default()
     })
     .unwrap();
     let st2 = librongos::wait(aid2).unwrap();

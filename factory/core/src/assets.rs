@@ -1,0 +1,149 @@
+//! 共享资源库目录（A2）：
+//! 统一纳管五类公共资产：工具集 / 构件库 / 代码库 / 知识库 / 数据集，
+//! 支持关键词/标签检索与「分厂资产经质量验证回流总厂」晋升机制。
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    Toolkit,
+    Component,
+    CodeRepo,
+    Knowledge,
+    Dataset,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AssetRecord {
+    pub id: String,
+    pub kind: AssetKind,
+    pub name: String,
+    pub version: String,
+    /// 相对 RONGOS_SHARED_ROOT 的子路径（用于 ro_mounts 只读挂载）
+    pub rel_path: String,
+    /// 来源产线："main"（总厂）或 "embedded" / "component"（分厂）
+    pub source_line: String,
+    /// 是否已通过总厂「组件集成及共享 + 集成质量验证」晋升为公共资产
+    #[serde(default)]
+    pub shared_verified: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AssetCatalog {
+    pub assets: BTreeMap<String, AssetRecord>,
+}
+
+impl AssetCatalog {
+    pub fn register(&mut self, asset: AssetRecord) -> Result<(), String> {
+        if asset.id.is_empty() || asset.id.len() > 64 {
+            return Err(format!("非法资产 ID: {:?}", asset.id));
+        }
+        if asset.rel_path.is_empty() || asset.rel_path.contains("..") || asset.rel_path.starts_with('/') {
+            return Err(format!("非法共享资产相对路径: {:?}", asset.rel_path));
+        }
+        self.assets.insert(asset.id.clone(), asset);
+        Ok(())
+    }
+
+    /// 分厂资产经质量验证后晋升为总厂公共资产（公共资产复用回流）
+    pub fn promote(&mut self, id: &str) -> Result<&AssetRecord, String> {
+        let rec = self
+            .assets
+            .get_mut(id)
+            .ok_or_else(|| format!("资产不存在: {id}"))?;
+        rec.shared_verified = true;
+        Ok(rec)
+    }
+
+    pub fn search(
+        &self,
+        kind: Option<AssetKind>,
+        keyword: Option<&str>,
+        verified_only: bool,
+    ) -> Vec<&AssetRecord> {
+        let kw = keyword.map(|s| s.to_lowercase());
+        self.assets
+            .values()
+            .filter(|a| kind.map(|k| a.kind == k).unwrap_or(true))
+            .filter(|a| !verified_only || a.shared_verified)
+            .filter(|a| match &kw {
+                None => true,
+                Some(q) if q.is_empty() => true,
+                Some(q) => {
+                    a.id.to_lowercase().contains(q)
+                        || a.name.to_lowercase().contains(q)
+                        || a.tags.iter().any(|t| t.to_lowercase().contains(q))
+                }
+            })
+            .collect()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_search_and_promote_branch_asset() {
+        let mut cat = AssetCatalog::default();
+        // 拒绝越界路径
+        assert!(cat
+            .register(AssetRecord {
+                id: "bad".into(),
+                kind: AssetKind::Component,
+                name: "bad".into(),
+                version: "0.1.0".into(),
+                rel_path: "../etc".into(),
+                source_line: "embedded".into(),
+                shared_verified: false,
+                tags: vec![],
+            })
+            .is_err());
+
+        cat.register(AssetRecord {
+            id: "comp-uart-driver".into(),
+            kind: AssetKind::Component,
+            name: "ARM64 UART 驱动构件".into(),
+            version: "1.0.0".into(),
+            rel_path: "components/uart-driver".into(),
+            source_line: "embedded".into(),
+            shared_verified: false,
+            tags: vec!["arm64".into(), "embedded".into()],
+        })
+        .unwrap();
+
+        assert!(cat.search(Some(AssetKind::Component), Some("uart"), true).is_empty());
+        cat.promote("comp-uart-driver").unwrap();
+        let found = cat.search(Some(AssetKind::Component), Some("uart"), true);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "comp-uart-driver");
+    }
+}

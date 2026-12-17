@@ -1,0 +1,11 @@
+[package]
+name = "factory-core"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+abi.workspace = true
+librongos.workspace = true
+serde.workspace = true
+serde_json.workspace = true

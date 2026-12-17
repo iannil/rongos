@@ -8,7 +8,7 @@
 use crate::upstream::{CircuitBreaker, StreamChunk, StreamOutcome};
 use abi::{Aid, GatewayRequest, GatewayResponse};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -56,12 +56,24 @@ pub const LEDGER_PATH: &str = "/var/lib/rongos/gateway/ledger.json";
 pub struct Account {
     pub parent: Aid,
     pub remaining: Option<i64>,
+    /// A1:透传的应用层元数据标签(如 rongos.space / rongos.stage / rongos.role)
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// A1:本账户累计消耗 token 数
+    #[serde(default)]
+    pub used_tokens: u64,
 }
 
 /// 写前日志单条操作(JSONL)
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum JournalOp {
-    Register { aid: Aid, parent: Aid, declared: u64 },
+    Register {
+        aid: Aid,
+        parent: Aid,
+        declared: u64,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+    },
     Unregister { aid: Aid },
     Debit { aid: Aid, tokens: u64 },
 }
@@ -69,6 +81,9 @@ pub enum JournalOp {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Ledger {
     pub accounts: HashMap<Aid, Account>,
+    /// A1:按 rongos.space 标签归集的累计 token 消耗(即使 agent unregister 后仍保留历史归集)
+    #[serde(default)]
+    pub space_tokens: BTreeMap<String, u64>,
     /// 并发在途预扣(仅内存,崩溃后在途请求已终止故不持久化)
     #[serde(skip)]
     reserved: HashMap<Aid, i64>,
@@ -82,6 +97,16 @@ impl Ledger {
     /// 幂等:已有户头不覆盖——重启恢复语义(DEEP resume 后 agentd adopt 再 Register,
     /// 盘上余额必须原样保留)。
     pub fn register(&mut self, aid: Aid, parent: Aid, declared: u64) -> String {
+        self.register_with_labels(aid, parent, declared, BTreeMap::new())
+    }
+
+    pub fn register_with_labels(
+        &mut self,
+        aid: Aid,
+        parent: Aid,
+        declared: u64,
+        labels: BTreeMap<String, String>,
+    ) -> String {
         if self.accounts.contains_key(&aid) {
             return format!("register aid={aid} 已有户头,幂等忽略(保护恢复余额)");
         }
@@ -93,8 +118,21 @@ impl Ledger {
             }
             Some(p) => opt_min(p, declared),
         };
-        self.accounts.insert(aid, Account { parent, remaining });
+        self.accounts.insert(
+            aid,
+            Account {
+                parent,
+                remaining,
+                labels,
+                used_tokens: 0,
+            },
+        );
         format!("register aid={aid} remaining={}", fmt_rem(remaining))
+    }
+
+    /// A1:按 rongos.space 标签查询累计 token 消耗
+    pub fn space_used_tokens(&self, space_id: &str) -> u64 {
+        self.space_tokens.get(space_id).copied().unwrap_or(0)
     }
 
     pub fn unregister(&mut self, aid: Aid) -> String {
@@ -159,29 +197,42 @@ impl Ledger {
         self.debit(aid, actual_tokens)
     }
 
-    /// 扣账(响应成功后);不限账户不减,有限账户可透支为负(spec §3.3 末笔透支)
+    /// 扣账(响应成功后);不限账户不减余额但照常计入 used_tokens 与 space_tokens
     pub fn debit(&mut self, aid: Aid, tokens: u64) -> String {
-        match self.accounts.get_mut(&aid) {
-            Some(a) if a.remaining.is_some() => {
-                let r = a.remaining.unwrap() - tokens as i64;
-                a.remaining = Some(r);
-                format!("debit aid={aid} remaining={r}")
+        let mut space_to_add: Option<String> = None;
+        let msg = match self.accounts.get_mut(&aid) {
+            Some(a) => {
+                a.used_tokens = a.used_tokens.saturating_add(tokens);
+                if let Some(sp) = a.labels.get("rongos.space") {
+                    space_to_add = Some(sp.clone());
+                }
+                if let Some(rem) = a.remaining {
+                    let r = rem - tokens as i64;
+                    a.remaining = Some(r);
+                    format!("debit aid={aid} remaining={r}")
+                } else {
+                    format!("debit aid={aid} 不限,不扣")
+                }
             }
-            Some(_) => format!("debit aid={aid} 不限,不扣"),
             None => format!("debit aid={aid} 无户头(忽略)"),
+        };
+        if let Some(sp) = space_to_add {
+            let entry = self.space_tokens.entry(sp).or_insert(0);
+            *entry = entry.saturating_add(tokens);
         }
+        msg
     }
 
     fn apply_op(&mut self, op: &JournalOp) {
-        match *op {
-            JournalOp::Register { aid, parent, declared } => {
-                let _ = self.register(aid, parent, declared);
+        match op {
+            JournalOp::Register { aid, parent, declared, labels } => {
+                let _ = self.register_with_labels(*aid, *parent, *declared, labels.clone());
             }
             JournalOp::Unregister { aid } => {
-                let _ = self.unregister(aid);
+                let _ = self.unregister(*aid);
             }
             JournalOp::Debit { aid, tokens } => {
-                let _ = self.debit(aid, tokens);
+                let _ = self.debit(*aid, *tokens);
             }
         }
     }
@@ -302,7 +353,7 @@ pub fn handle_concurrent_ext(
     compact_every: usize,
 ) -> GatewayResponse {
     match req {
-        GatewayRequest::Register { aid, parent, declared } => {
+        GatewayRequest::Register { aid, parent, declared, labels } => {
             if let Some(pid) = peer_pid {
                 if crate::cred::aid_for_pid(proc_dir, pid).is_some() {
                     return GatewayResponse::Err {
@@ -312,8 +363,13 @@ pub fn handle_concurrent_ext(
                 }
             }
             let mut l = ledger.lock().unwrap();
-            eprintln!("{}", l.register(aid, parent, declared));
-            persist_op(ledger_path, &mut l, &JournalOp::Register { aid, parent, declared }, compact_every);
+            eprintln!("{}", l.register_with_labels(aid, parent, declared, labels.clone()));
+            persist_op(
+                ledger_path,
+                &mut l,
+                &JournalOp::Register { aid, parent, declared, labels },
+                compact_every,
+            );
             GatewayResponse::Ok
         }
         GatewayRequest::Unregister { aid } => {
@@ -677,7 +733,10 @@ mod tests {
         let p = d.join("ledger.json");
         store(&p, &l).unwrap();
         let back = load(&p);
-        assert_eq!(back.accounts.get(&1), Some(&Account { parent: 0, remaining: None }));
+        assert_eq!(
+            back.accounts.get(&1),
+            Some(&Account { parent: 0, remaining: None, labels: BTreeMap::new(), used_tokens: 0 })
+        );
         std::fs::write(&p, "not-json").unwrap();
         assert_eq!(load(&p).accounts.len(), 0, "损坏按空账本");
         std::fs::remove_dir_all(&d).ok();
@@ -761,7 +820,12 @@ mod tests {
         let mut l = Ledger::default();
         l.register(1, 0, 500);
         // compact_every=10:仅写 journal,尚未写快照
-        persist_op(&snap, &mut l, &JournalOp::Register { aid: 1, parent: 0, declared: 500 }, 10);
+        persist_op(
+            &snap,
+            &mut l,
+            &JournalOp::Register { aid: 1, parent: 0, declared: 500, labels: BTreeMap::new() },
+            10,
+        );
         l.debit(1, 120);
         persist_op(&snap, &mut l, &JournalOp::Debit { aid: 1, tokens: 120 }, 10);
         assert!(!snap.exists(), "未达压缩阈值时仅靠 WAL 持久化");
@@ -834,7 +898,7 @@ mod tests {
         assert_eq!(l.balance(2), Some(Some(485)), "500 - 15 = 485");
         // M7:托管 agent(pid=1001)企图调用 Register/Unregister 篡改账本必须被 EPERM 拒绝
         let r_reg = handle_concurrent(&shared, &agents, Some(1001), &led_path, &cfg(), &breaker, &never, &never,
-            GatewayRequest::Register { aid: 1, parent: 0, declared: 999999 }, 1);
+            GatewayRequest::Register { aid: 1, parent: 0, declared: 999999, labels: BTreeMap::new() }, 1);
         assert!(matches!(r_reg, GatewayResponse::Err { code, .. } if code == abi::EPERM));
         let r_unreg = handle_concurrent(&shared, &agents, Some(1001), &led_path, &cfg(), &breaker, &never, &never,
             GatewayRequest::Unregister { aid: 2 }, 1);
@@ -925,6 +989,40 @@ mod tests {
         let lg = shared.lock().unwrap();
         assert_eq!(lg.balance(1), Some(Some(180)));
         assert_eq!(lg.available(1), Some(Some(180)));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a1_space_label_token_accounting_and_wal_recovery() {
+        let d = tmp_dir("a1-space-ledger");
+        let led_path = d.join("ledger.json");
+
+        let mut l = Ledger::default();
+        let mut la = BTreeMap::new();
+        la.insert("rongos.space".into(), "rel-a".into());
+        la.insert("rongos.role".into(), "ai-code".into());
+        let mut lb = BTreeMap::new();
+        lb.insert("rongos.space".into(), "rel-b".into());
+
+        l.register_with_labels(1, 0, 1000, la.clone());
+        persist_op(&led_path, &mut l, &JournalOp::Register { aid: 1, parent: 0, declared: 1000, labels: la }, 10);
+        l.register_with_labels(2, 0, 0, lb.clone()); // 不限账户也应计入空间消耗
+        persist_op(&led_path, &mut l, &JournalOp::Register { aid: 2, parent: 0, declared: 0, labels: lb }, 10);
+
+        l.debit(1, 120);
+        persist_op(&led_path, &mut l, &JournalOp::Debit { aid: 1, tokens: 120 }, 10);
+        l.debit(2, 350);
+        persist_op(&led_path, &mut l, &JournalOp::Debit { aid: 2, tokens: 350 }, 10);
+        l.unregister(1);
+        persist_op(&led_path, &mut l, &JournalOp::Unregister { aid: 1 }, 10);
+
+        // 重放 WAL 恢复后,即使 aid=1 已 unregister,空间累计消耗仍应保留
+        let replayed = load(&led_path);
+        assert_eq!(replayed.space_used_tokens("rel-a"), 120);
+        assert_eq!(replayed.space_used_tokens("rel-b"), 350);
+        assert_eq!(replayed.space_used_tokens("unknown"), 0);
+        assert_eq!(replayed.accounts.get(&2).unwrap().used_tokens, 350);
+
         std::fs::remove_dir_all(&d).ok();
     }
 }

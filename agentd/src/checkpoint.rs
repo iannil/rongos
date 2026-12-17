@@ -3,8 +3,9 @@
 //! 并发下互踩由理论变现实)+ rename,崩溃不留半文件。目录 0o700、文件 0o600。
 //! entry.toml 与 checkpoint 同目录同纪律:M3a 最小表持久化(spec §3.3)。
 
-use abi::{Aid, Quota};
+use abi::{Aid, MountSpec, Quota};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -43,6 +44,10 @@ pub struct Entry {
     pub args: Vec<String>,
     pub bundle_path: String,
     pub suspend_deep: bool,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ro_mounts: Vec<MountSpec>,
 }
 
 /// 唯一 tmp 名:agentd pid + 进程内单调序号(同进程并发 store 也不互踩)
@@ -200,6 +205,8 @@ mod tests {
             args: vec![],
             bundle_path: "/agents/counter".into(),
             suspend_deep: true,
+            labels: BTreeMap::new(),
+            ro_mounts: vec![],
         }
     }
 

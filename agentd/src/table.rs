@@ -1,7 +1,7 @@
 //! agent 表与运行时记录。线程共享:Arc<Mutex<Table>> + Condvar。
 
-use abi::{Aid, AgentInfo, AgentState, ExitReason, ExitStatus, Quota};
-use std::collections::HashMap;
+use abi::{Aid, AgentInfo, AgentState, ExitReason, ExitStatus, MountSpec, Quota};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,9 @@ pub struct Agent {
     pub adopted: bool,
     /// M7:是否为受信任服务 agent(如 health,允许经公开 ABI 处置异常同级 agent)
     pub privileged: bool,
+    /// A1:应用层元数据标签与受控只读挂载声明
+    pub labels: BTreeMap<String, String>,
+    pub ro_mounts: Vec<MountSpec>,
 }
 
 pub struct Table {
@@ -72,6 +75,7 @@ impl Table {
             quota: a.quota,
             pid: a.pid,
             exit: a.exit,
+            labels: a.labels.clone(),
         }
     }
 
@@ -157,6 +161,8 @@ impl Table {
                 bundle_path: e.bundle_path,
                 adopted: false,
                 privileged: false,
+                labels: e.labels,
+                ro_mounts: e.ro_mounts,
             });
         }
         let aids: std::collections::HashSet<Aid> = self.agents.keys().copied().collect();
@@ -186,6 +192,8 @@ impl Table {
                     args: a.args.clone(),
                     bundle_path: a.bundle_path.clone(),
                     privileged: a.privileged,
+                    labels: a.labels.clone(),
+                    ro_mounts: a.ro_mounts.clone(),
                 })
             })
             .collect();
@@ -203,7 +211,7 @@ impl Table {
         &mut self,
         snap: crate::runtime::RuntimeSnapshot,
         is_alive: impl Fn(u32) -> bool,
-    ) -> (Vec<(Aid, Aid, Quota)>, Vec<PathBuf>) {
+    ) -> (Vec<(Aid, Aid, Quota, BTreeMap<String, String>)>, Vec<PathBuf>) {
         self.next_aid = self.next_aid.max(snap.next_aid);
         let mut adopted = Vec::new();
         let mut dead_cgroups = Vec::new();
@@ -215,6 +223,7 @@ impl Table {
             if is_alive(e.pid) {
                 let wall_deadline = (e.quota.wall_ms > 0)
                     .then(|| Instant::now() + Duration::from_millis(e.quota.wall_ms));
+                let labels_for_gw = e.labels.clone();
                 self.agents.insert(
                     e.aid,
                     Agent {
@@ -234,9 +243,11 @@ impl Table {
                         bundle_path: e.bundle_path,
                         adopted: true,
                         privileged: e.privileged,
+                        labels: e.labels,
+                        ro_mounts: e.ro_mounts,
                     },
                 );
-                adopted.push((e.aid, e.parent, e.quota));
+                adopted.push((e.aid, e.parent, e.quota, labels_for_gw));
             } else if let Some(cg) = e.cgroup {
                 dead_cgroups.push(PathBuf::from(cg));
             }
@@ -275,6 +286,8 @@ mod tests {
             bundle_path: String::new(),
             adopted: false,
             privileged: false,
+            labels: BTreeMap::new(),
+            ro_mounts: vec![],
         }
     }
     #[test]
@@ -339,6 +352,7 @@ mod tests {
         let e1 = crate::checkpoint::Entry {
             name: "c1".into(), parent: 3, quota: Quota { cpu_ms: 100, mem_bytes: 1, wall_ms: 0, tokens: 0, pids_max: 0, disk_bytes: 0 },
             args: vec!["x".into()], bundle_path: "/agents/c".into(), suspend_deep: true,
+            labels: BTreeMap::new(), ro_mounts: vec![],
         };
         let e2 = crate::checkpoint::Entry { name: "c2".into(), parent: 9, ..e1.clone() };
         t.adopt_suspended(vec![(7, e1), (3, e2)]);
@@ -368,6 +382,8 @@ mod tests {
                     args: vec![],
                     bundle_path: "/agents/counter".into(),
                     privileged: false,
+                    labels: BTreeMap::new(),
+                    ro_mounts: vec![],
                 },
                 crate::runtime::RuntimeEntry {
                     aid: 3,
@@ -380,6 +396,8 @@ mod tests {
                     args: vec![],
                     bundle_path: "/agents/counter".into(),
                     privileged: false,
+                    labels: BTreeMap::new(),
+                    ro_mounts: vec![],
                 },
             ],
         };

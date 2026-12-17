@@ -45,7 +45,7 @@ fn m7_bundle_integrity_and_seccomp_sandbox() {
         quota: Quota::unspecified(),
         inherit: false,
         priority: 0,
-        args: vec!["30".into()],
+        args: vec!["30".into()], ..Default::default()
     })
     .expect("合法摘要 + no_new_privs 沙箱应成功 spawn");
 
@@ -72,7 +72,7 @@ fn m7_bundle_integrity_and_seccomp_sandbox() {
         quota: Quota::unspecified(),
         inherit: false,
         priority: 0,
-        args: vec!["30".into()],
+        args: vec!["30".into()], ..Default::default()
     }) {
         Ok(aid2) => {
             let pid2 = librongos::info(aid2).unwrap().pid.expect("Running 必有 pid");
@@ -98,7 +98,7 @@ fn m7_bundle_integrity_and_seccomp_sandbox() {
         quota: Quota::unspecified(),
         inherit: false,
         priority: 0,
-        args: vec!["1".into()],
+        args: vec!["1".into()], ..Default::default()
     });
     assert_eq!(err, Err(librongos::AbiError::Invalid));
 

@@ -131,3 +131,13 @@ stateDiagram-v2
 | G3 | 工程化缺口（已收口） | GitHub Actions 双架构 CI（`.github/workflows/ci.yml`）、`CHANGELOG.md`、`MIT OR Apache-2.0` 双许可、`THIRD_PARTY_NOTICES.md` 与 `deploy/package-release.sh` 均已收口 | ✅ 已收口（`v0.1.0`） |
 | G4 | M8 遗留功能缺口（已收口） | M11 已实现 `llm_chat_stream` / `llm_cancel`、`gateway` Anthropic/OpenAI SSE 流式透传、回调/显式双路径取消与精准预扣结算/释放，并经 `m11_stream_cancel.rs` 双架构验证 | ✅ 已收口（M11） |
 | G5 | M10 安全与测试缺口（已收口） | ① `Request::Logs` 已接入 `authorize_control`（含 `PPid` 祖先链防 `fork` 绕过）与 1 MiB 尾部有界读取 `read_log_tail`；② `agentd/src/sandbox.rs` 对 `CLONE_NEWNS` 挂载失败已改为 `fail-closed`；③ 已新增 `agentd/tests/m10_sandbox_logs.rs` 与 `librongos` M10 单测 | ✅ 已收口并双架构复验通过 |
+
+---
+
+## 8. 应用层演进目标（P1–P6：标准化总厂 + 特色分厂）`[alpha / blocked-from-release]`
+
+在 v0.3.0 OS 原生 Agent 运行时底座（M1–M13）之上，RongOS 应用层定位为 **「标准化总厂 + 特色分厂」AI 原生软件研发与交付平台**，保持底座微内核化边界（应用层仅通过公开 `librongos` ABI / UDS 驱动 `agentd` 与 `gateway`，业务与治理逻辑不侵入底座）：
+
+- **当前真实状态（诚实基线）**：L1 底座已合入 `labels` / `ro_mounts` / `gateway` 空间记账增量；L2 `factory/*` 当前仅为 **原型骨架（Alpha，全走 Mock 测试）**，**严禁作为生产版本发布**。
+- **生产级发版铁律**：必须按 [生产级演进规划与硬门禁（P1–P6）](docs/superpowers/plans/2026-12-17-rongos-app-production-roadmap.md) 逐阶段通过全真无 Mock 验收（P1 安全加固与真存储 → P2 全真 Agent+MCP 闭环 → P3 五态真工具链 → P4 量化定价与 Web 门户 → P5 双特色分厂真产线 → P6 24h 压测与红队攻防），全部门禁通过前绝不发布。
+- **完整架构蓝图**：[应用层架构设计文档（2026-12-17）](docs/superpowers/specs/2026-12-17-rongos-application-layer-design.md)。

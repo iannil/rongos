@@ -41,7 +41,7 @@ fn m10_logs_auth_and_sandbox() {
         quota: Quota::unspecified(),
         inherit: false,
         priority: 0,
-        args: vec![script1.to_string_lossy().into_owned()],
+        args: vec![script1.to_string_lossy().into_owned()], ..Default::default()
     })
     .unwrap();
     let st1 = librongos::wait(aid1).unwrap();
@@ -75,6 +75,7 @@ fn m10_logs_auth_and_sandbox() {
         inherit: false,
         priority: 0,
         args: vec!["--exact".into(), "m10_child_logs_auth_helper".into(), "--ignored".into(), "--nocapture".into()],
+        ..Default::default()
     })
     .unwrap();
     let st_peer = librongos::wait(aid_peer).unwrap();
@@ -99,6 +100,7 @@ fn m10_logs_auth_and_sandbox() {
         inherit: false,
         priority: 0,
         args: vec!["--exact".into(), "m10_child_logs_auth_helper".into(), "--ignored".into(), "--nocapture".into()],
+        ..Default::default()
     })
     .unwrap();
     let st_priv = librongos::wait(aid_priv).unwrap();
@@ -127,7 +129,7 @@ fn m10_logs_auth_and_sandbox() {
             quota: Quota::unspecified(),
             inherit: false,
             priority: 0,
-            args: vec![script_uid.to_string_lossy().into_owned()],
+            args: vec![script_uid.to_string_lossy().into_owned()], ..Default::default()
         })
         .unwrap();
         let st_uid = librongos::wait(aid_uid).unwrap();

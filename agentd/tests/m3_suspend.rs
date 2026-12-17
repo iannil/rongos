@@ -24,7 +24,7 @@ fn m3_deep_suspend_full_chain() {
         quota: abi::Quota::unspecified(),
         inherit: false,
         priority: 0,
-        args: vec![],
+        args: vec![], ..Default::default()
     };
     let root = std::path::Path::new(agentd::checkpoint::CHECKPOINT_ROOT);
     let wait_state = |aid: u32, pred: &dyn Fn(&abi::AgentInfo) -> bool| {

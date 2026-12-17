@@ -79,7 +79,12 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     };
     // M3b:重建条目批量开户(Register 幂等,gateway 账本在盘时原样保护)
     for (aid, e) in &scanned {
-        gw_notify(GatewayRequest::Register { aid: *aid, parent: e.parent, declared: e.quota.tokens });
+        gw_notify(GatewayRequest::Register {
+            aid: *aid,
+            parent: e.parent,
+            declared: e.quota.tokens,
+            labels: e.labels.clone(),
+        });
     }
     ctx.table.lock().unwrap().adopt_suspended(scanned);
 
@@ -102,8 +107,13 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
             eprintln!("agentd: swept {swept} orphan cgroup dir(s) on startup");
         }
     }
-    for (aid, parent, quota) in &adopted_live {
-        gw_notify(GatewayRequest::Register { aid: *aid, parent: *parent, declared: quota.tokens });
+    for (aid, parent, quota, labels) in &adopted_live {
+        gw_notify(GatewayRequest::Register {
+            aid: *aid,
+            parent: *parent,
+            declared: quota.tokens,
+            labels: labels.clone(),
+        });
         if quota.wall_ms > 0 {
             arm_wall_timer(&ctx, *aid, quota.wall_ms);
         }
@@ -216,6 +226,8 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                             args: a.args.clone(),
                             bundle_path: a.bundle_path.clone(),
                             suspend_deep: true,
+                            labels: a.labels.clone(),
+                            ro_mounts: a.ro_mounts.clone(),
                         }),
                         other => {
                             return Response::Err { code: abi::EINVAL, message: format!("仅 Suspended 可 resume,当前 {other:?}") }
@@ -244,6 +256,10 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 }
             };
             let sandbox = manifest::resolve_sandbox(&m);
+            let prepared_mounts = match crate::sandbox::prepare_ro_mounts(&e.ro_mounts, &sandbox) {
+                Ok(v) => v,
+                Err((code, msg)) => return Response::Err { code, message: msg },
+            };
             let cg = if ctx.cgroup_enabled {
                 match cgroup::create(aid, &e.quota) {
                     Ok(d) => Some(d),
@@ -259,7 +275,15 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 (abi::ENV_CHECKPOINT, cp_path.to_string_lossy().into_owned()),
             ];
             let log_path = ctx.agent_log_dir.as_ref().map(|d| d.join(format!("{aid}.log")));
-            let pid = match crate::spawn::fork_exec_with_options(&entry, &e.args, &env, cg.as_deref(), &sandbox, log_path.as_deref()) {
+            let pid = match crate::spawn::fork_exec_with_options(
+                &entry,
+                &e.args,
+                &env,
+                cg.as_deref(),
+                &sandbox,
+                log_path.as_deref(),
+                &prepared_mounts,
+            ) {
                 Ok(p) => p,
                 Err(err) => {
                     if let Some(d) = &cg {
@@ -409,6 +433,8 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                         args: a.args.clone(),
                         bundle_path: a.bundle_path.clone(),
                         suspend_deep: true,
+                        labels: a.labels.clone(),
+                        ro_mounts: a.ro_mounts.clone(),
                     },
                 }
             };
@@ -509,10 +535,19 @@ fn with_agent(ctx: &Arc<Ctx>, aid: Aid, f: impl FnOnce(&mut Agent) -> std::resul
 }
 
 fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
-    // 1. 校验 bundle
+    // 0. A1:校验 labels 合法性
+    if let Err(msg) = abi::validate_labels(&spec.labels) {
+        return Response::Err { code: abi::EINVAL, message: msg };
+    }
+    // 1. 校验 bundle 与只读挂载(fail-fast,在分配 aid 与创建 cgroup 之前)
     let (m, entry) = match manifest::load_bundle(Path::new(&spec.bundle_path)) {
         Ok(x) => x,
         Err(e) => return Response::Err { code: abi::EINVAL, message: e },
+    };
+    let sandbox = manifest::resolve_sandbox(&m);
+    let prepared_mounts = match crate::sandbox::prepare_ro_mounts(&spec.ro_mounts, &sandbox) {
+        Ok(v) => v,
+        Err((code, msg)) => return Response::Err { code, message: msg },
     };
     // 2. 父校验 + 登记 aid(spec §6:父须存在且非 Zombie;同一次表锁内完成)
     let (aid, parent_quota) = {
@@ -531,7 +566,12 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
     let quota = manifest::resolve_spawn_quota(parent_quota.as_ref(), &m, &spec.quota, spec.inherit);
     // M3b:先开户后 spawn(账户先于进程存在,消首调用竞速);同步短连接,
     // gateway 缺席即记账缺席(ENOENT 即返),LLM 世界诚实降级
-    gw_notify(GatewayRequest::Register { aid, parent: spec.parent, declared: quota.tokens });
+    gw_notify(GatewayRequest::Register {
+        aid,
+        parent: spec.parent,
+        declared: quota.tokens,
+        labels: spec.labels.clone(),
+    });
     // 3. cgroup(严格模式:失败即拒绝 spawn,不留半成品)
     let cg = if ctx.cgroup_enabled {
         match cgroup::create(aid, &quota) {
@@ -541,14 +581,21 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
     } else {
         None
     };
-    // 4. fork+execveat 受控 spawn + M7 沙箱隔离
-    let sandbox = manifest::resolve_sandbox(&m);
+    // 4. fork+execveat 受控 spawn + M7/A1 沙箱隔离
     let env = [
         (abi::ENV_AID, aid.to_string()),
         ("RONGOS_SOCK", abi::sock_path()),
     ];
     let log_path = ctx.agent_log_dir.as_ref().map(|d| d.join(format!("{aid}.log")));
-    let pid = match crate::spawn::fork_exec_with_options(&entry, &spec.args, &env, cg.as_deref(), &sandbox, log_path.as_deref()) {
+    let pid = match crate::spawn::fork_exec_with_options(
+        &entry,
+        &spec.args,
+        &env,
+        cg.as_deref(),
+        &sandbox,
+        log_path.as_deref(),
+        &prepared_mounts,
+    ) {
         Ok(p) => p,
         Err(e) => {
             if let Some(d) = &cg {
@@ -589,6 +636,8 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             bundle_path: spec.bundle_path.clone(),
             adopted: false,
             privileged: m.privileged,
+            labels: spec.labels,
+            ro_mounts: spec.ro_mounts,
         });
         if let Some((status, _)) = ctx.pending_exits.lock().unwrap().remove(&pid) {
             // 早退对账:按暂存 status 直接收尸(reaper 不会再见到该 pid)

@@ -24,7 +24,7 @@ pub fn fork_exec(
     env: &[(&str, String)],
     cgroup_procs: Option<&Path>,
 ) -> io::Result<u32> {
-    fork_exec_with_options(entry, args, env, cgroup_procs, &crate::sandbox::SandboxPolicy::disabled(), None)
+    fork_exec_with_options(entry, args, env, cgroup_procs, &crate::sandbox::SandboxPolicy::disabled(), None, &[])
 }
 
 pub fn fork_exec_sandboxed(
@@ -34,10 +34,10 @@ pub fn fork_exec_sandboxed(
     cgroup_procs: Option<&Path>,
     sandbox: &crate::sandbox::SandboxPolicy,
 ) -> io::Result<u32> {
-    fork_exec_with_options(entry, args, env, cgroup_procs, sandbox, None)
+    fork_exec_with_options(entry, args, env, cgroup_procs, sandbox, None, &[])
 }
 
-/// M10:支持可选 per-agent 日志文件重定向(log_path != None 时 stdout/stderr 均写入该文件)
+/// M10+A1:支持可选 per-agent 日志文件重定向与预校验只读挂载列表
 pub fn fork_exec_with_options(
     entry: &Path,
     args: &[String],
@@ -45,6 +45,7 @@ pub fn fork_exec_with_options(
     cgroup_procs: Option<&Path>,
     sandbox: &crate::sandbox::SandboxPolicy,
     log_path: Option<&Path>,
+    ro_mounts: &[crate::sandbox::PreparedMount],
 ) -> io::Result<u32> {
     // M7:fork 前预构建 seccomp BPF 程序(子进程内零堆分配)
     let seccomp_prog = sandbox.seccomp.then(crate::sandbox::SeccompProg::default_blacklist);
@@ -145,9 +146,9 @@ pub fn fork_exec_with_options(
                     libc::close(lfd);
                 }
             }
-            // M7/M10:沙箱隔离(unshare namespaces / private tmpfs / setgid+setuid / NO_NEW_PRIVS / seccomp-bpf)
+            // M7/M10/A1:沙箱隔离(unshare namespaces / private tmpfs / ro_mounts / setgid+setuid / NO_NEW_PRIVS / seccomp-bpf)
             if sandbox.is_active() {
-                if let Err(err) = crate::sandbox::apply_in_child(sandbox, seccomp_prog.as_ref()) {
+                if let Err(err) = crate::sandbox::apply_in_child(sandbox, seccomp_prog.as_ref(), ro_mounts) {
                     let e = err as u8;
                     let _ = libc::write(pipe_w, &e as *const u8 as *const libc::c_void, 1);
                     libc::_exit(127);

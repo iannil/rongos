@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RongOS 应用层 · 标准化总厂 + 特色分厂门户</title>
+<style>
+  :root { --bg: #0b1020; --card: #131a2e; --border: #253256; --text: #e6ecff; --muted: #8fa0c8; --accent: #3b82f6; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; border-bottom: 1px solid var(--border); background: #0e1529; }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: .5px; }
+  .role-bar { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--muted); }
+  select, input, button { background: #1a2340; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  button { cursor: pointer; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  button.secondary { background: #1f2b4d; border-color: var(--border); }
+  button.danger { background: var(--err); border-color: var(--err); }
+  main { max-width: 1280px; margin: 0 auto; padding: 20px; display: grid; gap: 18px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .kpi .label { font-size: 12px; color: var(--muted); }
+  .kpi .val { font-size: 26px; font-weight: 700; margin-top: 6px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .ok { background: rgba(34,197,94,.18); color: var(--ok); }
+  .warn { background: rgba(245,158,11,.18); color: var(--warn); }
+  .err { background: rgba(239,68,68,.18); color: var(--err); }
+  .form-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  pre { background: #0a0f1f; border: 1px solid var(--border); padding: 10px; border-radius: 6px; font-size: 12px; overflow-x: auto; margin: 8px 0 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>RongOS 软件工厂 · 标准化总厂 + 特色分厂控制门户</h1>
+  <div class="role-bar">
+    <span>当前身份</span>
+    <input id="actor" value="portal-admin" style="width:120px" />
+    <select id="role">
+      <option value="admin">Admin</option>
+      <option value="architect">Architect</option>
+      <option value="developer">Developer</option>
+      <option value="ops_engineer">OpsEngineer</option>
+      <option value="end_user">EndUser</option>
+    </select>
+    <button class="secondary" onclick="refreshAll()">刷新大盘</button>
+  </div>
+</header>
+
+<main>
+  <section class="kpis" id="kpis">
+    <div class="kpi"><div class="label">多级空间</div><div class="val" id="k-spaces">-</div></div>
+    <div class="kpi"><div class="label">在跑五态工单</div><div class="val" id="k-running">-</div></div>
+    <div class="kpi"><div class="label">待审 DEEP 门禁</div><div class="val" id="k-await">-</div></div>
+    <div class="kpi"><div class="label">已完成 / 完成率</div><div class="val" id="k-done">-</div></div>
+    <div class="kpi"><div class="label">已验公共资产</div><div class="val" id="k-assets">-</div></div>
+    <div class="kpi"><div class="label">运行工单 (开/结)</div><div class="val" id="k-tickets">-</div></div>
+    <div class="kpi"><div class="label">平均交付周期</div><div class="val" id="k-lead">-</div></div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>多级空间管理（部门 / 项目 / 版本）</h2>
+      <div class="form-row">
+        <input id="sp-id" placeholder="空间ID (如 dept-rd)" />
+        <input id="sp-name" placeholder="名称" />
+        <select id="sp-kind"><option value="department">部门空间</option><option value="project">项目空间</option><option value="release">版本空间</option></select>
+        <input id="sp-parent" placeholder="父空间ID (可选)" style="width:120px" />
+        <input id="sp-tokens" type="number" value="100000" style="width:100px" />
+        <button onclick="createSpace()">创建空间</button>
+      </div>
+      <table><thead><tr><th>ID</th><th>层级</th><th>父空间</th><th>Token 配额</th></tr></thead><tbody id="tb-spaces"></tbody></table>
+    </div>
+
+    <div class="card">
+      <h2>需求定价评估（支持历史账本校准）</h2>
+      <div class="form-row">
+        <select id="pr-comp"><option value="simple">Simple</option><option value="medium" selected>Medium</option><option value="complex">Complex</option></select>
+        <select id="pr-line"><option value="main">总厂 (main)</option><option value="embedded">分厂A 嵌入式</option><option value="component">分厂B 构件式</option></select>
+        <input id="pr-reuse" type="number" value="2" min="0" max="10" style="width:70px" title="复用构件数" />
+        <button onclick="runPricing()">立即评估</button>
+      </div>
+      <pre id="pr-out">点击“立即评估”获取估算 Token、复用折扣与推荐 Quota。</pre>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>五态工作流看板 & 人工审批台（联动 DEEP 挂起）</h2>
+    <table><thead><tr><th>工单ID</th><th>空间</th><th>产线</th><th>当前五态</th><th>状态</th><th>操作</th></tr></thead><tbody id="tb-workflows"></tbody></table>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>① 智能热插拔工具链探活</h2>
+      <table><thead><tr><th>槽位</th><th>插件ID</th><th>健康状态</th><th>详情</th></tr></thead><tbody id="tb-tools"></tbody></table>
+    </div>
+    <div class="card">
+      <h2>运行侧三方协同工单（用户 ↔ 运维 ↔ 研制）</h2>
+      <table><thead><tr><th>工单ID</th><th>空间</th><th>标题</th><th>状态</th></tr></thead><tbody id="tb-tickets"></tbody></table>
+    </div>
+  </section>
+</main>
+
+<script>
+async function api(path, method = 'GET', body = null) {
+  const headers = {
+    'X-Rongos-Actor': document.getElementById('actor').value || 'portal',
+    'X-Rongos-Role': document.getElementById('role').value || 'end_user',
+  };
+  if (body) headers['Content-Type'] = 'application/json';
+  const r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  return r.json();
+}
+async function refreshAll() {
+  const eff = await api('/api/v1/efficiency');
+  if (eff.Efficiency) {
+    const e = eff.Efficiency;
+    document.getElementById('k-spaces').textContent = e.total_spaces;
+    document.getElementById('k-running').textContent = e.running_workflows;
+    document.getElementById('k-await').textContent = e.awaiting_approval_workflows;
+    document.getElementById('k-done').textContent = `${e.completed_workflows} (${Math.round(e.workflow_completion_rate * 100)}%)`;
+    document.getElementById('k-assets').textContent = `${e.verified_shared_assets}/${e.total_assets}`;
+    document.getElementById('k-tickets').textContent = `${e.open_tickets}/${e.resolved_tickets}`;
+    document.getElementById('k-lead').textContent = `${e.avg_lead_time_ms} ms`;
+  }
+  const sp = await api('/api/v1/spaces');
+  document.getElementById('tb-spaces').innerHTML = (sp.Spaces || []).map(s =>
+    `<tr><td>${s.id}</td><td>${s.kind}</td><td>${s.parent_id || '-'}</td><td>${s.quota.tokens}</td></tr>`
+  ).join('');
+  const wf = await api('/api/v1/workflows');
+  document.getElementById('tb-workflows').innerHTML = (wf.Workflows || []).map(w =>
+    `<tr><td>${w.id}</td><td>${w.space_id}</td><td>${w.line}</td><td>${w.current_stage}</td><td>${JSON.stringify(w.status)}</td><td>
+      <button class="secondary" onclick="wfAct('/api/v1/workflows/approve','${w.id}')">批准</button>
+      <button class="danger" onclick="wfAct('/api/v1/workflows/reject','${w.id}')">驳回</button>
+    </td></tr>`
+  ).join('');
+  const th = await api('/api/v1/tools/health');
+  document.getElementById('tb-tools').innerHTML = (th.ToolHealth || []).map(t =>
+    `<tr><td>${t.slot}</td><td>${t.id}</td><td><span class="badge ${t.healthy ? 'ok' : 'err'}">${t.healthy ? 'OK' : 'FAIL'}</span></td><td>${t.detail}</td></tr>`
+  ).join('');
+  const tk = await api('/api/v1/tickets');
+  document.getElementById('tb-tickets').innerHTML = (tk.Tickets || []).map(t =>
+    `<tr><td>${t.id}</td><td>${t.space_id}</td><td>${t.title}</td><td>${JSON.stringify(t.status)}</td></tr>`
+  ).join('');
+}
+async function createSpace() {
+  const res = await api('/api/v1/spaces', 'POST', {
+    id: document.getElementById('sp-id').value,
+    name: document.getElementById('sp-name').value || document.getElementById('sp-id').value,
+    parent_id: document.getElementById('sp-parent').value || null,
+    kind: document.getElementById('sp-kind').value,
+    quota: { cpu_ms: 0, mem_bytes: 0, wall_ms: 0, tokens: Number(document.getElementById('sp-tokens').value || 0), pids_max: 0, disk_bytes: 0 },
+    shared_assets: [], allowed_slots: []
+  });
+  if (res.Err) alert('失败: ' + res.Err.message);
+  refreshAll();
+}
+async function wfAct(url, id) {
+  const res = await api(url, 'POST', { id, approver: document.getElementById('actor').value, reason: '门户审批驳回' });
+  if (res.Err) alert('失败: ' + res.Err.message);
+  refreshAll();
+}
+async function runPricing() {
+  const res = await api('/api/v1/price', 'POST', {
+    complexity: document.getElementById('pr-comp').value,
+    line: document.getElementById('pr-line').value,
+    reusable_assets: Number(document.getElementById('pr-reuse').value || 0),
+    unit_price_per_1k_tokens_cny: 0.002
+  });
+  document.getElementById('pr-out').textContent = JSON.stringify(res, null, 2);
+}
+refreshAll();
+</script>
+</body>
+</html>

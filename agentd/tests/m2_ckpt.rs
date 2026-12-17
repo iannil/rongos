@@ -21,6 +21,7 @@ fn m2_checkpoint_and_containment() {
         inherit: false,
         priority: 0,
         args,
+        ..Default::default()
     };
 
     // —— checkpoint:Running 可存,Zombie 拒绝,wait 后文件保留 ——

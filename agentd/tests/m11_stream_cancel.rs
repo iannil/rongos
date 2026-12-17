@@ -180,7 +180,7 @@ fn m11_streaming_sse_cancel_and_local_fallback() {
     // 4. 先以非托管调用方注册 aid=1(200 token 预算),再将本进程 PID 写入 proc_dir/1 供 SO_PEERCRED 校验
     {
         let mut s = UnixStream::connect(&gw_sock).unwrap();
-        abi::write_msg(&mut s, &abi::GatewayRequest::Register { aid: 1, parent: 0, declared: 200 }).unwrap();
+        abi::write_msg(&mut s, &abi::GatewayRequest::Register { aid: 1, parent: 0, declared: 200, labels: Default::default() }).unwrap();
         let resp: abi::GatewayResponse = abi::read_msg(&mut s).unwrap();
         assert!(matches!(resp, abi::GatewayResponse::Ok));
     }
