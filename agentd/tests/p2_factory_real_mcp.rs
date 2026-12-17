@@ -216,7 +216,7 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
             let Ok(mut s) = stream else { continue };
             let svc = shared_srv.clone();
             std::thread::spawn(move || {
-                let Some(caller) = factoryd::cred::peer_caller(&s) else { continue };
+                let Some(caller) = factoryd::cred::peer_caller(&s) else { return };
                 let Ok(req) = abi::read_msg::<FactoryRequest>(&mut s) else { return };
                 let resp = svc.lock().unwrap().handle_uds(caller, req);
                 let _ = abi::write_msg(&mut s, &resp);
