@@ -294,6 +294,8 @@ fn c1_capability_model_blocks_escape_and_keeps_safe_tools_working() {
     );
     assert!(audit.contains(&digest), "审计必须记录参数摘要");
     assert!(!audit.contains("id -un; cat /etc/hosts"), "审计不得记录参数原文");
+    assert!(!audit.contains("/etc/hosts"), "审计不得记录越界路径原文");
+    assert!(!audit.contains("arch_b.md"), "审计不得记录越界路径原文");
     assert!(!audit.contains("sk-WS-A-ONLY"), "审计不得记录密钥原文");
 
     let _ = std::fs::remove_dir_all(&dir);

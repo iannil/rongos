@@ -8,6 +8,7 @@ use abi::Aid;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,7 +90,19 @@ pub fn wall_limit_ms(plugin: &ToolPlugin) -> u64 {
     }
 }
 
-fn reap_with_grace(child: &Mutex<Child>) {
+/// 杀掉子进程所在的整个进程组并回收直接子进程。
+/// 子进程启动时 `process_group(0)` 自成一组，组号等于它的 pid。
+/// 只杀直接子进程不够：包装脚本 fork 出的孙进程会继续持有 stdout 管道，读线程要等它退出才返回。
+fn kill_group(pid: i32, child: &mut Child) {
+    let _ = child.kill();
+    // SAFETY: kill(2) 只向进程组发信号；pid 是本进程刚 spawn 的子进程的进程组号，不是调用者自己的组。
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+fn reap_with_grace(pid: i32, child: &Mutex<Child>) {
     let deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
     loop {
         {
@@ -97,14 +110,12 @@ fn reap_with_grace(child: &Mutex<Child>) {
             match c.try_wait() {
                 Ok(Some(_)) => return,
                 Ok(None) if Instant::now() >= deadline => {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                    kill_group(pid, &mut c);
                     return;
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                    kill_group(pid, &mut c);
                     return;
                 }
             }
@@ -129,13 +140,16 @@ fn with_stdio_session<T>(
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        // 单独成一个进程组，超时时能连同孙进程一起杀掉
+        .process_group(0);
     if let Some(root) = root {
         cmd.arg("--root").arg(root);
     }
     let mut child = cmd
         .spawn()
         .map_err(|e| ToolExecError::Tool(format!("启动 MCP stdio 进程失败 ({command}): {e}")))?;
+    let pid = child.id() as i32;
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
@@ -158,8 +172,7 @@ fn with_stdio_session<T>(
             if done_rx.recv_timeout(limit).is_err() {
                 timed_out.store(true, Ordering::SeqCst);
                 let mut c = child.lock().unwrap();
-                let _ = c.kill();
-                let _ = c.wait();
+                kill_group(pid, &mut c);
             }
         });
     }
@@ -167,7 +180,7 @@ fn with_stdio_session<T>(
     let outcome = f(&mut stdin, &mut reader);
     drop(stdin);
     let _ = done_tx.send(());
-    reap_with_grace(&child);
+    reap_with_grace(pid, &child);
 
     let timeout_msg = format!("MCP stdio 调用超时 ({} ms)", limit.as_millis());
     if timed_out.load(Ordering::SeqCst) {
@@ -519,7 +532,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                                 sanitized[name.as_str()] =
                                     serde_json::Value::String(p.to_string_lossy().into_owned());
                             }
-                            Err(e) => {
+                            Err(_) => {
                                 return self.deny(
                                     aid,
                                     &slot,
@@ -528,7 +541,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                                     &args_sha256,
                                     "path_escape",
                                     abi::EPERM,
-                                    e,
+                                    format!("路径参数 {name} 越界"),
                                 );
                             }
                         }
@@ -558,7 +571,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                             &args_sha256,
                             "url_not_allowed",
                             abi::EPERM,
-                            format!("URL 不在白名单: {v}"),
+                            format!("URL 参数 {name} 不在白名单"),
                         );
                     }
                 }
