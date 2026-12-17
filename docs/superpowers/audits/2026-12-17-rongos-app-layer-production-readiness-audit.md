@@ -94,7 +94,7 @@
 - 代理侧规范化路径与工具打开文件之间存在 TOCTOU 窗口。工具侧会再查一次，但两次检查之间文件可以被替换。
 - fixed root 的内容对所有 Agent 可见。
 - H2 的全局锁未动：工具调用仍在服务锁内执行。
-- C2、C3 已修（见各自小节），C4 未动。CI 仍不构建 `factory-toolbus`。
+- C2、C3、C4 已修（见各自小节）。CI 仍不构建 `factory-toolbus`。
 
 行为变化：workspace 传 `RONGOS_WORKSPACES_ROOT` 本身会被 factoryd 拒绝，必须用其下的子目录。
 
@@ -141,7 +141,7 @@
 - HTTP 无 TLS：令牌在非 loopback 上明文传输，需前置 TLS 代理。
 - 两张表在启动时加载，改动后需重启。令牌只能签发，没有运行中的吊销接口。
 - 工具调用仍在服务锁内执行（H2）；连接读取无超时、每连接一线程（H3）。
-- C3 已修（见 C3 小节），C4 未动。
+- C3、C4 已修（见各自小节）。
 
 行为变化：`factoryctl` 不能再自选角色，角色取决于运行它的系统用户；非 root 用户默认无法访问控制面；没有令牌表时 HTTP 门户不启动；取不到对端 pid 的平台（macOS/BSD）上 Tool Proxy 不可用。
 
@@ -188,9 +188,46 @@
 - 上一阶段的日志尾部进入下一阶段的提示，跨阶段提示注入的风险本来就存在，这里只做截断。
 - 异常退出后工单仍显示 `Running`，要推进或重试时才知道失败了。
 - 推进仍由人或外部调度触发，没有自动推进。
-- C4 未动；H2、H3 未动。
+- C4 已修（见 C4 小节）；H2、H3 未动。
 
 行为变化：阶段 Agent 未正常退出时 `WorkflowAdvance` 返回 `EAGAIN`（HTTP 409）或 `EINVAL`；门禁阶段正常退出后必须先审批；审批不再自动推进到下一阶段；`p2_workflow_deep_gate` 改为轮询工单的退出记录，不再自己 `wait`。
+
+### C4 · 组装脚本注入与宿主执行
+
+**修复状态（2026-12-17，分支 `fix/c4-assembly-script-injection`，基线 `fix/c3-approval-gate-enforcement` `c208a7c`，未合并、未推送）**
+
+已修：
+
+- factoryd 宿主不再执行任何命令：`assemble_and_verify` 里的 `/bin/sh run.sh --healthcheck` 删除，组装只产出 `run.sh`、`deployment.manifest.json` 与 `components/`。
+- 空间 ID、共享资产名、资产 ID、版本、资产相对路径、`app_id`、`plan.space_id` 统一过白名单（`factory/core/src/ids.rs`），不含 `..`、`/`、引号等 shell 元字符；组装时对引用的记录再校验一次。
+- 资产注册时 `shared_verified` 恒为 false，只能经 `AssetPromote` 置真；重复的资产 ID 被拒；`AssemblyExecute` 不再接受 `require_verified`，落盘组装一律要求已晋升。
+- 复制构件不跟随符号链接；复制前后文件数与字节数一致；清单记下每个构件的版本、文件数、字节数。
+- 重复组装先在 `.{app_id}.tmp` 里完成，再原子替换；失败时旧产物原样保留。
+- 落盘组装要求空间已存在（否则 ESRCH）；空间目录与只读挂载源都要求规范路径仍在各自的根目录内，共享资产目录不存在时拒绝派发。
+
+验证（均为实际运行）：
+
+| 验证 | 结果 |
+|---|---|
+| macOS 本机：`factory-core`、`factory-toolbus`、`factoryd`、`agent-worker` | 87 个全部通过：`factory-core` 25（20 单元 + 组装回归 5），`factory-toolbus` 22（15 单元 + `health_check` 2 + `tool_binaries` 5），`factoryd` 36（24 单元 + C1 回归 1 + C2 回归 2 + C3 回归 6 + C4 回归 3），`agent-worker` 4 |
+| Linux 容器 `make test-cargo`（x86_64-unknown-linux-musl） | 189 个通过，0 失败，2 忽略，exit=0；含 C1、C2、C3、C4 回归与 `p2_*`–`p5_*` 五个集成测试 |
+| 组装回归（`factory/core/tests/assembler_hardening.rs`） | 静态产出且构件脚本的标记文件不存在；绕过注册注入的资产 ID 被拒；穿越的 `app_id` 不产生目录；失败时旧产物保留、成功时替换；符号链接与未晋升构件被拒 |
+| 控制面回归（`factory/daemon/tests/c4_assembly_hardening.rs`） | 自封已晋升的注册被存为未晋升且组装被拒，Architect 晋升后 OpsEngineer 组装成功，宿主没有产生标记文件；非法 ID、版本、相对路径在注册时被拒，非法 `app_id` 被拒，未知空间 ESRCH；共享资产目录不存在时派发被拒 |
+| 真实环境（`agentd/tests/p5_branch_factories_real.rs`，容器内） | 两个构件晋升后组装成功，构件摘要、`run.sh` 内容与清单文件正确，宿主没有产生标记文件 |
+
+日志在 `evidence/c4-make-test-cargo-2026-12-17.log`。
+
+仍未解决：
+
+- 组装产物从未被执行过，"可运行"未经证实；沙箱内健康检查未做。
+- 构件内容无哈希校验，复制后被篡改不在本轮范围。
+- `hook.sh` 仍是构件自带的任意代码；以后谁执行 `run.sh`，谁就要在沙箱里执行。
+- 状态快照是直接反序列化的：旧快照里自封的 `shared_verified: true` 与非法 ID 不会被清理，非法 ID 在使用时拒绝，自封的已晋升标记保留。
+- `AssetPromote` 仍只有权限检查，没有质量验证前置条件。
+- 检查与使用之间仍有 TOCTOU 窗口。
+- H1–H3 未动。
+
+行为变化：组装不再证明产物可运行，`healthcheck_passed` 与 `healthcheck_output` 消失；未晋升构件不能落盘组装；同一资产 ID 不能重复注册；注册请求里的 `shared_verified: true` 被存成 false；空间声明的共享资产目录不存在或越界时派发被拒。
 
 ## 5. 高危问题
 
@@ -199,14 +236,14 @@
 | H1 | 快照损坏时静默回退为空状态；11 处 WAL 写入错误被 `let _ =` 吞掉；工具授权与审计列表仅在内存，重启即失 | `wal.rs:115`、`lib.rs:695` 等、`proxy.rs:217` |
 | H2 | MCP stdio 调用无超时，且在全局服务锁内执行，一个挂死的工具会阻塞整个控制面；`default_wall_ms` 只对 HTTP 生效 | `proxy.rs:114`、`main.rs:51` |
 | H3 | HTTP 无认证、连接无超时、每连接一线程且无上限；门户用未转义的 `innerHTML` 渲染 API 数据，存在存储型 XSS | `http.rs:100`、`web/index.html:132` |
-| H4 | `valid_id` 允许 `..`（空间 ID 与共享资产名）；`app_id` 未校验却先 `remove_dir_all`；`workspace` 已限制在 workspaces root 内的真实目录（已修）；`shared_verified` 可在注册时由调用方直接置真 | `space.rs:39`、`assembler.rs:50`、`lib.rs:793`、`assets.rs:21` |
+| H4 | `valid_id` 允许 `..`（空间 ID 与共享资产名）；`app_id` 未校验却先 `remove_dir_all`；`workspace` 已限制在 workspaces root 内的真实目录（已修）；`shared_verified` 可在注册时由调用方直接置真 —— 四项均已修，见 C4 小节 | `space.rs:39`、`assembler.rs:50`、`lib.rs:793`、`assets.rs:21` |
 | H5 | 空间配额只是单 Agent 上限，没有部门级预算池与派发前余额校验 | `lib.rs:802` |
 
 ## 6. 中等问题
 
 - **M1 定价**：“历史校准”是估算值与全局平均的对半混合（`metrics.rs:113`），单价由调用方传入。没有分位数、阶段耗时、一次通过率、复用率、预算水位。
 - **M2 工具链**：所谓真实后端是子串检索、关键词存在性检查、4 条规则的密钥扫描、`sh -c`、HTTP GET。Git/Issue、依赖漏洞与静态扫描、三库与制品库、流水线、测试报告解析、性能压测、发布器都没有接入。
-- **M3 分厂**：所谓固件包是 worker ELF 的拷贝加 `SHA256SUMS` 和 `ab-slot.json`，没有交叉编译、QEMU、启动与回滚验证。分厂 B 的“应用”是回显脚本，部署引擎只有清单里的一个布尔值（`lines.rs:98`）。构件无 SHA-256 校验与版本兼容检查。组装与 `hook.sh` 以 factoryd 身份在宿主运行（`assembler.rs:101`）。
+- **M3 分厂**：所谓固件包是 worker ELF 的拷贝加 `SHA256SUMS` 和 `ab-slot.json`，没有交叉编译、QEMU、启动与回滚验证。分厂 B 的“应用”是回显脚本，部署引擎只有清单里的一个布尔值（`lines.rs:98`）。构件无 SHA-256 校验与版本兼容检查。组装不再在宿主运行（已修，见 C4 小节）。
 - **M4 六类助手**：角色提示是 worker 里的一句话（`main.rs:338`），无结构化输出校验。
 - **M5 审计**：内存审计列表无限增长；每次请求只落盘最后一条工具审计，`ListTools` 会重复写入上一条（`lib.rs:624`）。
 - **M6 P2 证据**：脚本 LLM、未开沙箱。P2 工程项 4 的“真实需求、编码改文件、跑 cargo test”场景没有跑过。
