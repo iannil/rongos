@@ -25,6 +25,10 @@ struct WorkerState {
     max_tokens_per_turn: u32,
     model: Option<String>,
     allow_exec: bool,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    tool_proxy_sock: Option<String>,
     step: usize,
     total_in: u64,
     total_out: u64,
@@ -50,6 +54,10 @@ fn parse_args(args: &[String]) -> Result<WorkerState, String> {
     let mut max_tokens_per_turn: u32 = 1024;
     let mut model: Option<String> = None;
     let mut allow_exec = std::env::var("RONGOS_WORKER_ALLOW_EXEC").ok().as_deref() == Some("1");
+    let mut role: Option<String> = None;
+    let mut tool_proxy_sock: Option<String> = std::env::var("RONGOS_TOOL_PROXY_SOCK")
+        .ok()
+        .filter(|s| !s.is_empty());
     let mut task_parts: Vec<String> = Vec::new();
     let mut i = 0;
     let mut in_task = false;
@@ -92,6 +100,16 @@ fn parse_args(args: &[String]) -> Result<WorkerState, String> {
                 allow_exec = true;
                 i += 1;
             }
+            "--role" => {
+                i += 1;
+                role = Some(args.get(i).ok_or("--role 缺少角色名")?.clone());
+                i += 1;
+            }
+            "--tool-proxy" => {
+                i += 1;
+                tool_proxy_sock = Some(args.get(i).ok_or("--tool-proxy 缺少 UDS 路径")?.clone());
+                i += 1;
+            }
             other if other.starts_with("--") => {
                 return Err(format!("未知参数: {other}"));
             }
@@ -118,6 +136,8 @@ fn parse_args(args: &[String]) -> Result<WorkerState, String> {
         max_tokens_per_turn,
         model,
         allow_exec,
+        role,
+        tool_proxy_sock,
         step: 0,
         total_in: 0,
         total_out: 0,
@@ -169,7 +189,7 @@ fn resolve_writable_in_workspace(root: &Path, rel: &str) -> Result<PathBuf, Stri
     Err(format!("无效写入路径: {rel}"))
 }
 
-fn tool_definitions(allow_exec: bool) -> Vec<serde_json::Value> {
+fn tool_definitions(allow_exec: bool, proxy_tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let mut tools = vec![
         serde_json::json!({
             "name": "list_dir",
@@ -226,10 +246,127 @@ fn tool_definitions(allow_exec: bool) -> Vec<serde_json::Value> {
             }
         }));
     }
+    if !proxy_tools.is_empty() {
+        let mut desc = String::from(
+            "Invoke an authorized MCP tool via factoryd UDS Tool Proxy (network-isolated). \
+             Only the listed slot/method pairs are accepted:\n",
+        );
+        for p in proxy_tools {
+            let slot = p["slot"].as_str().unwrap_or("?");
+            for m in p["methods"].as_array().into_iter().flatten() {
+                desc.push_str(&format!(
+                    "- {slot}/{} ({}) args_schema={}\n",
+                    m["name"].as_str().unwrap_or("?"),
+                    m["kind"].as_str().unwrap_or("read"),
+                    m["args_schema"]
+                ));
+            }
+        }
+        tools.push(serde_json::json!({
+            "name": "mcp_call",
+            "description": desc,
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "slot": { "type": "string", "description": "Authorized tool slot name." },
+                    "method": { "type": "string", "description": "MCP tool method name." },
+                    "arguments": { "type": "object", "description": "JSON arguments object." }
+                },
+                "required": ["slot", "method"]
+            }
+        }));
+    }
     tools
 }
 
-fn execute_tool(root: &Path, allow_exec: bool, name: &str, input: &serde_json::Value) -> String {
+fn discover_proxy_tools(sock: &str) -> Vec<serde_json::Value> {
+    let Some(aid) = librongos::self_aid() else {
+        return Vec::new();
+    };
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(sock) else {
+        return Vec::new();
+    };
+    let req = serde_json::json!({
+        "actor": format!("agent-{aid}"),
+        "actor_role": "developer",
+        "request": { "ToolProxy": { "ListTools": { "aid": aid } } }
+    });
+    if abi::write_msg(&mut s, &req).is_err() {
+        return Vec::new();
+    }
+    let Ok(resp) = abi::read_msg::<serde_json::Value>(&mut s) else {
+        return Vec::new();
+    };
+    resp["ToolProxy"]["Tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn invoke_tool_proxy(sock: &str, slot: &str, method: &str, arguments: &serde_json::Value) -> String {
+    let Some(aid) = librongos::self_aid() else {
+        return "error: 缺少 RONGOS_AID，无法通过 ToolProxy 鉴权".into();
+    };
+    let mut s = match std::os::unix::net::UnixStream::connect(sock) {
+        Ok(s) => s,
+        Err(e) => return format!("error: 连接 ToolProxy ({sock}) 失败: {e}"),
+    };
+    let req = serde_json::json!({
+        "actor": format!("agent-{aid}"),
+        "actor_role": "developer",
+        "request": {
+            "ToolProxy": {
+                "Invoke": {
+                    "aid": aid,
+                    "slot": slot,
+                    "method": method,
+                    "arguments": arguments,
+                }
+            }
+        }
+    });
+    if let Err(e) = abi::write_msg(&mut s, &req) {
+        return format!("error: 发送 ToolProxy 请求失败: {e}");
+    }
+    match abi::read_msg::<serde_json::Value>(&mut s) {
+        Ok(resp) => {
+            if let Some(err) = resp.get("Err") {
+                return format!("error: factoryd 拒绝: {err}");
+            }
+            if let Some(tp_err) = resp["ToolProxy"].get("Err") {
+                return format!("error: tool_proxy 拒绝: {tp_err}");
+            }
+            serde_json::to_string(&resp["ToolProxy"]["Result"]["output"])
+                .unwrap_or_else(|_| resp.to_string())
+        }
+        Err(e) => format!("error: 读取 ToolProxy 响应失败: {e}"),
+    }
+}
+
+fn system_prompt_for_role(workspace: &str, role: Option<&str>) -> String {
+    let role_guidance = match role {
+        Some("ai-req") => "Role: AI Requirements Analyst (项目管理态). Produce clear functional requirements, acceptance criteria, and reuse suggestions.",
+        Some("ai-design") => "Role: AI Architect (架构设计态). Produce 4A architecture blueprints, interface contracts, and review checklists.",
+        Some("ai-code") => "Role: AI Software Engineer (开发构建态). Implement clean, tested code strictly inside the workspace and verify builds.",
+        Some("ai-test") => "Role: AI QA Engineer (质量验证态). Write automated tests, verify edge cases, and report objective test evidence.",
+        Some("ai-ops") => "Role: AI Operations Engineer (运行维护态). Prepare safe rollout plans and verify rollback/health conditions.",
+        Some("ai-observe") => "Role: AI Observability Analyst (一体化观测). Analyze metrics and logs to identify root causes objectively.",
+        _ => "Role: General OS Task Worker.",
+    };
+    format!(
+        "You are rongos worker operating strictly inside workspace '{workspace}'. {role_guidance} \
+         Use the provided tools to inspect, modify, or verify files accurately and concisely. \
+         Never fabricate file contents or command outputs."
+    )
+}
+
+fn execute_tool(
+    root: &Path,
+    allow_exec: bool,
+    tool_proxy_sock: Option<&str>,
+    name: &str,
+    input: &serde_json::Value,
+) -> String {
     match name {
         "list_dir" => {
             let rel = input["path"].as_str().unwrap_or(".");
@@ -311,6 +448,22 @@ fn execute_tool(root: &Path, allow_exec: bool, name: &str, input: &serde_json::V
                 return "error: 缺少 command 参数".into();
             };
             run_bounded_cmd(root, cmd)
+        }
+        "mcp_call" => {
+            let Some(sock) = tool_proxy_sock else {
+                return "error: 未配置 ToolProxy UDS 地址".into();
+            };
+            let Some(slot) = input["slot"].as_str() else {
+                return "error: 缺少 slot 参数".into();
+            };
+            let Some(method) = input["method"].as_str() else {
+                return "error: 缺少 method 参数".into();
+            };
+            let args = input
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            invoke_tool_proxy(sock, slot, method, &args)
         }
         other => format!("error: 未知工具: {other}"),
     }
@@ -408,13 +561,13 @@ fn main() {
         std::process::exit(1);
     }
 
-    let system = format!(
-        "You are rongos worker, a minimal OS-level task execution agent operating strictly inside workspace '{}'. \
-         Use the provided tools to inspect, modify, or verify files to complete the user's task accurately and concisely. \
-         Never fabricate file contents or command outputs.",
-        state.workspace
-    );
-    let tools = tool_definitions(state.allow_exec);
+    let system = system_prompt_for_role(&state.workspace, state.role.as_deref());
+    let proxy_tools = state
+        .tool_proxy_sock
+        .as_deref()
+        .map(discover_proxy_tools)
+        .unwrap_or_default();
+    let tools = tool_definitions(state.allow_exec, &proxy_tools);
 
     while state.step < state.max_steps {
         try_deep_suspend(&state);
@@ -473,7 +626,13 @@ fn main() {
                     let id = tc["id"].as_str().unwrap_or("");
                     let name = tc["name"].as_str().unwrap_or("");
                     let input = &tc["input"];
-                    let output = execute_tool(&root, state.allow_exec, name, input);
+                    let output = execute_tool(
+                        &root,
+                        state.allow_exec,
+                        state.tool_proxy_sock.as_deref(),
+                        name,
+                        input,
+                    );
                     let preview: String = output.chars().take(120).collect();
                     println!("[worker step={} tool={}] {}", state.step, name, preview.replace('\n', " "));
                     result_blocks.push(serde_json::json!({
@@ -555,22 +714,22 @@ mod tests {
         std::os::unix::fs::symlink(base.join("secret.txt"), ws.join("escape_link")).unwrap();
 
         // 合法读/写/列目录
-        assert_eq!(execute_tool(&ws, false, "read_file", &serde_json::json!({"path": "ok.txt"})), "hello-ws");
-        let wr = execute_tool(&ws, false, "write_file", &serde_json::json!({"path": "sub/out.txt", "content": "done"}));
+        assert_eq!(execute_tool(&ws, false, None, "read_file", &serde_json::json!({"path": "ok.txt"})), "hello-ws");
+        let wr = execute_tool(&ws, false, None, "write_file", &serde_json::json!({"path": "sub/out.txt", "content": "done"}));
         assert!(wr.starts_with("ok:"), "{wr}");
         assert_eq!(std::fs::read_to_string(ws.join("sub/out.txt")).unwrap(), "done");
 
         // 逃逸攻击:绝对路径、..、越界 symlink 必须拒绝
-        assert!(execute_tool(&ws, false, "read_file", &serde_json::json!({"path": "../secret.txt"})).starts_with("error:"));
-        assert!(execute_tool(&ws, false, "read_file", &serde_json::json!({"path": "/etc/passwd"})).starts_with("error:"));
-        assert!(execute_tool(&ws, false, "read_file", &serde_json::json!({"path": "escape_link"})).starts_with("error:"));
-        assert!(execute_tool(&ws, false, "write_file", &serde_json::json!({"path": "../pwn.txt", "content": "x"})).starts_with("error:"));
-        assert!(execute_tool(&ws, false, "write_file", &serde_json::json!({"path": "escape_link", "content": "x"})).starts_with("error:"));
+        assert!(execute_tool(&ws, false, None, "read_file", &serde_json::json!({"path": "../secret.txt"})).starts_with("error:"));
+        assert!(execute_tool(&ws, false, None, "read_file", &serde_json::json!({"path": "/etc/passwd"})).starts_with("error:"));
+        assert!(execute_tool(&ws, false, None, "read_file", &serde_json::json!({"path": "escape_link"})).starts_with("error:"));
+        assert!(execute_tool(&ws, false, None, "write_file", &serde_json::json!({"path": "../pwn.txt", "content": "x"})).starts_with("error:"));
+        assert!(execute_tool(&ws, false, None, "write_file", &serde_json::json!({"path": "escape_link", "content": "x"})).starts_with("error:"));
 
         // 未授权 run_cmd 必须拒绝
-        assert!(execute_tool(&ws, false, "run_cmd", &serde_json::json!({"command": "echo hi"})).starts_with("error:"));
+        assert!(execute_tool(&ws, false, None, "run_cmd", &serde_json::json!({"command": "echo hi"})).starts_with("error:"));
         // 授权 run_cmd 正常执行
-        assert!(execute_tool(&ws, true, "run_cmd", &serde_json::json!({"command": "echo hi"})).contains("hi"));
+        assert!(execute_tool(&ws, true, None, "run_cmd", &serde_json::json!({"command": "echo hi"})).contains("hi"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -584,6 +743,8 @@ mod tests {
             max_tokens_per_turn: 512,
             model: Some("qwen-plus".into()),
             allow_exec: false,
+            role: Some("ai-code".into()),
+            tool_proxy_sock: Some("/run/rongos/factoryd.sock".into()),
             step: 3,
             total_in: 120,
             total_out: 45,
@@ -592,5 +753,23 @@ mod tests {
         let bytes = serde_json::to_vec(&s).unwrap();
         let back: WorkerState = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn mcp_call_description_lists_methods_and_schema() {
+        let plugins = vec![serde_json::json!({
+            "slot": "scm.git",
+            "methods": [{
+                "name": "repo_search",
+                "kind": "read",
+                "args_schema": { "type": "object", "required": ["pattern"] }
+            }]
+        })];
+        let tools = tool_definitions(false, &plugins);
+        let mcp = tools.iter().find(|t| t["name"] == "mcp_call").expect("应包含 mcp_call");
+        let desc = mcp["description"].as_str().unwrap();
+        assert!(desc.contains("scm.git/repo_search"), "{desc}");
+        assert!(desc.contains("pattern"), "{desc}");
+        assert!(tool_definitions(false, &[]).iter().all(|t| t["name"] != "mcp_call"));
     }
 }
