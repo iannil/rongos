@@ -1404,6 +1404,7 @@ git commit -m "feat(factoryd): stop the service when a WAL write fails"
 **Files:**
 - Modify: `factory/toolbus/src/proxy.rs`（`AUDIT_MEM_CAP`、`pending_audit`、`record`、`drain_new_audit`、`restore_audit`、两处 push、测试）
 - Modify: `factory/daemon/src/lib.rs`（`record_audit -> Result`、8 个调用点、Tool Proxy 分支）
+- Modify: `factory/daemon/src/http.rs`（API 入口认证失败时若已停机则回 503 并退出）
 - Modify: `factory/daemon/tests/h1_persistence_fail_stop.rs`（追加测试、扩展门禁测试）
 - Modify: `factory/daemon/tests/h1_crash_recovery.rs`（追加测试）
 
@@ -1724,6 +1725,30 @@ Tool Proxy 分支（现约 840-847 行）整体替换为：
 
 （原来基于 `before = self.proxy.audit_log.len()` 的切片追加逻辑随之删除。）
 
+`factory/daemon/src/http.rs`：API 分支里 `handle_http` 返回 `Err(msg)` 的那一处（`Ok(r) => match svc.lock().unwrap().handle_http(authorization.as_deref(), r) { … }`）整段替换为下面这段。认证失败时 `authenticate_http` 里的审计可能写失败并停机，这时必须回 503（规格 §3.1、§3.2），写完响应后退出；未停机仍是 401。注意不能在这个分支里再次 `svc.lock()`：`match` 被匹配表达式里的锁守卫要到 `match` 结束才释放，所以先把守卫绑定成具名变量、用完显式 `drop`。
+
+```rust
+                    Ok(r) => {
+                        let mut g = svc.lock().unwrap();
+                        match g.handle_http(authorization.as_deref(), r) {
+                            Ok(resp) => resp,
+                            Err(msg) => {
+                                // 认证失败时审计可能写失败并停机：已停机回 503，写完响应后退出。
+                                let halted = g.is_halted();
+                                let body = serde_json::json!({ "error": msg }).to_string();
+                                drop(g);
+                                if halted {
+                                    write_http(&mut s, "503 Service Unavailable", "application/json", &body);
+                                    exit_if_halted(&svc);
+                                } else {
+                                    write_http(&mut s, "401 Unauthorized", "application/json", &body);
+                                }
+                                return;
+                            }
+                        }
+                    }
+```
+
 - [ ] **Step 5: 运行全部本地测试**
 
 Run: `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline`
@@ -1732,7 +1757,7 @@ Expected: 全部通过（toolbus 新增 1、进程内新增 1、真实进程新�
 - [ ] **Step 6: 提交**
 
 ```bash
-git add factory/toolbus/src/proxy.rs factory/daemon/src/lib.rs \
+git add factory/toolbus/src/proxy.rs factory/daemon/src/lib.rs factory/daemon/src/http.rs \
   factory/daemon/tests/h1_persistence_fail_stop.rs factory/daemon/tests/h1_crash_recovery.rs
 git commit -m "feat(factoryd): stop the service when an audit write fails"
 ```
