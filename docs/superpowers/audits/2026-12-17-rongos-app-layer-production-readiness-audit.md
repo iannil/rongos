@@ -198,7 +198,7 @@
 
 已修：
 
-- factoryd 宿主不再执行任何命令：`assemble_and_verify` 里的 `/bin/sh run.sh --healthcheck` 删除，组装只产出 `run.sh`、`deployment.manifest.json` 与 `components/`。
+- factoryd 在组装路径上不再执行任何命令：`assemble_and_verify` 里的 `/bin/sh run.sh --healthcheck` 删除，组装只产出 `run.sh`、`deployment.manifest.json` 与 `components/`。
 - 空间 ID、共享资产名、资产 ID、版本、资产相对路径、`app_id`、`plan.space_id` 统一过白名单（`factory/core/src/ids.rs`），不含 `..`、`/`、引号等 shell 元字符；组装时对引用的记录再校验一次。
 - 资产注册时 `shared_verified` 恒为 false，只能经 `AssetPromote` 置真；重复的资产 ID 被拒；`AssemblyExecute` 不再接受 `require_verified`，落盘组装一律要求已晋升。
 - 复制构件不跟随符号链接；复制前后文件数与字节数一致；清单记下每个构件的版本、文件数、字节数。
@@ -209,13 +209,13 @@
 
 | 验证 | 结果 |
 |---|---|
-| macOS 本机：`factory-core`、`factory-toolbus`、`factoryd`、`agent-worker` | 87 个全部通过：`factory-core` 25（20 单元 + 组装回归 5），`factory-toolbus` 22（15 单元 + `health_check` 2 + `tool_binaries` 5），`factoryd` 36（24 单元 + C1 回归 1 + C2 回归 2 + C3 回归 6 + C4 回归 3），`agent-worker` 4 |
-| Linux 容器 `make test-cargo`（x86_64-unknown-linux-musl） | 189 个通过，0 失败，2 忽略，exit=0；含 C1、C2、C3、C4 回归与 `p2_*`–`p5_*` 五个集成测试 |
+| macOS 本机：`factory-core`、`factory-toolbus`、`factoryd`、`agent-worker` | 95 个全部通过：`factory-core` 31（21 单元 + 组装回归 10），`factory-toolbus` 22（15 单元 + `health_check` 2 + `tool_binaries` 5），`factoryd` 38（24 单元 + C1 回归 1 + C2 回归 2 + C3 回归 6 + C4 回归 5），`agent-worker` 4 |
+| Linux 容器 `make test-cargo`（x86_64-unknown-linux-musl） | 197 个通过，0 失败，2 忽略，exit=0；含 C1、C2、C3、C4 回归与 `p2_*`–`p5_*` 五个集成测试（终审修复后重跑） |
 | 组装回归（`factory/core/tests/assembler_hardening.rs`） | 静态产出且构件脚本的标记文件不存在；绕过注册注入的资产 ID 被拒；穿越的 `app_id` 不产生目录；失败时旧产物保留、成功时替换；符号链接与未晋升构件被拒 |
 | 控制面回归（`factory/daemon/tests/c4_assembly_hardening.rs`） | 自封已晋升的注册被存为未晋升且组装被拒，Architect 晋升后 OpsEngineer 组装成功，宿主没有产生标记文件；非法 ID、版本、相对路径在注册时被拒，非法 `app_id` 被拒，未知空间 ESRCH；共享资产目录不存在时派发被拒 |
 | 真实环境（`agentd/tests/p5_branch_factories_real.rs`，容器内） | 两个构件晋升后组装成功，构件摘要、`run.sh` 内容与清单文件正确，宿主没有产生标记文件 |
 
-日志在 `evidence/c4-make-test-cargo-2026-12-17.log`。
+日志在 `evidence/c4-fix-round-make-test-cargo-2026-12-17.log`；终审修复前的首轮日志 `evidence/c4-make-test-cargo-2026-12-17.log` 保留。
 
 仍未解决：
 
@@ -228,6 +228,8 @@
 - H1–H3 未动。
 
 行为变化：组装不再证明产物可运行，`healthcheck_passed` 与 `healthcheck_output` 消失；未晋升构件不能落盘组装；同一资产 ID 不能重复注册；注册请求里的 `shared_verified: true` 被存成 false；空间声明的共享资产目录不存在或越界时派发被拒。
+
+行为变化（续）：WAL 重放时被当前校验拒绝的记录被跳过并打印一行日志；空间 ID 的白名单检查在 `ensure_space_dir`；请求 `AssemblyExecuteAndVerify` 改名为 `AssemblyExecute`（规格 §6.1）；构件含 setuid/setgid 文件被拒（EINVAL）；`dist` 是符号链接被拒（EINVAL）。
 
 ## 5. 高危问题
 

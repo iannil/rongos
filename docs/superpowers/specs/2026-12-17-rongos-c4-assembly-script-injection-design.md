@@ -134,13 +134,14 @@ pub fn assemble(
 3. `shared_canon = shared_root.canonicalize()`（失败为 `Invalid`）。每个构件源目录 `shared_canon.join(rel_path)`：
    - `symlink_metadata` 必须是目录（构件根是符号链接就拒绝）；
    - `canonicalize` 后必须以 `shared_canon` 为前缀。
-4. `dist_canon = dist_root.canonicalize()`，必须是已存在的目录。`app_dir`、`tmp`、`old` 都由 `dist_canon.join(..)` 得到。
+4. `dist_root` 的 `symlink_metadata` 必须是真实目录（是符号链接就拒绝），再 `dist_canon = dist_root.canonicalize()`，必须是已存在的目录。`app_dir`、`tmp`、`old` 都由 `dist_canon.join(..)` 得到。
 5. 崩溃恢复与清理（名字固定，factoryd 对同一服务串行处理请求）：
    - `old = .{app_id}.old` 存在而 `app_dir` 不存在：`rename(old, app_dir)` 恢复；
    - `old` 与 `app_dir` 同时存在：`remove_dir_all(old)`；
    - `tmp = .{app_id}.tmp` 存在：`remove_dir_all(tmp)`。
 6. 在 `tmp` 里组装：
    - `tmp/components/{id}/` 逐个复制构件。复制用 `symlink_metadata` 判定条目类型：目录递归，常规文件 `std::fs::copy`，符号链接与其它特殊文件一律 `Invalid`。
+   - 构件文件带 setuid/setgid/sticky 位则拒绝；其余文件复制后权限归一为 `源权限 & 0o755`（`hook.sh` 仍置 0755）。
    - 复制前扫描源目录得到（文件数，字节数），为 0 则 `Invalid`（禁止空构件）。
    - 复制后重新扫描目标目录，文件数与字节数必须与复制前相等，否则 `Invalid`。
    - 构件的 `hook.sh` 存在时置 0755。
@@ -209,6 +210,8 @@ echo "app_healthy=edge-iot-hub target=EdgeArm64 ab_rollback=true"
 | 情况 | 结果 |
 |---|---|
 | 标识符非法、构件未晋升、构件类型不对、构件重复引用、有符号链接、复制前后不一致、构件目录为空、旧产物不是目录 | EINVAL |
+| 构件含 setuid/setgid 文件 | EINVAL |
+| `dist` 是符号链接 | EINVAL |
 | 空间不存在、构件资产不存在 | ESRCH |
 | 权限不足 | EPERM（不变） |
 
@@ -221,6 +224,7 @@ echo "app_healthy=edge-iot-hub target=EdgeArm64 ab_rollback=true"
 - 从 WAL 重放的 `AssetRegister` 记录同样被置为 false，随后重放的 `AssetPromote` 再置真；WAL 里没有晋升记录的资产重启后变为未晋升。
 - 空间声明的共享资产目录不存在或是越界符号链接时，派发被拒绝（EINVAL），不再交给 agentd。
 - 空间 ID 的白名单检查放在 `ensure_space_dir`：旧状态里的非法空间 ID 在建空间与落盘组装时被拒。派发不使用空间物理目录，只把 ID 写进标签，不受影响。
+- 从 WAL 重放时被当前校验拒绝的记录会被跳过并打印一行日志。
 
 ## 8. 测试
 
