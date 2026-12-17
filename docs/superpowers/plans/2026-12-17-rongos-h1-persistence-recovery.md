@@ -1845,12 +1845,14 @@ git commit -m "feat(factoryd): stop the service when an audit write fails"
         assert!(snap.apply(&FactoryWalOp::ToolGrant { aid: 1, slots: vec![], workspace: PathBuf::from("relative") }).is_err());
         assert!(snap.tool_grants.is_empty(), "被拒绝的授权不得进入状态");
 
-        // 旧快照（没有 tool_grants / compaction_id）必须可读
+        // 旧快照（没有 tool_grants / compaction_id）必须可读：写到一个没有 WAL 的新路径上，
+        // 否则上面留下的 WAL 会被重放进来。
         let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
         v.as_object_mut().unwrap().remove("tool_grants");
         v.as_object_mut().unwrap().remove("compaction_id");
-        std::fs::write(&snap_path, v.to_string()).unwrap();
-        let old = FactoryWal::new(snap_path, 100).load().expect("旧快照必须可读");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
         assert!(old.tool_grants.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
