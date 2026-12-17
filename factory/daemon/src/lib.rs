@@ -43,6 +43,7 @@ pub const DEFAULT_GATEWAY_LEDGER_PATH: &str = "/var/lib/rongos/gateway/ledger.js
 pub const DEFAULT_PROC_DIR: &str = "/proc/fs/agents";
 pub const DEFAULT_TOOLS_DIR: &str = "/etc/rongos/tools.d";
 pub const DEFAULT_SHARED_ROOT: &str = "/var/lib/rongos/shared";
+pub const DEFAULT_WORKSPACES_ROOT: &str = "/var/lib/rongos/workspaces";
 
 pub fn factory_sock_path() -> String {
     std::env::var("RONGOS_FACTORY_SOCK")
@@ -299,12 +300,19 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub gateway_ledger_path: PathBuf,
     pub tools_dir: PathBuf,
     pub shared_root: PathBuf,
+    pub workspaces_root: PathBuf,
     pub tool_proxy_sock: Option<String>,
     pub worker_bundle_override: Option<String>,
 }
 
 impl<R: RuntimeClient> FactoryService<R, LocalToolExecutor> {
-    pub fn new(runtime: R, state_path: PathBuf, tools_dir: PathBuf, shared_root: PathBuf) -> Self {
+    pub fn new(
+        runtime: R,
+        state_path: PathBuf,
+        tools_dir: PathBuf,
+        shared_root: PathBuf,
+        workspaces_root: PathBuf,
+    ) -> Self {
         let base_dir = state_path
             .parent()
             .map(PathBuf::from)
@@ -317,6 +325,7 @@ impl<R: RuntimeClient> FactoryService<R, LocalToolExecutor> {
             base_dir.join("spaces"),
             tools_dir,
             shared_root,
+            workspaces_root,
         )
     }
 }
@@ -330,6 +339,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
         spaces_root: PathBuf,
         tools_dir: PathBuf,
         shared_root: PathBuf,
+        workspaces_root: PathBuf,
     ) -> Self {
         let wal = FactoryWal::new(state_path, 32);
         let recovered = wal.load();
@@ -367,6 +377,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             gateway_ledger_path,
             tools_dir,
             shared_root,
+            workspaces_root,
             tool_proxy_sock,
             worker_bundle_override,
         }
@@ -791,6 +802,24 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
         }
     }
 
+    /// workspace 必须是已存在的目录，canonicalize 后位于 workspaces root 之内且不是 root 本身。
+    fn validate_workspace(&self, workspace: &str) -> Result<PathBuf, String> {
+        let ws_root = self
+            .workspaces_root
+            .canonicalize()
+            .map_err(|e| format!("workspaces root 不可访问 ({}): {e}", self.workspaces_root.display()))?;
+        let ws = Path::new(workspace)
+            .canonicalize()
+            .map_err(|e| format!("workspace 不存在或不可访问 ({workspace}): {e}"))?;
+        if !ws.is_dir() {
+            return Err(format!("workspace 不是目录: {workspace}"));
+        }
+        if ws == ws_root || !ws.starts_with(&ws_root) {
+            return Err(format!("workspace 越界: {workspace} 不在 {} 之内", ws_root.display()));
+        }
+        Ok(ws)
+    }
+
     fn dispatch_task(
         &mut self,
         space_id: &str,
@@ -805,6 +834,10 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
             Err(msg) => return FactoryResponse::Err { code: abi::ESRCH, message: msg },
         };
         let profile = profile_for(role);
+        let workspace_canon = match self.validate_workspace(workspace) {
+            Ok(p) => p,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
         let mut effective_quota = cap_quota(&space_quota, &profile.default_quota);
         if let Some(extra) = extra_quota {
             effective_quota = cap_quota(&effective_quota, &extra);
@@ -844,7 +877,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
 
         let mut args = vec![
             "--workspace".into(),
-            workspace.to_string(),
+            workspace_canon.to_string_lossy().into_owned(),
             "--role".into(),
             role.as_label().to_string(),
         ];
@@ -874,7 +907,7 @@ impl<R: RuntimeClient, E: ToolExecutor> FactoryService<R, E> {
         };
         match self.runtime.spawn(&spec) {
             Ok(aid) => {
-                self.proxy.grant(aid, resolved_slots, workspace);
+                self.proxy.grant(aid, resolved_slots, workspace_canon);
                 FactoryResponse::Dispatched {
                     aid,
                     effective_quota,
@@ -1194,6 +1227,7 @@ mod tests {
             dir.join("spaces"),
             dir.join("tools.d"),
             PathBuf::from("/var/lib/rongos/shared"),
+            dir.join("workspaces"),
         )
     }
 
@@ -1328,6 +1362,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rongos-factoryd-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut svc = mk_svc(&dir);
+        let ws = dir.join("workspaces").join("rel-v0.4");
+        std::fs::create_dir_all(&ws).unwrap();
 
         assert!(matches!(
             svc.handle(FactoryRequest::SpaceCreate(Space {
@@ -1397,7 +1433,7 @@ mod tests {
         let resp = svc.handle(FactoryRequest::DispatchTask {
             space_id: "rel-v0.4".into(),
             role: RoleKind::AiCode,
-            workspace: "/var/lib/rongos/workspaces/rel-v0.4".into(),
+            workspace: ws.to_string_lossy().into_owned(),
             prompt: "实现模块 A".into(),
             extra_quota: None,
             line: Some("embedded".into()),
@@ -1415,6 +1451,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rongos-a2-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut svc = mk_svc(&dir);
+        let ws = dir.join("workspaces").join("wf-101");
+        std::fs::create_dir_all(&ws).unwrap();
 
         svc.handle(FactoryRequest::SpaceCreate(Space {
             id: "dept-1".into(),
@@ -1432,7 +1470,7 @@ mod tests {
             space_id: "dept-1".into(),
             title: "开发嵌入式心跳模块".into(),
             description: "含 4A 评审与自动化测试".into(),
-            workspace: "/var/lib/rongos/workspaces/wf-101".into(),
+            workspace: ws.to_string_lossy().into_owned(),
             line: Some("embedded".into()),
         });
         let _ = svc.handle(FactoryRequest::WorkflowAdvance { id: "wf-101".into(), artifact: None });
@@ -1492,6 +1530,56 @@ mod tests {
             }
             other => panic!("预期 Efficiency，得到 {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_rejects_workspace_outside_root_missing_or_symlinked() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws_root = dir.join("workspaces");
+        std::fs::create_dir_all(ws_root.join("ok")).unwrap();
+        std::os::unix::fs::symlink("/etc", ws_root.join("escape")).unwrap();
+
+        let mut svc = mk_svc(&dir);
+        assert!(matches!(
+            svc.handle(FactoryRequest::SpaceCreate(Space {
+                id: "dept-ws".into(),
+                name: "工作区校验部".into(),
+                parent_id: None,
+                kind: SpaceKind::Department,
+                quota: Quota { tokens: 100_000, ..Quota::unspecified() },
+                shared_assets: vec![],
+                allowed_slots: vec![],
+            })),
+            FactoryResponse::Ok
+        ));
+
+        let dispatch = |svc: &mut FactoryService<MockRuntimeClient, MockExec>, ws: &str| {
+            svc.handle(FactoryRequest::DispatchTask {
+                space_id: "dept-ws".into(),
+                role: RoleKind::AiCode,
+                workspace: ws.into(),
+                prompt: "x".into(),
+                extra_quota: None,
+                line: None,
+            })
+        };
+        let is_einval = |r: FactoryResponse| matches!(r, FactoryResponse::Err { code, .. } if code == abi::EINVAL);
+
+        assert!(is_einval(dispatch(&mut svc, "/etc")));
+        assert!(is_einval(dispatch(&mut svc, ws_root.join("missing").to_str().unwrap())));
+        assert!(is_einval(dispatch(&mut svc, ws_root.join("escape").to_str().unwrap())));
+        assert!(is_einval(dispatch(&mut svc, ws_root.to_str().unwrap())));
+        assert!(svc.runtime.spawned.lock().unwrap().is_empty(), "被拒的派发不得拉起 Agent");
+
+        let ok_ws = ws_root.join("ok");
+        assert!(matches!(dispatch(&mut svc, ok_ws.to_str().unwrap()), FactoryResponse::Dispatched { aid: 1, .. }));
+        let canon = ok_ws.canonicalize().unwrap();
+        assert_eq!(svc.proxy.grants.get(&1).unwrap().workspace, canon);
+        let spawned = svc.runtime.spawned.lock().unwrap();
+        assert!(spawned[0].args.contains(&canon.to_string_lossy().into_owned()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -202,6 +202,7 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
         dir.join("factory.state.json"),
         dir.join("tools.d"),
         dir.join("shared"),
+        dir.clone(),
     );
     fsvc.proc_dir = proc_dir.clone();
     fsvc.gateway_ledger_path = ledger_path.clone();
