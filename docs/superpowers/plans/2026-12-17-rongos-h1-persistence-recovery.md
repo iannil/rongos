@@ -3036,6 +3036,36 @@ fn a_grant_that_triggers_compaction_is_not_lost() {
 }
 ```
 
+另追加测试（底座替身 `SharedRuntime` 改成 `SharedRuntime(Arc<MockRuntimeClient>, bool)`，第二个字段为 true 时 `spawn` 返回 aid 0，并加构造器 `spawning_zero_aid()`）：
+
+```rust
+/// 底座返回 aid 0 时授权校验不过：这次派发失败（EINVAL，不是 EIO），已起跑的 Agent 被回收，
+/// 服务不停机，被拒的授权不落盘。
+#[test]
+fn a_grant_rejected_by_validation_fails_the_dispatch_without_halting() {
+    let dir = tmp("grant-reject");
+    let ws = dir.join("workspaces").join("wf");
+    let rt = SharedRuntime::spawning_zero_aid();
+    let svc = boot(&dir, &rt);
+    assert!(matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+
+    let resp = call(&svc, workflow_create("wf-1", &ws));
+    assert_eq!(err_code(&resp), abi::EINVAL, "校验失败是请求不合法，不是 I/O 错误");
+    {
+        let g = svc.lock().unwrap();
+        assert!(!g.is_halted(), "校验失败不停机");
+        assert!(g.workflows.get("wf-1").is_none(), "派发失败不得留下工单");
+    }
+    let wal_text = std::fs::read_to_string(dir.join("factory.state.wal.jsonl")).unwrap_or_default();
+    assert!(!wal_text.contains("ToolGrant"), "被拒的授权不得落盘: {wal_text}");
+    assert!(rt.0.killed_trees.lock().unwrap().contains(&0), "已起跑的 Agent 必须被回收");
+    assert!(
+        matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-2"))), FactoryResponse::Ok),
+        "服务照常可用"
+    );
+}
+```
+
 同文件两处修正：
 
 - `the_record_that_triggers_compaction_survives_a_restart` 的注释 `// daemon 的压缩阈值是 32：第 33 条记录会触发压缩。` 改为 `// daemon 的压缩阈值是 32：第 32 条记录触发压缩，第 33 条落在清空后的 WAL 里。`
@@ -3049,7 +3079,17 @@ fn a_grant_that_triggers_compaction_is_not_lost() {
 
 - [ ] **Step 4: daemon 侧实现（定稿）**
 
-`factory/daemon/src/lib.rs`：把 `persist_wal`、`grant_tools`、`revoke_tools` 三个方法整体替换为（`ToolGrantRecord` 的导入若不再被引用则一并去掉）：
+`factory/daemon/src/lib.rs`：在 `impl` 块之前加模块级枚举：
+
+```rust
+/// `grant_tools` 的两类失败：校验不过（本次请求不合法，未落盘、不停机）与落盘失败（服务已停机）。
+enum GrantFailure {
+    Invalid(String),
+    Persist(String),
+}
+```
+
+把 `persist_wal`、`grant_tools`、`revoke_tools` 三个方法整体替换为（`ToolGrantRecord` 的导入若不再被引用则一并去掉）：
 
 ```rust
     fn persist_wal(&mut self, op: &FactoryWalOp) -> Result<(), String> {
@@ -3073,14 +3113,19 @@ fn a_grant_that_triggers_compaction_is_not_lost() {
     /// `append` 要求快照已含本次记录，否则触发压缩的那条授权会丢。
     /// 重放走的是与重启后重放相同的校验；被拒时不写任何东西、内存也不变，只让本次请求失败
     /// （校验失败不是落盘失败，不停机）。
-    fn grant_tools(&mut self, aid: Aid, slots: Vec<String>, workspace: PathBuf) -> Result<(), String> {
+    fn grant_tools(
+        &mut self,
+        aid: Aid,
+        slots: Vec<String>,
+        workspace: PathBuf,
+    ) -> Result<(), GrantFailure> {
         let op = FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone() };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
-            return Err(format!("工具授权记录未通过校验，未落盘: {msg}"));
+            return Err(GrantFailure::Invalid(format!("工具授权记录未通过校验，未落盘: {msg}")));
         }
         if let Err(msg) = self.wal_append(snap, &op) {
-            return Err(msg);
+            return Err(GrantFailure::Persist(msg));
         }
         self.proxy.grant(aid, slots, workspace);
         Ok(())
@@ -3098,6 +3143,28 @@ fn a_grant_that_triggers_compaction_is_not_lost() {
     }
 ```
 
+同文件 `dispatch_task` 里 `match self.runtime.spawn(&spec)` 的 `Ok(aid)` 分支改为（派发失败时 Agent 已起跑但没有工单认领也没有授权，回收它）：
+
+```rust
+            Ok(aid) => {
+                if let Err(failure) = self.grant_tools(aid, resolved_slots, workspace_canon) {
+                    // 派发失败：已起跑的 Agent 没有工单认领也没有授权，收回它，
+                    // 不留控制面不认识的孤儿（aid 0 在 agentd 里查无此人，回收是空操作）。
+                    let _ = self.runtime.kill_tree(aid);
+                    return match failure {
+                        GrantFailure::Invalid(msg) => {
+                            eprintln!("factoryd: 工具授权未通过校验，aid={aid}: {msg}");
+                            FactoryResponse::Err { code: abi::EINVAL, message: msg }
+                        }
+                        GrantFailure::Persist(msg) => {
+                            FactoryResponse::Err { code: abi::EIO, message: msg }
+                        }
+                    };
+                }
+                FactoryResponse::Dispatched { aid, effective_quota, resolved_tools }
+            }
+```
+
 `factory/daemon/tests/h1_persistence_fail_stop.rs` 里，把门禁的列表改为：
 
 ```rust
@@ -3113,13 +3180,13 @@ fn a_grant_that_triggers_compaction_is_not_lost() {
 
 Run: `cargo test -p factory-core --offline wal::tests && cargo test -p factoryd --offline --test h1_persistence_fail_stop`
 
-Expected: core 20 个 WAL 测试、进程内 9 个测试全部通过，无警告（门禁计数：`persist_wal` 20、`wal_append` 3、`record_audit` 8、`audit_log.append` 2）。
+Expected: core 20 个 WAL 测试、进程内 10 个测试全部通过，无警告（门禁计数：`persist_wal` 20、`wal_append` 3、`record_audit` 8、`audit_log.append` 2）。
 
 - [ ] **Step 6: 运行全部本地测试**
 
 Run: `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline`
 
-Expected: 全部通过（125 个），无警告。
+Expected: 全部通过（126 个），无警告。
 
 - [ ] **Step 7: 提交**
 

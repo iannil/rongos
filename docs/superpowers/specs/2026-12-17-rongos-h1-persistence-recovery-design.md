@@ -139,7 +139,7 @@ pub fn load(&self) -> Result<FactoryStateSnapshot, WalLoadError>;
 | 步骤 3 的 rename 之后（含步骤 4 失败） | 新快照（id X）+ WAL（旧记录 + 标记 X） | 只重放标记 X 之后的行，旧记录不重复 |
 | 步骤 4 之后 | 新快照 + 空 WAL | 无重放 |
 
-**追加与压缩的约定（2026-12-17 补订，任务 5 评审发现后加入）。** `append(state, op)` 的 `state` 必须**已经包含** `op`，即重放 `op` 之后的状态。daemon 的写入点分两类：先改内存再落盘的，`self.snapshot()` 天然已含 `op`；先落盘再改内存的（`grant_tools` / `revoke_tools`）先在快照副本上重放本次记录再传给 `append`——授权记录过与重放相同的校验，被拒则不落盘、本次请求失败（校验失败不是落盘失败，不停机）。压缩在 `op` 写进 WAL **之后**触发：快照含 `op`，WAL 随后清空，触发压缩的那条记录不会丢，上表四个崩溃点原样成立。压缩失败时 `append` 返回 `Err`，此时 `op` 与标记行都已在 WAL 里（表中第 2 行），重启后全部重放。
+**追加与压缩的约定（2026-12-17 补订，任务 5 评审发现后加入）。** `append(state, op)` 的 `state` 必须**已经包含** `op`，即重放 `op` 之后的状态。daemon 的写入点分两类：先改内存再落盘的，`self.snapshot()` 天然已含 `op`；先落盘再改内存的（`grant_tools` / `revoke_tools`）先在快照副本上算出落盘后的状态再传给 `append`：`grant_tools` 重放这条授权（过与重放相同的校验），`revoke_tools` 移除该 aid——被拒则不落盘、本次请求失败（校验失败不是落盘失败，不停机）。压缩在 `op` 写进 WAL **之后**触发：快照含 `op`，WAL 随后清空，触发压缩的那条记录不会丢，上表四个崩溃点原样成立。压缩失败时 `append` 返回 `Err`，此时 `op` 与标记行都已在 WAL 里（表中第 2 行），重启后全部重放。
 
 追加前若 WAL 非空且末字节不是 `\n`（上次崩溃留下的半行），先补一个 `\n`，避免新记录粘在半行后面被当作损坏跳过。
 
@@ -176,12 +176,21 @@ toolbus 的 `ToolGrant` 没有 serde 派生，持久化类型只放在 core，�
 
 ### 6.2 写入点
 
-新增两个私有方法，先写 WAL、再改内存，失败按 §3 停机。方法内部同样写成 `if let Err(msg) = self.persist_wal(&op) { return Err(msg); }`，以满足 §3.3 的门禁：
+新增两个私有方法，先写 WAL、再改内存。落盘失败按 §3 停机；方法内部同样写成 `if let Err(msg) = self.wal_append(snap, &op) { return Err(msg); }`，以满足 §3.3 的门禁。传给 WAL 的快照必须已含本次记录（§5 补订）：`grant_tools` 在副本上重放这条授权，重放走的是与重启后相同的校验；`revoke_tools` 在副本上移除该 aid。
+
+`grant_tools` 的失败分两类，调用方（`dispatch_task`）按类型区分：
 
 ```rust
-fn grant_tools(&mut self, aid: Aid, slots: Vec<String>, workspace: PathBuf) -> Result<(), String>;
+enum GrantFailure {
+    Invalid(String), // 校验不过：未落盘、内存不变、不停机；本次请求返回 EINVAL
+    Persist(String), // 落盘失败：服务已停机；本次请求返回 EIO
+}
+
+fn grant_tools(&mut self, aid: Aid, slots: Vec<String>, workspace: PathBuf) -> Result<(), GrantFailure>;
 fn revoke_tools(&mut self, aid: Aid) -> Result<(), String>;
 ```
+
+派发失败时 Agent 已起跑，但没有工单认领也没有授权，调用方回收它（`kill_tree`），不留控制面不认识的孤儿。
 
 | 位置 | 记录 |
 |---|---|
