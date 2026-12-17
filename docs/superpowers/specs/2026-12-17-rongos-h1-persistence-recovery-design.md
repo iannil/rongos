@@ -176,7 +176,7 @@ toolbus 的 `ToolGrant` 没有 serde 派生，持久化类型只放在 core，�
 
 ### 6.2 写入点
 
-新增两个私有方法，先写 WAL、再改内存。落盘失败按 §3 停机；方法内部同样写成 `if let Err(msg) = self.wal_append(snap, &op) { return Err(msg); }`，以满足 §3.3 的门禁。传给 WAL 的快照必须已含本次记录（§5 补订）：`grant_tools` 在副本上重放这条授权，重放走的是与重启后相同的校验；`revoke_tools` 在副本上移除该 aid。
+新增两个私有方法，先写 WAL、再改内存。落盘失败按 §3 停机；方法内部同样在 `if let Err(` 行上调用 `self.wal_append(snap, &op)`（`grant_tools` 把错误包成 `GrantFailure::Persist`），以满足 §3.3 的门禁。传给 WAL 的快照必须已含本次记录（§5 补订）：`grant_tools` 在副本上重放这条授权，重放走的是与重启后相同的校验；`revoke_tools` 在副本上移除该 aid。
 
 `grant_tools` 的失败分两类，调用方（`dispatch_task`）按类型区分：
 
