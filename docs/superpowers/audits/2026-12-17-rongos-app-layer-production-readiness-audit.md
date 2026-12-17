@@ -229,7 +229,7 @@
 
 行为变化：组装不再证明产物可运行，`healthcheck_passed` 与 `healthcheck_output` 消失；未晋升构件不能落盘组装；同一资产 ID 不能重复注册；注册请求里的 `shared_verified: true` 被存成 false；空间声明的共享资产目录不存在或越界时派发被拒。
 
-行为变化（续）：WAL 重放时被当前校验拒绝的记录被跳过并打印一行日志；空间 ID 的白名单检查在 `ensure_space_dir`；请求 `AssemblyExecuteAndVerify` 改名为 `AssemblyExecute`（规格 §6.1）；构件含 setuid/setgid 文件被拒（EINVAL）；`dist` 是符号链接被拒（EINVAL）。
+行为变化（续）：WAL 重放时被当前校验拒绝的记录被跳过并打印一行日志；空间 ID 的白名单检查在 `ensure_space_dir`；请求 `AssemblyExecuteAndVerify` 改名为 `AssemblyExecute`（规格 §6.1）；构件含 setuid/setgid 文件被拒（EINVAL）；`dist` 是符号链接被拒（EINVAL）；从 WAL 重放的 `AssetRegister` 记录同样被置为未晋升，随后重放的 `AssetPromote` 再置真，WAL 里没有晋升记录的资产重启后变为未晋升。
 
 ## 5. 高危问题
 
