@@ -86,6 +86,7 @@ fn main() {
         std::process::exit(1);
     });
     let svc = Arc::new(Mutex::new(svc));
+    svc.lock().unwrap().attach_watcher(&svc);
     if let Ok(addr) = std::env::var("RONGOS_FACTORY_METRICS_ADDR") {
         if !addr.is_empty() {
             if let Err(e) = factoryd::http::spawn_portal_server(addr, svc.clone()) {

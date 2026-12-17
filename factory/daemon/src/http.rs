@@ -78,6 +78,7 @@ fn write_http(stream: &mut std::net::TcpStream, status: &str, ctype: &str, body:
 fn status_for_resp(resp: &FactoryResponse) -> &'static str {
     match resp {
         FactoryResponse::Err { code, .. } if *code == abi::EPERM => "403 Forbidden",
+        FactoryResponse::Err { code, .. } if *code == abi::EAGAIN => "409 Conflict",
         FactoryResponse::Err { code, .. } if *code == abi::ESRCH => "404 Not Found",
         FactoryResponse::Err { .. } => "400 Bad Request",
         _ => "200 OK",
@@ -220,7 +221,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback, PORTAL_HTML};
+    use super::{is_loopback, status_for_resp, PORTAL_HTML};
 
     #[test]
     fn loopback_addresses_are_recognised() {
@@ -230,6 +231,17 @@ mod tests {
         for a in ["0.0.0.0:9108", "10.0.0.5:9108", "[::]:9108", "example.com:80", "9108"] {
             assert!(!is_loopback(a), "{a}");
         }
+    }
+
+    #[test]
+    fn busy_errors_map_to_conflict() {
+        use crate::FactoryResponse;
+        let err = |code| FactoryResponse::Err { code, message: "x".into() };
+        assert_eq!(status_for_resp(&err(abi::EAGAIN)), "409 Conflict");
+        assert_eq!(status_for_resp(&err(abi::EPERM)), "403 Forbidden");
+        assert_eq!(status_for_resp(&err(abi::ESRCH)), "404 Not Found");
+        assert_eq!(status_for_resp(&err(abi::EINVAL)), "400 Bad Request");
+        assert_eq!(status_for_resp(&FactoryResponse::Ok), "200 OK");
     }
 
     #[test]

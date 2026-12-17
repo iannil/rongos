@@ -29,7 +29,7 @@ fn call(req: FactoryRequest) -> Result<FactoryResponse, String> {
 
 fn usage() {
     eprintln!(
-        "用法:\n  factoryctl space ls\n  factoryctl tool ls\n  factoryctl tool reload\n  factoryctl line load <embedded|component>\n  factoryctl workflow ls\n  factoryctl workflow approve <id>\n  factoryctl token add <actor> <admin|architect|developer|ops_engineer|end_user>\n  factoryctl workflow reject <id> <reason>\n  factoryctl asset search [keyword]\n  factoryctl price <simple|medium|complex> <main|embedded|component> [reusable_assets]\n  factoryctl efficiency\n  factoryctl ticket ls"
+        "用法:\n  factoryctl space ls\n  factoryctl tool ls\n  factoryctl tool reload\n  factoryctl line load <embedded|component>\n  factoryctl workflow ls\n  factoryctl workflow approve <id>\n  factoryctl workflow retry <id>\n  factoryctl token add <actor> <admin|architect|developer|ops_engineer|end_user>\n  factoryctl workflow reject <id> <reason>\n  factoryctl asset search [keyword]\n  factoryctl price <simple|medium|complex> <main|embedded|component> [reusable_assets]\n  factoryctl efficiency\n  factoryctl ticket ls"
     );
 }
 
@@ -52,6 +52,7 @@ fn main() {
         }
         ["workflow", "ls"] => FactoryRequest::WorkflowList,
         ["workflow", "approve", id] => FactoryRequest::WorkflowApproveGate { id: (*id).to_string() },
+        ["workflow", "retry", id] => FactoryRequest::WorkflowRetryStage { id: (*id).to_string() },
         ["token", "add", actor, role] => match parse_role(role) {
             Some(role) => FactoryRequest::TokenAdd { actor: (*actor).to_string(), role },
             None => {
