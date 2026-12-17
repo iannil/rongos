@@ -5,6 +5,7 @@ use factory_core::roles::RoleKind;
 use factory_core::roles::Stage;
 use factory_core::runtime::{MockRuntimeClient, RuntimeClient};
 use factory_core::space::{Space, SpaceKind};
+use factory_core::tickets::TicketParty;
 use factory_core::wal::{FactoryStateSnapshot, ToolGrantRecord};
 use factory_core::workflow::{AgentExit, WorkItem, WorkItemStatus};
 use factory_toolbus::proxy::AUDIT_MEM_CAP;
@@ -18,8 +19,10 @@ use std::time::Duration;
 /// 跨“重启”共享的底座替身：真实世界里 agentd 的 aid 不会因 factoryd 重启而重来，
 /// 所以同一个 `MockRuntimeClient` 要活过所有 `boot`。
 /// 第二个字段为 true 时 `spawn` 返回 aid 0（底座出故障；真实 agentd 从 1 开始分配）。
+/// 第三个字段是“每个 aid 接下来要依次返回的 `wait` 错误”：非空时 `wait` 先弹出一条 `Err`，
+/// 空了才委托给 `MockRuntimeClient`（阻塞到该 aid 退出）。
 #[derive(Clone, Default)]
-struct SharedRuntime(Arc<MockRuntimeClient>, bool);
+struct SharedRuntime(Arc<MockRuntimeClient>, bool, Arc<Mutex<BTreeMap<u32, Vec<String>>>>);
 
 impl SharedRuntime {
     #[allow(dead_code)]
@@ -27,9 +30,14 @@ impl SharedRuntime {
         self.0.exit(aid, code)
     }
 
+    /// 给 `aid` 排上接下来依次返回的 `wait` 错误。
+    fn fail_waits(&self, aid: u32, errs: Vec<String>) {
+        self.2.lock().unwrap().entry(aid).or_default().extend(errs);
+    }
+
     /// `spawn` 一律返回 aid 0 的底座。
     fn spawning_zero_aid() -> Self {
-        Self(Arc::new(MockRuntimeClient::default()), true)
+        Self(Arc::new(MockRuntimeClient::default()), true, Arc::new(Mutex::new(BTreeMap::new())))
     }
 }
 
@@ -59,6 +67,14 @@ impl RuntimeClient for SharedRuntime {
         self.0.logs(aid, tail_lines)
     }
     fn wait(&self, aid: u32) -> Result<abi::ExitStatus, String> {
+        // 先看排队的错误；委托给底座替身之前必须放开这把锁，否则阻塞中的等待线程会卡住 `fail_waits`。
+        let queued = {
+            let mut q = self.2.lock().unwrap();
+            q.get_mut(&aid).filter(|errs| !errs.is_empty()).map(|errs| errs.remove(0))
+        };
+        if let Some(msg) = queued {
+            return Err(msg);
+        }
         self.0.wait(aid)
     }
 }
@@ -162,6 +178,9 @@ fn every_persistence_call_site_handles_its_error() {
         assert!(total > 0, "{name} 应有调用点");
         assert_eq!(handled, total, "{name} 的每一处调用都必须与 if let Err( 在同一行");
     }
+    // WAL 只能经 wal_append 写：直接调用点的个数钉死，新增直写会让这里失败。
+    assert_eq!(src.matches("self.wal.append(").count(), 1, "WAL 追加只能经 wal_append 这一处");
+    assert_eq!(src.matches("self.wal.compact(").count(), 0, "daemon 不得直接触发压缩");
 }
 
 #[test]
@@ -519,4 +538,104 @@ fn watchers_are_re_attached_after_restart() {
         Some(aid),
         "退出记录必须落盘"
     );
+}
+
+/// 底座暂时连不上（agentd 还没起、socket 抖动）时等待线程必须重试，不能被悄悄丢掉。
+#[test]
+fn a_re_attached_watcher_survives_a_temporarily_unreachable_runtime() {
+    let dir = tmp("wait-retry");
+    let ws = dir.join("workspaces").join("wf");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    assert!(matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+    let aid = running_aid(call(&svc, workflow_create("wf-1", &ws)));
+    drop(svc); // 模拟重启
+
+    rt.fail_waits(aid, vec!["Io(\"Connection refused (os error 61)\")".into(); 2]);
+    let svc = boot(&dir, &rt);
+    svc.lock().unwrap().resume_watchers();
+    rt.exit(aid, 0);
+
+    let mut recorded = false;
+    for _ in 0..40 {
+        if svc.lock().unwrap().workflows.get("wf-1").and_then(|w| w.last_exit).is_some_and(|e| e.aid == aid) {
+            recorded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(recorded, "底座暂时不可达后，等待线程必须重试并记录退出");
+}
+
+/// 底座明确回答查无此 Agent 是终局错误：等待线程放弃并打印日志，工单不变。
+#[test]
+fn a_watcher_gives_up_when_the_agent_is_gone() {
+    let dir = tmp("wait-gone");
+    let ws = dir.join("workspaces").join("wf");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    assert!(matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+    let aid = running_aid(call(&svc, workflow_create("wf-1", &ws)));
+    drop(svc);
+
+    // 排两条：旧服务的等待线程与重接后的等待线程各取一条，两者都拿到终局错误。
+    // （旧线程可能还没走到 `wait` 就被排上了队列，所以不能只排一条。）
+    rt.fail_waits(aid, vec!["NoSuchAgent".into(); 2]);
+    let svc = boot(&dir, &rt);
+    svc.lock().unwrap().resume_watchers();
+    rt.exit(aid, 0); // 旧服务的等待线程升级弱引用失败后直接返回
+    std::thread::sleep(Duration::from_millis(300));
+    let g = svc.lock().unwrap();
+    assert!(g.workflows.get("wf-1").and_then(|w| w.last_exit).is_none(), "查无此 Agent 是终局错误，不得重试");
+    assert!(!g.is_halted());
+}
+
+/// 停机后等待线程不得再写：停机那次请求的内存变更没有落盘，不能被后来的写入带进快照。
+#[test]
+fn a_watcher_does_not_write_after_a_halt() {
+    let dir = tmp("halt-nowrite");
+    let ws = dir.join("workspaces").join("wf");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    // daemon 的压缩阈值是 32：先落 31 条（29 个空间 + 授权 + 工单），等待线程那条就是第 32 条。
+    for i in 0..29 {
+        let resp = call(&svc, FactoryRequest::SpaceCreate(space(&format!("dept-{i}"))));
+        assert!(matches!(resp, FactoryResponse::Ok), "第 {i} 条必须成功: {resp:?}");
+    }
+    let aid = running_aid(call(&svc, workflow_create("wf-1", &ws)));
+    let wal_path = dir.join("factory.state.wal.jsonl");
+    assert_eq!(
+        std::fs::read_to_string(&wal_path).unwrap().lines().count(),
+        31,
+        "等待线程的那条记录必须是第 32 条并触发压缩"
+    );
+
+    // 让 WAL 暂时写不进去：这次请求停机，内存领先磁盘。
+    std::fs::remove_file(&wal_path).unwrap();
+    std::fs::create_dir(&wal_path).unwrap();
+    let resp = call(
+        &svc,
+        FactoryRequest::TicketOpen {
+            id: "t-1".into(),
+            space_id: "dept-1".into(),
+            reporter: "bob".into(),
+            reporter_party: TicketParty::EndUser,
+            title: "t".into(),
+            detail: "d".into(),
+        },
+    );
+    assert_eq!(err_code(&resp), abi::EIO, "WAL 写失败必须返回 EIO: {resp:?}");
+    assert!(svc.lock().unwrap().is_halted());
+
+    // WAL 路径重新可用：等待线程此时醒来，不得再写任何东西。
+    std::fs::remove_dir(&wal_path).unwrap();
+    rt.exit(aid, 0);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let g = svc.lock().unwrap();
+    assert!(g.workflows.get("wf-1").and_then(|w| w.last_exit).is_none(), "停机后等待线程不得写工单");
+    let snap = std::fs::read_to_string(dir.join("factory.state.json")).unwrap_or_default();
+    assert!(!snap.contains("t-1"), "停机那次请求的内存变更不得被带进快照: {snap}");
+    let wal = std::fs::read_to_string(&wal_path).unwrap_or_default();
+    assert!(!wal.contains("WorkflowRecordExit"), "停机后等待线程不得写 WAL: {wal}");
 }

@@ -236,7 +236,7 @@ for (aid, rec) in recovered.tool_grants {
 
 ## 8. 重启恢复：监视线程
 
-新增 `pub fn resume_watchers(&mut self)`：对每个工单——状态为 `Running { aid }`，或 `AwaitingApproval { aid, .. }` 且 `last_exit` 不是该 aid——调用现有的 `watch_stage_agent(id, aid)`；`watched` 集合保证不重复起线程。`wait` 立即返回 `Err`（底座已无该 aid）时线程退出，工单不变。`main.rs` 在 `attach_watcher` 之后调用。
+新增 `pub fn resume_watchers(&mut self)`：对每个工单——状态为 `Running { aid }`，或 `AwaitingApproval { aid, .. }` 且 `last_exit` 不是该 aid——调用现有的 `watch_stage_agent(id, aid)`；`watched` 集合保证不重复起线程。底座明确回答查无此 Agent（ESRCH）等终局错误时线程退出并打印一行日志，工单不变；连接失败等暂时性错误按退避重试，上限 `WAIT_RETRY_MAX` 次，仍失败则放弃并打印日志。`main.rs` 在 `attach_watcher` 之后调用。
 
 ## 9. 测试
 
@@ -286,6 +286,11 @@ for (aid, rec) in recovered.tool_grants {
 - WAL 文件首次创建后不 fsync 父目录：进程崩溃不受影响，断电时可能丢第一条记录。本轮不修。
 - 真实进程测试里 factoryd 与测试同 uid 运行，不覆盖独立服务用户与属组的部署形态；macOS 取不到对端 pid，Tool Proxy 黑盒只在 Linux 容器门禁里跑。
 - 从“已停机”到进程退出之间，正在执行的请求（例如持锁的工具调用）会跑完；它之后的请求都被拒绝。
+- 审计列表重启重载只读 `audit.jsonl`，不读轮转后的 `audit.jsonl.1`；尾部窗口按行数取、不区分类型，突发大量 `tool_proxy` 记录会把治理审计挤出重载窗口。轮转文件里的记录仍在，合规取证不受影响。
+- 授权恢复依赖“agentd 的 aid 不复用”。aid 单调递增依赖 agentd 的运行时快照存活：`agentd/src/table.rs` 的 `adopt_live` 从快照恢复 `next_aid`，`agentd/src/runtime.rs` 的 `load_runtime` 在快照缺失或损坏时降级为空（`next_aid` 回到 1）。快照丢失后 aid N 可能被分配给另一个 Agent；暴露面限于工单登记为当前阶段 Agent 的 aid，其余授权在下次压缩时从快照里消失。
+- `token_add` 写 `tokens.toml` 失败仍返回 `EINVAL`、不停机（§2 非目标）。
+- 状态目录没有独占锁：两个 factoryd 实例、或旧实例停机写盘未完就拉起新实例时，WAL 追加与压缩可能交错。本轮不修。
+- `AssetRegister` 入库后回读为 `None` 时返回 `EINVAL`，内存领先磁盘且不停机；实际不可达（记录刚按该 id 插入），本轮不修。
 
 ## 11. 验证
 

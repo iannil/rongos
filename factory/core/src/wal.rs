@@ -332,8 +332,9 @@ impl FactoryWal {
         std::fs::rename(&tmp, &self.snapshot_path)?;
         fsync_parent(&self.snapshot_path)?;
 
-        // 步骤 3：清空 WAL（失败要报错，不吞）
-        let wf = OpenOptions::new().write(true).truncate(true).open(&self.wal_path)?;
+        // 步骤 3：清空 WAL（失败要报错，不吞）。文件若在步骤 1 与步骤 3 之间消失，
+        // 按 0600 新建一个空 WAL，而不是让压缩失败停机。
+        let wf = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&self.wal_path)?;
         wf.sync_all()?;
         Ok(())
     }

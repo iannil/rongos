@@ -2,11 +2,13 @@
 
 use abi::{AgentInfo, AgentState, ExitReason, ExitStatus, Request, Response};
 use factory_core::assets::{AssetKind, AssetRecord};
+use factory_core::governance::ActorRole;
 use factory_core::tickets::{TicketParty, TicketStatus};
 use factory_core::workflow::WorkItemStatus;
+use factoryd::auth::TokenStore;
 use factoryd::{FactoryRequest, FactoryResponse};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -30,6 +32,11 @@ fn sock_path(dir: &Path) -> PathBuf {
 }
 
 fn spawn_factoryd(dir: &Path) -> Child {
+    spawn_factoryd_with(dir, None)
+}
+
+/// `metrics_addr` 非空时同时拉起 HTTP 门户（`RONGOS_FACTORY_METRICS_ADDR`）；为空时不启动。
+fn spawn_factoryd_with(dir: &Path, metrics_addr: Option<&str>) -> Child {
     let uid = unsafe { libc::geteuid() };
     if uid != 0 {
         // 非 root：登记当前 uid 为 admin；root 时 uid 0 自带 Admin，不需要表。
@@ -39,8 +46,8 @@ fn spawn_factoryd(dir: &Path) -> Child {
         )
         .unwrap();
     }
-    Command::new(env!("CARGO_BIN_EXE_factoryd"))
-        .env("RONGOS_FACTORY_SOCK", sock_path(dir))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_factoryd"));
+    cmd.env("RONGOS_FACTORY_SOCK", sock_path(dir))
         .env("RONGOS_FACTORY_STATE", dir.join("factory.state.json"))
         .env("RONGOS_FACTORY_ACTORS", dir.join("actors.toml"))
         .env("RONGOS_FACTORY_TOKENS", dir.join("tokens.toml"))
@@ -50,14 +57,37 @@ fn spawn_factoryd(dir: &Path) -> Child {
         .env("RONGOS_PROC_DIR", dir.join("proc"))
         .env("RONGOS_GATEWAY_LEDGER", dir.join("ledger.json"))
         .env("RONGOS_SOCK", dir.join("agentd.sock"))
-        .env_remove("RONGOS_FACTORY_METRICS_ADDR")
         .env_remove("RONGOS_FACTORY_SOCK_GROUP")
-        .env_remove("RONGOS_WORKER_BUNDLE")
-        .stdin(Stdio::null())
+        .env_remove("RONGOS_WORKER_BUNDLE");
+    match metrics_addr {
+        Some(addr) => cmd.env("RONGOS_FACTORY_METRICS_ADDR", addr),
+        None => cmd.env_remove("RONGOS_FACTORY_METRICS_ADDR"),
+    };
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("拉起 factoryd")
+}
+
+/// 绑定 127.0.0.1:0 取一个空闲端口后立即释放。
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// HTTP 门户在 UDS 套接字之后才绑定：连不上就重试到超时。
+fn connect_http(port: u16) -> std::net::TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => return s,
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("HTTP 门户在 10 秒内没有监听 127.0.0.1:{port}: {e}"),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -468,4 +498,37 @@ fn restored_grant_is_visible_to_the_tool_proxy_after_sigkill() {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// `/metrics` 自己就能触发停机（认证失败的审计写不进去）：写完 503 后进程必须退出，
+/// 不能停在“已停机”状态继续活着。
+#[test]
+fn metrics_halt_answers_503_then_the_process_exits() {
+    let dir = tmp("metrics-halt");
+    // HTTP 门户要求令牌表非空（空表时拒绝启动）：先写一个 0600 的令牌表。
+    let mut store = TokenStore::empty();
+    store.insert("h1-metrics-token", "h1-test".into(), ActorRole::Admin).unwrap();
+    store.save(&dir.join("tokens.toml")).unwrap();
+
+    let port = free_port();
+    let mut child = spawn_factoryd_with(&dir, Some(&format!("127.0.0.1:{port}")));
+    wait_ready(&dir);
+    // 让审计日志写不进去：把 audit.jsonl 换成同名目录。
+    let audit = dir.join("audit.jsonl");
+    let _ = std::fs::remove_file(&audit);
+    std::fs::create_dir(&audit).unwrap();
+
+    // 令牌无效：认证失败的审计写失败 → 停机 → 503。
+    let mut s = connect_http(port);
+    s.write_all(
+        b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    assert!(resp.contains("503"), "审计写失败导致停机时 /metrics 必须回 503: {resp}");
+
+    let status = wait_exit(&mut child, 10);
+    let stderr = stderr_of(&mut child);
+    assert_eq!(status.code(), Some(1), "必须以退出码 1 结束: {status:?}\n{stderr}");
 }

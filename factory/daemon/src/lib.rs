@@ -18,7 +18,7 @@ use factory_core::metrics::{
     PricingEstimate, PricingRequest,
 };
 use factory_core::roles::{profile_for, RoleKind, Stage};
-use factory_core::runtime::RuntimeClient;
+use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
 use factory_core::space::{cap_quota, Space, SpaceStore};
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
 use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp, ToolGrantRecord};
@@ -54,6 +54,11 @@ pub const DEFAULT_TOKENS_PATH: &str = "/etc/rongos/factory/tokens.toml";
 
 /// 启动时从审计日志尾部读回的最大行数。
 const AUDIT_TAIL_LINES: usize = 2 * AUDIT_MEM_CAP;
+
+/// 退出等待的重试上限与退避：底座暂时连不上时（agentd 还没起、socket 抖动）不能把等待线程悄悄丢掉。
+const WAIT_RETRY_MAX: u32 = 30;
+const WAIT_RETRY_BASE_MS: u64 = 200;
+const WAIT_RETRY_CAP_MS: u64 = 5_000;
 
 pub fn factory_sock_path() -> String {
     std::env::var("RONGOS_FACTORY_SOCK")
@@ -530,7 +535,22 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let runtime = self.runtime.clone();
         let id = id.to_string();
         std::thread::spawn(move || {
-            let result = runtime.wait(aid);
+            let mut attempt = 0u32;
+            let result = loop {
+                match runtime.wait(aid) {
+                    Ok(st) => break Ok(st),
+                    Err(msg) if wait_error_is_transient(&msg) && attempt < WAIT_RETRY_MAX => {
+                        attempt += 1;
+                        let delay = (WAIT_RETRY_BASE_MS << (attempt - 1).min(5)).min(WAIT_RETRY_CAP_MS);
+                        // 服务已经销毁：不再重试。
+                        if weak.upgrade().is_none() {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                    }
+                    Err(msg) => break Err(msg),
+                }
+            };
             let Some(svc) = weak.upgrade() else { return };
             let mut g = svc.lock().unwrap();
             match result {
@@ -541,7 +561,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         std::process::exit(1);
                     }
                 }
-                Err(_) => {
+                Err(msg) => {
+                    eprintln!("factoryd: 阶段 Agent aid={aid} 的退出等待结束: {msg}");
                     g.watched.remove(&aid);
                 }
             }
@@ -573,6 +594,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     /// WAL 写失败返回 `Err`（服务已停机）。
     fn record_stage_exit(&mut self, id: &str, aid: Aid, st: ExitStatus) -> Result<(), String> {
         self.watched.remove(&aid);
+        // 已停机：不再写任何东西。停机那次请求的内存变更没有落盘，不能被后来的写入带进快照。
+        if self.is_halted() {
+            return Ok(());
+        }
         let Some(w) = self.workflows.get(id) else { return Ok(()) };
         let current = match w.status {
             WorkItemStatus::Running { aid: cur } | WorkItemStatus::AwaitingApproval { aid: cur, .. } => cur,

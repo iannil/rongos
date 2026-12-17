@@ -140,7 +140,13 @@ where
                 let (method, path, authorization, body) = read_http(&mut s);
                 match (method.as_str(), path.as_str()) {
                     ("GET", "/") | ("GET", "/index.html") => {
-                        write_http(&mut s, "200 OK", "text/html; charset=utf-8", PORTAL_HTML);
+                        let halted = svc.lock().unwrap().is_halted();
+                        if halted {
+                            write_http(&mut s, "503 Service Unavailable", "text/plain; charset=utf-8", "halted\n");
+                        } else {
+                            write_http(&mut s, "200 OK", "text/html; charset=utf-8", PORTAL_HTML);
+                        }
+                        exit_if_halted(&svc);
                         return;
                     }
                     ("GET", "/healthz") => {
@@ -150,6 +156,7 @@ where
                         } else {
                             write_http(&mut s, "200 OK", "text/plain; charset=utf-8", "ok\n");
                         }
+                        exit_if_halted(&svc);
                         return;
                     }
                     ("GET", "/metrics") => {
@@ -165,6 +172,7 @@ where
                                 } else {
                                     write_http(&mut s, "401 Unauthorized", "application/json", &body);
                                 }
+                                exit_if_halted(&svc);
                                 return;
                             }
                         };
@@ -172,6 +180,7 @@ where
                         if let Some(text) = text {
                             write_http(&mut s, "200 OK", "text/plain; version=0.0.4; charset=utf-8", &text);
                         }
+                        exit_if_halted(&svc);
                         return;
                     }
                     _ => {}
@@ -215,7 +224,13 @@ where
                             .map_err(|e| format!("PricingRequest JSON 非法: {e}"))
                     }
                     _ => {
-                        write_http(&mut s, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
+                        let halted = svc.lock().unwrap().is_halted();
+                        if halted {
+                            write_http(&mut s, "503 Service Unavailable", "application/json", "{\"error\":\"halted\"}");
+                        } else {
+                            write_http(&mut s, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
+                        }
+                        exit_if_halted(&svc);
                         return;
                     }
                 };

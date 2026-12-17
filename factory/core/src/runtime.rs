@@ -55,6 +55,13 @@ impl RuntimeClient for LocalLibrongosClient {
     }
 }
 
+/// `wait` 的错误文本是否属于"底座暂时不可达"（连接失败、读写中断），值得重试。
+/// `LocalLibrongosClient` 把 `librongos::AbiError` 用 `{e:?}` 转成字符串：
+/// `Io("…")` 是暂时性错误；`NoSuchAgent` / `Permission` / `Invalid` / `Again` 是终局错误。
+pub fn wait_error_is_transient(msg: &str) -> bool {
+    msg.starts_with("Io(")
+}
+
 /// 内存 Mock 客户端（用于控制面单测与离线验收）
 #[derive(Default)]
 pub struct MockRuntimeClient {
@@ -188,5 +195,21 @@ mod tests {
         rt.log_texts.lock().unwrap().insert(1, "日志".into());
         assert_eq!(rt.logs(1, 40).unwrap(), "日志");
         assert!(rt.logs(2, 40).is_err());
+    }
+
+    #[test]
+    fn wait_errors_are_split_into_transient_and_final() {
+        // `LocalLibrongosClient` 把 `librongos::AbiError` 用 `{e:?}` 转成字符串：五个变体都钉住。
+        let cases = [
+            (librongos::AbiError::Io("Connection refused".into()), true),
+            (librongos::AbiError::NoSuchAgent, false),
+            (librongos::AbiError::Permission, false),
+            (librongos::AbiError::Invalid, false),
+            (librongos::AbiError::Again, false),
+        ];
+        for (e, transient) in cases {
+            let msg = format!("{e:?}");
+            assert_eq!(wait_error_is_transient(&msg), transient, "{msg}");
+        }
     }
 }
