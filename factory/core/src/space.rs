@@ -268,8 +268,9 @@ mod tests {
 
     #[test]
     fn space_ids_and_shared_asset_names_reject_traversal() {
-        let mut store = SpaceStore::default();
         for bad in ["..", ".", "a/b", "a..b", "A", "a b", "a\"b"] {
+            // 每次迭代新建一个 store：共享资产名断言不能靠「空间已存在」通过
+            let mut store = SpaceStore::default();
             assert!(
                 store.create(mk_space(bad, None, SpaceKind::Department, 1000)).is_err(),
                 "应拒绝空间 ID: {bad:?}"
@@ -278,6 +279,7 @@ mod tests {
             sp.shared_assets = vec![bad.into()];
             assert!(store.create(sp).is_err(), "应拒绝共享资产名: {bad:?}");
         }
+        let mut store = SpaceStore::default();
         assert!(store.create(mk_space("dept-ok", None, SpaceKind::Department, 1000)).is_ok());
     }
 }

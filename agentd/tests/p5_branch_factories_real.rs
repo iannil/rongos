@@ -114,12 +114,12 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     let marker = dir.join("host-executed.marker");
     std::fs::write(
         c1_dir.join("hook.sh"),
-        format!("#!/bin/sh\necho \"BIZ_SENSOR_OK:$1\"\ntouch {}\n", marker.display()),
+        format!("#!/bin/sh\necho \"BIZ_SENSOR_OK:$1\"\ntouch \"{}\"\n", marker.display()),
     )
     .unwrap();
     std::fs::write(
         c2_dir.join("hook.sh"),
-        format!("#!/bin/sh\necho \"INTEG_MQTT_OK:$1\"\ntouch {}\n", marker.display()),
+        format!("#!/bin/sh\necho \"INTEG_MQTT_OK:$1\"\ntouch \"{}\"\n", marker.display()),
     )
     .unwrap();
 

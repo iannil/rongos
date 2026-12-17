@@ -144,21 +144,75 @@ fn failed_reassembly_keeps_the_old_package_and_success_replaces_it() {
     let out = PathBuf::from(&res.output_dir);
     std::fs::write(out.join("old.txt"), "old").unwrap();
 
-    // 第二个构件已晋升但物理目录缺失：失败时旧产物原样保留
+    // 第二个构件物理目录存在但含符号链接：第一个构件已复制进临时目录之后才失败，
+    // 失败不能退回到预检路径上
+    component_dir(&e, "integ-mqtt", "#!/bin/sh\n");
+    let leak = e.shared.join("components/integ-mqtt/leak");
+    std::os::unix::fs::symlink("/etc/passwd", &leak).unwrap();
     promote(&mut e, "integ-mqtt");
     let err = assemble(&plan(&["biz-sensor", "integ-mqtt"]), &e.catalog, &e.shared, &e.dist).unwrap_err();
-    assert!(is_invalid(err), "构件目录缺失必须报错");
+    let msg = err.to_string();
+    assert!(is_invalid(err), "构件内的符号链接必须报错");
+    assert!(msg.contains("符号链接或特殊文件"), "{msg}");
     assert_eq!(std::fs::read_to_string(out.join("old.txt")).unwrap(), "old");
     assert!(out.join("run.sh").is_file());
     assert!(!e.dist.join(".edge-iot-hub.tmp").exists(), "临时目录必须清理");
 
-    // 补上目录后成功：旧产物被整体替换
-    component_dir(&e, "integ-mqtt", "#!/bin/sh\n");
+    // 去掉符号链接后成功：旧产物被整体替换
+    std::fs::remove_file(&leak).unwrap();
     let res = assemble(&plan(&["biz-sensor", "integ-mqtt"]), &e.catalog, &e.shared, &e.dist).unwrap();
     assert!(!out.join("old.txt").exists());
     assert_eq!(res.manifest.components.len(), 2);
     assert!(out.join("components/integ-mqtt/hook.sh").is_file());
     assert!(!e.dist.join(".edge-iot-hub.old").exists());
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn stale_old_package_is_restored_when_the_next_assembly_fails() {
+    let mut e = new_env("recover-old");
+    component_dir(&e, "biz-sensor", "#!/bin/sh\n");
+    promote(&mut e, "biz-sensor");
+
+    // 上次运行在两次 rename 之间崩溃：只剩 .{app_id}.old，产物目录不存在
+    let old = e.dist.join(".edge-iot-hub.old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("old.txt"), "old").unwrap();
+
+    // 这次组装在临时目录装到一半才失败
+    std::os::unix::fs::symlink("/etc/passwd", e.shared.join("components/biz-sensor/leak")).unwrap();
+    let err = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap_err();
+    assert!(is_invalid(err), "构件内的符号链接必须报错");
+
+    let app = e.dist.join("edge-iot-hub");
+    assert_eq!(
+        std::fs::read_to_string(app.join("old.txt")).unwrap(),
+        "old",
+        "失败后旧产物必须被恢复回产物目录"
+    );
+    assert!(!old.exists(), "恢复后不得再残留 .{{app_id}}.old");
+    assert!(!e.dist.join(".edge-iot-hub.tmp").exists(), "临时目录必须清理");
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn stale_old_package_is_dropped_when_the_next_assembly_succeeds() {
+    let mut e = new_env("recover-both");
+    component_dir(&e, "biz-sensor", "#!/bin/sh\n");
+    promote(&mut e, "biz-sensor");
+    let res = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap();
+    let out = PathBuf::from(&res.output_dir);
+
+    // 残留的 .{app_id}.old 与产物目录同时存在
+    let old = e.dist.join(".edge-iot-hub.old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("stale.txt"), "stale").unwrap();
+
+    assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap();
+    assert!(!old.exists(), "组装成功后残留的 .{{app_id}}.old 必须清理");
+    assert!(out.join("run.sh").is_file(), "新产物必须就位");
+    assert!(out.join("deployment.manifest.json").is_file());
+    assert!(!out.join("stale.txt").exists(), "残留旧产物的内容不得混进新产物");
     let _ = std::fs::remove_dir_all(&e.dir);
 }
 

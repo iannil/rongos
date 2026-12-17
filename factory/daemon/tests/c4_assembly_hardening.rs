@@ -122,7 +122,7 @@ fn self_verified_registration_cannot_assemble_until_promoted_and_host_runs_nothi
     let marker = dir.join("host-executed.marker");
     let comp = dir.join("shared/components/biz-sensor");
     std::fs::create_dir_all(&comp).unwrap();
-    std::fs::write(comp.join("hook.sh"), format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+    std::fs::write(comp.join("hook.sh"), format!("#!/bin/sh\ntouch \"{}\"\n", marker.display())).unwrap();
 
     let mut svc = new_service(&dir);
     assert!(matches!(
@@ -143,6 +143,10 @@ fn self_verified_registration_cannot_assemble_until_promoted_and_host_runs_nothi
     // 未晋升：落盘组装被拒
     let resp = call(&mut svc, OPS, FactoryRequest::AssemblyExecute { plan: plan("dept-a") });
     assert_eq!(err_code(&resp), Some(abi::EINVAL), "{resp:?}");
+    assert!(
+        dir.join("spaces").join("dept-a").join("dist").exists() == false,
+        "被拒的组装不得创建 dist 目录"
+    );
 
     // 只有 Architect 能晋升
     let resp = call(&mut svc, DEV, FactoryRequest::AssetPromote { id: "biz-sensor".into() });
@@ -203,6 +207,10 @@ fn unsafe_identifiers_are_rejected_and_unknown_space_is_not_found() {
     ));
     let resp = call(&mut svc, OPS, FactoryRequest::AssemblyExecute { plan: plan("no-such-space") });
     assert_eq!(err_code(&resp), Some(abi::ESRCH), "{resp:?}");
+    assert!(
+        dir.join("spaces").join("no-such-space").join("dist").exists() == false,
+        "被拒的组装不得创建 dist 目录"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
