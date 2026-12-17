@@ -131,6 +131,38 @@
         assert!(recovered.spaces.get("dept-load").is_some(), "损坏行之前的记录必须恢复");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn load_tolerates_a_tail_truncated_inside_a_multibyte_character() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-load-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let sp = Space {
+            id: "dept-utf8".into(),
+            name: "P1 部门".into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota::unspecified(),
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        };
+        state.spaces.create(sp.clone()).unwrap();
+        wal.append(&state, &FactoryWalOp::SpaceCreate(sp)).unwrap();
+
+        // 模拟 kill -9：尾行在多字节字符中间被截断（"部" 的 UTF-8 是 E9 83 A8，只留前两个字节）
+        let mut f = OpenOptions::new().append(true).open(wal.wal_path()).unwrap();
+        f.write_all(b"{\"SpaceCreate\":{\"id\":\"dept-x\",\"name\":\"\xe9\x83").unwrap();
+        drop(f);
+
+        let recovered = FactoryWal::new(snap_path, 100)
+            .load()
+            .expect("多字节截断的尾行按单行损坏跳过，不得拒绝启动");
+        assert!(recovered.spaces.get("dept-utf8").is_some(), "损坏行之前的记录必须恢复");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 ```
 
 - [ ] **Step 2: 运行，确认失败**
@@ -182,11 +214,13 @@ impl std::fmt::Display for WalLoadError {
                 return Err(WalLoadError::SnapshotRead { path: self.snapshot_path.clone(), source })
             }
         };
-        let text = match std::fs::read_to_string(&self.wal_path) {
-            Ok(text) => text,
+        // 按字节读、逐行 lossy 解码：尾行在多字节字符中间被截断时只损坏这一行，不得让整个 WAL 读不出。
+        let bytes = match std::fs::read(&self.wal_path) {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(snap),
             Err(source) => return Err(WalLoadError::WalRead { path: self.wal_path.clone(), source }),
         };
+        let text = String::from_utf8_lossy(&bytes);
         for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -210,7 +244,7 @@ impl std::fmt::Display for WalLoadError {
 - [ ] **Step 4: 运行 core 测试，确认通过**
 
 Run: `cargo test -p factory-core --offline wal::tests`
-Expected: PASS（6 个测试）。
+Expected: PASS（7 个测试）。
 
 - [ ] **Step 5: 让 daemon 构造返回 `Result`（此时还没有测试，先让树能编译）**
 
@@ -527,7 +561,7 @@ fn corrupt_snapshot_makes_factoryd_refuse_to_start() {
 - [ ] **Step 9: 运行全部本地测试**
 
 Run: `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline`
-Expected: 全部通过（基线 95 个 + 本任务新增 5 个：core 3、进程内 1、真实进程 1；`h1_crash_recovery` 会由 cargo 自动构建 `factoryd` 可执行文件）。
+Expected: 全部通过（基线 95 个 + 本任务新增 6 个：core 4、进程内 1、真实进程 1；`h1_crash_recovery` 会由 cargo 自动构建 `factoryd` 可执行文件）。
 
 - [ ] **Step 10: 提交**
 
