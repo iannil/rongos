@@ -1,0 +1,164 @@
+# rongos 应用层生产就绪审计报告
+
+> 日期：2026-12-17  
+> 审计对象：工作区中未提交的应用层实现（`factory/*`、底座 A1 增量、`agentd/tests/a1_labels_mounts.rs` 与 `p2_*`–`p5_*`、`deploy/tools.d/`）  
+> 代码基线：`master` HEAD `63ff042`，应用层改动全部未提交  
+> 结论：**NO-GO，应用层不具备生产发布条件**  
+> 关联文档：[生产级路线图（P1–P6）](../plans/2026-12-17-rongos-app-production-roadmap.md) · [应用层架构设计](../specs/2026-12-17-rongos-application-layer-design.md)
+
+---
+
+## 1. 结论
+
+应用层未达到生产就绪。`factory/*` 是一套能跑通端到端演示的原型：五态流水线、DEEP 审批门禁，Tool Proxy、Web 门户都有真实进程参与的集成测试，本机 19 个单元测试全部通过。但它存在三个阻断级安全缺陷，持久化与并发方面有多处高危问题，运维交付（P6）完全未开始。路线图 P1–P5 的勾选与代码实际能力不符，已按本报告修订。
+
+底座 v0.3.0 是已发布并经 M1–M13 验收的部分，不在本轮重审范围。
+
+## 2. 范围与方法
+
+### 2.1 审计范围
+
+- 应用层全部源码：`factory/core`（8 个模块）、`factory/toolbus`（注册表、Tool Proxy、2 个 MCP Server）、`factory/daemon`（服务、HTTP、凭据、CLI）、`factory/web`。合计约 5,600 行。
+- 底座 A1 增量 diff：`abi`、`agentd`（`sandbox.rs`、`spawn.rs`、`table.rs`、`runtime.rs`、`server.rs`、`procexport.rs`、`checkpoint.rs`）、`gateway/src/ledger.rs`、`agents/worker/src/main.rs`。
+- 6 个集成测试（约 1,270 行）与测试夹具 `agentd/tests/common/mod.rs`。
+- `Makefile`、`.github/workflows/ci.yml`、`deploy/`（安装脚本、systemd 单元、`tools.d/`）。
+
+### 2.2 实际执行的验证
+
+| 验证 | 环境 | 结果 |
+|---|---|---|
+| `cargo test -p factory-core -p factory-toolbus -p factoryd --offline` | macOS 本机 | 19 个测试全部通过 |
+| 本机运行 `rongos-mcp-tools`，经 `tools/call` 调用 `run_tests`，命令为 `id -un; cat /etc/hosts \| head -1` | macOS 本机 | 返回宿主用户 `rong.zhu` 与 `/etc/hosts` 首行 |
+| 源码静态阅读 | — | 见第 4–6 节 |
+
+### 2.3 未执行的验证
+
+- Linux 集成测试 `a1_labels_mounts`、`p2_*`–`p5_*` 未重跑。仓库内没有这些测试的日志存档，路线图记录的 2026-12-17 实测结果无法核对。
+- 未运行真实上游 LLM。
+- 未重审底座 M1–M13。
+
+## 3. 路线图门禁逐项对照
+
+| 阶段 | 路线图原状态 | 实际证据 | 判定 |
+|---|---|---|---|
+| P1 | 3 项全勾 | `ro_mounts` 真 EROFS 测试存在，特权运行无日志存档；RBAC 测试只验证“自称的角色被拒”；恢复测试是单测里 `drop` 服务，只校验一个空间 | 未达成 |
+| P2 | 3 项全勾 | 真实 agentd / gateway / factoryd / worker 跑通，但上游是测试内的脚本 SSE 服务；测试未设 `RONGOS_SANDBOX=1`；resume 在同一 agentd 进程内完成；子进程池、超时熔断未实现 | 部分达成 |
+| P3 | 3 项全勾 | 五态 5 个槽位指向同一个 342 行二进制；热替换测试中没有在跑 Agent | 未达成 |
+| P4 | 2 项全勾 | 门户只有 10 个读接口和 2 个写接口；角色取自请求头；定价校准是全局均值对半混合 | 未达成 |
+| P5 | 3 项全勾 | 勾选项按字面通过，但阶段目标（可启动固件、真实部署引擎）未达成；晋升门禁可绕过 | 未达成 |
+| P6 | 未勾 | 无 systemd 单元、无安装升级脚本、无压测、无红队、CI 未覆盖 | 未开始 |
+
+## 4. 阻断级问题
+
+### C1 · Tool Proxy 是沙箱逃逸通道
+
+**现象**：沙箱内 Agent 的工具调用会变成宿主上的任意命令执行。
+
+**调用链**：`agents/worker/src/main.rs:251`（`mcp_call` 工具，`slot` / `method` / `arguments` 全部由 LLM 给出）→ `factory/daemon/src/lib.rs:621` → `factory/toolbus/src/proxy.rs:290` → `factory/toolbus/src/bin/rongos-mcp-tools.rs:134`（`/bin/sh -c <command>`）。
+
+**细节**：
+
+- 命令以 factoryd 的身份在宿主执行，没有沙箱、cgroup、超时或 Token 预算。
+- 槽位授权不限制方法。任何指向 `rongos-mcp-tools` 的槽位都能调用 `run_tests`。`deploy/tools.d/` 的 5 个槽位都指向这个二进制，所以 ai-req、ai-design、ai-code、ai-test、ai-observe 都能触发，包括 `allow_exec=false` 的角色。
+- `ToolPolicy.read_only` 与 `default_tokens` 在代码中从未被强制。
+- 同一二进制里 `health_probe`（`rongos-mcp-tools.rs:168`）是宿主侧 SSRF，`emb_package_firmware`（`:199`）接受任意绝对路径读取并可写出 `--root`，`arch_validate`（`:79`）未规范化路径。
+
+**证据**：本机向 `rongos-mcp-tools` 发送 `tools/call`（`run_tests`），返回 `stdout: "rong.zhu\n##\nOUTSIDE_ROOT_READ_OK"`，即以宿主用户身份执行了命令并读到 `--root` 之外的文件。
+
+**影响**：底座 M5 验收过的四层防线（路径防逃逸、降权、0600 密钥、零外网）被这条路径整体绕过，提示注入即可触发。
+
+**修复状态（2026-12-17，分支 `fix/c1-tool-proxy-capability-model`，未合并、未推送）**
+
+已修：
+
+- 宿主侧不再有执行命令的工具。`run_tests` 与 `git_status` 已删除，两个 MCP Server 里没有 `std::process::Command`。
+- 插件注册时必须声明方法清单（名称、读写类型、路径参数、URL 参数与白名单、参数 schema），不合规的清单注册即被拒；`read_only` 插件不能声明写方法。
+- 每次调用依次检查：槽位授权、插件存在、审批要求、方法已声明、参数合 schema、路径参数限制在 root 内（按最深的存在祖先规范化）、URL 参数在白名单前缀内、超时。任一步不过就拒绝并写审计。
+- root 只有两种：workspace 或绝对路径。workspace 必须是 `RONGOS_WORKSPACES_ROOT`（默认 `/var/lib/rongos/workspaces`）之下的真实目录，不能是根本身。
+- stdio 调用受 `default_wall_ms` 约束，超时后杀掉工具的整个进程组。健康检查会核对服务端是否真的暴露了声明的方法。
+- 审计记录方法名、参数 SHA-256 与拒绝原因；路径与 URL 的拒绝说明只写参数名，不写原值。
+
+验证（均为实际运行）：
+
+| 验证 | 结果 |
+|---|---|
+| macOS 本机：`factory-toolbus` 15 单元 + `health_check` 2 + `tool_binaries` 5，`factoryd` 6 单元 + C1 回归 1，`agent-worker` 4 | 33 个全部通过 |
+| Linux 容器 `make test-cargo`（x86_64-unknown-linux-musl） | 146 个通过，0 失败；含 C1 回归与 `p2_*`–`p5_*` 五个集成测试 |
+| C1 回归（`factory/daemon/tests/c1_tool_proxy_capability.rs`，经真实 factoryd UDS） | `run_tests`、`git_status`、越界路径、另一 Agent 的 workspace、非法参数、未授权槽位与 aid 全部被拒；合法调用成功；审计不含参数原文 |
+
+日志在 `evidence/c1-make-test-cargo-2026-12-17.log`（通过）。前两次失败运行的日志保留为 `...-run1-timeout-failed.log`（超时未杀孙进程）与 `...-run2-bin-dir-failed.log`（容器内工具二进制定位）。
+
+仍未解决：
+
+- 工具进程仍以 factoryd 的身份在宿主运行，没有进沙箱。把它作为受管 Agent 运行是后续设计。
+- 代理侧规范化路径与工具打开文件之间存在 TOCTOU 窗口。工具侧会再查一次，但两次检查之间文件可以被替换。
+- fixed root 的内容对所有 Agent 可见。
+- H2 的全局锁未动：工具调用仍在服务锁内执行。
+- C2、C3 未动。CI 仍不构建 `factory-toolbus`。
+
+行为变化：workspace 传 `RONGOS_WORKSPACES_ROOT` 本身会被 factoryd 拒绝，必须用其下的子目录。
+
+### C2 · 控制面没有认证，角色由调用方自称
+
+**现象**：UDS 与 HTTP 两个入口都信任调用方声明的角色。
+
+- UDS：`factory/daemon/src/main.rs:50` 直接读取请求里的 `actor_role`。`SO_PEERCRED` 只在 ToolProxy 请求上用于 PID→AID 校验（`lib.rs:407`）。套接字绑定后未设权限（`main.rs:27`）。沙箱内 Agent 可以连接该套接字，`p2_factory_real_mcp.rs` 里的 worker 正是这样连接的。
+- HTTP：`factory/daemon/src/http.rs:65` 从 `X-Rongos-Role` 头取角色，没有凭证校验，没有 TLS。
+- `factoryctl` 的角色来自环境变量 `RONGOS_ACTOR_ROLE`。
+
+**影响**：沙箱内 Agent 自称 Admin 即可创建空间、注册工具，审批门禁、晋升资产，还能派发任意 workspace 的 Agent。P1 门禁“消除任何绕过 RBAC 的写操作”与 P4 门禁“强制 RBAC”只在“自称角色”的层面成立。
+
+### C3 · 审批门禁不由流程强制
+
+**现象**：五态流转不受门禁约束。
+
+- `workflow_advance`（`lib.rs:1048`）不检查当前阶段是否需要审批，不检查 Agent 退出状态，也不等待 Agent 结束。`RoleProfile.requires_approval`（`roles.rs:62`）在生产代码中从未被读取。
+- 推进时只吊销上一阶段 Agent 的工具授权，不终止进程（`lib.rs:1076`）。审批恢复后立即推进到下一阶段（`lib.rs:1006`），被恢复的 Agent 随即失去工具授权。
+- 阶段提示只有工单 ID 与标题（`lib.rs:1081`），不含描述、产物与前序上下文。
+
+**影响**：Developer 角色可以把工单推进到 Completed，不经过任何门禁，也不要求 Agent 做过任何事。P2 测试通过是因为测试脚本自己调用 `WorkflowPauseForGate` 并逐个等待 Agent。
+
+## 5. 高危问题
+
+| 编号 | 问题 | 位置 |
+|---|---|---|
+| H1 | 快照损坏时静默回退为空状态；11 处 WAL 写入错误被 `let _ =` 吞掉；工具授权与审计列表仅在内存，重启即失 | `wal.rs:115`、`lib.rs:695` 等、`proxy.rs:217` |
+| H2 | MCP stdio 调用无超时，且在全局服务锁内执行，一个挂死的工具会阻塞整个控制面；`default_wall_ms` 只对 HTTP 生效 | `proxy.rs:114`、`main.rs:51` |
+| H3 | HTTP 无认证、连接无超时、每连接一线程且无上限；门户用未转义的 `innerHTML` 渲染 API 数据，存在存储型 XSS | `http.rs:100`、`web/index.html:132` |
+| H4 | `valid_id` 允许 `..`（空间 ID 与共享资产名）；`app_id` 未校验却先 `remove_dir_all`；`workspace` 已限制在 workspaces root 内的真实目录（已修）；`shared_verified` 可在注册时由调用方直接置真 | `space.rs:39`、`assembler.rs:50`、`lib.rs:793`、`assets.rs:21` |
+| H5 | 空间配额只是单 Agent 上限，没有部门级预算池与派发前余额校验 | `lib.rs:802` |
+
+## 6. 中等问题
+
+- **M1 定价**：“历史校准”是估算值与全局平均的对半混合（`metrics.rs:113`），单价由调用方传入。没有分位数、阶段耗时、一次通过率、复用率、预算水位。
+- **M2 工具链**：所谓真实后端是子串检索、关键词存在性检查、4 条规则的密钥扫描、`sh -c`、HTTP GET。Git/Issue、依赖漏洞与静态扫描、三库与制品库、流水线、测试报告解析、性能压测、发布器都没有接入。
+- **M3 分厂**：所谓固件包是 worker ELF 的拷贝加 `SHA256SUMS` 和 `ab-slot.json`，没有交叉编译、QEMU、启动与回滚验证。分厂 B 的“应用”是回显脚本，部署引擎只有清单里的一个布尔值（`lines.rs:98`）。构件无 SHA-256 校验与版本兼容检查。组装与 `hook.sh` 以 factoryd 身份在宿主运行（`assembler.rs:101`）。
+- **M4 六类助手**：角色提示是 worker 里的一句话（`main.rs:338`），无结构化输出校验。
+- **M5 审计**：内存审计列表无限增长；每次请求只落盘最后一条工具审计，`ListTools` 会重复写入上一条（`lib.rs:624`）。
+- **M6 P2 证据**：脚本 LLM、未开沙箱。P2 工程项 4 的“真实需求、编码改文件、跑 cargo test”场景没有跑过。
+- **M7 门户**：缺工单创建/推进/挂起、任务派发、运行工单生命周期、资产注册/晋升/检索、工具注册/重载、审计页、Agent 树与日志终端。P4 测试用手写账本和预置工单。
+- **M8 运维**：版本为 0.1.0。`ci.yml` 不构建 `factory-toolbus`，提交后 p2 / p3 / p5 会因缺二进制失败。
+
+## 7. 底座 A1 增量
+
+| 能力 | 实现 | 状态 |
+|---|---|---|
+| `labels` | 键值校验、透传至 `AgentInfo` 与 `/proc/fs/agents/<aid>`、随 `Register` 送入 gateway | 实现完整 |
+| `ro_mounts` | fork 前 canonicalize 源路径并要求位于共享根内，要求 `isolate_mnt`，`MS_BIND` 后二次 `MS_REMOUNT\|MS_RDONLY`，fail-closed | 实现完整；`create_dir_all` 在宿主命名空间创建 `/mnt/rongos/<asset>`，会在宿主留下目录 |
+| 账本归集 | `space_tokens` 按 `rongos.space` 标签在 debit 时累加 | 实现完整 |
+
+三项都在工作区未提交。`a1_labels_mounts.rs` 的真 EROFS 断言由 `P1_REQUIRE_REAL_EROFS=1` 门控（`:141`），非特权容器下会走 fail-closed 分支直接通过。路线图声称的特权实测没有日志存档，本轮未复跑。
+
+## 8. 文档与工程状态
+
+- 路线图第 0 节原先写“原型骨架、无强制 RBAC、无持久化”，与 P1–P5 全勾自相矛盾。按代码看，第 0 节更接近实情，勾选项反映的是“按字面写的测试通过”。
+- 应用层全部改动未提交，CI 从未运行过这些代码。
+- 仓库内没有 P1–P5 任何门禁的日志或命令输出存档，不满足路线图的最终发版判定条件。
+
+## 9. 建议的发布前门槛
+
+1. **C1**：能力模型已落地（方法级授权、schema 校验、root 约束、超时）。工具进沙箱作为受管 Agent 运行是后续工作。
+2. **C2**：UDS 用 `SO_PEERCRED` 的 uid 映射到角色，不接受自称，并收紧套接字权限。HTTP 加认证，默认只监听 loopback。
+3. **C3**：阶段推进由服务端状态机驱动，检查 Agent 退出码，强制门禁，终止或收口上一阶段 Agent。
+4. **H1–H3**：持久化错误处理与恢复测试（真实 `kill -9`）、工具调用超时与隔离、HTTP 加固与门户转义。
+5. **P6**：安装升级、压测、红队、双架构 CI 与日志存档。
