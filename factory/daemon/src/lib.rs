@@ -109,6 +109,10 @@ pub enum FactoryRequest {
         id: String,
         reason: String,
     },
+    /// 重试当前阶段：终止旧 Agent，用同一阶段提示重新派发
+    WorkflowRetryStage {
+        id: String,
+    },
     // —— 共享资源库 ——
     AssetRegister(AssetRecord),
     AssetPromote { id: String },
@@ -225,7 +229,8 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Some((Action::MetricsRead, "workflow:read".into()))
         }
         FactoryRequest::WorkflowAdvance { id, .. }
-        | FactoryRequest::WorkflowPauseForGate { id, .. } => {
+        | FactoryRequest::WorkflowPauseForGate { id, .. }
+        | FactoryRequest::WorkflowRetryStage { id } => {
             Some((Action::WorkflowAdvance, format!("workflow:{id}")))
         }
         FactoryRequest::WorkflowApproveGate { id, .. } => {
@@ -765,6 +770,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::WorkflowRejectGate { id, reason } => {
                 self.workflow_reject_gate(&id, reason)
             }
+            FactoryRequest::WorkflowRetryStage { id } => self.workflow_retry_stage(&id),
 
             FactoryRequest::AssetRegister(asset) => {
                 if let Err(msg) = self.assets.register(asset.clone()) {
@@ -1398,13 +1404,112 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         self.advance_to_next(id, prev_aid)
     }
 
+    /// 阶段提示：标题、需求描述、产线、已登记产物，以及上下文 Agent 的日志尾部。
+    /// 日志尾部是上一阶段 LLM 的输出，不可信，只截断（最后 40 行、最多 4000 字符），不净化。
+    fn stage_prompt(&self, id: &str, stage: Stage, context: Option<(Aid, &str)>) -> String {
+        let Some(w) = self.workflows.get(id) else {
+            return format!("[{stage:?}] 工单 {id}");
+        };
+        let mut out = format!(
+            "[{stage:?}] 工单 {id}: {}\n需求描述：{}\n产线：{}\n已登记产物：",
+            w.title, w.description, w.line
+        );
+        if w.artifacts.is_empty() {
+            out.push_str("\n- 无");
+        } else {
+            for (label, refs) in &w.artifacts {
+                for r in refs {
+                    out.push_str(&format!("\n- {label}: {}（{}）{}", r.name, r.kind, r.path));
+                }
+            }
+        }
+        if let Some((aid, label)) = context {
+            if let Ok(text) = self.runtime.logs(aid, 40) {
+                let tail: String = text
+                    .chars()
+                    .rev()
+                    .take(4000)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                if !tail.trim().is_empty() {
+                    out.push_str(&format!("\n{label}（aid={aid}）输出尾部：\n{tail}"));
+                }
+            }
+        }
+        out
+    }
+
+    fn workflow_retry_stage(&mut self, id: &str) -> FactoryResponse {
+        let (old_aid, stage, space_id, workspace, line) = match self.workflows.get(id) {
+            Some(w) => match w.status {
+                WorkItemStatus::Running { aid } => (
+                    aid,
+                    w.current_stage,
+                    w.space_id.clone(),
+                    w.workspace.clone(),
+                    w.line.clone(),
+                ),
+                ref other => {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("仅 Running 工单可重试当前阶段，当前 {other:?}"),
+                    };
+                }
+            },
+            None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
+        };
+        match self.stage_outcome(id, old_aid) {
+            StageOutcome::Running | StageOutcome::Suspended => {
+                if let Err(msg) = self.runtime.kill_tree(old_aid) {
+                    return FactoryResponse::Err {
+                        code: abi::EAGAIN,
+                        message: format!("无法终止旧阶段 Agent aid={old_aid}: {msg}"),
+                    };
+                }
+            }
+            StageOutcome::Exited(_) | StageOutcome::Unknown => {}
+        }
+        self.proxy.revoke(old_aid);
+        if let Some(item) = self.workflows.get_mut(id) {
+            item.last_exit = None;
+        }
+        let _ = self.persist_wal(&FactoryWalOp::WorkflowRecordExit { id: id.to_string(), exit: None });
+
+        let role = primary_role_for_stage(stage);
+        let prompt = self.stage_prompt(id, stage, Some((old_aid, "上一次尝试")));
+        let new_aid = match self.dispatch_task(&space_id, role, &workspace, &prompt, None, Some(line)) {
+            FactoryResponse::Dispatched { aid, .. } => aid,
+            err => return err,
+        };
+        let status = WorkItemStatus::Running { aid: new_aid };
+        let event = StageEvent {
+            stage,
+            action: "retry".into(),
+            detail: format!("重试阶段 {stage:?}：旧 aid={old_aid}，新 aid={new_aid}"),
+            ts_ms: now_ms(),
+        };
+        let item = self.workflows.get_mut(id).unwrap();
+        item.status = status.clone();
+        item.history.push(event.clone());
+        let out = item.clone();
+        let _ = self.persist_wal(&FactoryWalOp::WorkflowUpdateStatus {
+            id: id.to_string(),
+            stage,
+            status,
+            event,
+        });
+        self.watch_stage_agent(id, new_aid);
+        FactoryResponse::Workflow(out)
+    }
+
     /// 吊销上一阶段的工具授权并进入下一阶段；运维态之后收口为 Completed。
     fn advance_to_next(&mut self, id: &str, prev_aid: Aid) -> FactoryResponse {
-        let (cur_stage, space_id, title, workspace, line) = match self.workflows.get(id) {
+        let (cur_stage, space_id, workspace, line) = match self.workflows.get(id) {
             Some(w) => (
                 w.current_stage,
                 w.space_id.clone(),
-                w.title.clone(),
                 w.workspace.clone(),
                 w.line.clone(),
             ),
@@ -1415,7 +1520,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         match next_stage(cur_stage) {
             Some(next) => {
                 let role = primary_role_for_stage(next);
-                let prompt = format!("[{:?}] 工单 {id}: {title}", next);
+                let prompt = self.stage_prompt(id, next, Some((prev_aid, "上一阶段 Agent")));
                 let next_aid = match self.dispatch_task(
                     &space_id,
                     role,
@@ -2066,6 +2171,101 @@ mod tests {
             },
             other => panic!("WorkflowCreate 失败: {other:?}"),
         }
+    }
+
+    fn advance_wf2(svc: &mut FactoryService<MockRuntimeClient, MockExec>) -> FactoryResponse {
+        svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowAdvance {
+                id: "wf-2".into(),
+                artifact: Some(ArtifactRef { name: "需求规格".into(), path: "/w/spec.md".into(), kind: "markdown".into() }),
+            },
+        )
+    }
+
+    #[test]
+    fn retry_redispatches_the_same_stage_and_prompt_carries_context() {
+        let (dir, mut svc, ws) = wf_env("c3-retry");
+        let retry = |svc: &mut FactoryService<MockRuntimeClient, MockExec>| {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowRetryStage { id: "wf-1".into() })
+        };
+        let advance = |svc: &mut FactoryService<MockRuntimeClient, MockExec>| {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "wf-1".into(), artifact: None })
+        };
+        let prompt_of = |svc: &FactoryService<MockRuntimeClient, MockExec>, idx: usize| {
+            svc.runtime.spawned.lock().unwrap()[idx].args.last().cloned().unwrap()
+        };
+
+        let aid1 = wf_create(&mut svc, "wf-1", "开发嵌入式心跳模块", "含 4A 评审与自动化测试", &ws, Some("embedded"));
+        assert_eq!(prompt_of(&svc, 0), "[项目管理态] 需求工单 wf-1: 开发嵌入式心跳模块 — 含 4A 评审与自动化测试");
+
+        // 运行中重试：终止旧 Agent，同一阶段重新派发
+        svc.runtime.set_state(aid1, abi::AgentState::Running);
+        match retry(&mut svc) {
+            FactoryResponse::Workflow(item) => {
+                assert_eq!(item.current_stage, Stage::ProjectMgmt);
+                assert_eq!(item.status, WorkItemStatus::Running { aid: 2 });
+                assert_eq!(item.last_exit, None);
+                assert!(item.history.iter().any(|e| e.action == "retry"));
+            }
+            other => panic!("重试应成功，得到 {other:?}"),
+        }
+        assert_eq!(*svc.runtime.killed_trees.lock().unwrap(), vec![aid1]);
+
+        // 异常退出后推进被拒；重试时旧 Agent 已退出，不再 kill
+        svc.runtime.exit(2, 3);
+        let bad = advance(&mut svc);
+        assert!(matches!(bad, FactoryResponse::Err { code, .. } if code == abi::EINVAL), "{bad:?}");
+        svc.runtime.log_texts.lock().unwrap().insert(2, "编译失败：缺少头文件".into());
+        match retry(&mut svc) {
+            FactoryResponse::Workflow(item) => assert_eq!(item.status, WorkItemStatus::Running { aid: 3 }),
+            other => panic!("重试应成功，得到 {other:?}"),
+        }
+        assert_eq!(*svc.runtime.killed_trees.lock().unwrap(), vec![aid1]);
+        let retry_prompt = prompt_of(&svc, 2);
+        assert!(retry_prompt.contains("需求描述：含 4A 评审与自动化测试"), "{retry_prompt}");
+        assert!(retry_prompt.contains("已登记产物：\n- 无"), "{retry_prompt}");
+        assert!(retry_prompt.contains("上一次尝试（aid=2）输出尾部：\n编译失败：缺少头文件"), "{retry_prompt}");
+
+        // 待审时不允许重试
+        svc.runtime.set_state(3, abi::AgentState::Running);
+        let paused = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowPauseForGate { id: "wf-1".into(), gate_reason: "x".into() },
+        );
+        assert!(
+            matches!(paused, FactoryResponse::Workflow(ref item) if matches!(item.status, WorkItemStatus::AwaitingApproval { .. })),
+            "{paused:?}"
+        );
+        let denied = retry(&mut svc);
+        assert!(matches!(denied, FactoryResponse::Err { code, .. } if code == abi::EINVAL), "{denied:?}");
+        let _ = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowRejectGate { id: "wf-1".into(), reason: "x".into() });
+
+        // 正常退出后带产物推进：提示含描述、产物与上一阶段日志尾部（最多 4000 字符）
+        let _ = svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowCreate {
+            id: "wf-2".into(),
+            space_id: "dept-1".into(),
+            title: "第二个工单".into(),
+            description: "描述二".into(),
+            workspace: ws.to_string_lossy().into_owned(),
+            line: None,
+        });
+        svc.runtime.exit(4, 0);
+        svc.runtime.log_texts.lock().unwrap().insert(4, "日志".repeat(3000));
+        match advance_wf2(&mut svc) {
+            FactoryResponse::Workflow(item) => assert_eq!(item.current_stage, Stage::ArchDesign),
+            other => panic!("预期推进，得到 {other:?}"),
+        }
+        let next_prompt = prompt_of(&svc, 4);
+        assert!(
+            next_prompt.starts_with("[ArchDesign] 工单 wf-2: 第二个工单\n需求描述：描述二\n产线：main\n已登记产物：\n- pm: 需求规格（markdown）/w/spec.md\n"),
+            "{next_prompt}"
+        );
+        assert!(next_prompt.contains("上一阶段 Agent（aid=4）输出尾部：\n"));
+        let tail = next_prompt.split("输出尾部：\n").nth(1).unwrap();
+        assert_eq!(tail.chars().count(), 4000, "日志尾部必须截断到 4000 字符");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
