@@ -130,6 +130,9 @@ mod tests {
         std::fs::write(&path, b"{\"ok\":1}\n").unwrap();
         assert_eq!(log.read_tail(10).unwrap(), vec!["{\"ok\":1}".to_string()], "结尾的换行不产生空行");
 
+        std::fs::write(&path, b"{\"ok\":1}\n{\"ok\":2}\n").unwrap();
+        assert_eq!(log.read_tail(1).unwrap(), vec!["{\"ok\":2}".to_string()], "超出 max_lines 时保留最后几行");
+
         std::fs::write(&path, b"{\"ok\":1}\n{\"torn\":\"\xe4\xbd").unwrap();
         let tail = log.read_tail(10).expect("半行里的多字节字符不得让整个文件读不出");
         assert_eq!(tail.len(), 2);

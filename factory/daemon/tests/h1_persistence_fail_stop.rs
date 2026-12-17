@@ -446,3 +446,43 @@ fn unreadable_audit_log_makes_construction_fail() {
     let err = new_service(&dir, &SharedRuntime::default()).err().expect("审计日志读不出必须让构造失败");
     assert!(err.contains("audit.jsonl"), "错误文本应带路径: {err}");
 }
+
+/// 磁盘上的 tool_proxy 记录在重启后回到内存列表；类型未知的行和坏行被跳过，不影响治理审计。
+/// 记录按落盘格式手写，字段改名会让这条测试失败。
+#[test]
+fn tool_proxy_audit_entries_are_reloaded_from_disk() {
+    let dir = tmp("audit-tool-reload");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    assert!(matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+    drop(svc);
+
+    let path = dir.join("audit.jsonl");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(concat!(
+        r#"{"ts_ms":1,"kind":"tool_proxy","record":{"aid":7,"slot":"kb.docs","plugin_id":"kb-docs","method":"read","#,
+        r#""args_sha256":"abababababababababababababababababababababababababababababababab","allowed":false,"#,
+        r#""deny_reason":"未获授权槽位","detail":""}}"#,
+        "\n",
+        r#"{"ts_ms":2,"kind":"future_kind","record":{}}"#,
+        "\n",
+        "not json\n",
+    ));
+    std::fs::write(&path, text).unwrap();
+
+    let expected = factory_toolbus::proxy::ToolAuditEntry {
+        aid: 7,
+        slot: "kb.docs".into(),
+        plugin_id: "kb-docs".into(),
+        method: "read".into(),
+        args_sha256: "ab".repeat(32),
+        allowed: false,
+        deny_reason: "未获授权槽位".into(),
+        detail: String::new(),
+    };
+    let svc = boot(&dir, &rt);
+    let tool = svc.lock().unwrap().proxy.audit_log.clone();
+    assert_eq!(tool, vec![expected], "tool_proxy 记录必须从磁盘重载");
+    let gov = audits(call(&svc, FactoryRequest::AuditList));
+    assert_eq!(gov.len(), 2, "治理审计不受影响（建空间 1 条 + 本次 AuditList 1 条）");
+}

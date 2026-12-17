@@ -414,11 +414,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     Ok(r) => tool.push(r),
                     Err(_) => skipped += 1,
                 },
-                _ => {}
+                // 类型未知（改名、新增或别的写入方）：进不了内存列表，但要计数，不能悄悄丢。
+                _ => skipped += 1,
             }
         }
         if skipped > 0 {
-            eprintln!("factoryd: 审计日志有 {skipped} 行无法解析，已跳过");
+            eprintln!("factoryd: 审计日志有 {skipped} 行无法解析或类型未知，已跳过");
         }
         keep_last(&mut gov, AUDIT_MEM_CAP);
         let gateway_ledger_path = std::env::var("RONGOS_GATEWAY_LEDGER")
