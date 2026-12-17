@@ -280,26 +280,24 @@ impl FactoryWal {
         Ok(f)
     }
 
-    /// 追加一条记录。`state` 是 **WAL 现有记录全部重放后** 的状态，不含本次的 `op`
-    /// （daemon 先落盘再改内存，传入的快照天然满足）。
-    ///
-    /// 压缩在写入 `op` **之前** 触发：WAL 里已有 `compact_every` 行时，先把 `state` 压进快照并
-    /// 清空 WAL，再把 `op` 单独写进去——触发压缩的那条记录不会既不在快照里、又随 WAL 清空而消失。
-    /// 压缩失败时返回 `Err`，`op` 不写入。
+    /// 追加一条记录。`state` 必须**已经包含** `op`（重放 `op` 之后的状态）：
+    /// 压缩在 `op` 写进 WAL 之后用它生成快照，规格 §5 的崩溃表才成立。
+    /// 压缩失败时返回 `Err`，此时 `op` 与标记行都已在 WAL 里（崩溃表第 2 行）。
     pub fn append(&mut self, state: &FactoryStateSnapshot, op: &FactoryWalOp) -> std::io::Result<()> {
         if let Some(dir) = self.wal_path.parent() {
             std::fs::create_dir_all(dir)?;
-        }
-        if self.pending_ops >= self.compact_every {
-            self.compact(state)?;
-            self.pending_ops = 0;
         }
         let mut line = serde_json::to_string(op).map_err(std::io::Error::other)?;
         line.push('\n');
         let mut f = self.open_wal_for_append()?;
         f.write_all(line.as_bytes())?;
         f.sync_data()?;
+
         self.pending_ops += 1;
+        if self.pending_ops >= self.compact_every {
+            self.compact(state)?;
+            self.pending_ops = 0;
+        }
         Ok(())
     }
 
@@ -877,8 +875,74 @@ mod tests {
     }
 
     #[test]
-    fn append_compacts_before_writing_so_the_triggering_op_survives() {
+    fn append_compacts_after_writing_with_the_op_in_the_snapshot() {
         let dir = std::env::temp_dir().join(format!("rongos-fwal-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 3);
+        let mut state = FactoryStateSnapshot::default();
+
+        let mk = |id: &str| Space {
+            id: id.into(),
+            name: id.into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota::unspecified(),
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        };
+        // 约定：传给 append 的 state 已经包含本次的 op（先改内存，再落盘）。
+        for id in ["dept-a", "dept-b", "dept-c"] {
+            let op = FactoryWalOp::SpaceCreate(mk(id));
+            state.apply(&op).unwrap();
+            wal.append(&state, &op).unwrap();
+        }
+
+        // 第三次追加写完 dept-c 后 WAL 已有 2 行 → 压缩：快照含三条，WAL 清空。
+        let snap_text = std::fs::read_to_string(&snap_path).expect("压缩必须写出快照");
+        for id in ["dept-a", "dept-b", "dept-c"] {
+            assert!(snap_text.contains(id), "快照必须含触发压缩的那条记录: {id}");
+        }
+        let wal_text = std::fs::read_to_string(wal.wal_path()).unwrap();
+        assert!(wal_text.is_empty(), "压缩后 WAL 必须清空");
+
+        let recovered = FactoryWal::new(snap_path, 3).load().expect("加载应成功");
+        for id in ["dept-a", "dept-b", "dept-c"] {
+            assert!(recovered.spaces.get(id).is_some(), "{id} 重启后必须仍在");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_does_not_duplicate_a_pushed_record_on_replay() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-push-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 1);
+        let mut state = FactoryStateSnapshot::default();
+
+        state.workflows.create(work_item("wf-push")).unwrap();
+        wal.append(&state, &FactoryWalOp::WorkflowCreate(work_item("wf-push"))).unwrap();
+
+        let event = StageEvent { stage: Stage::ProjectMgmt, action: "advance".into(), detail: "d".into(), ts_ms: 0 };
+        let op = FactoryWalOp::WorkflowUpdateStatus {
+            id: "wf-push".into(),
+            stage: Stage::ProjectMgmt,
+            status: WorkItemStatus::Running { aid: 1 },
+            event,
+        };
+        state.apply(&op).unwrap(); // 先改内存
+        wal.append(&state, &op).unwrap(); // 再落盘：WAL 已有 1 行 → 写完这条后压缩
+
+        let recovered = FactoryWal::new(snap_path, 1).load().expect("加载应成功");
+        let item = recovered.workflows.get("wf-push").unwrap();
+        assert_eq!(item.history.len(), 1, "压缩后的重放不得把同一条记录再追加一遍");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_reports_compaction_failure_with_the_op_on_disk() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-order-fail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let snap_path = dir.join("factory.state.json");
         let mut wal = FactoryWal::new(snap_path.clone(), 2);
@@ -893,62 +957,23 @@ mod tests {
             shared_assets: vec![],
             allowed_slots: vec![],
         };
-        // 约定：传给 append 的 state 是 WAL 现有记录全部重放后的状态，不含本次的 op。
-        for id in ["dept-a", "dept-b", "dept-c"] {
-            let op = FactoryWalOp::SpaceCreate(mk(id));
-            wal.append(&state, &op).unwrap();
-            state.apply(&op).unwrap();
-        }
-
-        // 第三次追加时 WAL 已有 2 行：先压缩（快照含 dept-a、dept-b），再把 dept-c 单独写进清空后的 WAL。
-        let snap_text = std::fs::read_to_string(&snap_path).expect("压缩必须写出快照");
-        assert!(snap_text.contains("dept-a") && snap_text.contains("dept-b"), "快照必须含压缩前的全部记录");
-        assert!(!snap_text.contains("dept-c"), "触发压缩的记录不在快照里");
-        let wal_text = std::fs::read_to_string(wal.wal_path()).unwrap();
-        assert_eq!(wal_text.lines().count(), 1, "清空后的 WAL 只剩触发压缩的那一条");
-        assert!(wal_text.contains("dept-c"));
-
-        let recovered = FactoryWal::new(snap_path, 2).load().expect("加载应成功");
-        for id in ["dept-a", "dept-b", "dept-c"] {
-            assert!(recovered.spaces.get(id).is_some(), "{id} 重启后必须仍在");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn append_does_not_write_the_op_when_compaction_fails() {
-        let dir = std::env::temp_dir().join(format!("rongos-fwal-order-fail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let snap_path = dir.join("factory.state.json");
-        let mut wal = FactoryWal::new(snap_path.clone(), 1);
-        let mut state = FactoryStateSnapshot::default();
-
-        let mk = |id: &str| Space {
-            id: id.into(),
-            name: id.into(),
-            parent_id: None,
-            kind: SpaceKind::Department,
-            quota: Quota::unspecified(),
-            shared_assets: vec![],
-            allowed_slots: vec![],
-        };
         let first = FactoryWalOp::SpaceCreate(mk("dept-a"));
-        wal.append(&state, &first).unwrap();
         state.apply(&first).unwrap();
+        wal.append(&state, &first).unwrap();
 
         // 让压缩的快照步骤失败：临时文件路径被一个目录占住。
         let tmp = snap_path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
-        assert!(
-            wal.append(&state, &FactoryWalOp::SpaceCreate(mk("dept-b"))).is_err(),
-            "压缩失败时 append 必须返回 Err"
-        );
-        let wal_text = std::fs::read_to_string(wal.wal_path()).unwrap();
-        assert!(!wal_text.contains("dept-b"), "压缩失败时本次记录不得写进 WAL");
+        let second = FactoryWalOp::SpaceCreate(mk("dept-b"));
+        state.apply(&second).unwrap();
+        assert!(wal.append(&state, &second).is_err(), "压缩失败时 append 必须返回 Err");
 
-        let recovered = FactoryWal::new(snap_path, 1).load().expect("加载应成功");
-        assert!(recovered.spaces.get("dept-a").is_some(), "压缩失败前的记录必须仍在");
-        assert!(recovered.spaces.get("dept-b").is_none(), "没写成功的记录不得出现");
+        // 规格 §5 崩溃表第 2 行：旧快照 + WAL（两条记录 + 标记行）→ 全部重放，两条都在。
+        let wal_text = std::fs::read_to_string(wal.wal_path()).unwrap();
+        assert!(wal_text.contains("dept-a") && wal_text.contains("dept-b"), "记录已落盘，压缩失败不得回滚: {wal_text}");
+        let recovered = FactoryWal::new(snap_path, 2).load().expect("加载应成功");
+        assert!(recovered.spaces.get("dept-a").is_some());
+        assert!(recovered.spaces.get("dept-b").is_some(), "已写进 WAL 的记录重启后必须仍在");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

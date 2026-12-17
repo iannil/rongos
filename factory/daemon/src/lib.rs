@@ -594,15 +594,27 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     fn persist_wal(&mut self, op: &FactoryWalOp) -> Result<(), String> {
         let snap = self.snapshot();
+        if let Err(msg) = self.wal_append(snap, op) {
+            return Err(msg);
+        }
+        Ok(())
+    }
+
+    /// 把一条记录写进 WAL。`snap` 必须已经包含这条记录：调用点要么先改内存再落盘，
+    /// 要么像 `grant_tools` / `revoke_tools` 那样先在副本上算出落盘后的状态。
+    fn wal_append(&mut self, snap: FactoryStateSnapshot, op: &FactoryWalOp) -> Result<(), String> {
         match self.wal.append(&snap, op) {
             Ok(()) => Ok(()),
             Err(e) => Err(self.halt(format!("WAL 持久化失败: {e}"))),
         }
     }
 
-    /// 授予工具槽位：先落 WAL，再改内存。
+    /// 授予工具槽位：先落 WAL，再改内存。传给 WAL 的快照先在副本上加上这条授权——
+    /// `append` 要求快照已含本次记录，否则触发压缩的那条授权会丢。
     fn grant_tools(&mut self, aid: Aid, slots: Vec<String>, workspace: PathBuf) -> Result<(), String> {
-        if let Err(msg) = self.persist_wal(&FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone() }) {
+        let mut snap = self.snapshot();
+        snap.tool_grants.insert(aid, ToolGrantRecord { slots: slots.clone(), workspace: workspace.clone() });
+        if let Err(msg) = self.wal_append(snap, &FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone() }) {
             return Err(msg);
         }
         self.proxy.grant(aid, slots, workspace);
@@ -611,7 +623,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// 撤销工具槽位：先落 WAL，再改内存。
     fn revoke_tools(&mut self, aid: Aid) -> Result<(), String> {
-        if let Err(msg) = self.persist_wal(&FactoryWalOp::ToolRevoke { aid }) {
+        let mut snap = self.snapshot();
+        snap.tool_grants.remove(&aid);
+        if let Err(msg) = self.wal_append(snap, &FactoryWalOp::ToolRevoke { aid }) {
             return Err(msg);
         }
         self.proxy.revoke(aid);

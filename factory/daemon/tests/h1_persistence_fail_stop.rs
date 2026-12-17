@@ -141,6 +141,7 @@ fn every_persistence_call_site_handles_its_error() {
     assert!(!src.contains("let _ = self.audit_log.append"), "审计写入错误不得被吞");
     for (name, needle) in [
         ("persist_wal", "self.persist_wal("),
+        ("wal_append", "self.wal_append("),
         ("record_audit", "self.record_audit("),
         ("audit_log.append", "self.audit_log.append("),
     ] {
@@ -305,4 +306,46 @@ fn grants_are_restored_for_an_awaiting_approval_stage_unless_its_agent_already_e
         let svc = new_service(&dir, &SharedRuntime::default()).expect("状态可加载");
         assert_eq!(svc.proxy.grants.contains_key(&5), expect, "{label}");
     }
+}
+
+#[test]
+fn a_grant_that_triggers_compaction_is_not_lost() {
+    let dir = tmp("grant-compact");
+    let ws = dir.join("workspaces").join("wf");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    // daemon 的压缩阈值是 32：先落 31 条记录，让下一条（工具授权）触发压缩。
+    for i in 0..31 {
+        let resp = call(&svc, FactoryRequest::SpaceCreate(space(&format!("dept-{i}"))));
+        assert!(matches!(resp, FactoryResponse::Ok), "第 {i} 条必须成功: {resp:?}");
+    }
+    let wal_path = dir.join("factory.state.wal.jsonl");
+    assert_eq!(std::fs::read_to_string(&wal_path).unwrap().lines().count(), 31, "授权必须是第 32 条记录");
+
+    let resp = call(
+        &svc,
+        FactoryRequest::DispatchTask {
+            space_id: "dept-1".into(),
+            role: RoleKind::AiReq,
+            workspace: ws.to_string_lossy().into_owned(),
+            prompt: "p".into(),
+            extra_quota: None,
+            line: None,
+        },
+    );
+    let aid = match resp {
+        FactoryResponse::Dispatched { aid, .. } => aid,
+        other => panic!("预期 Dispatched，得到 {other:?}"),
+    };
+    drop(svc);
+
+    // 快照 + WAL 的合并文本里必须恰好有一条这个 aid 的授权记录。
+    // 同一条授权在盘上有两种形态：WAL 行 `"ToolGrant":{"aid":N,…}`，被压进快照后是
+    // `"tool_grants":{"N":{"slots":…}}`。两种都数，丢了是 0 条，两边都有是 2 条。
+    let mut durable = std::fs::read_to_string(dir.join("factory.state.json")).unwrap_or_default();
+    durable.push_str(&std::fs::read_to_string(&wal_path).unwrap_or_default());
+    let wal_form = format!("\"ToolGrant\":{{\"aid\":{aid}");
+    let snap_form = format!("\"{aid}\":{{\"slots\":");
+    let grants = durable.matches(&wal_form).count() + durable.matches(&snap_form).count();
+    assert_eq!(grants, 1, "触发压缩的授权记录必须恰好落盘一次: {durable}");
 }
