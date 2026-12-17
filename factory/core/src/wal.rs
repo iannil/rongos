@@ -746,17 +746,24 @@ mod tests {
         wal.append(&state, &FactoryWalOp::SpaceCreate(a)).unwrap();
         wal.compact(&state).unwrap(); // 快照带 compaction_id = X，WAL 清空
 
-        // WAL 里出现一条 id 不同的标记行，后面跟着一条新记录：
-        // 快照的 id 在 WAL 里找不到匹配标记，必须全部重放。
-        let b = mk("dept-b");
-        let mut content = b"{\"__compacted__\":\"1999-1-0\"}\n".to_vec();
-        content.extend_from_slice(serde_json::to_string(&FactoryWalOp::SpaceCreate(b)).unwrap().as_bytes());
-        content.push(b'\n');
+        // WAL 里出现一条 id 不同的标记行，前面和后面各有一条记录（规格 §5 崩溃表第 2 行的形状）：
+        // 快照的 id 在 WAL 里找不到匹配标记，必须全部重放——标记之前的记录不能丢。
+        let mut content = Vec::new();
+        for id in ["dept-b", "dept-c"] {
+            content.extend_from_slice(
+                serde_json::to_string(&FactoryWalOp::SpaceCreate(mk(id))).unwrap().as_bytes(),
+            );
+            content.push(b'\n');
+            if id == "dept-b" {
+                content.extend_from_slice(b"{\"__compacted__\":\"1999-1-0\"}\n");
+            }
+        }
         std::fs::write(wal.wal_path(), &content).unwrap();
 
         let recovered = FactoryWal::new(snap_path, 100).load().expect("id 不匹配的标记不得让加载失败");
         assert!(recovered.spaces.get("dept-a").is_some(), "快照里的记录必须在");
-        assert!(recovered.spaces.get("dept-b").is_some(), "标记之后的记录必须重放");
+        assert!(recovered.spaces.get("dept-b").is_some(), "标记之前的记录必须重放");
+        assert!(recovered.spaces.get("dept-c").is_some(), "标记之后的记录必须重放");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
