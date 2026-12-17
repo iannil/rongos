@@ -46,6 +46,9 @@ impl RuntimeClient for FakeRuntime {
     fn logs(&self, _aid: abi::Aid, _tail_lines: usize) -> Result<String, String> {
         Ok(String::new())
     }
+    fn wait(&self, _aid: abi::Aid) -> Result<abi::ExitStatus, String> {
+        Err("n/a".into())
+    }
 }
 
 fn bin_dir() -> PathBuf {
