@@ -60,7 +60,7 @@
 
 - [ ] **Step 1: 写失败的测试（core）**
 
-在 `factory/core/src/wal.rs` 的 `mod tests` 里，把现有三个测试中的每一处 `FactoryWal::new(snap_path, 100).load()`（约 237、271、276、307 行）改成 `.load().expect("加载应成功")`，然后追加四个测试：
+在 `factory/core/src/wal.rs` 的 `mod tests` 里，把现有三个测试中的每一处 `FactoryWal::new(snap_path, 100).load()`（约 237、271、276、307 行）改成 `.load().expect("加载应成功")`，然后追加五个测试：
 
 ```rust
     #[test]
