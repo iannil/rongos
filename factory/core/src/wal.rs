@@ -148,7 +148,7 @@ impl FactoryWal {
 
     /// 加载快照并重放 WAL。
     /// 快照或 WAL 不存在视为空；存在但读不出 / 解析不了返回 `Err`（调用方拒绝启动）；
-    /// WAL 中损坏或被当前校验拒绝的单行跳过并打印行号。
+    /// WAL 中损坏（含非法 UTF-8）、截断或被当前校验拒绝的单行跳过并打印行号。
     pub fn load(&self) -> Result<FactoryStateSnapshot, WalLoadError> {
         let mut snap = match std::fs::read_to_string(&self.snapshot_path) {
             Ok(text) => serde_json::from_str::<FactoryStateSnapshot>(&text).map_err(|source| {
@@ -159,19 +159,18 @@ impl FactoryWal {
                 return Err(WalLoadError::SnapshotRead { path: self.snapshot_path.clone(), source })
             }
         };
-        // 按字节读、逐行 lossy 解码：尾行在多字节字符中间被截断时只损坏这一行，不得让整个 WAL 读不出。
+        // WAL 按字节读、逐行严格解析：某一行不是合法 UTF-8（截断或损坏）只影响这一行，
+        // 不会被替换字符带进状态；只有真正的 I/O 错误才算 WalRead。
         let bytes = match std::fs::read(&self.wal_path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(snap),
             Err(source) => return Err(WalLoadError::WalRead { path: self.wal_path.clone(), source }),
         };
-        let text = String::from_utf8_lossy(&bytes);
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+        for (idx, line) in bytes.split(|b| *b == b'\n').enumerate() {
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
-            match serde_json::from_str::<FactoryWalOp>(trimmed) {
+            match serde_json::from_slice::<FactoryWalOp>(line) {
                 Ok(op) => {
                     if let Err(msg) = snap.apply(&op) {
                         eprintln!("factoryd: WAL 第 {} 行被当前校验拒绝，跳过: {msg}", idx + 1);
@@ -445,6 +444,45 @@ mod tests {
             .load()
             .expect("多字节截断的尾行按单行损坏跳过，不得拒绝启动");
         assert!(recovered.spaces.get("dept-utf8").is_some(), "损坏行之前的记录必须恢复");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_skips_a_line_with_invalid_utf8_inside_a_string() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-load-badutf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let mk = |id: &str, name: &str| Space {
+            id: id.into(),
+            name: name.into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota::unspecified(),
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        };
+        let good = mk("dept-good", "好");
+        state.spaces.create(good.clone()).unwrap();
+        wal.append(&state, &FactoryWalOp::SpaceCreate(good)).unwrap();
+
+        // 第二行结构完整，但 name 里的 "部"（E9 83 A8）被改坏成 E9 83 FF：
+        // 整行不再是合法 UTF-8，必须跳过，不能带替换字符重放。
+        let mut line = serde_json::to_string(&FactoryWalOp::SpaceCreate(mk("dept-bad", "部门")))
+            .unwrap()
+            .into_bytes();
+        let pos = line.windows(3).position(|w| w == [0xE9, 0x83, 0xA8]).expect("序列化结果里应有“部”的 UTF-8");
+        line[pos + 2] = 0xFF;
+        line.push(b'\n');
+        let mut f = OpenOptions::new().append(true).open(wal.wal_path()).unwrap();
+        f.write_all(&line).unwrap();
+        drop(f);
+
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("单行损坏不拒绝启动");
+        assert!(recovered.spaces.get("dept-good").is_some(), "损坏行之前的记录必须恢复");
+        assert!(recovered.spaces.get("dept-bad").is_none(), "含非法 UTF-8 的行必须跳过");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
