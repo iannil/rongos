@@ -46,7 +46,7 @@ pub fn assemble_and_verify(
     dist_root: &Path,
     require_verified: bool,
 ) -> Result<AssemblyResult, String> {
-    let manifest = plan.build_deployment(catalog, require_verified)?;
+    let manifest = plan.build_deployment(catalog, require_verified).map_err(|e| e.to_string())?;
     let app_dir = dist_root.join(&plan.app_id);
     if app_dir.exists() {
         let _ = std::fs::remove_dir_all(&app_dir);

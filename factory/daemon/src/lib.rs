@@ -11,7 +11,7 @@ use factory_core::assembler::{assemble_and_verify, AssemblyResult};
 use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
 use factory_core::audit::{RotatingAuditLog, DEFAULT_AUDIT_MAX_BYTES};
 use factory_core::governance::{authorize, Action, ActorRole, GovernanceAudit};
-use factory_core::lines::{AssemblyPlan, DeploymentManifest, LineKind};
+use factory_core::lines::{AssemblyError, AssemblyPlan, DeploymentManifest, LineKind};
 use factory_core::metrics::{
     compute_efficiency, estimate_pricing_calibrated, read_gateway_space_tokens, EfficiencySnapshot,
     PricingEstimate, PricingRequest,
@@ -954,7 +954,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::AssemblyBuildDeployment { plan, require_verified } => {
                 match plan.build_deployment(&self.assets, require_verified) {
                     Ok(manifest) => FactoryResponse::Deployment(manifest),
-                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                    Err(AssemblyError::NotFound(msg)) => {
+                        FactoryResponse::Err { code: abi::ESRCH, message: msg }
+                    }
+                    Err(AssemblyError::Invalid(msg)) => {
+                        FactoryResponse::Err { code: abi::EINVAL, message: msg }
+                    }
                 }
             }
             FactoryRequest::AssemblyExecuteAndVerify { plan, require_verified } => {

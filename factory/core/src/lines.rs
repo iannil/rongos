@@ -3,8 +3,10 @@
 //! - 特色分厂 (B) — ③ 构件式生产线 + 构件库（构件开发 / 应用组装 / 运行管理）
 //! - 双向机制：个性化扩展 ↔ 公共资产复用；组装式开发 ↔ 云边端部署
 
-use crate::assets::AssetCatalog;
+use crate::assets::{AssetCatalog, AssetKind};
+use crate::ids::is_safe_id;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +44,32 @@ impl DeployTarget {
     }
 }
 
+/// 组装蓝图与组装的错误：构件资产不存在是 NotFound，其余是 Invalid
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssemblyError {
+    NotFound(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for AssemblyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AssemblyError::NotFound(m) | AssemblyError::Invalid(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for AssemblyError {}
+
+/// 组装时实际复制进产物的构件摘要
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ComponentSummary {
+    pub id: String,
+    pub version: String,
+    pub files: u64,
+    pub bytes: u64,
+}
+
 /// 特色分厂 (B) 应用组装蓝图：从构件库选择业务构件/集成构件/数据集拼装目标应用
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AssemblyPlan {
@@ -62,6 +90,9 @@ pub struct DeploymentManifest {
     pub ab_rollback: bool,
     pub resolved_assets: Vec<String>,
     pub metrics_endpoint: String,
+    /// 落盘组装时填入每个构件的版本、文件数与字节数；草稿预览为空
+    #[serde(default)]
+    pub components: Vec<ComponentSummary>,
 }
 
 impl AssemblyPlan {
@@ -70,23 +101,33 @@ impl AssemblyPlan {
         &self,
         catalog: &AssetCatalog,
         require_verified: bool,
-    ) -> Result<DeploymentManifest, String> {
-        if self.app_id.is_empty() {
-            return Err("app_id 不能为空".into());
+    ) -> Result<DeploymentManifest, AssemblyError> {
+        if !is_safe_id(&self.app_id, 64) {
+            return Err(AssemblyError::Invalid(format!("非法 app_id: {:?}", self.app_id)));
+        }
+        if !is_safe_id(&self.space_id, 48) {
+            return Err(AssemblyError::Invalid(format!("非法 space_id: {:?}", self.space_id)));
         }
         if self.component_asset_ids.is_empty() {
-            return Err("组装蓝图至少需要引用一个构件资产".into());
+            return Err(AssemblyError::Invalid("组装蓝图至少需要引用一个构件资产".into()));
         }
         let mut resolved = Vec::with_capacity(self.component_asset_ids.len());
+        let mut seen = BTreeSet::new();
         for id in &self.component_asset_ids {
             let rec = catalog
                 .assets
                 .get(id)
-                .ok_or_else(|| format!("构件资产不存在: {id}"))?;
+                .ok_or_else(|| AssemblyError::NotFound(format!("构件资产不存在: {id}")))?;
+            if !seen.insert(id.as_str()) {
+                return Err(AssemblyError::Invalid(format!("构件资产重复引用: {id}")));
+            }
+            if rec.kind != AssetKind::Component {
+                return Err(AssemblyError::Invalid(format!("资产 {id} 不是构件，不能用于组装")));
+            }
             if require_verified && !rec.shared_verified {
-                return Err(format!(
+                return Err(AssemblyError::Invalid(format!(
                     "构件资产 {id} 尚未通过总厂「组件集成及共享」验证，禁止用于正式组装发布"
-                ));
+                )));
             }
             resolved.push(format!("{}@{} ({})", rec.id, rec.version, rec.rel_path));
         }
@@ -98,6 +139,7 @@ impl AssemblyPlan {
             ab_rollback: self.target.supports_ab_rollback(),
             resolved_assets: resolved,
             metrics_endpoint: "/metrics".into(),
+            components: Vec::new(),
         })
     }
 }
@@ -135,5 +177,52 @@ mod tests {
         let manifest = plan.build_deployment(&cat, true).unwrap();
         assert!(manifest.ab_rollback, "边缘 ARM64 默认启用 A/B 回滚");
         assert_eq!(manifest.resolved_assets.len(), 1);
+    }
+
+    #[test]
+    fn build_deployment_rejects_unsafe_ids_wrong_kind_duplicates_and_reports_not_found() {
+        let mut cat = AssetCatalog::default();
+        let comp = |id: &str| AssetRecord {
+            id: id.into(),
+            kind: AssetKind::Component,
+            name: id.into(),
+            version: "1.0.0".into(),
+            rel_path: format!("components/{id}"),
+            source_line: "component".into(),
+            shared_verified: false,
+            tags: vec![],
+        };
+        cat.register(comp("biz-a")).unwrap();
+        cat.register(comp("biz-b")).unwrap();
+        let mut doc = comp("doc-1");
+        doc.kind = AssetKind::Dataset;
+        cat.register(doc).unwrap();
+
+        let plan = |app_id: &str, space_id: &str, ids: &[&str]| AssemblyPlan {
+            app_id: app_id.into(),
+            space_id: space_id.into(),
+            line: LineKind::Component,
+            component_asset_ids: ids.iter().map(|s| s.to_string()).collect(),
+            target: DeployTarget::EdgeArm64,
+        };
+
+        let invalid = |r: Result<DeploymentManifest, AssemblyError>| {
+            matches!(r, Err(AssemblyError::Invalid(_)))
+        };
+        let not_found = |r: Result<DeploymentManifest, AssemblyError>| {
+            matches!(r, Err(AssemblyError::NotFound(_)))
+        };
+
+        assert!(invalid(plan("../../evil", "rel-v0.4", &["biz-a"]).build_deployment(&cat, false)));
+        assert!(invalid(plan("app", "..", &["biz-a"]).build_deployment(&cat, false)));
+        assert!(invalid(plan("app", "rel-v0.4", &[]).build_deployment(&cat, false)));
+        assert!(not_found(plan("app", "rel-v0.4", &["nope"]).build_deployment(&cat, false)));
+        assert!(invalid(plan("app", "rel-v0.4", &["doc-1"]).build_deployment(&cat, false)));
+        assert!(invalid(plan("app", "rel-v0.4", &["biz-a", "biz-a"]).build_deployment(&cat, false)));
+        assert!(invalid(plan("app", "rel-v0.4", &["biz-a"]).build_deployment(&cat, true)));
+
+        let m = plan("app", "rel-v0.4", &["biz-a", "biz-b"]).build_deployment(&cat, false).unwrap();
+        assert!(m.components.is_empty());
+        assert_eq!(m.resolved_assets.len(), 2);
     }
 }
