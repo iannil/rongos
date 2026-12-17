@@ -2142,6 +2142,9 @@ git commit -m "feat(factory): persist tool grants in the WAL and restore them on
         std::fs::write(&path, b"{\"ok\":1}\n").unwrap();
         assert_eq!(log.read_tail(10).unwrap(), vec!["{\"ok\":1}".to_string()], "结尾的换行不产生空行");
 
+        std::fs::write(&path, b"{\"ok\":1}\n{\"ok\":2}\n").unwrap();
+        assert_eq!(log.read_tail(1).unwrap(), vec!["{\"ok\":2}".to_string()], "超出 max_lines 时保留最后几行");
+
         std::fs::write(&path, b"{\"ok\":1}\n{\"torn\":\"\xe4\xbd").unwrap();
         let tail = log.read_tail(10).expect("半行里的多字节字符不得让整个文件读不出");
         assert_eq!(tail.len(), 2);
@@ -2213,6 +2216,46 @@ fn unreadable_audit_log_makes_construction_fail() {
     std::fs::create_dir(dir.join("audit.jsonl")).unwrap();
     let err = new_service(&dir, &SharedRuntime::default()).err().expect("审计日志读不出必须让构造失败");
     assert!(err.contains("audit.jsonl"), "错误文本应带路径: {err}");
+}
+
+/// 磁盘上的 tool_proxy 记录在重启后回到内存列表；类型未知的行和坏行被跳过，不影响治理审计。
+/// 记录按落盘格式手写，字段改名会让这条测试失败。
+#[test]
+fn tool_proxy_audit_entries_are_reloaded_from_disk() {
+    let dir = tmp("audit-tool-reload");
+    let rt = SharedRuntime::default();
+    let svc = boot(&dir, &rt);
+    assert!(matches!(call(&svc, FactoryRequest::SpaceCreate(space("dept-1"))), FactoryResponse::Ok));
+    drop(svc);
+
+    let path = dir.join("audit.jsonl");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(concat!(
+        r#"{"ts_ms":1,"kind":"tool_proxy","record":{"aid":7,"slot":"kb.docs","plugin_id":"kb-docs","method":"read","#,
+        r#""args_sha256":"abababababababababababababababababababababababababababababababab","allowed":false,"#,
+        r#""deny_reason":"未获授权槽位","detail":""}}"#,
+        "\n",
+        r#"{"ts_ms":2,"kind":"future_kind","record":{}}"#,
+        "\n",
+        "not json\n",
+    ));
+    std::fs::write(&path, text).unwrap();
+
+    let expected = factory_toolbus::proxy::ToolAuditEntry {
+        aid: 7,
+        slot: "kb.docs".into(),
+        plugin_id: "kb-docs".into(),
+        method: "read".into(),
+        args_sha256: "ab".repeat(32),
+        allowed: false,
+        deny_reason: "未获授权槽位".into(),
+        detail: String::new(),
+    };
+    let svc = boot(&dir, &rt);
+    let tool = svc.lock().unwrap().proxy.audit_log.clone();
+    assert_eq!(tool, vec![expected], "tool_proxy 记录必须从磁盘重载");
+    let gov = audits(call(&svc, FactoryRequest::AuditList));
+    assert_eq!(gov.len(), 2, "治理审计不受影响（建空间 1 条 + 本次 AuditList 1 条）");
 }
 ```
 
@@ -2286,11 +2329,12 @@ const AUDIT_TAIL_LINES: usize = 2 * AUDIT_MEM_CAP;
                     Ok(r) => tool.push(r),
                     Err(_) => skipped += 1,
                 },
-                _ => {}
+                // 类型未知（改名、新增或别的写入方）：进不了内存列表，但要计数，不能悄悄丢。
+                _ => skipped += 1,
             }
         }
         if skipped > 0 {
-            eprintln!("factoryd: 审计日志有 {skipped} 行无法解析，已跳过");
+            eprintln!("factoryd: 审计日志有 {skipped} 行无法解析或类型未知，已跳过");
         }
         keep_last(&mut gov, AUDIT_MEM_CAP);
 ```
@@ -2313,7 +2357,7 @@ fn keep_last<T>(v: &mut Vec<T>, cap: usize) {
 - [ ] **Step 5: 运行全部本地测试**
 
 Run: `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline`
-Expected: 全部通过（core 新增 1、进程内新增 3）。
+Expected: 全部通过（core 新增 1、进程内新增 4）。
 
 - [ ] **Step 6: 提交**
 
