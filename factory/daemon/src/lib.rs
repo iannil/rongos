@@ -524,6 +524,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             workflows: self.workflows.clone(),
             assets: self.assets.clone(),
             tickets: self.tickets.clone(),
+            compaction_id: None,
         }
     }
 

@@ -12,6 +12,33 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COMPACTION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 压缩标记 ID：时间戳 + 进程号 + 进程内序号，进程内唯一。
+fn new_compaction_id() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    format!("{ms}-{}-{}", std::process::id(), COMPACTION_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// 压缩标记行 `{"__compacted__":"<id>"}`，只用于重放定位，永不进入 `apply`。
+#[derive(Serialize, Deserialize)]
+struct CompactionMarker {
+    #[serde(rename = "__compacted__")]
+    id: String,
+}
+
+/// fsync 父目录，让 rename 的结果落盘；路径没有父目录时跳过。
+fn fsync_parent(path: &Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => std::fs::File::open(dir)?.sync_all(),
+        _ => Ok(()),
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FactoryStateSnapshot {
@@ -19,6 +46,9 @@ pub struct FactoryStateSnapshot {
     pub workflows: WorkflowStore,
     pub assets: AssetCatalog,
     pub tickets: TicketStore,
+    /// 产生本快照的那次压缩的 ID；旧快照没有这个字段。
+    #[serde(default)]
+    pub compaction_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -166,9 +196,23 @@ impl FactoryWal {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(snap),
             Err(source) => return Err(WalLoadError::WalRead { path: self.wal_path.clone(), source }),
         };
-        for (idx, line) in bytes.split(|b| *b == b'\n').enumerate() {
+        let lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+        // 只重放“与快照同 ID 的最后一个标记”之后的行；找不到标记就全部重放。
+        let start = match &snap.compaction_id {
+            None => 0,
+            Some(id) => lines
+                .iter()
+                .rposition(|l| {
+                    serde_json::from_slice::<CompactionMarker>(l).is_ok_and(|m| &m.id == id)
+                })
+                .map_or(0, |i| i + 1),
+        };
+        for (idx, line) in lines.iter().enumerate().skip(start) {
             if line.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
+            }
+            if serde_json::from_slice::<CompactionMarker>(line).is_ok() {
+                continue; // 标记行永不进入 apply
             }
             match serde_json::from_slice::<FactoryWalOp>(line) {
                 Ok(op) => {
@@ -206,28 +250,40 @@ impl FactoryWal {
         Ok(())
     }
 
+    /// 压缩：先把标记行追加进 WAL，再原子替换快照，最后清空 WAL。
+    /// 任何一步失败都返回 `Err`；崩溃点与恢复结果见规格 §5。
     pub fn compact(&self, state: &FactoryStateSnapshot) -> std::io::Result<()> {
+        let id = new_compaction_id();
+        let mut snap = state.clone();
+        snap.compaction_id = Some(id.clone());
+        let body = serde_json::to_vec(&snap).map_err(std::io::Error::other)?;
+
+        // 步骤 1：标记行落盘（O_APPEND，0600）
+        if let Some(dir) = self.wal_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut marker = serde_json::to_string(&CompactionMarker { id }).map_err(std::io::Error::other)?;
+        marker.push('\n');
+        let mut wf = OpenOptions::new().create(true).append(true).mode(0o600).open(&self.wal_path)?;
+        wf.write_all(marker.as_bytes())?;
+        wf.sync_data()?;
+
+        // 步骤 2：快照 tmp -> sync_all -> rename -> fsync 父目录
         if let Some(dir) = self.snapshot_path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let body = serde_json::to_vec(state).map_err(std::io::Error::other)?;
-        let tmp = self
-            .snapshot_path
-            .with_extension(format!("json.{}.tmp", std::process::id()));
+        let tmp = self.snapshot_path.with_extension(format!("json.{}.tmp", std::process::id()));
         {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
             f.write_all(&body)?;
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &self.snapshot_path)?;
-        if self.wal_path.exists() {
-            let _ = std::fs::write(&self.wal_path, b"");
-        }
+        fsync_parent(&self.snapshot_path)?;
+
+        // 步骤 3：清空 WAL（失败要报错，不吞）
+        let wf = OpenOptions::new().write(true).truncate(true).open(&self.wal_path)?;
+        wf.sync_all()?;
         Ok(())
     }
 
@@ -483,6 +539,146 @@ mod tests {
         let recovered = FactoryWal::new(snap_path, 100).load().expect("单行损坏不拒绝启动");
         assert!(recovered.spaces.get("dept-good").is_some(), "损坏行之前的记录必须恢复");
         assert!(recovered.spaces.get("dept-bad").is_none(), "含非法 UTF-8 的行必须跳过");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn work_item(id: &str) -> WorkItem {
+        WorkItem {
+            id: id.into(),
+            space_id: "s".into(),
+            title: "t".into(),
+            description: "d".into(),
+            workspace: "/w".into(),
+            line: "main".into(),
+            current_stage: Stage::ProjectMgmt,
+            status: WorkItemStatus::Running { aid: 1 },
+            created_at_ms: 0,
+            completed_at_ms: None,
+            artifacts: BTreeMap::new(),
+            history: vec![],
+            last_exit: None,
+        }
+    }
+
+    #[test]
+    fn compaction_marker_keeps_replay_from_duplicating_records() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let item = work_item("wf-compact");
+        state.workflows.create(item.clone()).unwrap();
+        wal.append(&state, &FactoryWalOp::WorkflowCreate(item)).unwrap();
+
+        let art = ArtifactRef { name: "design".into(), path: "design.md".into(), kind: "doc".into() };
+        let art_op = FactoryWalOp::WorkflowRecordArtifact {
+            id: "wf-compact".into(),
+            stage: Stage::ProjectMgmt,
+            artifact: art,
+        };
+        state.apply(&art_op).unwrap();
+        wal.append(&state, &art_op).unwrap();
+
+        let event = StageEvent {
+            stage: Stage::ProjectMgmt,
+            action: "advance".into(),
+            detail: "d".into(),
+            ts_ms: 0,
+        };
+        let status_op = FactoryWalOp::WorkflowUpdateStatus {
+            id: "wf-compact".into(),
+            stage: Stage::ProjectMgmt,
+            status: WorkItemStatus::Running { aid: 1 },
+            event,
+        };
+        state.apply(&status_op).unwrap();
+        wal.append(&state, &status_op).unwrap();
+
+        // 压缩前先把 WAL 内容存下来；压缩后把“旧记录 + 标记行”写回去：
+        // 等价于“标记已落盘、快照已 rename、WAL 还没来得及清空”时被 kill -9（规格 §5 崩溃表第 3 行）。
+        // 标记行按规格的格式从快照里的 compaction_id 重建——compact 的公开接口不暴露它写下的那一行。
+        let stale = std::fs::read(wal.wal_path()).unwrap();
+        wal.compact(&state).unwrap();
+        let snap_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snap_path).unwrap()).unwrap();
+        let id = snap_json["compaction_id"].as_str().expect("压缩后的快照必须带 compaction_id");
+        let mut crashed = stale;
+        crashed.extend_from_slice(format!("{{\"__compacted__\":\"{id}\"}}\n").as_bytes());
+        std::fs::write(wal.wal_path(), &crashed).unwrap();
+
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("标记命中时只重放标记之后的行");
+        let w = recovered.workflows.get("wf-compact").unwrap();
+        assert_eq!(w.artifacts.get("pm").map(Vec::len), Some(1), "产物不能重复");
+        assert_eq!(w.history.len(), 1, "历史事件不能重复");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_is_unaffected_when_the_wal_has_no_matching_marker() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-nomarker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let mk = |id: &str| Space {
+            id: id.into(),
+            name: id.into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota::unspecified(),
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        };
+        let sp = mk("dept-a");
+        state.spaces.create(sp.clone()).unwrap();
+        wal.append(&state, &FactoryWalOp::SpaceCreate(sp)).unwrap();
+        wal.compact(&state).unwrap(); // 快照带 compaction_id，WAL 被清空
+
+        let sp2 = mk("dept-b");
+        state.spaces.create(sp2.clone()).unwrap();
+        wal.append(&state, &FactoryWalOp::SpaceCreate(sp2)).unwrap(); // 清空后的新记录：WAL 里没有标记
+
+        let recovered = FactoryWal::new(snap_path, 100).load().unwrap();
+        assert!(recovered.spaces.get("dept-a").is_some());
+        assert!(recovered.spaces.get("dept-b").is_some(), "没有标记时必须全部重放");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_reports_failure_when_the_wal_path_is_a_directory() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-append-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut wal = FactoryWal::new(dir.join("factory.state.json"), 100);
+        std::fs::create_dir(wal.wal_path()).unwrap();
+        let sp = Space {
+            id: "dept-x".into(),
+            name: "x".into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota::unspecified(),
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        };
+        assert!(
+            wal.append(&FactoryStateSnapshot::default(), &FactoryWalOp::SpaceCreate(sp)).is_err(),
+            "WAL 写不进去时 append 必须返回 Err"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_reports_failure_when_the_wal_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-compact-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = FactoryWal::new(dir.join("factory.state.json"), 100);
+        std::fs::create_dir(wal.wal_path()).unwrap(); // WAL 路径是目录：写标记必然失败
+        assert!(wal.compact(&FactoryStateSnapshot::default()).is_err(), "压缩失败必须返回 Err");
+        assert!(!dir.join("factory.state.json").exists(), "标记没写成功就不得替换快照");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
