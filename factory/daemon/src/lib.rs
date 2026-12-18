@@ -26,7 +26,10 @@ use factory_core::workflow::{
     next_stage, now_ms, primary_role_for_stage, AgentExit, ArtifactRef, StageEvent, WorkItem,
     WorkItemStatus, WorkflowStore,
 };
-use factory_toolbus::proxy::{LocalToolExecutor, ToolAuditEntry, ToolExecutor, ToolProxyEngine, AUDIT_MEM_CAP};
+use factory_toolbus::proxy::{
+    LocalToolExecutor, Prepared, PreparedCall, ToolAuditEntry, ToolExecError, ToolExecutor,
+    ToolProxyEngine, AUDIT_MEM_CAP,
+};
 use factory_toolbus::{
     ToolHealthReport, ToolPlugin, ToolProxyRequest, ToolProxyResponse, ToolRegistry,
 };
@@ -319,6 +322,13 @@ pub enum FactoryResponse {
         code: u16,
         message: String,
     },
+}
+
+/// 入口的第一阶段结果：当场可答，或需要放到锁外执行的慢工作。
+pub enum Deferred<E: ToolExecutor> {
+    Immediate(FactoryResponse),
+    Tool(PreparedCall<E>),
+    Health(Vec<ToolPlugin>),
 }
 
 pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor> {
@@ -747,13 +757,17 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         compute_efficiency(&self.spaces, &self.workflows, &self.assets, &self.tickets, space_tokens)
     }
 
-    /// UDS 入口：Tool Proxy 凭对端 pid 归属 aid；其他请求凭对端 uid 查角色表。
-    pub fn handle_uds(&mut self, caller: UdsCaller, request: FactoryRequest) -> FactoryResponse {
+    /// UDS 入口的第一阶段（持锁）：停机检查、身份与防伪、授权审计、并发上限与七步校验。
+    /// 慢工作以 `Deferred::Tool` / `Deferred::Health` 返回，由调用方在锁外完成。
+    pub fn begin_uds(&mut self, caller: UdsCaller, request: FactoryRequest) -> Deferred<E> {
         if let Some(msg) = &self.halted {
-            return FactoryResponse::Err { code: abi::EIO, message: format!("服务已停机: {msg}") };
+            return Deferred::Immediate(FactoryResponse::Err {
+                code: abi::EIO,
+                message: format!("服务已停机: {msg}"),
+            });
         }
-        if let FactoryRequest::ToolProxy(ref preq) = request {
-            let claimed_aid = match preq {
+        if let FactoryRequest::ToolProxy(preq) = request {
+            let claimed_aid = match &preq {
                 ToolProxyRequest::ListTools { aid } | ToolProxyRequest::Invoke { aid, .. } => *aid,
             };
             let Some(pid) = caller.pid else {
@@ -766,9 +780,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     allowed: false,
                     reason: msg.clone(),
                 }) {
-                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                    return Deferred::Immediate(FactoryResponse::Err { code: abi::EIO, message: e });
                 }
-                return FactoryResponse::Err { code: abi::EPERM, message: msg };
+                return Deferred::Immediate(FactoryResponse::Err { code: abi::EPERM, message: msg });
             };
             if !cred::verify_pid_owns_aid(&self.proc_dir, pid, claimed_aid) {
                 let msg = format!("SO_PEERCRED 防伪拦截: pid={pid} 冒充 aid={claimed_aid}");
@@ -780,14 +794,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     allowed: false,
                     reason: msg.clone(),
                 }) {
-                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                    return Deferred::Immediate(FactoryResponse::Err { code: abi::EIO, message: e });
                 }
-                return FactoryResponse::Err { code: abi::EPERM, message: msg };
+                return Deferred::Immediate(FactoryResponse::Err { code: abi::EPERM, message: msg });
             }
-            return self.dispatch_inner(request, &format!("pid:{pid}"));
+            return self.begin_tool_proxy(preq);
         }
         match self.actors.resolve(caller.uid) {
-            Some((actor, role)) => self.handle_as(&actor, role, request),
+            Some((actor, role)) => self.begin_as(&actor, role, request),
             None => {
                 let (action, target) = required_action(&request, &self.workflows)
                     .unwrap_or((Action::ToolManage, "control".into()));
@@ -800,24 +814,37 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     allowed: false,
                     reason: msg.clone(),
                 }) {
-                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                    return Deferred::Immediate(FactoryResponse::Err { code: abi::EIO, message: e });
                 }
-                FactoryResponse::Err { code: abi::EPERM, message: msg }
+                Deferred::Immediate(FactoryResponse::Err { code: abi::EPERM, message: msg })
             }
         }
     }
 
-    /// HTTP 入口：`authorization` 是完整的 `Authorization` 头。认证失败返回 `Err`，由调用方映射为 401（审计写失败导致停机时为 503）。
+    /// HTTP 入口的第一阶段（持锁）。认证失败返回 `Err`，由调用方映射为 401（审计写失败导致停机时为 503）。
+    pub fn begin_http(
+        &mut self,
+        authorization: Option<&str>,
+        request: FactoryRequest,
+    ) -> Result<Deferred<E>, String> {
+        if let Some(msg) = &self.halted {
+            return Ok(Deferred::Immediate(FactoryResponse::Err {
+                code: abi::EIO,
+                message: format!("服务已停机: {msg}"),
+            }));
+        }
+        let (actor, role) = self.authenticate_http(authorization)?;
+        Ok(self.begin_as(&actor, role, request))
+    }
+
+    /// HTTP 入口：`authorization` 是完整的 `Authorization` 头。锁内包装，签名与对外行为不变。
     pub fn handle_http(
         &mut self,
         authorization: Option<&str>,
         request: FactoryRequest,
     ) -> Result<FactoryResponse, String> {
-        if let Some(msg) = &self.halted {
-            return Ok(FactoryResponse::Err { code: abi::EIO, message: format!("服务已停机: {msg}") });
-        }
-        let (actor, role) = self.authenticate_http(authorization)?;
-        Ok(self.handle_as(&actor, role, request))
+        let deferred = self.begin_http(authorization, request)?;
+        Ok(self.finish_locked(deferred))
     }
 
     /// 校验 `Bearer <令牌>`。失败时落一条审计并返回原因。
@@ -853,7 +880,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
     }
 
-    fn handle_as(&mut self, actor: &str, role: ActorRole, request: FactoryRequest) -> FactoryResponse {
+    /// 第二阶段（持锁）：RBAC 授权与两条治理审计，然后按请求分流。
+    pub fn begin_as(&mut self, actor: &str, role: ActorRole, request: FactoryRequest) -> Deferred<E> {
         if let Some((action, target)) = required_action(&request, &self.workflows) {
             if let Err(msg) = authorize(role, action) {
                 if let Err(e) = self.record_audit(GovernanceAudit {
@@ -864,9 +892,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     allowed: false,
                     reason: msg.clone(),
                 }) {
-                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                    return Deferred::Immediate(FactoryResponse::Err { code: abi::EIO, message: e });
                 }
-                return FactoryResponse::Err { code: abi::EPERM, message: msg };
+                return Deferred::Immediate(FactoryResponse::Err { code: abi::EPERM, message: msg });
             }
             if let Err(e) = self.record_audit(GovernanceAudit {
                 actor: actor.into(),
@@ -876,10 +904,85 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 allowed: true,
                 reason: "ok".into(),
             }) {
-                return FactoryResponse::Err { code: abi::EIO, message: e };
+                return Deferred::Immediate(FactoryResponse::Err { code: abi::EIO, message: e });
             }
         }
-        self.dispatch_inner(request, actor)
+        match request {
+            FactoryRequest::ToolHealthCheck => {
+                Deferred::Health(self.tools.list().into_iter().cloned().collect())
+            }
+            FactoryRequest::ToolProxy(_) => Deferred::Immediate(FactoryResponse::Err {
+                code: abi::EPERM,
+                message: "Tool Proxy 只能经 UDS 调用".into(),
+            }),
+            other => Deferred::Immediate(self.dispatch_inner(other, actor)),
+        }
+    }
+
+    /// Tool Proxy 的第一阶段（持锁）：并发上限与七步校验。当场可答的请求在这里落审计。
+    pub fn begin_tool_proxy(&mut self, preq: ToolProxyRequest) -> Deferred<E> {
+        match self.proxy.prepare(&self.tools, preq) {
+            Prepared::Immediate(resp) => {
+                if let Some(err) = self.persist_tool_audit() {
+                    return Deferred::Immediate(err);
+                }
+                Deferred::Immediate(FactoryResponse::ToolProxy(resp))
+            }
+            Prepared::Run(call) => Deferred::Tool(call),
+        }
+    }
+
+    /// 把待取的工具审计逐条落盘。任一条失败即停机并返回 `EIO`。
+    pub fn persist_tool_audit(&mut self) -> Option<FactoryResponse> {
+        for entry in self.proxy.drain_new_audit() {
+            if let Err(e) = self.audit_log.append("tool_proxy", &entry) {
+                let unpersisted = serde_json::to_string(&entry).unwrap_or_default();
+                let msg = self.halt(format!("审计写入失败: {e}；未落盘记录: {unpersisted}"));
+                return Some(FactoryResponse::Err { code: abi::EIO, message: msg });
+            }
+        }
+        None
+    }
+
+    /// 工具调用的第三阶段（持锁）：停机检查、记审计、审计落盘。
+    pub fn finish_tool(
+        &mut self,
+        call: PreparedCall<E>,
+        outcome: Result<serde_json::Value, ToolExecError>,
+    ) -> FactoryResponse {
+        if let Some(msg) = &self.halted {
+            eprintln!(
+                "factoryd: 服务已停机，工具调用结果未落盘: aid={} slot={} method={} ({msg})",
+                call.aid, call.slot, call.method
+            );
+            return FactoryResponse::Err { code: abi::EIO, message: format!("服务已停机: {msg}") };
+        }
+        let resp = self.proxy.finish(call, outcome);
+        if let Some(err) = self.persist_tool_audit() {
+            return err;
+        }
+        FactoryResponse::ToolProxy(resp)
+    }
+
+    /// 锁内补完第一阶段的结果。入口线程应改用放锁入口。
+    pub fn finish_locked(&mut self, d: Deferred<E>) -> FactoryResponse {
+        match d {
+            Deferred::Immediate(resp) => resp,
+            Deferred::Tool(call) => {
+                let outcome = call.run();
+                self.finish_tool(call, outcome)
+            }
+            Deferred::Health(plugins) => {
+                FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
+            }
+        }
+    }
+
+    /// UDS 入口：Tool Proxy 凭对端 pid 归属 aid；其他请求凭对端 uid 查角色表。
+    /// 锁内包装，签名与对外行为不变。
+    pub fn handle_uds(&mut self, caller: UdsCaller, request: FactoryRequest) -> FactoryResponse {
+        let deferred = self.begin_uds(caller, request);
+        self.finish_locked(deferred)
     }
 
     fn space_physical_dir(&self, space_id: &str) -> PathBuf {
@@ -985,9 +1088,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
-            FactoryRequest::ToolHealthCheck => {
-                FactoryResponse::ToolHealth(self.tools.health_check_all())
-            }
+            FactoryRequest::ToolHealthCheck => FactoryResponse::Err {
+                code: abi::EPERM,
+                message: "ToolHealthCheck 由 begin_as 处理".into(),
+            },
             FactoryRequest::TokenAdd { actor, role } => self.token_add(&actor, role),
             FactoryRequest::DispatchTask {
                 space_id,
@@ -1061,17 +1165,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 FactoryResponse::Assets(list)
             }
 
-            FactoryRequest::ToolProxy(preq) => {
-                let resp = self.proxy.handle(&self.tools, preq);
-                for entry in self.proxy.drain_new_audit() {
-                    if let Err(e) = self.audit_log.append("tool_proxy", &entry) {
-                        let unpersisted = serde_json::to_string(&entry).unwrap_or_default();
-                        let msg = self.halt(format!("审计写入失败: {e}；未落盘记录: {unpersisted}"));
-                        return FactoryResponse::Err { code: abi::EIO, message: msg };
-                    }
-                }
-                FactoryResponse::ToolProxy(resp)
-            }
+            FactoryRequest::ToolProxy(_) => FactoryResponse::Err {
+                code: abi::EPERM,
+                message: "Tool Proxy 只能经 UDS 调用".into(),
+            },
 
             FactoryRequest::GovernanceCheck { actor, actor_role, action, target } => {
                 match authorize(actor_role, action) {
@@ -1962,6 +2059,52 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     pub fn audit_log_path(&self) -> &Path {
         self.audit_log.path()
     }
+}
+
+/// UDS 放锁入口：锁内准备 → 锁外执行 → 锁内记账。
+pub fn handle_uds_unlocked<R, E>(
+    svc: &Arc<Mutex<FactoryService<R, E>>>,
+    caller: UdsCaller,
+    request: FactoryRequest,
+) -> FactoryResponse
+where
+    R: RuntimeClient + 'static,
+    E: ToolExecutor + 'static,
+{
+    let deferred = svc.lock().unwrap().begin_uds(caller, request);
+    match deferred {
+        Deferred::Immediate(resp) => resp,
+        Deferred::Tool(call) => {
+            let outcome = call.run(); // 锁外
+            svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
+        }
+        Deferred::Health(plugins) => {
+            FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
+        }
+    }
+}
+
+/// HTTP 放锁入口：锁内准备 → 锁外执行 → 锁内记账。认证失败返回 `Err`。
+pub fn handle_http_unlocked<R, E>(
+    svc: &Arc<Mutex<FactoryService<R, E>>>,
+    authorization: Option<&str>,
+    request: FactoryRequest,
+) -> Result<FactoryResponse, String>
+where
+    R: RuntimeClient + 'static,
+    E: ToolExecutor + 'static,
+{
+    let deferred = svc.lock().unwrap().begin_http(authorization, request)?;
+    Ok(match deferred {
+        Deferred::Immediate(resp) => resp,
+        Deferred::Tool(call) => {
+            let outcome = call.run(); // 锁外
+            svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
+        }
+        Deferred::Health(plugins) => {
+            FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
+        }
+    })
 }
 
 /// 保留最后 `cap` 条（由旧到新）。
