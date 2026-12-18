@@ -10,7 +10,7 @@
 
 ## 1. 结论
 
-**复核结论（基线 `54704d2`，详见第 10 节）**：仍是 NO-GO。C1–C4 四个阻断级缺陷已关闭；路线图 14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 仍在；复核新发现 N1–N3 已于 2026-12-18 修复，在分支 `fix/n1-n3-control-plane-integrity` 上，未合入、未推送，见 10.12；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复并合入本地 `master`（`c7a27c1`，未推送），见 10.11。
+**复核结论（基线 `54704d2`，详见第 10 节）**：仍是 NO-GO。C1–C4 四个阻断级缺陷已关闭；路线图 14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 仍在；复核新发现 N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送），见 10.12；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复并合入本地 `master`（`c7a27c1`，未推送），见 10.11。
 
 **首轮结论（基线 `63ff042`）**：应用层未达到生产就绪。`factory/*` 是一套能跑通端到端演示的原型：五态流水线、DEEP 审批门禁，Tool Proxy、Web 门户都有真实进程参与的集成测试，本机 19 个单元测试全部通过。但它存在三个阻断级安全缺陷，持久化与并发方面有多处高危问题，运维交付（P6）完全未开始。路线图 P1–P5 的勾选与代码实际能力不符，已按本报告修订。
 
@@ -290,7 +290,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 
 ### 10.1 结论
 
-**仍是 NO-GO。** 控制面认证、审批门禁、组装路径的修复是真的，四个阻断级缺陷已不存在。但按路线图的发版铁律，14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 仍在；N1–N3 已于 2026-12-18 修复，在分支 `fix/n1-n3-control-plane-integrity` 上，未合入、未推送，见 10.12；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复并合入本地 `master`（`c7a27c1`，未推送），见 10.11。差距不是“再补几个洞”：P3 的真实工具链、P4 的门户、P5 的可启动固件与部署引擎、P6 的安装、压测、红队都尚未实现。
+**仍是 NO-GO。** 控制面认证、审批门禁、组装路径的修复是真的，四个阻断级缺陷已不存在。但按路线图的发版铁律，14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 仍在；N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送），见 10.12；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复并合入本地 `master`（`c7a27c1`，未推送），见 10.11。差距不是“再补几个洞”：P3 的真实工具链、P4 的门户、P5 的可启动固件与部署引擎、P6 的安装、压测、红队都尚未实现。
 
 ### 10.2 范围与方法
 
@@ -338,7 +338,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 - **N2**：`tools.d` 加载失败时静默退化为空工具表（`factory/daemon/src/lib.rs:393`），配置写错不会报错。
 - **N3**：`SpaceArchive` 在 `runtime.list()` 失败时跳过“无在跑 Agent”校验直接归档，也不删物理目录（`factory/daemon/src/lib.rs:712`）。
 
-N1–N3 已于 2026-12-18 修复，在分支 `fix/n1-n3-control-plane-integrity` 上，未合入、未推送，见 10.12。
+N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送），见 10.12。
 
 ### 10.5 中等项复核
 
@@ -369,7 +369,7 @@ N1–N3 已于 2026-12-18 修复，在分支 `fix/n1-n3-control-plane-integrity`
 
 1. H1：快照损坏报错而不是清空；处理 WAL 写入错误；工具授权与审计列表持久化；用真实 `kill -9` 做恢复测试。—— 已修（已合入本地 `master` `d9b267c`，未推送），见 10.9。
 2. H2、H3：工具调用移出全局服务锁；HTTP 连接加超时与线程上限。—— H2 已修（已合入本地 `master` `cb853ba`，未推送），见 10.10；H3 已修（已合入本地 `master` `c7a27c1`，未推送），见 10.11。
-3. N1–N3：`GovernanceCheck` 的审计记录用认证身份；`tools.d` 加载失败拒绝启动；`SpaceArchive` 在查询失败时拒绝归档。—— 已修（在分支 `fix/n1-n3-control-plane-integrity`，未合入、未推送），见 10.12。
+3. N1–N3：`GovernanceCheck` 的审计记录用认证身份；`tools.d` 加载失败拒绝启动；`SpaceArchive` 在查询失败时拒绝归档。—— 已修（已合入本地 `master` `a058aa8`，未推送），见 10.12。
 4. P1-1：补一次特权容器的 EROFS 实测并存档。
 5. P2：开沙箱跑一遍，跨 agentd 重启续跑，替换脚本上游。
 6. P3、P4、P5：接真实工具链、补门户、把固件与部署引擎做实；按修订后的 P5-2 在沙箱内做健康检查。
@@ -495,7 +495,7 @@ N1–N3 已于 2026-12-18 修复，在分支 `fix/n1-n3-control-plane-integrity`
 
 ### 10.12 N1–N3 修复（2026-12-18）
 
-分支 `fix/n1-n3-control-plane-integrity`，基线本地 `master` `a328408`；**尚未合入本地 `master`，未推送 origin**。计划 `docs/superpowers/plans/2026-12-18-rongos-n1-n3-control-plane-integrity.md`；没有独立规格文件，设计在对话里经用户批准，要点写在计划的 Global Constraints 里。
+原分支 `fix/n1-n3-control-plane-integrity`，基线本地 `master` `a328408`，7 个提交；已快进合入本地 `master`（`a058aa8`），分支已删除，未推送 origin。计划 `docs/superpowers/plans/2026-12-18-rongos-n1-n3-control-plane-integrity.md`；没有独立规格文件，设计在对话里经用户批准，要点写在计划的 Global Constraints 里。
 
 10.8 第 3 项逐条对应：
 
@@ -511,7 +511,7 @@ N1–N3 已于 2026-12-18 修复，在分支 `fix/n1-n3-control-plane-integrity`
 - `tools.d` 里有读不出、解析失败或校验不过的清单时，factoryd 不再以空工具表启动，而是启动失败。升级后重启 factoryd 之前应先确认 `tools.d` 里的清单都能加载。
 - agentd 不可达时 `SpaceArchive` 一律返回 `EAGAIN`，空间无法归档，直到能确认没有活体 Agent。
 
-评审与验证：三个代码任务的任务级评审均为 0 Critical；任务 1 有一处 plan-mandated Important（`GovernanceCheck` 两臂逐字重复审计写入块），一轮修复后范围复审判定已解决；任务 2、3 为 0 Important。整分支终审 0 Critical、0 Important、5 Minor，判定可合入；延后的 Minor 逐条裁定为两条"应修但不阻断"、其余可保留。验证：macOS 本机 `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline` 168 通过、0 失败、0 警告；容器 `make test-cargo` `exit=0`，272 通过、0 失败、2 忽略（日志 `docs/superpowers/audits/evidence/n1-n3-fix-make-test-cargo-2026-12-18.log`，首行记录了门禁对应的提交 `c9b1b29`）。新增四条进程内单测。
+评审与验证：三个代码任务的任务级评审均为 0 Critical；任务 1 有一处 plan-mandated Important（`GovernanceCheck` 两臂逐字重复审计写入块），一轮修复后范围复审判定已解决；任务 2、3 为 0 Important。整分支终审 0 Critical、0 Important、5 Minor，判定可合入；延后的 Minor 逐条裁定为两条"应修但不阻断"、其余可保留。验证：macOS 本机 `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline` 168 通过、0 失败、0 警告；容器 `make test-cargo` `exit=0`，272 通过、0 失败、2 忽略（日志 `docs/superpowers/audits/evidence/n1-n3-fix-make-test-cargo-2026-12-18.log`，首行记录了门禁对应的提交 `c9b1b29`）。新增四条进程内单测。合并到本地 `master` 后重跑本机四包，168 通过、0 失败、0 警告。
 
 残余风险：
 
