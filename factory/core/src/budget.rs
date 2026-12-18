@@ -100,6 +100,7 @@ pub struct BudgetStatus {
 }
 
 /// 计入部门池的空间：当前子树内的全部空间，加上归档时属于该部门的空间。
+/// 归档条目只在空间不在树里时生效；ID 被复用后，它的消耗改记到当前所属部门。
 /// 父空间缺失的孤儿空间不属于任何部门。
 pub fn department_members(spaces: &SpaceStore, budgets: &BudgetStore, department: &str) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = spaces
@@ -112,7 +113,7 @@ pub fn department_members(spaces: &SpaceStore, budgets: &BudgetStore, department
         budgets
             .archived
             .iter()
-            .filter(|(_, dept)| dept.as_str() == department)
+            .filter(|(id, dept)| dept.as_str() == department && !spaces.spaces.contains_key(id.as_str()))
             .map(|(id, _)| id.clone()),
     );
     out
@@ -238,6 +239,13 @@ mod tests {
         s.spaces.insert("proj-x".into(), space("proj-x", Some("gone"), SpaceKind::Project));
         assert!(!department_members(&s, &budgets, "dept-a").contains("proj-x"));
         assert!(!department_members(&s, &budgets, "dept-b").contains("proj-x"));
+        // ID 被复用：归档条目失效，消耗改记到当前所属部门
+        s.create(space("rel-a", Some("dept-b"), SpaceKind::Project)).unwrap();
+        assert!(!department_members(&s, &budgets, "dept-a").contains("rel-a"));
+        assert!(department_members(&s, &budgets, "dept-b").contains("rel-a"));
+        budgets.archive("rel-a", "dept-b");
+        assert!(!department_members(&s, &budgets, "dept-a").contains("rel-a"));
+        assert!(department_members(&s, &budgets, "dept-b").contains("rel-a"));
     }
 
     #[test]

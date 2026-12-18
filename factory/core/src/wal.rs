@@ -1071,6 +1071,7 @@ mod tests {
     #[test]
     fn a_snapshot_without_budgets_loads_as_empty() {
         let mut value = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        assert!(value.get("budgets").is_some(), "快照必须序列化 budgets");
         value.as_object_mut().unwrap().remove("budgets");
         let snap: FactoryStateSnapshot = serde_json::from_value(value).unwrap();
         assert_eq!(snap.budgets, crate::budget::BudgetStore::default());
@@ -1081,13 +1082,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rongos-fwal-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let snap_path = dir.join("factory.state.json");
-        let mut wal = FactoryWal::new(snap_path.clone(), 32);
+        let mut wal = FactoryWal::new(snap_path.clone(), 1);
         let mut state = FactoryStateSnapshot::default();
         state.spaces.create(budget_space("dept-a", None, SpaceKind::Department)).unwrap();
         state.budgets.set("dept-a", 50_000);
         wal.append(&state, &FactoryWalOp::SpaceCreate(budget_space("dept-a", None, SpaceKind::Department)))
             .unwrap();
         wal.append(&state, &FactoryWalOp::BudgetSet { space_id: "dept-a".into(), token_budget: 50_000 }).unwrap();
+        assert!(snap_path.is_file(), "压缩必须写出快照");
 
         let recovered = FactoryWal::new(snap_path, 32).load().expect("加载应成功");
         assert_eq!(recovered.budgets.pool("dept-a"), Some(50_000));
