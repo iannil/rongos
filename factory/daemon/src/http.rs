@@ -6,38 +6,64 @@
 //!
 //! 免令牌的只有门户页面与 `/healthz`；`/metrics` 与全部 `/api/v1/*` 都要 `Authorization: Bearer <令牌>`。
 
+use crate::limits::{ConnSlots, DeadlineReader, MAX_HTTP_CONNECTIONS, REQUEST_READ_BUDGET, RESPONSE_WRITE_TIMEOUT};
 use crate::{FactoryRequest, FactoryResponse, FactoryService};
 use factory_core::metrics::PricingRequest;
 use factory_core::runtime::RuntimeClient;
 use factory_core::space::Space;
 use factory_toolbus::proxy::ToolExecutor;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const PORTAL_HTML: &str = include_str!("../../web/index.html");
 
-fn read_http(stream: &mut std::net::TcpStream) -> (String, String, Option<String>, String) {
+/// 请求头字节上限。超过即拒绝，不再读下去。
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// 读到的请求：方法、路径、`Authorization` 头与正文。
+#[derive(Debug, PartialEq, Eq)]
+struct HttpRequest {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: String,
+}
+
+/// 请求没读完整的原因。两种都回一个错误状态后关闭连接。
+#[derive(Debug, PartialEq, Eq)]
+enum ReadError {
+    /// 到总时限仍未读完。
+    Timeout,
+    /// 连接中断、读出错，或请求头超过 `MAX_HEADER_BYTES`。
+    Incomplete,
+}
+
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+}
+
+/// 读一个请求（头与正文），总时限 `budget`。读不完整时返回原因，不返回半个请求。
+fn read_http(stream: &mut TcpStream, budget: Duration) -> Result<HttpRequest, ReadError> {
+    let mut reader = DeadlineReader::new(stream, budget);
     let mut buf = [0u8; 4096];
     let mut got = Vec::new();
-    let mut hdr_end = None;
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+    let end = loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Err(ReadError::Incomplete),
             Ok(n) => {
                 got.extend_from_slice(&buf[..n]);
                 if let Some(pos) = got.windows(4).position(|w| w == b"\r\n\r\n") {
-                    hdr_end = Some(pos + 4);
-                    break;
+                    break pos + 4;
                 }
-                if got.len() > 64 * 1024 {
-                    break;
+                if got.len() > MAX_HEADER_BYTES {
+                    return Err(ReadError::Incomplete);
                 }
             }
+            Err(e) if is_timeout(&e) => return Err(ReadError::Timeout),
+            Err(_) => return Err(ReadError::Incomplete),
         }
-    }
-    let Some(end) = hdr_end else {
-        return (String::new(), String::new(), None, String::new());
     };
     let hdrs = String::from_utf8_lossy(&got[..end]).into_owned();
     let mut lines = hdrs.lines();
@@ -58,13 +84,15 @@ fn read_http(stream: &mut std::net::TcpStream) -> (String, String, Option<String
         }
     }
     while got.len() < end + cl {
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+        match reader.read(&mut buf) {
+            Ok(0) => return Err(ReadError::Incomplete),
             Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) if is_timeout(&e) => return Err(ReadError::Timeout),
+            Err(_) => return Err(ReadError::Incomplete),
         }
     }
     let body = String::from_utf8_lossy(&got[end..(end + cl).min(got.len())]).into_owned();
-    (method, path, authorization, body)
+    Ok(HttpRequest { method, path, authorization, body })
 }
 
 fn write_http(stream: &mut std::net::TcpStream, status: &str, ctype: &str, body: &str) {
@@ -133,11 +161,28 @@ where
     }
     eprintln!("factoryd: Web portal & REST API listening on http://{addr}");
     std::thread::spawn(move || {
+        let slots = ConnSlots::new(MAX_HTTP_CONNECTIONS);
         for stream in listener.incoming().flatten() {
+            let Some(slot) = slots.acquire() else {
+                drop(stream); // 满额：直接关闭，不起线程、不写响应
+                continue;
+            };
             let svc = svc.clone();
-            std::thread::spawn(move || {
+            let spawned = std::thread::Builder::new().spawn(move || {
+                let _slot = slot;
                 let mut s = stream;
-                let (method, path, authorization, body) = read_http(&mut s);
+                let _ = s.set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT));
+                let (method, path, authorization, body) = match read_http(&mut s, REQUEST_READ_BUDGET) {
+                    Ok(req) => (req.method, req.path, req.authorization, req.body),
+                    Err(e) => {
+                        let (status, text) = match e {
+                            ReadError::Timeout => ("408 Request Timeout", "request timeout\n"),
+                            ReadError::Incomplete => ("400 Bad Request", "bad request\n"),
+                        };
+                        write_http(&mut s, status, "text/plain; charset=utf-8", text);
+                        return;
+                    }
+                };
                 match (method.as_str(), path.as_str()) {
                     ("GET", "/") | ("GET", "/index.html") => {
                         let halted = svc.lock().unwrap().is_halted();
@@ -258,6 +303,9 @@ where
                 write_http(&mut s, st, "application/json", &out);
                 exit_if_halted(&svc);
             });
+            if let Err(e) = spawned {
+                eprintln!("factoryd: HTTP 门户起线程失败: {e}");
+            }
         }
     });
     Ok(())
@@ -265,7 +313,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback, status_for_resp, PORTAL_HTML};
+    use super::{is_loopback, read_http, status_for_resp, ReadError, PORTAL_HTML};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn loopback_addresses_are_recognised() {
@@ -304,5 +355,82 @@ mod tests {
         ] {
             assert!(PORTAL_HTML.contains(&format!("${{esc({v})}}")), "{v} 未转义");
         }
+    }
+
+    /// 一对已连接的 loopback TCP 套接字：（服务端，客户端）。
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (server, client)
+    }
+
+    #[test]
+    fn a_complete_request_is_parsed() {
+        let (mut server, mut client) = tcp_pair();
+        client
+            .write_all(b"POST /api/v1/spaces HTTP/1.1\r\nAuthorization: Bearer t\r\nContent-Length: 2\r\n\r\n{}")
+            .unwrap();
+        let req = read_http(&mut server, Duration::from_secs(5)).unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/v1/spaces");
+        assert_eq!(req.authorization.as_deref(), Some("Bearer t"));
+        assert_eq!(req.body, "{}");
+    }
+
+    #[test]
+    fn a_request_that_stops_mid_headers_times_out() {
+        let (mut server, mut client) = tcp_pair();
+        client.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n").unwrap();
+        let start = Instant::now();
+        assert_eq!(read_http(&mut server, Duration::from_millis(200)), Err(ReadError::Timeout));
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_request_cut_off_by_the_client_is_incomplete() {
+        let (mut server, mut client) = tcp_pair();
+        client.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        drop(client);
+        assert_eq!(read_http(&mut server, Duration::from_secs(5)), Err(ReadError::Incomplete));
+    }
+
+    #[test]
+    fn a_body_that_stops_short_is_incomplete() {
+        let (mut server, mut client) = tcp_pair();
+        client.write_all(b"POST /api/v1/spaces HTTP/1.1\r\nContent-Length: 10\r\n\r\n{}").unwrap();
+        drop(client);
+        assert_eq!(read_http(&mut server, Duration::from_secs(5)), Err(ReadError::Incomplete));
+    }
+
+    #[test]
+    fn a_dripping_client_still_times_out_on_the_total_budget() {
+        let (mut server, mut client) = tcp_pair();
+        let drip = std::thread::spawn(move || {
+            client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(50));
+                if client.write_all(b"x").is_err() {
+                    return;
+                }
+            }
+        });
+        let start = Instant::now();
+        assert_eq!(read_http(&mut server, Duration::from_millis(300)), Err(ReadError::Timeout));
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        drop(server);
+        let _ = drip.join();
+    }
+
+    #[test]
+    fn headers_past_the_limit_are_rejected() {
+        let (mut server, client) = tcp_pair();
+        // 一次写 64 KiB 以上可能撑满套接字缓冲，所以另起线程写，服务端同时读。
+        let writer = std::thread::spawn(move || {
+            let mut client = client;
+            let _ = client.write_all(&vec![b'a'; 64 * 1024 + 1]);
+        });
+        assert_eq!(read_http(&mut server, Duration::from_secs(5)), Err(ReadError::Incomplete));
+        let _ = writer.join();
     }
 }
