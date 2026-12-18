@@ -3,7 +3,8 @@
 //! 容忍崩溃截断尾行，与 `gateway/src/ledger.rs` 保持一致的零外部 C 依赖高可靠纪律。
 
 use crate::assets::{AssetCatalog, AssetRecord};
-use crate::space::{Space, SpaceStore};
+use crate::budget::BudgetStore;
+use crate::space::{Space, SpaceKind, SpaceStore};
 use crate::tickets::{Ticket, TicketStore};
 use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
 use crate::roles::Stage;
@@ -55,6 +56,9 @@ pub struct FactoryStateSnapshot {
     pub workflows: WorkflowStore,
     pub assets: AssetCatalog,
     pub tickets: TicketStore,
+    /// 部门预算池与已归档空间的归属；旧快照没有这个字段。
+    #[serde(default)]
+    pub budgets: BudgetStore,
     /// 各 aid 的工具授权；旧快照没有这个字段。
     #[serde(default)]
     pub tool_grants: BTreeMap<Aid, ToolGrantRecord>,
@@ -67,6 +71,8 @@ pub struct FactoryStateSnapshot {
 pub enum FactoryWalOp {
     SpaceCreate(Space),
     SpaceArchive { space_id: String },
+    /// 设置部门空间的 token 预算池（0 = 取消）
+    BudgetSet { space_id: String, token_budget: u64 },
     WorkflowCreate(WorkItem),
     WorkflowUpdateStatus {
         id: String,
@@ -106,7 +112,20 @@ impl FactoryStateSnapshot {
                 self.spaces.create(s.clone())?;
             }
             FactoryWalOp::SpaceArchive { space_id } => {
+                // 归档前记下所属部门：账本里该空间的历史消耗仍计入部门预算池
+                if let Ok(dept) = self.spaces.department_of(space_id) {
+                    self.budgets.archive(space_id, &dept);
+                }
                 self.spaces.spaces.remove(space_id);
+            }
+            FactoryWalOp::BudgetSet { space_id, token_budget } => {
+                match self.spaces.get(space_id) {
+                    None => return Err(format!("预算池记录的空间不存在: {space_id}")),
+                    Some(sp) if sp.kind != SpaceKind::Department => {
+                        return Err(format!("预算池只能设在部门空间上: {space_id}"));
+                    }
+                    Some(_) => self.budgets.set(space_id, *token_budget),
+                }
             }
             FactoryWalOp::WorkflowCreate(w) => {
                 self.workflows.create(w.clone())?;
@@ -1006,5 +1025,71 @@ mod tests {
         let recovered = FactoryWal::new(snap_path, 100).load().expect("半行不拒绝启动");
         assert!(recovered.spaces.get("dept-after").is_some(), "半行之后的记录不得被粘住吞掉");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn budget_space(id: &str, parent: Option<&str>, kind: SpaceKind) -> Space {
+        Space {
+            id: id.into(),
+            name: id.into(),
+            parent_id: parent.map(Into::into),
+            kind,
+            quota: Quota { tokens: 50_000, ..Quota::unspecified() },
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        }
+    }
+
+    #[test]
+    fn budget_set_replay_sets_and_clears_the_pool() {
+        let mut snap = FactoryStateSnapshot::default();
+        snap.spaces.create(budget_space("dept-a", None, SpaceKind::Department)).unwrap();
+        snap.spaces.create(budget_space("proj-a", Some("dept-a"), SpaceKind::Project)).unwrap();
+
+        snap.apply(&FactoryWalOp::BudgetSet { space_id: "dept-a".into(), token_budget: 50_000 }).unwrap();
+        assert_eq!(snap.budgets.pool("dept-a"), Some(50_000));
+        snap.apply(&FactoryWalOp::BudgetSet { space_id: "dept-a".into(), token_budget: 0 }).unwrap();
+        assert_eq!(snap.budgets.pool("dept-a"), None);
+
+        // 被当前校验拒绝的记录不进状态
+        assert!(snap.apply(&FactoryWalOp::BudgetSet { space_id: "nope".into(), token_budget: 1 }).is_err());
+        assert!(snap.apply(&FactoryWalOp::BudgetSet { space_id: "proj-a".into(), token_budget: 1 }).is_err());
+        assert_eq!(snap.budgets.pool("proj-a"), None);
+    }
+
+    #[test]
+    fn archiving_a_space_keeps_its_department_in_the_budget_store() {
+        let mut snap = FactoryStateSnapshot::default();
+        snap.spaces.create(budget_space("dept-a", None, SpaceKind::Department)).unwrap();
+        snap.spaces.create(budget_space("proj-a", Some("dept-a"), SpaceKind::Project)).unwrap();
+        snap.spaces.create(budget_space("rel-a", Some("proj-a"), SpaceKind::Release)).unwrap();
+
+        snap.apply(&FactoryWalOp::SpaceArchive { space_id: "rel-a".into() }).unwrap();
+        assert!(snap.spaces.get("rel-a").is_none());
+        assert_eq!(snap.budgets.archived_department("rel-a"), Some("dept-a"));
+    }
+
+    #[test]
+    fn a_snapshot_without_budgets_loads_as_empty() {
+        let mut value = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        value.as_object_mut().unwrap().remove("budgets");
+        let snap: FactoryStateSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(snap.budgets, crate::budget::BudgetStore::default());
+    }
+
+    #[test]
+    fn budget_set_survives_a_wal_round_trip() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 32);
+        let mut state = FactoryStateSnapshot::default();
+        state.spaces.create(budget_space("dept-a", None, SpaceKind::Department)).unwrap();
+        state.budgets.set("dept-a", 50_000);
+        wal.append(&state, &FactoryWalOp::SpaceCreate(budget_space("dept-a", None, SpaceKind::Department)))
+            .unwrap();
+        wal.append(&state, &FactoryWalOp::BudgetSet { space_id: "dept-a".into(), token_budget: 50_000 }).unwrap();
+
+        let recovered = FactoryWal::new(snap_path, 32).load().expect("加载应成功");
+        assert_eq!(recovered.budgets.pool("dept-a"), Some(50_000));
     }
 }

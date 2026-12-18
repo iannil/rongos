@@ -11,6 +11,7 @@
 pub mod assembler;
 pub mod assets;
 pub mod audit;
+pub mod budget;
 pub mod governance;
 pub mod ids;
 pub mod lines;

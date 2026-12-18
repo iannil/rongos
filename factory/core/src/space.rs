@@ -144,6 +144,12 @@ impl SpaceStore {
         Ok(q)
     }
 
+    /// 空间所属的部门空间（祖先链的根）
+    pub fn department_of(&self, id: &str) -> Result<String, String> {
+        let chain = self.lineage(id)?;
+        Ok(chain[0].id.clone())
+    }
+
     /// 合并祖先链上声明的全部只读共享资产（保序去重）
     pub fn effective_shared_assets(&self, id: &str) -> Result<Vec<String>, String> {
         let chain = self.lineage(id)?;
