@@ -43,20 +43,28 @@ for f in "$ROOT"/deploy/tools.d/*.toml; do
   install -Dm644 "$f" "$ETC/tools.d/$(basename "$f")"
 done
 
-# 令牌文件：只在不存在时生成 64 个十六进制字符；已存在则原样保留。
+# 令牌文件：不存在或为空时生成 64 个十六进制字符；已有内容则原样保留。
+# 先写同目录临时文件、校验通过后再改名就位，令牌不会以半截或空文件的形式出现在 $TOKEN。
 # 令牌内容不写入任何输出。
 TOKEN="$ETC/toolsvc.token"
-if [ ! -f "$TOKEN" ]; then
-  install -m 600 /dev/null "$TOKEN"
-  od -An -tx1 -N 32 /dev/urandom | tr -d ' \n' > "$TOKEN"
+if [ ! -s "$TOKEN" ]; then
+  TMP="$ETC/.toolsvc.token.$$"
+  if ! ( umask 077 && od -An -tx1 -N 32 /dev/urandom | tr -d ' \n' > "$TMP" ) \
+     || ! grep -Eq '^[0-9a-f]{64}$' "$TMP"; then
+    rm -f "$TMP"
+    echo "error: 生成令牌失败" >&2
+    exit 1
+  fi
+  chown root:root "$TMP"
+  mv -f "$TMP" "$TOKEN"
 fi
 chown root:root "$TOKEN"
 chmod 0600 "$TOKEN"
 
 # systemd 单元
 install -Dm644 "$ROOT/deploy/systemd/rongos-toolsvc.service" "$SYSTEMD_DIR/rongos-toolsvc.service"
-if [ "$SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
-  systemctl daemon-reload
+if [ "$SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload </dev/null || echo "warn: systemctl daemon-reload 失败，请手动执行" >&2
 fi
 
 echo "rongos-toolsvc installed."
