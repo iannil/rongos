@@ -39,15 +39,15 @@ assert_no_secrets() {
 package_runtime() {
   local arch="$1"
   local rel_dir="target/${arch}-unknown-linux-musl/release"
-  if [ ! -f "$rel_dir/agentd" ] || [ ! -f "$rel_dir/gateway" ] || [ ! -f "$rel_dir/agsh" ]; then
+  if [ ! -f "$rel_dir/agentd" ] || [ ! -f "$rel_dir/gateway" ] || [ ! -f "$rel_dir/agsh" ] || [ ! -f "$rel_dir/rongos-toolsvc" ]; then
     echo "error: 缺少 $rel_dir 编译产物，请先编译 ${arch}-unknown-linux-musl --release" >&2
     exit 1
   fi
   local pkg="rongos-${VERSION}-linux-${arch}"
   local stage="$WORK/$pkg"
-  mkdir -p "$stage/bin" "$stage/agents" "$stage/deploy/systemd" "$stage/deploy/config"
+  mkdir -p "$stage/bin" "$stage/agents" "$stage/deploy/systemd" "$stage/deploy/config" "$stage/deploy/tools.d"
 
-  cp "$rel_dir/agentd" "$rel_dir/gateway" "$rel_dir/agsh" "$rel_dir/mock-upstream" "$stage/bin/"
+  cp "$rel_dir/agentd" "$rel_dir/gateway" "$rel_dir/agsh" "$rel_dir/mock-upstream" "$rel_dir/rongos-toolsvc" "$stage/bin/"
   chmod 755 "$stage/bin/"*
 
   for a in $AGENTS; do
@@ -59,6 +59,9 @@ package_runtime() {
 
   cp deploy/install-host.sh "$stage/deploy/install-host.sh"
   chmod 755 "$stage/deploy/install-host.sh"
+  cp deploy/install-toolsvc.sh "$stage/deploy/install-toolsvc.sh"
+  chmod 755 "$stage/deploy/install-toolsvc.sh"
+  cp deploy/tools.d/*.toml "$stage/deploy/tools.d/"
   cp deploy/systemd/*.service "$stage/deploy/systemd/"
   cp deploy/config/*.env.example "$stage/deploy/config/"
   cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$stage/"

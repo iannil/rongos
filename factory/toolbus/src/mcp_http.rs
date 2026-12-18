@@ -46,6 +46,8 @@ pub trait HttpTransport: Send + Sync {
 }
 
 /// 生产传输：ureq，不跟随重定向（免得令牌被带到别处），状态码不自动转成错误。
+/// 不读环境变量代理（`ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`）：工具服务恒在本机回环，
+/// 走代理只会把 `Authorization: Bearer <令牌>` 带给代理。
 pub struct UreqTransport;
 
 impl HttpTransport for UreqTransport {
@@ -54,6 +56,7 @@ impl HttpTransport for UreqTransport {
             .timeout_global(Some(timeout))
             .http_status_as_error(false)
             .max_redirects(0)
+            .proxy(None)
             .build()
             .new_agent();
         let resp = if req.method == "DELETE" {
@@ -71,17 +74,28 @@ impl HttpTransport for UreqTransport {
             builder.send(req.body.as_slice())
         }
         .map_err(|e| match e {
-            ureq::Error::Timeout(_) => TransportError::Timeout(format!("MCP HTTP 调用超时 ({})", req.url)),
+            ureq::Error::Timeout(_) => {
+                TransportError::Timeout(format!("MCP HTTP 调用超时 ({})", req.url))
+            }
             other => TransportError::Other(format!("MCP HTTP 调用失败 ({}): {other}", req.url)),
         })?;
         let status = resp.status().as_u16();
         let headers = resp
             .headers()
             .iter()
-            .map(|(name, value)| (name.as_str().to_string(), value.to_str().unwrap_or_default().to_string()))
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().unwrap_or_default().to_string(),
+                )
+            })
             .collect();
         let body = resp.into_body().into_reader();
-        Ok(HttpResponse { status, headers, body: Box::new(body) })
+        Ok(HttpResponse {
+            status,
+            headers,
+            body: Box::new(body),
+        })
     }
 }
 
@@ -111,7 +125,10 @@ impl<T: HttpTransport> McpHttpClient<T> {
             json!({ "name": method, "arguments": arguments }),
         )?;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
-            return Err(ToolExecError::Tool(format!("MCP 工具返回错误: {}", tool_error_text(&result))));
+            return Err(ToolExecError::Tool(format!(
+                "MCP 工具返回错误: {}",
+                tool_error_text(&result)
+            )));
         }
         Ok(result)
     }
@@ -200,17 +217,24 @@ impl<'a, T: HttpTransport> Session<'a, T> {
         });
         let resp = self.send_post(&rpc(1, "initialize", params))?;
         let session_header = header_value(&resp.headers, "mcp-session-id").map(str::to_string);
-        let result = read_response(resp, 1, self.url)?;
         // 会话号先收下：后面任何一步失败都要用它回收会话
         if let Some(sid) = session_header {
             if !is_valid_session_id(&sid) {
-                return Err(ToolExecError::Tool("MCP 服务端返回的 Mcp-Session-Id 非法".into()));
+                return Err(ToolExecError::Tool(
+                    "MCP 服务端返回的 Mcp-Session-Id 非法".into(),
+                ));
             }
             self.session_id = Some(sid);
         }
-        let version = result.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
+        let result = read_response(resp, 1, self.url)?;
+        let version = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if version != PROTOCOL_VERSION {
-            return Err(ToolExecError::Tool(format!("MCP 服务端协议版本不支持: {version}")));
+            return Err(ToolExecError::Tool(format!(
+                "MCP 服务端协议版本不支持: {version}"
+            )));
         }
         self.after_initialize = true;
         Ok(result)
@@ -236,19 +260,33 @@ impl<'a, T: HttpTransport> Session<'a, T> {
     /// 结束会话：只带会话号、协议版本与鉴权头，不带请求体。任何错误都忽略。
     /// 调用方的预算已经用完时直接跳过——不发零超时的请求。
     fn close(&self) {
-        let Some(session_id) = &self.session_id else { return };
-        let Some(remaining) = self.deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+        let Some(session_id) = &self.session_id else {
+            return;
+        };
+        let Some(remaining) = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
             return;
         };
         let timeout = remaining.min(DELETE_LIMIT);
         let mut headers = vec![
             ("Mcp-Session-Id".to_string(), session_id.clone()),
-            ("MCP-Protocol-Version".to_string(), PROTOCOL_VERSION.to_string()),
+            (
+                "MCP-Protocol-Version".to_string(),
+                PROTOCOL_VERSION.to_string(),
+            ),
         ];
         if let Some(bearer) = self.bearer.filter(|b| !b.is_empty()) {
             headers.push(("Authorization".to_string(), format!("Bearer {bearer}")));
         }
-        let req = HttpRequest { method: "DELETE", url: self.url.to_string(), headers, body: Vec::new() };
+        let req = HttpRequest {
+            method: "DELETE",
+            url: self.url.to_string(),
+            headers,
+            body: Vec::new(),
+        };
         let _ = self.transport.send(req, timeout);
     }
 
@@ -260,10 +298,16 @@ impl<'a, T: HttpTransport> Session<'a, T> {
             .ok_or_else(|| ToolExecError::Timeout(format!("MCP HTTP 调用超时 ({})", self.url)))?;
         let mut headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
-            ("Accept".to_string(), "application/json, text/event-stream".to_string()),
+            (
+                "Accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            ),
         ];
         if self.after_initialize {
-            headers.push(("MCP-Protocol-Version".to_string(), PROTOCOL_VERSION.to_string()));
+            headers.push((
+                "MCP-Protocol-Version".to_string(),
+                PROTOCOL_VERSION.to_string(),
+            ));
         }
         if let Some(session_id) = &self.session_id {
             headers.push(("Mcp-Session-Id".to_string(), session_id.clone()));
@@ -305,14 +349,19 @@ fn is_valid_session_id(sid: &str) -> bool {
 fn read_response(resp: HttpResponse, want_id: i64, url: &str) -> Result<Value, ToolExecError> {
     if !(200..300).contains(&resp.status) {
         let mut snippet = Vec::new();
-        let _ = resp.body.take(SNIPPET_BYTES as u64).read_to_end(&mut snippet);
+        let _ = resp
+            .body
+            .take(SNIPPET_BYTES as u64)
+            .read_to_end(&mut snippet);
         return Err(ToolExecError::Tool(format!(
             "MCP HTTP 状态码 {} ({url}): {}",
             resp.status,
             String::from_utf8_lossy(&snippet)
         )));
     }
-    let content_type = header_value(&resp.headers, "content-type").unwrap_or_default().to_ascii_lowercase();
+    let content_type = header_value(&resp.headers, "content-type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let obj = if content_type.contains("text/event-stream") {
         read_sse(resp.body, want_id, url)?
     } else {
@@ -320,8 +369,13 @@ fn read_response(resp: HttpResponse, want_id: i64, url: &str) -> Result<Value, T
     };
     if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
         let code = err.get("code").cloned().unwrap_or(Value::Null);
-        let message = err.get("message").and_then(Value::as_str).unwrap_or_default();
-        return Err(ToolExecError::Tool(format!("MCP 返回错误 {code}: {message}")));
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return Err(ToolExecError::Tool(format!(
+            "MCP 返回错误 {code}: {message}"
+        )));
     }
     match obj.get("result") {
         Some(result) => Ok(result.clone()),
@@ -360,7 +414,9 @@ fn read_sse(body: Box<dyn Read + Send>, want_id: i64, url: &str) -> Result<Value
     let mut line: Vec<u8> = Vec::new();
     loop {
         line.clear();
-        let n = reader.read_until(b'\n', &mut line).map_err(|e| body_error(e, url))?;
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| body_error(e, url))?;
         if n == 0 {
             break;
         }
@@ -381,7 +437,9 @@ fn read_sse(body: Box<dyn Read + Send>, want_id: i64, url: &str) -> Result<Value
         if text.starts_with(':') {
             continue;
         }
-        let Some((field, value)) = text.split_once(':') else { continue };
+        let Some((field, value)) = text.split_once(':') else {
+            continue;
+        };
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
             "event" => event = value.to_string(),
@@ -393,14 +451,20 @@ fn read_sse(body: Box<dyn Read + Send>, want_id: i64, url: &str) -> Result<Value
 }
 
 /// 派发一个 SSE 事件：只有 `message` 且 `id` 对得上的合法 JSON 对象才算数。
-fn dispatch_sse(event: &str, data: &[String], want_id: i64) -> Result<Option<Value>, ToolExecError> {
+fn dispatch_sse(
+    event: &str,
+    data: &[String],
+    want_id: i64,
+) -> Result<Option<Value>, ToolExecError> {
     if event != "message" || data.is_empty() {
         return Ok(None);
     }
     let joined = data.join("\n");
     let val: Value = serde_json::from_str(&joined)
         .map_err(|_| ToolExecError::Tool("MCP SSE data 不是合法 JSON".into()))?;
-    let matched = val.as_object().is_some_and(|o| o.get("id") == Some(&json!(want_id)));
+    let matched = val
+        .as_object()
+        .is_some_and(|o| o.get("id") == Some(&json!(want_id)));
     Ok(matched.then_some(val))
 }
 
@@ -430,7 +494,8 @@ fn tool_error_text(result: &Value) -> String {
 /// 从 root:root 0600 的密钥文件读 Bearer 令牌；不合规一律报错，不降级为匿名。
 pub fn load_bearer_token(path: &Path) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;
-    let md = std::fs::metadata(path).map_err(|e| format!("读取令牌文件失败 ({}): {e}", path.display()))?;
+    let md = std::fs::metadata(path)
+        .map_err(|e| format!("读取令牌文件失败 ({}): {e}", path.display()))?;
     if !md.is_file() {
         return Err(format!("令牌文件不是普通文件: {}", path.display()));
     }
@@ -487,8 +552,6 @@ mod tests {
         requests: Mutex<Vec<HttpRequest>>,
     }
 
-
-
     impl FixtureTransport {
         fn with(presets: Vec<Preset>) -> Self {
             Self {
@@ -503,7 +566,11 @@ mod tests {
     }
 
     impl HttpTransport for FixtureTransport {
-        fn send(&self, req: HttpRequest, _timeout: Duration) -> Result<HttpResponse, TransportError> {
+        fn send(
+            &self,
+            req: HttpRequest,
+            _timeout: Duration,
+        ) -> Result<HttpResponse, TransportError> {
             let nth = {
                 let mut reqs = self.requests.lock().unwrap();
                 reqs.push(req);
@@ -547,7 +614,11 @@ mod tests {
         if let Some(s) = session {
             headers.push(("Mcp-Session-Id".to_string(), s.to_string()));
         }
-        json_reply(200, headers, json!({ "jsonrpc": "2.0", "id": 1, "result": init_result() }))
+        json_reply(
+            200,
+            headers,
+            json!({ "jsonrpc": "2.0", "id": 1, "result": init_result() }),
+        )
     }
 
     fn notif_reply() -> Preset {
@@ -573,8 +644,17 @@ mod tests {
         serde_json::from_slice(&req.body).expect("请求体是 JSON")
     }
 
-    fn call(client: &McpHttpClient<FixtureTransport>, bearer: Option<&str>) -> Result<Value, ToolExecError> {
-        client.call_tool(URL, bearer, "kb_search", &json!({ "query": "x" }), Duration::from_secs(5))
+    fn call(
+        client: &McpHttpClient<FixtureTransport>,
+        bearer: Option<&str>,
+    ) -> Result<Value, ToolExecError> {
+        client.call_tool(
+            URL,
+            bearer,
+            "kb_search",
+            &json!({ "query": "x" }),
+            Duration::from_secs(5),
+        )
     }
 
     #[test]
@@ -598,21 +678,38 @@ mod tests {
         for req in &posts {
             assert_eq!(req.url, URL);
             assert_eq!(header(req, "content-type"), Some("application/json"));
-            assert_eq!(header(req, "accept"), Some("application/json, text/event-stream"));
+            assert_eq!(
+                header(req, "accept"),
+                Some("application/json, text/event-stream")
+            );
             assert_eq!(header(req, "authorization"), Some("Bearer tok"));
         }
         let methods: Vec<String> = posts
             .iter()
             .map(|r| body_json(r)["method"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(methods, ["initialize", "notifications/initialized", "tools/call"]);
+        assert_eq!(
+            methods,
+            ["initialize", "notifications/initialized", "tools/call"]
+        );
 
         let first = body_json(&reqs[0]);
         assert_eq!(first["id"], json!(1));
         assert_eq!(first["params"]["protocolVersion"], json!(PROTOCOL_VERSION));
-        assert_eq!(first["params"]["clientInfo"]["name"], json!("rongos-factoryd"));
-        assert_eq!(header(&reqs[0], "mcp-session-id"), None, "握手时还没有会话号");
-        assert_eq!(header(&reqs[0], "mcp-protocol-version"), None, "握手时不带协议版本头");
+        assert_eq!(
+            first["params"]["clientInfo"]["name"],
+            json!("rongos-factoryd")
+        );
+        assert_eq!(
+            header(&reqs[0], "mcp-session-id"),
+            None,
+            "握手时还没有会话号"
+        );
+        assert_eq!(
+            header(&reqs[0], "mcp-protocol-version"),
+            None,
+            "握手时不带协议版本头"
+        );
 
         let notif = body_json(&reqs[1]);
         assert!(notif.get("id").is_none(), "通知不带 id");
@@ -628,7 +725,10 @@ mod tests {
 
         // 不带 bearer：三个请求都没有 Authorization
         let anon = McpHttpClient::new(FixtureTransport::with(presets()));
-        assert_eq!(call(&anon, None).expect("匿名调用应成功"), json!({ "ok": true }));
+        assert_eq!(
+            call(&anon, None).expect("匿名调用应成功"),
+            json!({ "ok": true })
+        );
         for req in anon.transport.requests() {
             assert_eq!(header(&req, "authorization"), None);
         }
@@ -660,7 +760,11 @@ mod tests {
         ];
         let client = McpHttpClient::new(FixtureTransport::with(presets));
         let out = call(&client, None).expect("SSE 响应应成功解析");
-        assert_eq!(out, json!({ "ok": "sse" }), "只认 id=2 的 message 事件，且两行 data 要拼起来");
+        assert_eq!(
+            out,
+            json!({ "ok": "sse" }),
+            "只认 id=2 的 message 事件，且两行 data 要拼起来"
+        );
     }
 
     #[test]
@@ -675,7 +779,10 @@ mod tests {
         };
 
         let client = McpHttpClient::new(FixtureTransport::with(presets()));
-        assert_eq!(call(&client, Some("tok")).expect("调用应成功"), json!({ "ok": true }));
+        assert_eq!(
+            call(&client, Some("tok")).expect("调用应成功"),
+            json!({ "ok": true })
+        );
         let reqs = client.transport.requests();
         assert_eq!(reqs.len(), 4, "成功后再发一个 DELETE");
         let del = &reqs[3];
@@ -692,15 +799,29 @@ mod tests {
         let mut failing = presets();
         failing[3] = Preset::Fail(TransportError::Other("连接断了".into()));
         let client = McpHttpClient::new(FixtureTransport::with(failing));
-        assert_eq!(call(&client, Some("tok")).expect("DELETE 失败时调用仍应成功"), json!({ "ok": true }));
+        assert_eq!(
+            call(&client, Some("tok")).expect("DELETE 失败时调用仍应成功"),
+            json!({ "ok": true })
+        );
     }
 
     #[test]
     fn call_tool_skips_delete_without_session() {
-        let presets = vec![init_reply(None), notif_reply(), tool_reply(json!({ "ok": true }))];
+        let presets = vec![
+            init_reply(None),
+            notif_reply(),
+            tool_reply(json!({ "ok": true })),
+        ];
         let client = McpHttpClient::new(FixtureTransport::with(presets));
-        assert_eq!(call(&client, None).expect("调用应成功"), json!({ "ok": true }));
-        assert_eq!(client.transport.requests().len(), 3, "服务端没给会话号就不发 DELETE");
+        assert_eq!(
+            call(&client, None).expect("调用应成功"),
+            json!({ "ok": true })
+        );
+        assert_eq!(
+            client.transport.requests().len(),
+            3,
+            "服务端没给会话号就不发 DELETE"
+        );
     }
 
     #[test]
@@ -728,7 +849,10 @@ mod tests {
         assert_eq!(reqs.len(), 4, "调用失败也要回收会话");
         assert_eq!(reqs[3].method, "DELETE");
         assert_eq!(header(&reqs[3], "mcp-session-id"), Some("S1"));
-        assert_eq!(header(&reqs[3], "mcp-protocol-version"), Some(PROTOCOL_VERSION));
+        assert_eq!(
+            header(&reqs[3], "mcp-protocol-version"),
+            Some(PROTOCOL_VERSION)
+        );
         assert_eq!(header(&reqs[3], "authorization"), Some("Bearer tok"));
     }
 
@@ -738,14 +862,55 @@ mod tests {
             init_reply(Some("S1")),
             notif_reply(),
             Preset::SlowFail(
-                Duration::from_millis(100),
+                Duration::from_millis(500),
                 TransportError::Timeout(format!("MCP HTTP 调用超时 ({URL})")),
             ),
         ];
         let client = McpHttpClient::new(FixtureTransport::with(presets));
-        let outcome = client.call_tool(URL, Some("tok"), "kb_search", &json!({}), Duration::from_millis(50));
-        assert!(matches!(outcome, Err(ToolExecError::Timeout(_))), "{outcome:?}");
-        assert_eq!(client.transport.requests().len(), 3, "预算已用完，不再发 DELETE");
+        let outcome = client.call_tool(
+            URL,
+            Some("tok"),
+            "kb_search",
+            &json!({}),
+            Duration::from_millis(250),
+        );
+        assert!(
+            matches!(outcome, Err(ToolExecError::Timeout(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            client.transport.requests().len(),
+            3,
+            "预算已用完，不再发 DELETE"
+        );
+    }
+
+    #[test]
+    fn failed_initialize_body_still_closes_the_session() {
+        let presets = vec![
+            Preset::Reply(
+                200,
+                vec![
+                    ("content-type".to_string(), "application/json".to_string()),
+                    ("Mcp-Session-Id".to_string(), "S7".to_string()),
+                ],
+                b"{ not json".to_vec(),
+            ),
+            Preset::Reply(404, Vec::new(), Vec::new()),
+        ];
+        let client = McpHttpClient::new(FixtureTransport::with(presets));
+        match call(&client, Some("tok")) {
+            Err(ToolExecError::Tool(m)) => assert!(m.contains("不是合法 JSON"), "{m}"),
+            other => panic!("initialize 响应体读取失败必须报错: {other:?}"),
+        }
+        let reqs = client.transport.requests();
+        assert_eq!(reqs.len(), 2, "握手响应体读失败也要回收会话");
+        assert_eq!(reqs[1].method, "DELETE");
+        assert_eq!(header(&reqs[1], "mcp-session-id"), Some("S7"));
+        assert_eq!(
+            header(&reqs[1], "mcp-protocol-version"),
+            Some(PROTOCOL_VERSION)
+        );
     }
 
     #[test]
@@ -836,10 +1001,16 @@ mod tests {
         let presets = vec![init_reply(None), Preset::Reply(403, Vec::new(), Vec::new())];
         let client = McpHttpClient::new(FixtureTransport::with(presets));
         match call(&client, None) {
-            Err(ToolExecError::Tool(m)) => assert_eq!(m, "MCP notifications/initialized 被拒绝: HTTP 403"),
+            Err(ToolExecError::Tool(m)) => {
+                assert_eq!(m, "MCP notifications/initialized 被拒绝: HTTP 403")
+            }
             other => panic!("通知被拒必须让整次调用失败: {other:?}"),
         }
-        assert_eq!(client.transport.requests().len(), 2, "通知被拒后不再发 tools/call");
+        assert_eq!(
+            client.transport.requests().len(),
+            2,
+            "通知被拒后不再发 tools/call"
+        );
     }
 
     #[test]
@@ -911,7 +1082,8 @@ mod tests {
                 ("content-type".to_string(), "application/json".to_string()),
                 ("mcp-session-id".to_string(), "bad id".to_string()),
             ],
-            serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 1, "result": init_result() })).unwrap(),
+            serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 1, "result": init_result() }))
+                .unwrap(),
         )];
         let client = McpHttpClient::new(FixtureTransport::with(presets));
         match call(&client, None) {
@@ -960,7 +1132,9 @@ mod tests {
         assert_eq!(name, "fixture");
         assert_eq!(
             tools,
-            ["kb_search".to_string(), "secret_scan".to_string()].into_iter().collect::<BTreeSet<_>>()
+            ["kb_search".to_string(), "secret_scan".to_string()]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
         );
         let reqs = client.transport.requests();
         assert_eq!(reqs.len(), 3);
@@ -985,9 +1159,16 @@ mod tests {
             list(),
             Preset::Reply(404, Vec::new(), Vec::new()),
         ]));
-        let (name, tools) = client.probe(URL, Some("tok"), Duration::from_secs(5)).expect("探活应成功");
+        let (name, tools) = client
+            .probe(URL, Some("tok"), Duration::from_secs(5))
+            .expect("探活应成功");
         assert_eq!(name, "fixture");
-        assert_eq!(tools, ["kb_search".to_string()].into_iter().collect::<BTreeSet<_>>());
+        assert_eq!(
+            tools,
+            ["kb_search".to_string()]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
         let reqs = client.transport.requests();
         assert_eq!(reqs.len(), 4, "三次 POST 加一个 DELETE");
         let del = &reqs[3];
@@ -1000,23 +1181,36 @@ mod tests {
         assert_eq!(header(del, "accept"), None);
 
         // 服务端没给会话号：只有三次请求
-        let client = McpHttpClient::new(FixtureTransport::with(vec![init_reply(None), notif_reply(), list()]));
-        client.probe(URL, None, Duration::from_secs(5)).expect("探活应成功");
-        assert_eq!(client.transport.requests().len(), 3, "没有会话号就不发 DELETE");
+        let client = McpHttpClient::new(FixtureTransport::with(vec![
+            init_reply(None),
+            notif_reply(),
+            list(),
+        ]));
+        client
+            .probe(URL, None, Duration::from_secs(5))
+            .expect("探活应成功");
+        assert_eq!(
+            client.transport.requests().len(),
+            3,
+            "没有会话号就不发 DELETE"
+        );
     }
 
     #[test]
     fn load_bearer_token_enforces_mode_and_owner() {
-        let path = std::env::temp_dir().join(format!("rongos-mcp-token-{}.txt", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("rongos-mcp-token-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, "tok").unwrap();
 
         // 权限检查排在属主检查之前：任何 uid 下 0644 都必须被拒
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
         let err = load_bearer_token(&path).unwrap_err();
         assert!(err.contains("0600"), "{err}");
 
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
         let oversized = "t".repeat(4097);
         if unsafe { libc::geteuid() } == 0 {
             assert_eq!(load_bearer_token(&path).unwrap(), "tok");
@@ -1037,7 +1231,10 @@ mod tests {
             assert!(err.contains("root:root"), "{err}");
             for content in ["", oversized.as_str(), "to\nk"] {
                 std::fs::write(&path, content).unwrap();
-                assert!(load_bearer_token(&path).is_err(), "非 root 下 {content:?} 也必须被拒");
+                assert!(
+                    load_bearer_token(&path).is_err(),
+                    "非 root 下 {content:?} 也必须被拒"
+                );
             }
         }
 
@@ -1072,6 +1269,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ToolExecError::Tool(_)), "{err:?}");
         assert!(err.to_string().contains("MCP HTTP 调用失败"), "{err}");
-        assert!(start.elapsed() < Duration::from_secs(5), "不可达 URL 必须及时返回");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "不可达 URL 必须及时返回"
+        );
     }
 }

@@ -117,7 +117,17 @@ pub struct ToolPlugin {
 
 impl ToolPlugin {
     pub fn from_toml_str(text: &str) -> Result<Self, String> {
-        let p: Self = toml::from_str(text).map_err(|e| format!("解析 tool-plugin.toml 失败: {e}"))?;
+        let value: toml::Value = toml::from_str(text).map_err(|e| format!("解析 tool-plugin.toml 失败: {e}"))?;
+        // 旧清单里的 auth_header_env 会被静默忽略，插件变成匿名调用——这里显式报迁移错误。
+        if value.get("transport").and_then(|t| t.get("auth_header_env")).is_some() {
+            return Err(
+                "清单仍使用已下线的 auth_header_env；mcp_http 的令牌请改用 auth_token_file（root:root 的密钥文件）"
+                    .into(),
+            );
+        }
+        let p: Self = value
+            .try_into()
+            .map_err(|e: toml::de::Error| format!("解析 tool-plugin.toml 失败: {e}"))?;
         p.validate()?;
         Ok(p)
     }
@@ -647,5 +657,45 @@ type = "object"
 additionalProperties = false
 "#;
         assert!(ToolPlugin::from_toml_str(no_host).is_err());
+    }
+
+    #[test]
+    fn legacy_auth_header_env_manifest_is_rejected() {
+        let legacy = r#"
+id = "h"
+name = "h"
+stage = "dev_build"
+slot = "scm.git"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_http"
+url = "https://mcp.internal.local/x"
+auth_header_env = "GITLAB_MCP_TOKEN"
+
+[[methods]]
+name = "status"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+"#;
+        let err = ToolPlugin::from_toml_str(legacy).unwrap_err();
+        assert!(err.contains("auth_header_env"), "{err}");
+        assert!(err.contains("auth_token_file"), "{err}");
+
+        let migrated = legacy.replace(
+            "auth_header_env = \"GITLAB_MCP_TOKEN\"",
+            "auth_token_file = \"/etc/rongos/x.token\"",
+        );
+        let plugin = ToolPlugin::from_toml_str(&migrated).expect("改用 auth_token_file 后应能正常解析");
+        assert_eq!(
+            plugin.transport,
+            ToolTransport::McpHttp {
+                url: "https://mcp.internal.local/x".into(),
+                auth_token_file: Some("/etc/rongos/x.token".into()),
+            }
+        );
     }
 }

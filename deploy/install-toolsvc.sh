@@ -8,6 +8,10 @@
 # 脚本任何输出都不打印令牌内容。
 set -euo pipefail
 
+# 令牌临时文件在退出时清理（SIGINT/SIGTERM 也会触发 EXIT trap）；$TMP 为空时什么也不做。
+TMP=""
+trap 'if [ -n "$TMP" ]; then rm -f "$TMP"; fi' EXIT
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [ -n "${1:-}" ]; then
@@ -36,11 +40,22 @@ fi
 
 # 二进制与目录
 install -Dm755 "$BIN_DIR/rongos-toolsvc" "$PREFIX/rongos-toolsvc"
+# 祖先目录（$ETC、$VAR）固定 0755，只在缺失时创建；三个叶子目录 0700。
+for d in "$ETC" "$VAR"; do
+  [ -d "$d" ] || install -dm755 "$d"
+done
 install -dm700 "$ETC/tools.d" "$VAR/shared/kb" "$VAR/toolsvc"
 
 # 随包工具清单（逐个安装，保持 0644）
 for f in "$ROOT"/deploy/tools.d/*.toml; do
   install -Dm644 "$f" "$ETC/tools.d/$(basename "$f")"
+done
+
+# 旧版本装过的已下线玩具清单：只警告、不删除，不影响退出码。
+for old in stage2-arch-model.toml stage3-sec-scan.toml stage5-obs-telemetry.toml; do
+  if [ -e "$ETC/tools.d/$old" ]; then
+    echo "warn: $ETC/tools.d/$old 是已下线的玩具清单（指向 /usr/local/bin/rongos-mcp-tools），请删除" >&2
+  fi
 done
 
 # 令牌文件：不存在或为空时生成 64 个十六进制字符；已有内容则原样保留。

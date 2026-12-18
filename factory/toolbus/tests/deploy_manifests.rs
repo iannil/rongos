@@ -22,6 +22,8 @@ fn shipped_manifests_are_http_only_and_cover_exactly_the_reviewed_slots() {
     assert!(!files.is_empty(), "deploy/tools.d 下没有任何清单");
 
     let mut slots = BTreeSet::new();
+    let mut method_names = BTreeSet::new();
+    let mut urls = BTreeSet::new();
     for path in &files {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?");
         let text = std::fs::read_to_string(path)
@@ -40,6 +42,7 @@ fn shipped_manifests_are_http_only_and_cover_exactly_the_reviewed_slots() {
                     Some(TOKEN_FILE),
                     "{name}: 令牌文件路径必须是 {TOKEN_FILE}"
                 );
+                urls.insert(url.clone());
             }
             other => panic!("{name}: 随包清单只允许 mcp_http，实际是 {other:?}"),
         }
@@ -55,6 +58,17 @@ fn shipped_manifests_are_http_only_and_cover_exactly_the_reviewed_slots() {
                 "{name}: 方法 {} 不应声明 path_args",
                 m.name
             );
+            assert!(
+                m.url_args.is_empty(),
+                "{name}: 方法 {} 不应声明 url_args",
+                m.name
+            );
+            assert!(
+                m.url_allowlist.is_empty(),
+                "{name}: 方法 {} 不应声明 url_allowlist",
+                m.name
+            );
+            method_names.insert(m.name.clone());
             assert_eq!(
                 m.args_schema.get("additionalProperties"),
                 Some(&serde_json::Value::Bool(false)),
@@ -72,4 +86,10 @@ fn shipped_manifests_are_http_only_and_cover_exactly_the_reviewed_slots() {
 
     let expected: BTreeSet<String> = ["kb.docs".to_string()].into_iter().collect();
     assert_eq!(slots, expected, "随包槽位集合与评审结果不一致");
+
+    let expected_methods: BTreeSet<String> = ["kb_search".to_string()].into_iter().collect();
+    assert_eq!(method_names, expected_methods, "随包方法名集合与评审结果不一致");
+
+    let expected_urls: BTreeSet<String> = ["http://127.0.0.1:9200/mcp".to_string()].into_iter().collect();
+    assert_eq!(urls, expected_urls, "随包 URL 集合与评审结果不一致");
 }

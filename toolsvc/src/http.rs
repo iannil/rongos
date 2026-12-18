@@ -322,8 +322,11 @@ pub fn serve(listener: TcpListener, app: Arc<App>) -> std::io::Result<()> {
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(stream) => stream,
-            // 单次 accept 失败（比如 fd 用完）不该让服务退出
-            Err(_) => continue,
+            // 单次 accept 失败（比如 fd 用完）不该让服务退出；睡一会儿免得空转
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
         };
         if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
             let mut stream = stream;
