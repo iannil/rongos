@@ -6,7 +6,10 @@ use factory_core::runtime::MockRuntimeClient;
 use factory_toolbus::proxy::{ToolExecError, ToolExecutor, MAX_INFLIGHT_TOOL_CALLS};
 use factory_toolbus::{ToolPlugin, ToolProxyRequest, ToolProxyResponse};
 use factoryd::cred::UdsCaller;
-use factoryd::{handle_uds_unlocked, Deferred, FactoryRequest, FactoryResponse, FactoryService};
+use factoryd::{
+    handle_http_unlocked, handle_uds_unlocked, Deferred, FactoryRequest, FactoryResponse,
+    FactoryService,
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -318,4 +321,44 @@ fn tool_proxy_through_the_http_path_is_denied() {
         Deferred::Immediate(other) => panic!("HTTP 路径的 Tool Proxy 必须被拒: {other:?}"),
         _ => panic!("HTTP 路径的 Tool Proxy 必须当场被拒"),
     }
+}
+
+#[test]
+fn the_http_unlocked_entry_runs_a_health_check_and_denies_tool_proxy() {
+    let dir = tmp("http-entry");
+    let (svc, _gate) = boot(&dir);
+    svc.lock()
+        .unwrap()
+        .tokens
+        .insert("h2-token", "h2-test".into(), ActorRole::Admin)
+        .expect("令牌可登记");
+
+    let health =
+        handle_http_unlocked(&svc, Some("Bearer h2-token"), FactoryRequest::ToolHealthCheck).expect("令牌有效");
+    match health {
+        FactoryResponse::ToolHealth(reports) => {
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].healthy);
+        }
+        other => panic!("预期 ToolHealth，得到 {other:?}"),
+    }
+
+    let denied = handle_http_unlocked(
+        &svc,
+        Some("Bearer h2-token"),
+        FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
+    )
+    .expect("令牌有效");
+    match denied {
+        FactoryResponse::Err { code, message } => {
+            assert_eq!(code, abi::EPERM);
+            assert_eq!(message, "Tool Proxy 只能经 UDS 调用");
+        }
+        other => panic!("HTTP 入口的 Tool Proxy 必须被拒，得到 {other:?}"),
+    }
+
+    assert!(
+        handle_http_unlocked(&svc, None, FactoryRequest::SpaceList).is_err(),
+        "没有令牌必须认证失败"
+    );
 }

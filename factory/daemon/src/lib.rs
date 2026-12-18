@@ -920,7 +920,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     /// Tool Proxy 的第一阶段（持锁）：并发上限与七步校验。当场可答的请求在这里落审计。
-    pub fn begin_tool_proxy(&mut self, preq: ToolProxyRequest) -> Deferred<E> {
+    /// 不做对端 pid 防伪：只有 `begin_uds` 在校验通过后才调用它。
+    fn begin_tool_proxy(&mut self, preq: ToolProxyRequest) -> Deferred<E> {
         match self.proxy.prepare(&self.tools, preq) {
             Prepared::Immediate(resp) => {
                 if let Some(err) = self.persist_tool_audit() {
@@ -2061,6 +2062,28 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 }
 
+/// 锁外补完第一阶段的结果：执行慢工作，再锁内记账。两个放锁入口共用这一段，
+/// “执行时不持锁、只在做账时重新加锁”的顺序只写在这一处。
+fn complete_unlocked<R, E>(
+    svc: &Arc<Mutex<FactoryService<R, E>>>,
+    deferred: Deferred<E>,
+) -> FactoryResponse
+where
+    R: RuntimeClient + 'static,
+    E: ToolExecutor + 'static,
+{
+    match deferred {
+        Deferred::Immediate(resp) => resp,
+        Deferred::Tool(call) => {
+            let outcome = call.run(); // 锁外
+            svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
+        }
+        Deferred::Health(plugins) => {
+            FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
+        }
+    }
+}
+
 /// UDS 放锁入口：锁内准备 → 锁外执行 → 锁内记账。
 pub fn handle_uds_unlocked<R, E>(
     svc: &Arc<Mutex<FactoryService<R, E>>>,
@@ -2072,16 +2095,7 @@ where
     E: ToolExecutor + 'static,
 {
     let deferred = svc.lock().unwrap().begin_uds(caller, request);
-    match deferred {
-        Deferred::Immediate(resp) => resp,
-        Deferred::Tool(call) => {
-            let outcome = call.run(); // 锁外
-            svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
-        }
-        Deferred::Health(plugins) => {
-            FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
-        }
-    }
+    complete_unlocked(svc, deferred)
 }
 
 /// HTTP 放锁入口：锁内准备 → 锁外执行 → 锁内记账。认证失败返回 `Err`。
@@ -2095,16 +2109,7 @@ where
     E: ToolExecutor + 'static,
 {
     let deferred = svc.lock().unwrap().begin_http(authorization, request)?;
-    Ok(match deferred {
-        Deferred::Immediate(resp) => resp,
-        Deferred::Tool(call) => {
-            let outcome = call.run(); // 锁外
-            svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
-        }
-        Deferred::Health(plugins) => {
-            FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
-        }
-    })
+    Ok(complete_unlocked(svc, deferred))
 }
 
 /// 保留最后 `cap` 条（由旧到新）。
