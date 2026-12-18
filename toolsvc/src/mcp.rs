@@ -513,6 +513,171 @@ mod tests {
     }
 
     #[test]
+    fn batch_request_is_invalid_request_400() {
+        let app = app();
+        let resp = post_raw(&app, None, br#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#);
+        assert_eq!(resp.status, 400);
+        assert_eq!(
+            body_json(&resp),
+            json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": "Invalid Request" }
+            })
+        );
+        assert_eq!(app.sessions.len(), 0, "批量请求不建会话");
+    }
+
+    #[test]
+    fn scalar_body_is_parse_error_400() {
+        let app = app();
+        let resp = post_raw(&app, None, b"42");
+        assert_eq!(resp.status, 400);
+        assert_eq!(
+            body_json(&resp),
+            json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "Parse error" }
+            })
+        );
+    }
+
+    #[test]
+    fn unsupported_protocol_version_is_32602() {
+        let app = app();
+        let resp = post(
+            &app,
+            None,
+            &rpc(1, "initialize", json!({ "protocolVersion": "2024-11-05" })),
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            body_json(&resp),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": { "code": -32602, "message": "Unsupported protocol version" }
+            })
+        );
+        assert!(header(&resp, "Mcp-Session-Id").is_none(), "版本不对就不发会话号");
+        assert_eq!(app.sessions.len(), 0, "版本不对就不建会话");
+    }
+
+    #[test]
+    fn full_session_store_is_503() {
+        // 容量为 1 的会话表：第二次 initialize 拿不到会话
+        let app = App {
+            token: "tok".to_string(),
+            tools: Vec::new(),
+            sessions: SessionStore::with_limits(SESSION_TTL, 1),
+        };
+        open_session(&app);
+        let resp = post(&app, None, &initialize_request());
+        assert_eq!(resp.status, 503);
+        assert_eq!(
+            body_json(&resp),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": { "code": -32000, "message": "too many sessions" }
+            })
+        );
+        assert_eq!(app.sessions.len(), 1, "已有的会话不受影响");
+    }
+
+    #[test]
+    fn ping_with_valid_session_returns_empty_result() {
+        let app = app();
+        let session = open_session(&app);
+        let resp = post(&app, Some(&session), &rpc(2, "ping", json!({})));
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            body_json(&resp),
+            json!({ "jsonrpc": "2.0", "id": 2, "result": {} })
+        );
+    }
+
+    #[test]
+    fn tools_call_success_returns_text_content() {
+        let app = app().with_tool(Box::new(StubTool {
+            name: "alpha",
+            description: "甲",
+            fail: false,
+        }));
+        let session = open_session(&app);
+        let arguments = json!({ "x": 1 });
+        let resp = post(
+            &app,
+            Some(&session),
+            &rpc(2, "tools/call", json!({ "name": "alpha", "arguments": arguments })),
+        );
+        assert_eq!(resp.status, 200);
+        let body = body_json(&resp);
+        assert_eq!(body["jsonrpc"], json!("2.0"));
+        assert_eq!(body["id"], json!(2));
+        let result = &body["result"];
+        assert_eq!(result["content"][0]["type"], json!("text"));
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("content[0].text 应是字符串");
+        // 载荷的紧凑 JSON：没有多余空白，反序列化后等于工具返回的载荷
+        assert_eq!(text, r#"{"echo":{"x":1}}"#);
+        let payload: Value = serde_json::from_str(text).expect("text 应是 JSON");
+        assert_eq!(payload, json!({ "echo": arguments }));
+        assert_eq!(result["isError"], json!(false));
+    }
+
+    #[test]
+    fn tools_call_non_object_arguments_is_32602() {
+        let app = app().with_tool(Box::new(StubTool {
+            name: "alpha",
+            description: "甲",
+            fail: false,
+        }));
+        let session = open_session(&app);
+        let resp = post(
+            &app,
+            Some(&session),
+            &rpc(2, "tools/call", json!({ "name": "alpha", "arguments": ["x"] })),
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            body_json(&resp),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "error": { "code": -32602, "message": "Invalid arguments" }
+            })
+        );
+    }
+
+    #[test]
+    fn valid_notification_is_202_with_empty_body() {
+        let app = app();
+        let session = open_session(&app);
+        let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} });
+        let resp = post(&app, Some(&session), &notification);
+        assert_eq!(resp.status, 202);
+        assert!(resp.body.is_empty(), "202 不带响应体");
+        assert_eq!(app.sessions.len(), 1, "通知不会结束会话");
+    }
+
+    #[test]
+    fn initialize_as_notification_is_400() {
+        let app = app();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "params": { "protocolVersion": PROTOCOL_VERSION }
+        });
+        let resp = post(&app, None, &body);
+        assert_eq!(resp.status, 400);
+        assert_eq!(body_json(&resp), no_valid_session(Value::Null));
+        assert_eq!(app.sessions.len(), 0, "通知形式的 initialize 不建会话");
+    }
+
+    #[test]
     fn sessions_expire_after_ttl() {
         let store = SessionStore::with_limits(Duration::from_millis(1), 64);
         let now = Instant::now();

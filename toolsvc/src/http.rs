@@ -72,12 +72,16 @@ impl Response {
     }
 
     /// 写出状态行、各头、`Content-Length`、`Connection: close`、空行与响应体，然后 flush。
+    ///
+    /// 例外：204 按 RFC 7230 不带 `Content-Length`。
     pub fn write_to(&self, w: &mut impl Write) -> std::io::Result<()> {
         let mut head = format!("HTTP/1.1 {} {}\r\n", self.status, reason_phrase(self.status));
         for (name, value) in &self.headers {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
-        head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
+        if self.status != 204 {
+            head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
+        }
         head.push_str("Connection: close\r\n\r\n");
         w.write_all(head.as_bytes())?;
         w.write_all(&self.body)?;
@@ -583,14 +587,24 @@ mod tests {
         assert!(text.contains(&format!("Content-Length: {}\r\n", body.len())), "{text}");
         assert!(text.contains("Connection: close\r\n"), "{text}");
         assert!(text.ends_with(&format!("\r\n\r\n{body}")), "{text}");
+    }
 
-        // 202 与 204 的空响应：体长度为 0，空行之后什么都没有
-        for status in [202, 204] {
-            let mut out = Vec::new();
-            Response::empty(status).write_to(&mut out).expect("写出不应出错");
-            let text = String::from_utf8(out).expect("响应是 UTF-8");
-            assert!(text.contains("Content-Length: 0\r\n"), "{text}");
-            assert!(text.ends_with("\r\n\r\n"), "{text}");
-        }
+    #[test]
+    fn no_content_response_has_no_content_length() {
+        // 202：空响应体，Content-Length 为 0
+        let mut out = Vec::new();
+        Response::empty(202).write_to(&mut out).expect("写出不应出错");
+        let text = String::from_utf8(out).expect("响应是 UTF-8");
+        assert_eq!(
+            text,
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+
+        // 204：RFC 7230 不许带 Content-Length
+        let mut out = Vec::new();
+        Response::empty(204).write_to(&mut out).expect("写出不应出错");
+        let text = String::from_utf8(out).expect("响应是 UTF-8");
+        assert_eq!(text, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+        assert!(!text.to_ascii_lowercase().contains("content-length"), "{text}");
     }
 }
