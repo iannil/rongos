@@ -2352,7 +2352,7 @@ mod tests {
         .expect("测试目录状态可加载")
     }
 
-    /// `mcp_http` + 不可达 URL：探测只校验 URL 格式，不发请求、不执行任何命令。
+    /// `mcp_http` + 不可达 URL：探测会真实发请求并失败，但宿主上不执行任何命令。
     fn http_plugin(id: &str, slot: &str, method: &str) -> ToolPlugin {
         ToolPlugin {
             id: id.into(),
@@ -2362,7 +2362,7 @@ mod tests {
             version: "0.1.0".into(),
             transport: ToolTransport::McpHttp {
                 url: "http://127.0.0.1:1/".into(),
-                auth_header_env: None,
+                auth_token_file: None,
             },
             policy: ToolPolicy::default(),
             methods: vec![ToolMethod {

@@ -39,7 +39,8 @@ type = "object"
 additionalProperties = false
 "#;
 
-/// 测试内的慢 mcp_http 端点：收到一个请求后通知测试线程，延迟 2 秒再回 JSON-RPC 结果。
+/// 测试内的慢 mcp_http 端点：按 MCP 会话分流，握手立刻应答；收到 tools/call 后通知测试线程，
+/// 延迟 2 秒再回 JSON-RPC 结果。
 struct SlowEndpoint {
     port: u16,
     received: mpsc::Receiver<()>,
@@ -73,12 +74,27 @@ fn start_slow_endpoint() -> SlowEndpoint {
                 if reader.read_exact(&mut body).is_err() {
                     return;
                 }
-                let _ = tx.send(());
-                std::thread::sleep(Duration::from_secs(2));
-                let payload = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let (status, payload) = match method {
+                    "initialize" => (
+                        "200 OK",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"2025-03-26","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"slow-endpoint","version":"0.1.0"}}}}}}"#
+                        ),
+                    ),
+                    "notifications/initialized" => ("202 Accepted", String::new()),
+                    "tools/call" => {
+                        let _ = tx.send(());
+                        std::thread::sleep(Duration::from_secs(2));
+                        ("200 OK", format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"ok":true}}}}"#))
+                    }
+                    _ => ("404 Not Found", String::new()),
+                };
                 let _ = s.write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         payload.len(),
                         payload
                     )

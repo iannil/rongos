@@ -1,6 +1,6 @@
 //! 受控 UDS Tool Proxy 引擎：
 //! - 完整 MCP stdio JSON-RPC 2.0 握手（initialize → notifications/initialized → tools/call）
-//! - 真实 mcp_http JSON-RPC 2.0 HTTP POST 传输（支持从环境变量加载 Bearer Token）
+//! - 真实 mcp_http MCP Streamable HTTP 会话（令牌只从 root:root 0600 密钥文件读）
 //! - 按 aid 强制槽位、方法、参数 schema、路径与 URL 校验，带超时执行并全量审计
 
 use crate::{ToolPlugin, ToolProxyRequest, ToolProxyResponse, ToolRegistry, ToolRoot, ToolTransport};
@@ -61,7 +61,7 @@ pub trait ToolExecutor: Send + Sync {
     ) -> Result<serde_json::Value, ToolExecError>;
 }
 
-/// 生产级 MCP 执行器：MCP stdio 握手与 mcp_http JSON-RPC 2.0
+/// 生产级 MCP 执行器：MCP stdio 握手与 mcp_http 的 MCP Streamable HTTP 会话
 #[derive(Default)]
 pub struct LocalToolExecutor;
 
@@ -297,40 +297,20 @@ impl ToolExecutor for LocalToolExecutor {
                     Ok(call_resp.get("result").cloned().unwrap_or(call_resp))
                 })
             }
-            ToolTransport::McpHttp { url, auth_header_env } => {
-                let agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_millis(wall_limit_ms(plugin))))
-                    .build()
-                    .new_agent();
-                let mut req = agent.post(url).header("Content-Type", "application/json");
-                if let Some(env_name) = auth_header_env {
-                    if let Ok(tok) = std::env::var(env_name) {
-                        if !tok.is_empty() {
-                            req = req.header("Authorization", &format!("Bearer {tok}"));
-                        }
-                    }
-                }
-                let body = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": { "name": method, "arguments": arguments }
-                });
-                let body_str = serde_json::to_string(&body).map_err(|e| ToolExecError::Tool(e.to_string()))?;
-                let mut resp = req.send(body_str.as_bytes()).map_err(|e| match e {
-                    ureq::Error::Timeout(_) => ToolExecError::Timeout(format!("MCP HTTP 调用超时 ({url})")),
-                    other => ToolExecError::Tool(format!("MCP HTTP 调用失败 ({url}): {other}")),
-                })?;
-                let text = resp
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|e| ToolExecError::Tool(format!("读取 MCP HTTP 响应失败: {e}")))?;
-                let val: serde_json::Value = serde_json::from_str(&text)
-                    .map_err(|e| ToolExecError::Tool(format!("解析 MCP HTTP 响应失败: {e}")))?;
-                if let Some(err) = val.get("error") {
-                    return Err(ToolExecError::Tool(format!("MCP HTTP 返回错误: {err}")));
-                }
-                Ok(val.get("result").cloned().unwrap_or(val))
+            ToolTransport::McpHttp { url, auth_token_file } => {
+                let bearer = match auth_token_file {
+                    Some(p) => Some(
+                        crate::mcp_http::load_bearer_token(Path::new(p)).map_err(ToolExecError::Tool)?,
+                    ),
+                    None => None,
+                };
+                crate::mcp_http::McpHttpClient::new(crate::mcp_http::UreqTransport).call_tool(
+                    url,
+                    bearer.as_deref(),
+                    method,
+                    arguments,
+                    Duration::from_millis(wall_limit_ms(plugin)),
+                )
             }
             ToolTransport::RongosBundle { bundle_path, .. } => Err(ToolExecError::Tool(format!(
                 "rongos_bundle ({bundle_path}) 应通过 agentd 子 Agent 沙箱拉起执行"
@@ -838,7 +818,7 @@ mod tests {
             version: "0.1.0".into(),
             transport: ToolTransport::McpHttp {
                 url: "http://127.0.0.1:1/".into(),
-                auth_header_env: None,
+                auth_token_file: None,
             },
             policy: ToolPolicy::default(),
             methods,

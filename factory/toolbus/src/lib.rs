@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub mod lines;
+pub mod mcp_http;
 pub mod pathconf;
 pub mod proxy;
 pub mod schema;
@@ -29,7 +30,7 @@ pub enum ToolTransport {
     McpHttp {
         url: String,
         #[serde(default)]
-        auth_header_env: Option<String>,
+        auth_token_file: Option<String>,
     },
     RongosBundle {
         bundle_path: String,
@@ -132,10 +133,16 @@ impl ToolPlugin {
             ToolTransport::McpStdio { command, .. } if command.is_empty() => {
                 return Err("mcp_stdio 必须指定 command".into());
             }
-            ToolTransport::McpHttp { url, .. }
-                if !url.starts_with("http://") && !url.starts_with("https://") =>
-            {
-                return Err(format!("mcp_http URL 非法: {url}"));
+            ToolTransport::McpHttp { url, auth_token_file } => {
+                let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"));
+                if rest.is_none_or(|r| r.is_empty() || r.starts_with('/')) {
+                    return Err(format!("mcp_http URL 非法: {url}"));
+                }
+                if let Some(p) = auth_token_file {
+                    if p.is_empty() || !Path::new(p).is_absolute() {
+                        return Err(format!("插件 {} 的 auth_token_file 必须是绝对路径: {p:?}", self.id));
+                    }
+                }
             }
             ToolTransport::RongosBundle { bundle_path, .. } if bundle_path.is_empty() => {
                 return Err("rongos_bundle 必须指定 bundle_path".into());
@@ -266,7 +273,7 @@ pub struct ToolHealthReport {
 
 impl ToolPlugin {
     /// 执行真实健康检查：McpStdio 验证二进制存在并完成真实 MCP initialize 握手；
-    /// RongosBundle 验证 manifest.toml 存在；McpHttp 验证 URL 格式。
+    /// RongosBundle 验证 manifest.toml 存在；McpHttp 发起一次真实的 MCP 探活。
     pub fn health_check(&self) -> ToolHealthReport {
         match &self.transport {
             ToolTransport::McpStdio { command, args, env, .. } => {
@@ -333,12 +340,57 @@ impl ToolPlugin {
                     }
                 }
             }
-            ToolTransport::McpHttp { url, .. } => ToolHealthReport {
-                id: self.id.clone(),
-                slot: self.slot.clone(),
-                healthy: url.starts_with("http://") || url.starts_with("https://"),
-                detail: format!("mcp_http configured ({url})"),
-            },
+            ToolTransport::McpHttp { url, auth_token_file } => {
+                let bearer = match auth_token_file {
+                    Some(p) => match mcp_http::load_bearer_token(Path::new(p)) {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            return ToolHealthReport {
+                                id: self.id.clone(),
+                                slot: self.slot.clone(),
+                                healthy: false,
+                                detail: e,
+                            };
+                        }
+                    },
+                    None => None,
+                };
+                match mcp_http::McpHttpClient::new(mcp_http::UreqTransport).probe(
+                    url,
+                    bearer.as_deref(),
+                    std::time::Duration::from_millis(proxy::wall_limit_ms(self)),
+                ) {
+                    Ok((server_name, server_tools)) => {
+                        let missing: Vec<&str> = self
+                            .methods
+                            .iter()
+                            .map(|m| m.name.as_str())
+                            .filter(|n| !server_tools.contains(*n))
+                            .collect();
+                        if missing.is_empty() {
+                            ToolHealthReport {
+                                id: self.id.clone(),
+                                slot: self.slot.clone(),
+                                healthy: true,
+                                detail: format!("mcp_http ok ({server_name}, {} 个方法)", self.methods.len()),
+                            }
+                        } else {
+                            ToolHealthReport {
+                                id: self.id.clone(),
+                                slot: self.slot.clone(),
+                                healthy: false,
+                                detail: format!("服务端缺少已声明方法: {missing:?}"),
+                            }
+                        }
+                    }
+                    Err(e) => ToolHealthReport {
+                        id: self.id.clone(),
+                        slot: self.slot.clone(),
+                        healthy: false,
+                        detail: e,
+                    },
+                }
+            }
         }
     }
 }
@@ -421,7 +473,7 @@ version = "0.2.0"
 [transport]
 kind = "mcp_http"
 url = "https://mcp.internal.local/gitlab"
-auth_header_env = "GITLAB_MCP_TOKEN"
+auth_token_file = "/etc/rongos/secrets/gitlab_mcp_token"
 
 [policy]
 read_only = false
@@ -552,5 +604,48 @@ type = "object"
 additionalProperties = false
 "#;
         assert!(ToolPlugin::from_toml_str(http).is_err());
+        // mcp_http 的 auth_token_file 必须是绝对路径
+        let relative_token = r#"
+id = "h"
+name = "h"
+stage = "dev_build"
+slot = "scm.git"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_http"
+url = "https://mcp.internal.local/x"
+auth_token_file = "secrets/gitlab_mcp_token"
+
+[[methods]]
+name = "status"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+"#;
+        assert!(ToolPlugin::from_toml_str(relative_token).is_err());
+        // mcp_http URL 必须带主机名
+        let no_host = r#"
+id = "h"
+name = "h"
+stage = "dev_build"
+slot = "scm.git"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_http"
+url = "http:///x"
+
+[[methods]]
+name = "status"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+"#;
+        assert!(ToolPlugin::from_toml_str(no_host).is_err());
     }
 }
