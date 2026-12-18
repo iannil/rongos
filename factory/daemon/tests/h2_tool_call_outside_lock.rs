@@ -362,3 +362,11 @@ fn the_http_unlocked_entry_runs_a_health_check_and_denies_tool_proxy() {
         "没有令牌必须认证失败"
     );
 }
+
+#[test]
+fn entry_points_do_not_call_the_locked_handlers() {
+    let main = include_str!("../src/main.rs");
+    let http = include_str!("../src/http.rs");
+    assert!(!main.contains("handle_uds("), "main.rs 不得在持锁时调用 handle_uds");
+    assert!(!http.contains("handle_http("), "http.rs 不得在持锁时调用 handle_http");
+}

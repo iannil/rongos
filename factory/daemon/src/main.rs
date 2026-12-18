@@ -123,11 +123,8 @@ fn main() {
                 return;
             };
             let Ok(req) = read_msg::<FactoryRequest>(&mut s) else { return };
-            let (resp, halted) = {
-                let mut g = svc.lock().unwrap();
-                let resp = g.handle_uds(caller, req);
-                (resp, g.is_halted())
-            };
+            let resp = factoryd::handle_uds_unlocked(&svc, caller, req);
+            let halted = svc.lock().unwrap().is_halted();
             let _ = write_msg(&mut s, &resp);
             if halted {
                 eprintln!("factoryd: 持久化失败，停止服务");
