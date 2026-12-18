@@ -13,7 +13,7 @@
 
 | 层级 | 当前状态 | 真实能力边界 | 能否生产发布 |
 |---|---|---|---|
-| **L0–L1 底座（v0.3.0 + A1 增量）** | 底座 v0.3.0 已发布；`labels` / `ro_mounts` / 账本按空间归集已实现，已提交到本地 `master`（未推送） | `agentd`/`gateway` 主体经双架构与实网验收；`ro_mounts` 的真 `EROFS` 测试存在且由 `P1_REQUIRE_REAL_EROFS=1` 门控，声称的特权实测无日志存档，8 份日志均非特权、真实 EROFS 断言未执行 | 底座 v0.3.0 可用；A1 增量已提交，特权实测待补存档 |
+| **L0–L1 底座（v0.3.0 + A1 增量）** | 底座 v0.3.0 已发布；`labels` / `ro_mounts` / 账本按空间归集已实现，已提交到本地 `master`（未推送） | `agentd`/`gateway` 主体经双架构与实网验收；`ro_mounts` 的真 `EROFS` 测试存在且由 `P1_REQUIRE_REAL_EROFS=1` 门控；2026-12-18 特权容器实测已通过并存档（`docs/superpowers/audits/evidence/p1-1-privileged-erofs-2026-12-18.log`），此前 8 份日志均非特权、真实 EROFS 断言未执行 | 底座 v0.3.0 可用；A1 增量已提交，特权实测待补存档 |
 | **L2–L4 应用层（`factory/*`，A1–A4）** | **端到端演示原型**：有真实进程参与的集成测试；C1–C4 四个阻断级安全缺陷已关闭并合入本地 `master`（未推送） | 控制面认证、审批门禁、组装路径已按 C1–C4 修复。持久化、并发等高危问题已关闭（H1、H2、H3 已关闭并合入本地 `master`，未推送；N1–N3 已修复并合入本地 `master`，未推送）；配额问题 H5 已于 2026-12-18 修复并合入本地 `master`（`cd0abf3`），未推送 origin。工具链与分厂产线仍为演示级实现 | **❌ 严禁发布（NO-GO）** |
 
 2026-12-17 复核后的状态：C1–C4 已关闭，本机 95 个测试、容器 197 个测试通过。H5 已于 2026-12-18 修复并合入本地 `master`（`cd0abf3`，未推送；N1–N3 已修复并合入本地 `master`，未推送；H1、H2、H3 已关闭并合入本地 `master`，未推送），下一步按[审计报告](../audits/2026-12-17-rongos-app-layer-production-readiness-audit.md)第 10.8 节的顺序推进 P1–P6。详见 [审计报告](../audits/2026-12-17-rongos-app-layer-production-readiness-audit.md)。
@@ -61,9 +61,10 @@ flowchart LR
 **阶段状态（2026-12-17 复核）**：部分达成。门禁 2 达成（有一处例外，见审计报告 N1）；门禁 1、3 未达成。
 
 **P1 硬门禁（Go/No-Go）**：
-- [ ] 真 Linux 容器内 `ro_mounts` 写入返回 `EROFS` 测试通过（2026-12-17 `docker run --privileged -e P1_REQUIRE_REAL_EROFS=1 ... --test a1_labels_mounts` 实测通过，并修复 `sandbox.rs` 挂载顺序缺陷）；
+- [x] 真 Linux 容器内 `ro_mounts` 写入返回 `EROFS` 测试通过（2026-12-17 `docker run --privileged -e P1_REQUIRE_REAL_EROFS=1 ... --test a1_labels_mounts` 实测通过，并修复 `sandbox.rs` 挂载顺序缺陷）；
   - 审计判定：测试存在且门控正确，声称的特权实测无日志存档，本轮未复跑，无法核实。
   - 复核判定（`54704d2`）：未达成。8 份存档日志的 `docker run` 都没有 `--privileged`，真实 EROFS 断言 `p1_ro_mount_child_helper` 每次都是 `ignored`；“DEEP 重启后挂载仍只读”没有测试。
+  - 复测（2026-12-18）：字面条件达成并已存档。`docker run --rm --privileged --platform linux/amd64 -e P1_REQUIRE_REAL_EROFS=1 … --test a1_labels_mounts` `exit=0`，`p1_labels_and_ro_mounts_real_agentd` 通过并打印 `REAL Linux CLONE_NEWNS ro_mount EROFS verified`（日志 `docs/superpowers/audits/evidence/p1-1-privileged-erofs-2026-12-18.log`，树 `3a2581a`）。勾选只针对门禁的字面条件；工程项 1 里“DEEP 挂起重启恢复后挂载依然只读有效”仍没有测试。分支 `chore/p1-1-privileged-erofs-evidence`，未合入本地 `master`、未推送。
 - [ ] `Developer` / `EndUser` / 未授权 `aid` 越权调用任意写接口或 Tool Proxy 均返回 `EPERM` 并写入落盘 `audit.jsonl`（`p1_mandatory_rbac_so_peercred_wal_crash_recovery_and_audit_log` 通过）；
   - 审计判定：单元测试通过，落盘审计已实现。但 UDS 信任请求里自称的 `actor_role`，HTTP 信任 `X-Rongos-Role` 头，没有凭证校验，拦截只在“自称角色”层面成立（C2）。
   - 复核判定（`54704d2`）：达成，有一处例外。C2 之后身份取内核给出的对端 uid 与 Bearer 令牌，未登记 uid 一律 EPERM 并落审计。一处例外是 `GovernanceCheck`：它免 RBAC，任何已登记 uid 都能把自称的 actor 与 role 写进审计（审计报告 N1；已于 2026-12-18 修复并合入本地 `master`，未推送，见审计报告 10.12）。UDS 回归用测试替身注入对端身份，真实 `SO_PEERCRED` 路径由 `p2_factory_real_mcp` 覆盖。

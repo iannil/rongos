@@ -304,7 +304,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 
 | 门禁 | 复核判定 | 依据 |
 |---|---|---|
-| P1-1 真 EROFS（特权容器） | 未达成 | 8 份日志的 `docker run` 都没有 `--privileged`；真实 EROFS 断言 `p1_ro_mount_child_helper` 每次都是 `ignored`，`p1_labels_and_ro_mounts_real_agentd` 走的是 fail-closed 分支；“DEEP 重启后挂载仍只读”没有测试 |
+| P1-1 真 EROFS（特权容器） | 未达成 | 8 份日志的 `docker run` 都没有 `--privileged`；真实 EROFS 断言 `p1_ro_mount_child_helper` 每次都是 `ignored`，`p1_labels_and_ro_mounts_real_agentd` 走的是 fail-closed 分支；“DEEP 重启后挂载仍只读”没有测试。2026-12-18 复测：特权容器实测已通过并存档（见 10.14），字面条件达成；DEEP 重启仍无测试 |
 | P1-2 越权写接口与 Tool Proxy 皆 EPERM 并落盘审计 | 达成，有一处例外 | 身份取内核给出的对端 uid 与 Bearer 令牌（`factory/daemon/src/lib.rs:548`）；例外见 N1 |
 | P1-3 `kill -9` 后无损恢复 | 部分达成 | 没有测试杀过 factoryd 进程；快照损坏静默清空（`factory/core/src/wal.rs:127`）；20 处 WAL 写入里 14 处吞掉错误；工具授权与审计列表不持久化 |
 | P2-1 真实 MCP Server 经 Tool Proxy 被真实 worker 调用 | 字面达成 | 存档日志通过；上游是测试内的脚本 SSE 服务；未设 `RONGOS_SANDBOX`，零外网未验证 |
@@ -370,7 +370,7 @@ N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送
 1. H1：快照损坏报错而不是清空；处理 WAL 写入错误；工具授权与审计列表持久化；用真实 `kill -9` 做恢复测试。—— 已修（已合入本地 `master` `d9b267c`，未推送），见 10.9。
 2. H2、H3：工具调用移出全局服务锁；HTTP 连接加超时与线程上限。—— H2 已修（已合入本地 `master` `cb853ba`，未推送），见 10.10；H3 已修（已合入本地 `master` `c7a27c1`，未推送），见 10.11。
 3. N1–N3：`GovernanceCheck` 的审计记录用认证身份；`tools.d` 加载失败拒绝启动；`SpaceArchive` 在查询失败时拒绝归档。—— 已修（已合入本地 `master` `a058aa8`，未推送），见 10.12。
-4. P1-1：补一次特权容器的 EROFS 实测并存档。
+4. P1-1：补一次特权容器的 EROFS 实测并存档。—— 已补（2026-12-18，分支 `chore/p1-1-privileged-erofs-evidence`，未合入本地 `master`、未推送），见 10.14。
 5. P2：开沙箱跑一遍，跨 agentd 重启续跑，替换脚本上游。
 6. P3、P4、P5：接真实工具链、补门户、把固件与部署引擎做实；按修订后的 P5-2 在沙箱内做健康检查。
 7. P6：安装与 systemd、24h 压测、红队、双架构 CI，然后推送让 CI 真正跑一次。
@@ -583,3 +583,25 @@ H5 的要求与现状：
 - `parse_budget_request` 的布尔参数 `set` 在调用点不透明；`http.rs` 有两行超过 100 列。
 - `BudgetStore` 的归档表只增不减，`department_members` 每次派发全表扫一遍。
 - 新增测试的临时目录不清理；WAL 往返测试的重放半段没有断言快照文件不存在。
+
+### 10.14 P1-1 特权容器 EROFS 实测（2026-12-18）
+
+分支 `chore/p1-1-privileged-erofs-evidence`，基线本地 `master` `e142875`；未合入本地 `master`、未推送 origin。
+
+实测命令（与 `make test-cargo` 相比只多了 `--privileged` 与 `P1_REQUIRE_REAL_EROFS=1`）：
+
+```
+docker run --rm --privileged --platform linux/amd64 \
+  -v <repo>:/w -v <home>/.cargo/registry:/usr/local/cargo/registry -w /w \
+  -e P1_REQUIRE_REAL_EROFS=1 rongos/build sh -c \
+  'rustup target add x86_64-unknown-linux-musl && cargo test -p agentd --target x86_64-unknown-linux-musl --offline --test a1_labels_mounts -- --nocapture'
+```
+
+结果：`exit=0`；`p1_labels_and_ro_mounts_real_agentd` 通过，打印 `REAL Linux CLONE_NEWNS ro_mount EROFS verified (exit=0)!`。`p1_ro_mount_child_helper` 在父进程里是 `ignored`，它作为子 Agent 在真实 `CLONE_NEWNS` + 只读绑定挂载里运行：读 `/mnt/rongos/p1-kb-<pid>/spec.txt` 成功，写 `tamper.txt` 返回 `EROFS(30)`，退出码 0 由父测试断言。日志 `docs/superpowers/audits/evidence/p1-1-privileged-erofs-2026-12-18.log`，首行记录了提交 `e142875`、树 `3a2581a`、Docker 29.8.2 与镜像 digest `sha256:04fb3fac…`。
+
+这次实测证明了什么、没证明什么：
+
+- 证明了 10.8 第 4 项与 P1 硬门禁 1 的字面条件：真 Linux 容器内 `ro_mounts` 写入返回 `EROFS`，且有日志存档。设了 `P1_REQUIRE_REAL_EROFS=1` 之后，无权限拉起只读挂载会 panic，不再走"无权限则跳过"的分支。
+- 没证明"DEEP 挂起重启恢复后挂载依然只读有效"：工程项 1 的这一条仍没有测试。
+- 子 Agent 的标准输出进的是容器内的 Agent 日志，测试结束时随临时目录删除，所以存档里没有子进程自己的 `test p1_ro_mount_child_helper ... ok` 那一行；证据是父测试的断言与上面那行标记。
+- 门禁计数（10.1 的 7 达成 / 3 部分 / 4 未达成）没有因这次实测重算。
