@@ -19,7 +19,8 @@ use factory_core::metrics::{
 };
 use factory_core::roles::{profile_for, RoleKind, Stage};
 use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
-use factory_core::space::{cap_quota, Space, SpaceStore};
+use factory_core::budget::{self, BudgetStatus, BudgetStore};
+use factory_core::space::{cap_quota, Space, SpaceKind, SpaceStore};
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
 use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp, ToolGrantRecord};
 use factory_core::workflow::{
@@ -82,6 +83,10 @@ pub enum FactoryRequest {
     SpaceArchive { space_id: String },
     SpaceList,
     SpaceEffectiveQuota { space_id: String },
+    /// 查询空间所属部门的预算池水位
+    SpaceBudget { space_id: String },
+    /// 设置部门空间的 token 预算池（0 = 取消池）
+    SpaceSetBudget { space_id: String, token_budget: u64 },
     ToolRegister(ToolPlugin),
     ToolList,
     ToolReload,
@@ -229,6 +234,10 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::SpaceList | FactoryRequest::SpaceEffectiveQuota { .. } => {
             Some((Action::MetricsRead, "space:read".into()))
         }
+        FactoryRequest::SpaceBudget { .. } => Some((Action::MetricsRead, "budget:read".into())),
+        FactoryRequest::SpaceSetBudget { space_id, .. } => {
+            Some((Action::SpaceManage, format!("budget:{space_id}")))
+        }
         FactoryRequest::ToolRegister(p) => Some((Action::ToolManage, format!("tool:{}", p.id))),
         FactoryRequest::ToolReload => Some((Action::ToolManage, "tool:reload".into())),
         FactoryRequest::ToolList | FactoryRequest::ToolHealthCheck => {
@@ -298,6 +307,7 @@ pub enum FactoryResponse {
     Ok,
     Spaces(Vec<Space>),
     EffectiveQuota(Quota),
+    Budget(BudgetStatus),
     Tools(Vec<ToolPlugin>),
     ToolHealth(Vec<ToolHealthReport>),
     Token { token: String },
@@ -340,6 +350,7 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub workflows: WorkflowStore,
     pub assets: AssetCatalog,
     pub tickets: TicketStore,
+    pub budgets: BudgetStore,
     pub audits: Vec<GovernanceAudit>,
     pub audit_log: RotatingAuditLog,
     pub wal: FactoryWal,
@@ -495,11 +506,15 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let worker_bundle_override = std::env::var("RONGOS_WORKER_BUNDLE")
             .ok()
             .filter(|s| !s.is_empty());
+        for id in budget::departments_without_pool(&recovered.spaces, &recovered.budgets) {
+            eprintln!("factoryd: 部门空间 {id} 没有预算池，token 消耗没有总量上限");
+        }
         Ok(Self {
             spaces: recovered.spaces,
             workflows: recovered.workflows,
             assets: recovered.assets,
             tickets: recovered.tickets,
+            budgets: recovered.budgets,
             audits: gov,
             audit_log,
             wal,
@@ -675,6 +690,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             workflows: self.workflows.clone(),
             assets: self.assets.clone(),
             tickets: self.tickets.clone(),
+            budgets: self.budgets.clone(),
             tool_grants: self
                 .proxy
                 .grants
@@ -1034,6 +1050,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     fn dispatch_inner(&mut self, req: FactoryRequest, actor: &str, role: ActorRole) -> FactoryResponse {
         match req {
             FactoryRequest::SpaceCreate(space) => {
+                // 归档过的空间 ID 只能在原部门下重建：跨部门复用会让该 ID 的历史消耗改记到新部门
+                let new_dept = match &space.parent_id {
+                    None => Some(space.id.clone()),
+                    Some(pid) => self.spaces.department_of(pid).ok(),
+                };
+                if let (Some(old_dept), Some(new_dept)) = (self.budgets.archived_department(&space.id), new_dept) {
+                    if old_dept != new_dept {
+                        return FactoryResponse::Err {
+                            code: abi::EINVAL,
+                            message: format!("空间 {} 曾在部门 {old_dept} 下归档，不能在部门 {new_dept} 下复用", space.id),
+                        };
+                    }
+                }
                 if let Err(msg) = self.spaces.create(space.clone()) {
                     return FactoryResponse::Err { code: abi::EINVAL, message: msg };
                 }
@@ -1074,6 +1103,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         message: format!("空间 {space_id} 仍有活体 Agent {active:?}，禁止归档"),
                     };
                 }
+                // 归档前记下所属部门：账本里该空间的历史消耗仍计入部门预算池
+                if let Ok(dept) = self.spaces.department_of(&space_id) {
+                    self.budgets.archive(&space_id, &dept);
+                }
                 self.spaces.spaces.remove(&space_id);
                 if let Err(msg) = self.persist_wal(&FactoryWalOp::SpaceArchive { space_id }) {
                     return FactoryResponse::Err { code: abi::EIO, message: msg };
@@ -1088,6 +1121,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     Ok(q) => FactoryResponse::EffectiveQuota(q),
                     Err(msg) => FactoryResponse::Err { code: abi::ESRCH, message: msg },
                 }
+            }
+            FactoryRequest::SpaceBudget { space_id } => match self.budget_status(&space_id) {
+                Ok(st) => FactoryResponse::Budget(st),
+                Err(resp) => resp,
+            },
+            FactoryRequest::SpaceSetBudget { space_id, token_budget } => {
+                self.space_set_budget(&space_id, token_budget)
             }
             FactoryRequest::ToolRegister(plugin) => match self.tools.register(plugin) {
                 Ok(_) => FactoryResponse::Ok,
@@ -1386,6 +1426,95 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         Ok(ws)
     }
 
+    /// 设部门预算池：只认部门空间，先改内存再落 WAL（落盘失败即停机）。
+    fn space_set_budget(&mut self, space_id: &str, token_budget: u64) -> FactoryResponse {
+        match self.spaces.get(space_id).map(|sp| sp.kind) {
+            None => FactoryResponse::Err { code: abi::ESRCH, message: format!("空间不存在: {space_id}") },
+            Some(kind) if kind != SpaceKind::Department => FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("预算池只能设在部门空间上，{space_id} 是 {kind:?}"),
+            },
+            Some(_) => {
+                self.budgets.set(space_id, token_budget);
+                if let Err(msg) = self.persist_wal(&FactoryWalOp::BudgetSet {
+                    space_id: space_id.to_string(),
+                    token_budget,
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                }
+                FactoryResponse::Ok
+            }
+        }
+    }
+
+    /// 空间所属部门的预算水位。读不到底座在途 Agent 或 gateway 账本时拒绝回答（EAGAIN），
+    /// 不给猜出来的数字。
+    fn budget_status(&self, space_id: &str) -> Result<BudgetStatus, FactoryResponse> {
+        let dept = match self.spaces.department_of(space_id) {
+            Ok(dept) => dept,
+            Err(msg) => return Err(FactoryResponse::Err { code: abi::ESRCH, message: msg }),
+        };
+        let live = match self.runtime.list() {
+            Ok(live) => live,
+            Err(e) => {
+                return Err(FactoryResponse::Err {
+                    code: abi::EAGAIN,
+                    message: format!("无法确认部门 {dept} 的在途 Agent（底座查询失败: {e}），拒绝预算判断"),
+                })
+            }
+        };
+        let view = match budget::read_budget_view(&self.gateway_ledger_path) {
+            Ok(view) => view,
+            Err(e) => {
+                return Err(FactoryResponse::Err {
+                    code: abi::EAGAIN,
+                    message: format!("无法读取 gateway 账本（{e}），拒绝预算判断"),
+                })
+            }
+        };
+        Ok(budget::status(&self.budgets, &self.spaces, &view, &live, &dept))
+    }
+
+    /// 派发前的预算池校验。部门没有池时不做任何读取，直接放行。
+    fn check_budget(&self, space_id: &str, requested: u64) -> Result<(), FactoryResponse> {
+        let dept = match self.spaces.department_of(space_id) {
+            Ok(dept) => dept,
+            Err(msg) => return Err(FactoryResponse::Err { code: abi::ESRCH, message: msg }),
+        };
+        let Some(pool) = self.budgets.pool(&dept) else {
+            return Ok(());
+        };
+        if requested == 0 {
+            return Err(FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!(
+                    "部门 {dept} 设有预算池 {pool}，但本次派发的单 Agent token 配额为 0（不限）；请先给空间设上限"
+                ),
+            });
+        }
+        let st = self.budget_status(space_id)?;
+        if !st.unbounded.is_empty() {
+            return Err(FactoryResponse::Err {
+                code: abi::EPERM,
+                message: format!(
+                    "部门 {dept} 的预算池 {pool} 无法担保：活体 Agent {:?} 的单 Agent token 配额为 0（不限）",
+                    st.unbounded
+                ),
+            });
+        }
+        let committed = st.used.checked_add(st.reserved).and_then(|v| v.checked_add(requested));
+        match committed {
+            Some(v) if v <= pool => Ok(()),
+            _ => Err(FactoryResponse::Err {
+                code: abi::EPERM,
+                message: format!(
+                    "部门 {dept} 预算不足：池 {pool}，已用 {}，在途占用 {}，本次请求 {requested}",
+                    st.used, st.reserved
+                ),
+            }),
+        }
+    }
+
     fn dispatch_task(
         &mut self,
         space_id: &str,
@@ -1412,6 +1541,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             effective_quota = cap_quota(&effective_quota, &extra);
         }
 
+        if let Err(resp) = self.check_budget(space_id, effective_quota.tokens) {
+            return resp;
+        }
         let assets = match self.spaces.effective_shared_assets(space_id) {
             Ok(v) => v,
             Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
@@ -3380,6 +3512,600 @@ mod tests {
         assert!(matches!(ok, FactoryResponse::Ok), "{ok:?}");
         assert!(svc.spaces.get("dept-x").is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // —— H5：部门预算池 ——
+
+    /// `list()` 反映已派发 Agent 的底座替身：spawn 记下配额与标签，list 按 aid 顺序返回；
+    /// `Dead` 视为记录已被回收，不再列出。
+    #[derive(Default)]
+    struct TrackingRuntime {
+        inner: MockRuntimeClient,
+        states: Mutex<BTreeMap<Aid, abi::AgentState>>,
+    }
+
+    impl TrackingRuntime {
+        fn set_state(&self, aid: Aid, state: abi::AgentState) {
+            self.inner.set_state(aid, state);
+            self.states.lock().unwrap().insert(aid, state);
+        }
+
+        fn exit(&self, aid: Aid, code: i32) {
+            self.inner.exit(aid, code);
+            self.states.lock().unwrap().insert(aid, abi::AgentState::Zombie);
+        }
+    }
+
+    /// 测试体按 `svc.runtime.spawned` / `killed_trees` 读底座替身的记录表：转发到 `inner`。
+    /// 固有的 `set_state` / `exit` 优先于这里的转发，仍会同步 `states`。
+    impl std::ops::Deref for TrackingRuntime {
+        type Target = MockRuntimeClient;
+        fn deref(&self) -> &MockRuntimeClient {
+            &self.inner
+        }
+    }
+
+    impl RuntimeClient for TrackingRuntime {
+        fn spawn(&self, spec: &abi::AgentSpec) -> Result<Aid, String> {
+            let aid = self.inner.spawn(spec)?;
+            self.states.lock().unwrap().insert(aid, abi::AgentState::Running);
+            Ok(aid)
+        }
+        fn suspend(&self, aid: Aid, deep: bool) -> Result<(), String> {
+            self.inner.suspend(aid, deep)
+        }
+        fn resume(&self, aid: Aid) -> Result<(), String> {
+            self.inner.resume(aid)
+        }
+        fn kill_tree(&self, aid: Aid) -> Result<(), String> {
+            self.inner.kill_tree(aid)
+        }
+        fn info(&self, aid: Aid) -> Result<abi::AgentInfo, String> {
+            self.inner.info(aid)
+        }
+        fn list(&self) -> Result<Vec<abi::AgentInfo>, String> {
+            let spawned = self.inner.spawned.lock().unwrap();
+            let states = self.states.lock().unwrap();
+            Ok(spawned
+                .iter()
+                .enumerate()
+                .map(|(idx, spec)| {
+                    let aid = (idx + 1) as Aid;
+                    abi::AgentInfo {
+                        aid,
+                        parent: spec.parent,
+                        name: format!("tracking-{aid}"),
+                        state: states.get(&aid).copied().unwrap_or(abi::AgentState::Running),
+                        quota: spec.quota,
+                        pid: None,
+                        exit: None,
+                        labels: spec.labels.clone(),
+                    }
+                })
+                .filter(|a| a.state != abi::AgentState::Dead)
+                .collect())
+        }
+        fn logs(&self, aid: Aid, tail_lines: usize) -> Result<String, String> {
+            self.inner.logs(aid, tail_lines)
+        }
+        fn wait(&self, aid: Aid) -> Result<abi::ExitStatus, String> {
+            self.inner.wait(aid)
+        }
+    }
+
+    /// 预算测试环境：部门空间 dept-x（单 Agent 上限 100000）、工作区、账本路径（初始不存在）。
+    fn budget_env(name: &str) -> (PathBuf, FactoryService<TrackingRuntime, MockExec>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rongos-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("workspaces").join("wf");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut svc = FactoryService::with_executor(
+            TrackingRuntime::default(),
+            MockExec,
+            dir.join("factory.state.json"),
+            dir.join("audit.jsonl"),
+            dir.join("spaces"),
+            dir.join("tools.d"),
+            dir.join("shared"),
+            dir.join("workspaces"),
+        )
+        .expect("测试目录状态可加载");
+        svc.gateway_ledger_path = dir.join("ledger.json");
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sample_space("dept-x"))),
+            FactoryResponse::Ok
+        ));
+        (dir, svc, ws)
+    }
+
+    fn set_budget(svc: &mut FactoryService<TrackingRuntime, MockExec>, space_id: &str, token_budget: u64) {
+        let resp = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceSetBudget { space_id: space_id.into(), token_budget },
+        );
+        assert!(matches!(resp, FactoryResponse::Ok), "{resp:?}");
+    }
+
+    /// 派发一个 AiReq（单 Agent 配额 20000）
+    fn dispatch_ai_req(
+        svc: &mut FactoryService<TrackingRuntime, MockExec>,
+        space_id: &str,
+        ws: &Path,
+    ) -> FactoryResponse {
+        svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::DispatchTask {
+                space_id: space_id.into(),
+                role: RoleKind::AiReq,
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "预算测试".into(),
+                extra_quota: None,
+                line: None,
+            },
+        )
+    }
+
+    fn project_space(id: &str, parent: &str) -> Space {
+        Space {
+            id: id.into(),
+            name: id.into(),
+            parent_id: Some(parent.into()),
+            kind: SpaceKind::Project,
+            quota: Quota { tokens: 100_000, ..Quota::unspecified() },
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        }
+    }
+
+    #[test]
+    fn a_department_without_a_pool_dispatches_as_before() {
+        let (dir, mut svc, ws) = budget_env("h5-nopool");
+        // 账本文件不存在：没有池就不读它，派发照常
+        let resp = dispatch_ai_req(&mut svc, "dept-x", &ws);
+        assert!(matches!(resp, FactoryResponse::Dispatched { aid: 1, .. }), "{resp:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pool_admits_dispatches_until_the_budget_is_spoken_for() {
+        let (dir, mut svc, ws) = budget_env("h5-pool");
+        set_budget(&mut svc, "dept-x", 60_000);
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        for expected_aid in 1..=3 {
+            let resp = dispatch_ai_req(&mut svc, "dept-x", &ws);
+            assert!(matches!(resp, FactoryResponse::Dispatched { aid, .. } if aid == expected_aid), "{resp:?}");
+        }
+        // 第四次：已用 0 + 在途占用 60000 + 请求 20000 > 60000
+        let refused = dispatch_ai_req(&mut svc, "dept-x", &ws);
+        match &refused {
+            FactoryResponse::Err { code, message } => {
+                assert_eq!(*code, abi::EPERM);
+                assert!(message.contains("dept-x") && message.contains("预算不足"), "{message}");
+            }
+            other => panic!("超额派发应被拒，得到 {other:?}"),
+        }
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(), 3, "被拒的派发不得拉起 Agent");
+
+        // 在途 Agent 的记录被回收后，占用释放，又能派发一个
+        svc.runtime.set_state(3, abi::AgentState::Dead);
+        let again = dispatch_ai_req(&mut svc, "dept-x", &ws);
+        assert!(matches!(again, FactoryResponse::Dispatched { aid: 4, .. }), "{again:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tokens_already_spent_by_a_live_agent_are_counted_once() {
+        let (dir, mut svc, ws) = budget_env("h5-spent");
+        set_budget(&mut svc, "dept-x", 50_000);
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        assert!(matches!(dispatch_ai_req(&mut svc, "dept-x", &ws), FactoryResponse::Dispatched { aid: 1, .. }));
+        // aid 1 已花掉 15000：账本已用 15000，它的剩余配额只有 5000
+        std::fs::write(
+            dir.join("ledger.json"),
+            r#"{"accounts":{"1":{"parent":0,"remaining":5000,"labels":{"rongos.space":"dept-x"},"used_tokens":15000}},"space_tokens":{"dept-x":15000}}"#,
+        )
+        .unwrap();
+        // 15000 + 5000 + 20000 = 40000 ≤ 50000；若在途按全额 20000 计则 55000 会被拒
+        let resp = dispatch_ai_req(&mut svc, "dept-x", &ws);
+        assert!(matches!(resp, FactoryResponse::Dispatched { aid: 2, .. }), "{resp:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archiving_a_space_does_not_refund_its_consumption() {
+        let (dir, mut svc, ws) = budget_env("h5-archive");
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(project_space("proj-a", "dept-x"))),
+            FactoryResponse::Ok
+        ));
+        set_budget(&mut svc, "dept-x", 50_000);
+        std::fs::write(dir.join("ledger.json"), r#"{"space_tokens":{"proj-a":40000}}"#).unwrap();
+        let refused = dispatch_ai_req(&mut svc, "proj-a", &ws);
+        assert!(matches!(refused, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{refused:?}");
+
+        // 归档项目空间：没有活体 Agent，可归档；历史消耗仍计入部门池
+        let archived = svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceArchive { space_id: "proj-a".into() });
+        assert!(matches!(archived, FactoryResponse::Ok), "{archived:?}");
+        let refused = dispatch_ai_req(&mut svc, "dept-x", &ws);
+        assert!(matches!(refused, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{refused:?}");
+        let st = match svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceBudget { space_id: "dept-x".into() }) {
+            FactoryResponse::Budget(st) => st,
+            other => panic!("预算查询应成功，得到 {other:?}"),
+        };
+        assert_eq!(st.used, 40_000);
+        // 重启后仍在：归档归属随状态持久化
+        let mut restarted = FactoryService::with_executor(
+            TrackingRuntime::default(),
+            MockExec,
+            dir.join("factory.state.json"),
+            dir.join("audit.jsonl"),
+            dir.join("spaces"),
+            dir.join("tools.d"),
+            dir.join("shared"),
+            dir.join("workspaces"),
+        )
+        .expect("重启后状态可加载");
+        restarted.gateway_ledger_path = dir.join("ledger.json");
+        let st = match restarted.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceBudget { space_id: "dept-x".into() }) {
+            FactoryResponse::Budget(st) => st,
+            other => panic!("重启后预算查询应成功，得到 {other:?}"),
+        };
+        assert_eq!(st.used, 40_000, "归档归属丢失则重启后不再计入");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_archived_space_id_cannot_be_reused_under_another_department() {
+        let (dir, mut svc, _ws) = budget_env("h5-reuse");
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sample_space("dept-y"))),
+            FactoryResponse::Ok
+        ));
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(project_space("proj-a", "dept-x"))),
+            FactoryResponse::Ok
+        ));
+        let archived = svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceArchive { space_id: "proj-a".into() });
+        assert!(matches!(archived, FactoryResponse::Ok), "{archived:?}");
+
+        // 跨部门复用被拒，空间不出现
+        let refused = svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(project_space("proj-a", "dept-y")));
+        assert!(matches!(refused, FactoryResponse::Err { code, .. } if code == abi::EINVAL), "{refused:?}");
+        assert!(svc.spaces.get("proj-a").is_none());
+
+        // 原部门下重建允许
+        let ok = svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(project_space("proj-a", "dept-x")));
+        assert!(matches!(ok, FactoryResponse::Ok), "{ok:?}");
+        assert_eq!(svc.spaces.get("proj-a").unwrap().parent_id.as_deref(), Some("dept-x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pool_only_counts_its_own_department() {
+        let (dir, mut svc, ws) = budget_env("h5-isolation");
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sample_space("dept-y"))),
+            FactoryResponse::Ok
+        ));
+        set_budget(&mut svc, "dept-x", 50_000);
+        std::fs::write(dir.join("ledger.json"), r#"{"space_tokens":{"dept-y":900000}}"#).unwrap();
+        let resp = dispatch_ai_req(&mut svc, "dept-x", &ws);
+        assert!(matches!(resp, FactoryResponse::Dispatched { aid: 1, .. }), "{resp:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_ledger_refuses_dispatch_under_a_pool() {
+        let (dir, mut svc, ws) = budget_env("h5-ledger");
+        set_budget(&mut svc, "dept-x", 50_000);
+        // 账本不存在
+        let missing = dispatch_ai_req(&mut svc, "dept-x", &ws);
+        assert!(matches!(missing, FactoryResponse::Err { code, .. } if code == abi::EAGAIN), "{missing:?}");
+        // 账本损坏
+        std::fs::write(dir.join("ledger.json"), "{\"space_tokens\": [").unwrap();
+        let corrupt = dispatch_ai_req(&mut svc, "dept-x", &ws);
+        assert!(matches!(corrupt, FactoryResponse::Err { code, .. } if code == abi::EAGAIN), "{corrupt:?}");
+        assert!(svc.runtime.spawned.lock().unwrap().is_empty(), "读不到账本时不得拉起 Agent");
+        // 账本可读后恢复派发
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let ok = dispatch_ai_req(&mut svc, "dept-x", &ws);
+        assert!(matches!(ok, FactoryResponse::Dispatched { aid: 1, .. }), "{ok:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unqueryable_runtime_refuses_dispatch_under_a_pool() {
+        let dir = std::env::temp_dir().join(format!("rongos-h5-runtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("workspaces").join("wf");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut svc = svc_with_list(&dir, Err("agentd 不可达".into()));
+        svc.gateway_ledger_path = dir.join("ledger.json");
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sample_space("dept-x"))),
+            FactoryResponse::Ok
+        ));
+        let set = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceSetBudget { space_id: "dept-x".into(), token_budget: 50_000 },
+        );
+        assert!(matches!(set, FactoryResponse::Ok), "{set:?}");
+        let refused = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::DispatchTask {
+                space_id: "dept-x".into(),
+                role: RoleKind::AiReq,
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "预算测试".into(),
+                extra_quota: None,
+                line: None,
+            },
+        );
+        assert!(matches!(refused, FactoryResponse::Err { code, .. } if code == abi::EAGAIN), "{refused:?}");
+        assert!(svc.runtime.inner.spawned.lock().unwrap().is_empty(), "底座查不到时不得拉起 Agent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unlimited_request_is_refused_under_a_pool() {
+        let (dir, mut svc, _ws) = budget_env("h5-unlimited");
+        set_budget(&mut svc, "dept-x", 50_000);
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let refused = svc.check_budget("dept-x", 0);
+        assert!(matches!(refused, Err(FactoryResponse::Err { code, .. }) if code == abi::EINVAL), "{refused:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_unlimited_agent_blocks_dispatch_under_a_pool() {
+        let dir = std::env::temp_dir().join(format!("rongos-h5-unbounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("workspaces").join("wf");
+        std::fs::create_dir_all(&ws).unwrap();
+        // agent_in_space 的配额是 Quota::unspecified()，即单 Agent 不限
+        let mut svc = svc_with_list(&dir, Ok(vec![agent_in_space(7, "dept-x")]));
+        svc.gateway_ledger_path = dir.join("ledger.json");
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sample_space("dept-x"))),
+            FactoryResponse::Ok
+        ));
+        let set = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceSetBudget { space_id: "dept-x".into(), token_budget: 50_000 },
+        );
+        assert!(matches!(set, FactoryResponse::Ok), "{set:?}");
+        let refused = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::DispatchTask {
+                space_id: "dept-x".into(),
+                role: RoleKind::AiReq,
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "预算测试".into(),
+                extra_quota: None,
+                line: None,
+            },
+        );
+        match &refused {
+            FactoryResponse::Err { code, message } => {
+                assert_eq!(*code, abi::EPERM);
+                assert!(message.contains("[7]"), "{message}");
+            }
+            other => panic!("有不限额活体 Agent 时应拒绝，得到 {other:?}"),
+        }
+        assert!(svc.runtime.inner.spawned.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_workflow_is_not_created_when_the_budget_refuses_its_first_agent() {
+        let (dir, mut svc, ws) = budget_env("h5-wf-create");
+        set_budget(&mut svc, "dept-x", 10_000);
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let resp = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowCreate {
+                id: "wf-1".into(),
+                space_id: "dept-x".into(),
+                title: "t".into(),
+                description: "d".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                line: None,
+            },
+        );
+        assert!(matches!(resp, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{resp:?}");
+        assert!(svc.workflows.get("wf-1").is_none(), "被拒的工单不得留下记录");
+        assert!(svc.runtime.spawned.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advancing_into_a_stage_the_budget_cannot_cover_is_refused() {
+        let (dir, mut svc, ws) = budget_env("h5-advance");
+        set_budget(&mut svc, "dept-x", 20_000);
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let created = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowCreate {
+                id: "wf-1".into(),
+                space_id: "dept-x".into(),
+                title: "t".into(),
+                description: "d".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                line: None,
+            },
+        );
+        assert!(matches!(created, FactoryResponse::Workflow(_)), "{created:?}");
+        // 上一阶段正常退出；它的僵尸记录还在底座里，仍占 20000
+        svc.runtime.exit(1, 0);
+        let refused = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowAdvance { id: "wf-1".into(), artifact: None },
+        );
+        assert!(matches!(refused, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{refused:?}");
+        let item = svc.workflows.get("wf-1").unwrap();
+        assert_eq!(item.current_stage, Stage::ProjectMgmt);
+        assert_eq!(item.status, WorkItemStatus::Running { aid: 1 });
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(), 1, "被拒的推进不得拉起新 Agent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retrying_a_stage_waits_for_the_killed_agent_to_leave_the_runtime() {
+        let (dir, mut svc, ws) = budget_env("h5-retry");
+        set_budget(&mut svc, "dept-x", 20_000);
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let created = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::WorkflowCreate {
+                id: "wf-1".into(),
+                space_id: "dept-x".into(),
+                title: "t".into(),
+                description: "d".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                line: None,
+            },
+        );
+        assert!(matches!(created, FactoryResponse::Workflow(_)), "{created:?}");
+        let retry = |svc: &mut FactoryService<TrackingRuntime, MockExec>| {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowRetryStage { id: "wf-1".into() })
+        };
+
+        // 旧 Agent 仍在运行：重试先终止它，但它的记录还在底座里，占用尚未释放
+        svc.runtime.set_state(1, abi::AgentState::Running);
+        let refused = retry(&mut svc);
+        assert!(matches!(refused, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{refused:?}");
+        assert_eq!(*svc.runtime.killed_trees.lock().unwrap(), vec![1]);
+        assert_eq!(svc.workflows.get("wf-1").unwrap().status, WorkItemStatus::Running { aid: 1 });
+
+        // 记录回收后重试成功
+        svc.runtime.set_state(1, abi::AgentState::Dead);
+        match retry(&mut svc) {
+            FactoryResponse::Workflow(item) => assert_eq!(item.status, WorkItemStatus::Running { aid: 2 }),
+            other => panic!("重试应成功，得到 {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_dispatches_cannot_overspend_the_pool() {
+        let (dir, mut svc, ws) = budget_env("h5-concurrent");
+        set_budget(&mut svc, "dept-x", 60_000);
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let svc = Arc::new(Mutex::new(svc));
+        let ws = ws.to_string_lossy().into_owned();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let svc = svc.clone();
+                let ws = ws.clone();
+                std::thread::spawn(move || {
+                    let resp = svc.lock().unwrap().handle_uds(
+                        UdsCaller::root(None),
+                        FactoryRequest::DispatchTask {
+                            space_id: "dept-x".into(),
+                            role: RoleKind::AiReq,
+                            workspace: ws,
+                            prompt: "并发".into(),
+                            extra_quota: None,
+                            line: None,
+                        },
+                    );
+                    matches!(resp, FactoryResponse::Dispatched { .. })
+                })
+            })
+            .collect();
+        // `filter` 只给出 `&JoinHandle`，`join` 要拿走所有权：先 map 出结果再数 true
+        let admitted = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+        assert_eq!(admitted, 3, "池 60000 只够三个 20000 的 Agent");
+        assert_eq!(svc.lock().unwrap().runtime.spawned.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setting_a_budget_needs_space_manage_and_survives_restart() {
+        let (dir, mut svc, _ws) = budget_env("h5-set");
+        svc.actors = ActorDirectory::from_entries(vec![(1001, "dev-tom".into(), ActorRole::Developer)]).unwrap();
+        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+
+        // Developer 没有 SpaceManage
+        let denied = svc.handle_uds(
+            UdsCaller { uid: 1001, gid: 1001, pid: None },
+            FactoryRequest::SpaceSetBudget { space_id: "dept-x".into(), token_budget: 50_000 },
+        );
+        assert!(matches!(denied, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{denied:?}");
+        assert_eq!(svc.budgets.pool("dept-x"), None);
+
+        // 未知空间 / 非部门空间
+        let unknown = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceSetBudget { space_id: "nope".into(), token_budget: 1 },
+        );
+        assert!(matches!(unknown, FactoryResponse::Err { code, .. } if code == abi::ESRCH), "{unknown:?}");
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(project_space("proj-a", "dept-x"))),
+            FactoryResponse::Ok
+        ));
+        let not_dept = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceSetBudget { space_id: "proj-a".into(), token_budget: 1 },
+        );
+        assert!(matches!(not_dept, FactoryResponse::Err { code, .. } if code == abi::EINVAL), "{not_dept:?}");
+
+        // root 设池
+        set_budget(&mut svc, "dept-x", 50_000);
+        assert_eq!(svc.budgets.pool("dept-x"), Some(50_000));
+
+        // 重启后仍在
+        let mut restarted = FactoryService::with_executor(
+            TrackingRuntime::default(),
+            MockExec,
+            dir.join("factory.state.json"),
+            dir.join("audit.jsonl"),
+            dir.join("spaces"),
+            dir.join("tools.d"),
+            dir.join("shared"),
+            dir.join("workspaces"),
+        )
+        .expect("重启后状态可加载");
+        assert_eq!(restarted.budgets.pool("dept-x"), Some(50_000));
+        restarted.gateway_ledger_path = dir.join("ledger.json");
+
+        // 查询项目空间：返回所属部门 dept-x 的水位
+        let st = match restarted.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceBudget { space_id: "proj-a".into() },
+        ) {
+            FactoryResponse::Budget(st) => st,
+            other => panic!("预算查询应成功，得到 {other:?}"),
+        };
+        assert_eq!(st.department, "dept-x");
+        assert_eq!(st.pool, Some(50_000));
+        assert_eq!(st.used, 0);
+        assert_eq!(st.reserved, 0);
+        assert_eq!(st.available, Some(50_000));
+        assert!(st.unbounded.is_empty());
+
+        // 未知空间的查询
+        let unknown = restarted.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceBudget { space_id: "nope".into() },
+        );
+        assert!(matches!(unknown, FactoryResponse::Err { code, .. } if code == abi::ESRCH), "{unknown:?}");
+
+        // 设 0 取消池
+        set_budget(&mut restarted, "dept-x", 0);
+        assert_eq!(restarted.budgets.pool("dept-x"), None);
+        let st = match restarted.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceBudget { space_id: "dept-x".into() },
+        ) {
+            FactoryResponse::Budget(st) => st,
+            other => panic!("预算查询应成功，得到 {other:?}"),
+        };
+        assert_eq!(st.pool, None);
+        assert_eq!(st.available, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
