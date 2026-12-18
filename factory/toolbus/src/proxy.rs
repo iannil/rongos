@@ -324,6 +324,8 @@ impl ToolExecutor for LocalToolExecutor {
 pub struct ToolGrant {
     pub slots: BTreeSet<String>,
     pub workspace: PathBuf,
+    /// 派发时绑定的"槽位 → 插件"快照。空表示重启后从 WAL 恢复的授权，按当前注册表解析。
+    pub bound: BTreeMap<String, ToolPlugin>,
 }
 
 /// 同时在途（已通过校验、正在执行）的 Agent 工具调用上限。
@@ -407,10 +409,23 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
         self.audit_log.extend(entries.into_iter().skip(skip));
     }
 
+    /// 授予槽位但不绑定插件快照：解析时按当前注册表（重启后从 WAL 恢复的授权走这条）。
     pub fn grant(&mut self, aid: Aid, slots: impl IntoIterator<Item = String>, workspace: impl Into<PathBuf>) {
+        self.grant_bound(aid, slots, workspace, BTreeMap::new());
+    }
+
+    /// 授予槽位并把派发时刻的"槽位 → 插件"快照一并绑进授权，整体替换该 aid 的授权。
+    /// 快照非空时它是这次授权的唯一事实源：热替换不会把在跑的 Agent 挪到新插件上。
+    pub fn grant_bound(
+        &mut self,
+        aid: Aid,
+        slots: impl IntoIterator<Item = String>,
+        workspace: impl Into<PathBuf>,
+        bound: BTreeMap<String, ToolPlugin>,
+    ) {
         self.grants.insert(
             aid,
-            ToolGrant { slots: slots.into_iter().collect(), workspace: workspace.into() },
+            ToolGrant { slots: slots.into_iter().collect(), workspace: workspace.into(), bound },
         );
     }
 
@@ -450,11 +465,16 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                 let Some(grant) = self.grants.get(&aid) else {
                     return Prepared::Immediate(ToolProxyResponse::Tools(vec![]));
                 };
-                let tools = grant
-                    .slots
-                    .iter()
-                    .filter_map(|slot| registry.get_slot(slot).cloned())
-                    .collect();
+                let tools = if grant.bound.is_empty() {
+                    grant
+                        .slots
+                        .iter()
+                        .filter_map(|slot| registry.get_slot(slot).cloned())
+                        .collect()
+                } else {
+                    // 派发快照非空：只报快照里的插件，快照里没有的槽位不返回
+                    grant.slots.iter().filter_map(|slot| grant.bound.get(slot).cloned()).collect()
+                };
                 Prepared::Immediate(ToolProxyResponse::Tools(tools))
             }
             ToolProxyRequest::Invoke { aid, slot, method, arguments } => {
@@ -494,8 +514,18 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                     }
                 };
 
-                // 2. 槽位有已注册插件
-                let Some(plugin) = registry.get_slot(&slot) else {
+                // 2. 槽位有已注册插件：授权带派发快照时只认快照里的插件，不回退注册表
+                // 外层 None = 没有快照（按当前注册表解析）；外层 Some = 快照是唯一事实源，
+                // 快照里没有这个槽位就是 no_plugin。
+                let bound_plugin = match self.grants.get(&aid) {
+                    Some(g) if !g.bound.is_empty() => Some(g.bound.get(&slot).cloned()),
+                    _ => None,
+                };
+                let plugin = match &bound_plugin {
+                    Some(snapshot) => snapshot.as_ref(),
+                    None => registry.get_slot(&slot),
+                };
+                let Some(plugin) = plugin else {
                     return Prepared::Immediate(self.deny(
                         aid,
                         &slot,
@@ -1215,5 +1245,102 @@ mod tests {
         assert_eq!(fresh.audit_log.len(), AUDIT_MEM_CAP, "恢复批次超过上限时截到上限");
         assert_eq!(fresh.audit_log[0].aid, 5, "恢复时丢最旧的");
         assert!(fresh.drain_new_audit().is_empty(), "恢复的条目不进待取队列");
+    }
+
+    /// 派发时绑定的插件：热替换注册表不得把在跑的 Agent 挪到新插件上。
+    #[test]
+    fn running_agent_keeps_the_plugin_bound_at_dispatch_after_registry_swap() {
+        let kb = vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))];
+        let v1 = http_plugin("kb-v1", "kb.docs", kb.clone());
+        let v2 = http_plugin("kb-v2", "kb.docs", kb);
+
+        let mut reg = ToolRegistry::default();
+        reg.register(v1.clone()).unwrap();
+        let mut proxy = ToolProxyEngine::new(MockExec);
+        let mut bound = BTreeMap::new();
+        bound.insert("kb.docs".to_string(), v1.clone());
+        proxy.grant_bound(1, ["kb.docs".to_string()], std::env::temp_dir(), bound);
+
+        // 热替换：注册表里 kb.docs 换成 kb-v2
+        reg.register(v2.clone()).unwrap();
+
+        match invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({})) {
+            ToolProxyResponse::Result { ok: true, output } => assert_eq!(output["plugin"], json!("kb-v1")),
+            other => panic!("在跑的 Agent 应放行并执行: {other:?}"),
+        }
+        assert_eq!(proxy.audit_log.last().unwrap().plugin_id, "kb-v1");
+
+        match proxy.handle(&reg, ToolProxyRequest::ListTools { aid: 1 }) {
+            ToolProxyResponse::Tools(tools) => {
+                assert_eq!(tools.len(), 1);
+                assert_eq!(tools[0].id, "kb-v1");
+            }
+            other => panic!("预期 Tools: {other:?}"),
+        }
+
+        // 新派发：快照里绑的是 kb-v2
+        let mut bound = BTreeMap::new();
+        bound.insert("kb.docs".to_string(), v2);
+        proxy.grant_bound(2, ["kb.docs".to_string()], std::env::temp_dir(), bound);
+        match invoke(&mut proxy, &reg, 2, "kb.docs", "kb_search", json!({})) {
+            ToolProxyResponse::Result { ok: true, output } => assert_eq!(output["plugin"], json!("kb-v2")),
+            other => panic!("新派发应放行并执行: {other:?}"),
+        }
+        assert_eq!(proxy.audit_log.last().unwrap().plugin_id, "kb-v2");
+    }
+
+    /// 重启后从 WAL 恢复的授权没有快照：照旧按当前注册表解析。
+    #[test]
+    fn grant_restored_without_snapshot_follows_the_current_registry() {
+        let kb = vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))];
+        let mut reg = ToolRegistry::default();
+        reg.register(http_plugin("kb-v1", "kb.docs", kb.clone())).unwrap();
+        let mut proxy = ToolProxyEngine::new(MockExec);
+        proxy.grant(1, ["kb.docs".to_string()], std::env::temp_dir());
+
+        match invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({})) {
+            ToolProxyResponse::Result { ok: true, output } => assert_eq!(output["plugin"], json!("kb-v1")),
+            other => panic!("恢复的授权应放行并执行: {other:?}"),
+        }
+
+        reg.register(http_plugin("kb-v2", "kb.docs", kb)).unwrap();
+        match invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({})) {
+            ToolProxyResponse::Result { ok: true, output } => assert_eq!(output["plugin"], json!("kb-v2")),
+            other => panic!("恢复的授权应放行并执行: {other:?}"),
+        }
+        assert_eq!(proxy.audit_log.last().unwrap().plugin_id, "kb-v2");
+    }
+
+    /// 快照是唯一事实源：快照里没有的槽位即使注册表里有插件也不回退。
+    #[test]
+    fn snapshot_grant_does_not_fall_back_to_registry_for_unbound_slot() {
+        let mut reg = ToolRegistry::default();
+        reg.register(http_plugin(
+            "kb-v1",
+            "kb.docs",
+            vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
+        ))
+        .unwrap();
+        reg.register(http_plugin(
+            "sec",
+            "sec.scan",
+            vec![method("secret_scan", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
+        ))
+        .unwrap();
+
+        let mut proxy = ToolProxyEngine::new(MockExec);
+        let mut bound = BTreeMap::new();
+        bound.insert("kb.docs".to_string(), reg.get_slot("kb.docs").unwrap().clone());
+        proxy.grant_bound(
+            1,
+            ["kb.docs".to_string(), "sec.scan".to_string()],
+            std::env::temp_dir(),
+            bound,
+        );
+
+        let resp = invoke(&mut proxy, &reg, 1, "sec.scan", "secret_scan", json!({}));
+        assert!(is_err(&resp, abi::ESRCH), "{resp:?}");
+        let last = proxy.audit_log.last().unwrap();
+        assert_eq!(last.deny_reason, "no_plugin");
     }
 }
