@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex, Weak};
 pub mod auth;
 pub mod cred;
 pub mod http;
+pub mod limits;
 
 pub const FACTORY_SOCK_PATH: &str = "/run/rongos/factoryd.sock";
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/rongos/factory/factory.state.json";
