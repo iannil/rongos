@@ -14,9 +14,9 @@
 | 层级 | 当前状态 | 真实能力边界 | 能否生产发布 |
 |---|---|---|---|
 | **L0–L1 底座（v0.3.0 + A1 增量）** | 底座 v0.3.0 已发布；`labels` / `ro_mounts` / 账本按空间归集已实现，已提交到本地 `master`（未推送） | `agentd`/`gateway` 主体经双架构与实网验收；`ro_mounts` 的真 `EROFS` 测试存在且由 `P1_REQUIRE_REAL_EROFS=1` 门控，声称的特权实测无日志存档，8 份日志均非特权、真实 EROFS 断言未执行 | 底座 v0.3.0 可用；A1 增量已提交，特权实测待补存档 |
-| **L2–L4 应用层（`factory/*`，A1–A4）** | **端到端演示原型**：有真实进程参与的集成测试；C1–C4 四个阻断级安全缺陷已关闭并合入本地 `master`（未推送） | 控制面认证、审批门禁、组装路径已按 C1–C4 修复。持久化、并发等高危问题已关闭（H1、H2、H3 已关闭并合入本地 `master`，未推送；N1–N3 已修复并合入本地 `master`，未推送）；配额问题 H5 已于 2026-12-18 在分支 `fix/h5-department-token-budget` 修复（未合入本地 `master`、未推送）。工具链与分厂产线仍为演示级实现 | **❌ 严禁发布（NO-GO）** |
+| **L2–L4 应用层（`factory/*`，A1–A4）** | **端到端演示原型**：有真实进程参与的集成测试；C1–C4 四个阻断级安全缺陷已关闭并合入本地 `master`（未推送） | 控制面认证、审批门禁、组装路径已按 C1–C4 修复。持久化、并发等高危问题已关闭（H1、H2、H3 已关闭并合入本地 `master`，未推送；N1–N3 已修复并合入本地 `master`，未推送）；配额问题 H5 已于 2026-12-18 修复并合入本地 `master`（`cd0abf3`），未推送 origin。工具链与分厂产线仍为演示级实现 | **❌ 严禁发布（NO-GO）** |
 
-2026-12-17 复核后的状态：C1–C4 已关闭，本机 95 个测试、容器 197 个测试通过。H5 已于 2026-12-18 在分支 `fix/h5-department-token-budget` 修复（未合入本地 `master`、未推送；N1–N3 已修复并合入本地 `master`，未推送；H1、H2、H3 已关闭并合入本地 `master`，未推送），下一步按[审计报告](../audits/2026-12-17-rongos-app-layer-production-readiness-audit.md)第 10.8 节的顺序推进 P1–P6。详见 [审计报告](../audits/2026-12-17-rongos-app-layer-production-readiness-audit.md)。
+2026-12-17 复核后的状态：C1–C4 已关闭，本机 95 个测试、容器 197 个测试通过。H5 已于 2026-12-18 修复并合入本地 `master`（`cd0abf3`，未推送；N1–N3 已修复并合入本地 `master`，未推送；H1、H2、H3 已关闭并合入本地 `master`，未推送），下一步按[审计报告](../audits/2026-12-17-rongos-app-layer-production-readiness-audit.md)第 10.8 节的顺序推进 P1–P6。详见 [审计报告](../audits/2026-12-17-rongos-app-layer-production-readiness-audit.md)。
 
 ### 核心发版铁律（Release Policy）
 1. **禁止 Mock 替代验收**：任何阶段的生产验收必须运行在真实 Linux（`cgroup v2` + `RONGOS_SANDBOX=1`）+ 真实 `agentd`/`gateway`/`factoryd`/`worker` 进程 + 真实工具链与真实存储上。

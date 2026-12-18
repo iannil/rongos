@@ -10,7 +10,7 @@
 
 ## 1. 结论
 
-**复核结论（基线 `54704d2`，详见第 10 节）**：仍是 NO-GO。C1–C4 四个阻断级缺陷已关闭；路线图 14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 已于 2026-12-18 在分支 `fix/h5-department-token-budget` 修复（未合入本地 `master`、未推送），见 10.13；复核新发现 N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送），见 10.12；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复并合入本地 `master`（`c7a27c1`，未推送），见 10.11。
+**复核结论（基线 `54704d2`，详见第 10 节）**：仍是 NO-GO。C1–C4 四个阻断级缺陷已关闭；路线图 14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 已于 2026-12-18 修复并合入本地 `master`（`cd0abf3`，未推送），见 10.13；复核新发现 N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送），见 10.12；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复并合入本地 `master`（`c7a27c1`，未推送），见 10.11。
 
 **首轮结论（基线 `63ff042`）**：应用层未达到生产就绪。`factory/*` 是一套能跑通端到端演示的原型：五态流水线、DEEP 审批门禁，Tool Proxy、Web 门户都有真实进程参与的集成测试，本机 19 个单元测试全部通过。但它存在三个阻断级安全缺陷，持久化与并发方面有多处高危问题，运维交付（P6）完全未开始。路线图 P1–P5 的勾选与代码实际能力不符，已按本报告修订。
 
@@ -243,7 +243,7 @@
 | H2 | MCP stdio 调用无超时，且在全局服务锁内执行，一个挂死的工具会阻塞整个控制面；`default_wall_ms` 只对 HTTP 生效 | `proxy.rs:114`、`main.rs:51` |
 | H3 | HTTP 无认证、连接无超时、每连接一线程且无上限；门户用未转义的 `innerHTML` 渲染 API 数据，存在存储型 XSS | `http.rs:100`、`web/index.html:132` |
 | H4 | `valid_id` 允许 `..`（空间 ID 与共享资产名）；`app_id` 未校验却先 `remove_dir_all`；`workspace` 已限制在 workspaces root 内的真实目录（已修）；`shared_verified` 可在注册时由调用方直接置真 —— 四项均已修，见 C4 小节 | `space.rs:39`、`assembler.rs:50`、`lib.rs:793`、`assets.rs:21` |
-| H5 | 空间配额只是单 Agent 上限，没有部门级预算池与派发前余额校验 —— 已修，见 10.13（分支 `fix/h5-department-token-budget`，未合入本地 `master`、未推送） | `lib.rs:802` |
+| H5 | 空间配额只是单 Agent 上限，没有部门级预算池与派发前余额校验 —— 已修，见 10.13（已合入本地 `master` `cd0abf3`，未推送） | `lib.rs:802` |
 
 复核状态与三处新发现见第 10.4 节。
 
@@ -290,7 +290,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 
 ### 10.1 结论
 
-**仍是 NO-GO。** 控制面认证、审批门禁、组装路径的修复是真的，四个阻断级缺陷已不存在。但按路线图的发版铁律，14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 已于 2026-12-18 在分支 `fix/h5-department-token-budget` 修复（未合入本地 `master`、未推送），见 10.13；N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送），见 10.12；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复并合入本地 `master`（`c7a27c1`，未推送），见 10.11。差距不是“再补几个洞”：P3 的真实工具链、P4 的门户、P5 的可启动固件与部署引擎、P6 的安装、压测、红队都尚未实现。
+**仍是 NO-GO。** 控制面认证、审批门禁、组装路径的修复是真的，四个阻断级缺陷已不存在。但按路线图的发版铁律，14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 已于 2026-12-18 修复并合入本地 `master`（`cd0abf3`，未推送），见 10.13；N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送），见 10.12；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复并合入本地 `master`（`c7a27c1`，未推送），见 10.11。差距不是“再补几个洞”：P3 的真实工具链、P4 的门户、P5 的可启动固件与部署引擎、P6 的安装、压测、红队都尚未实现。
 
 ### 10.2 范围与方法
 
@@ -330,7 +330,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 | H2 | 已修（已合入本地 `master` `cb853ba`，未推送；见 10.10） | 复核时的位置：stdio 超时与杀进程组已加（`factory/toolbus/src/proxy.rs:129`，默认 30 秒）；工具调用仍在全局服务锁内（`factory/daemon/src/main.rs:115`） |
 | H3 | 已修（已合入本地 `master` `c7a27c1`，未推送；见 10.11） | 复核时的位置：HTTP 认证与门户转义已修；连接无读超时（`factory/daemon/src/http.rs:20`）、每连接一线程且无上限（`factory/daemon/src/http.rs:124`）仍在 |
 | H4 | 已修 | 四项均已强制 |
-| H5 | 已修（分支 `fix/h5-department-token-budget`，未合入本地 `master`、未推送；见 10.13） | 复核时的位置：`factory/daemon/src/lib.rs:1046` |
+| H5 | 已修（已合入本地 `master` `cd0abf3`，未推送；见 10.13） | 复核时的位置：`factory/daemon/src/lib.rs:1046` |
 
 复核新发现（首轮未记）：
 
@@ -532,7 +532,7 @@ N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送
 
 ### 10.13 H5 修复（2026-12-18）
 
-分支 `fix/h5-department-token-budget`，基线本地 `master` `ff42553`，9 个提交（计划 2、代码 6、门禁日志 1），tip `3000636`；未合入本地 `master`、未推送 origin。计划 `docs/superpowers/plans/2026-12-18-rongos-h5-department-token-budget.md`；没有独立规格文件，设计在对话里经用户批准，要点写在计划的 Global Constraints 里。
+原分支 `fix/h5-department-token-budget`，基线本地 `master` `ff42553`，10 个提交（计划 2、代码 6、门禁日志 1、文档 1）；已快进合入本地 `master`（`cd0abf3`），分支已删除，未推送 origin。计划 `docs/superpowers/plans/2026-12-18-rongos-h5-department-token-budget.md`；没有独立规格文件，设计在对话里经用户批准，要点写在计划的 Global Constraints 里。
 
 H5 的要求与现状：
 
@@ -555,7 +555,7 @@ H5 的要求与现状：
 - `SpaceCreate` 现在拒绝"在某个部门归档过的空间 ID 拿到另一个部门下重建"（`EINVAL`），对没有池的部门同样生效；同部门重建仍允许。
 - HTTP 门户新增两个路由。请求体里 `space_id` 缺失或不是字符串时取空串，由服务以 `ESRCH` 拒绝，畸形请求因此回 404 而不是 400。
 
-评审与验证：三个代码任务的任务级评审均为 0 Critical；任务 1 有 3 条 Important、任务 2 有 1 条 Important，均经修复轮与范围复审判定已解决。整分支终审 0 Critical、2 Important、6 Minor，判定可合入；两条 Important 都是"计划的残余风险清单不完整"，不改代码，条目已全部写进本节。验证：macOS 本机 `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline` 199 通过、0 失败、0 警告；容器 `make test-cargo` `exit=0`，303 通过、0 失败、2 忽略（日志 `docs/superpowers/audits/evidence/h5-fix-make-test-cargo-2026-12-18.log`，首行记录了门禁对应的提交 `4f87e01`）。新增 31 条测试。
+评审与验证：三个代码任务的任务级评审均为 0 Critical；任务 1 有 3 条 Important、任务 2 有 1 条 Important，均经修复轮与范围复审判定已解决。整分支终审 0 Critical、2 Important、6 Minor，判定可合入；两条 Important 都是"计划的残余风险清单不完整"，不改代码，条目已全部写进本节。验证：macOS 本机 `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline` 199 通过、0 失败、0 警告；容器 `make test-cargo` `exit=0`，303 通过、0 失败、2 忽略（日志 `docs/superpowers/audits/evidence/h5-fix-make-test-cargo-2026-12-18.log`，首行记录了门禁对应的提交 `4f87e01`）。新增 31 条测试。合并到本地 `master` 后重跑本机四包，199 通过、0 失败、0 警告。
 
 残余风险：
 
