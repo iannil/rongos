@@ -244,6 +244,7 @@ mod tests {
         assert!(!department_members(&s, &budgets, "dept-a").contains("rel-a"));
         assert!(department_members(&s, &budgets, "dept-b").contains("rel-a"));
         budgets.archive("rel-a", "dept-b");
+        s.spaces.remove("rel-a");
         assert!(!department_members(&s, &budgets, "dept-a").contains("rel-a"));
         assert!(department_members(&s, &budgets, "dept-b").contains("rel-a"));
     }

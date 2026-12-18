@@ -1082,15 +1082,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rongos-fwal-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let snap_path = dir.join("factory.state.json");
-        let mut wal = FactoryWal::new(snap_path.clone(), 1);
+        let mut wal = FactoryWal::new(snap_path.clone(), 32);
         let mut state = FactoryStateSnapshot::default();
         state.spaces.create(budget_space("dept-a", None, SpaceKind::Department)).unwrap();
         state.budgets.set("dept-a", 50_000);
         wal.append(&state, &FactoryWalOp::SpaceCreate(budget_space("dept-a", None, SpaceKind::Department)))
             .unwrap();
         wal.append(&state, &FactoryWalOp::BudgetSet { space_id: "dept-a".into(), token_budget: 50_000 }).unwrap();
-        assert!(snap_path.is_file(), "压缩必须写出快照");
 
+        // 路径一：WAL 重放（生产 factoryd 的 compact_every = 32，两条记录不会触发压缩）
+        let replayed = FactoryWal::new(snap_path.clone(), 32).load().expect("加载应成功");
+        assert_eq!(replayed.budgets.pool("dept-a"), Some(50_000));
+
+        // 路径二：压缩后的快照（此时 WAL 已被清空，budgets 只能来自快照）
+        wal.compact(&state).unwrap();
+        assert!(snap_path.is_file(), "压缩必须写出快照");
         let recovered = FactoryWal::new(snap_path, 32).load().expect("加载应成功");
         assert_eq!(recovered.budgets.pool("dept-a"), Some(50_000));
     }
