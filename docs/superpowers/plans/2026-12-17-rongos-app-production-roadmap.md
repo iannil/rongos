@@ -126,16 +126,21 @@ flowchart LR
 
 **阶段状态（2026-12-17 复核）**：未达成。门禁 1 字面达成，门禁 2 未达成，门禁 3 部分达成；工程项 1–5 所列子系统仍未接入。
 
+**阶段状态（2026-12-18 P3-a，分支 `feat/p3-tool-service-layer`，未合入本地 `master`、未推送）**：部分达成。项目管理态的知识库槽位 `kb.docs` 接了真实后端（`rongos-toolsvc` 的 BM25 全文检索，经真实 MCP Streamable HTTP）；其余四态没有随包工具（三份玩具清单已删）；端到端验收未跑。详见审计报告 10.16。
+
 **P3 硬门禁（Go/No-Go）**：
 - [x] `deploy/tools.d/*.toml` 已清理全部占位二进制，全部指向真实可编译产物 `rongos-mcp-tools` 并经 `ToolHealthCheck` 真 MCP `initialize` 探活验证（注：`factory/toolbus/src/lines.rs` 中的分厂插件将在 P5 替换为真实嵌入式/构件式可执行 Bundle）；
   - 审计判定：按字面成立。`/usr/local/bin/rongos-mcp-tools` 未进安装脚本与 CI。
   - 复核判定（`54704d2`）：字面达成。4 份清单都指向 `rongos-mcp-tools`，探活做真 `initialize` 并核对声明的方法；但没有任何东西把它装到 `/usr/local/bin`，也没有测试加载 `deploy/tools.d`。
+  - 2026-12-18 复测（P3-a）：清单层面达成。随包清单只剩 `stage1-kb-docs.toml`（`mcp_http` → `http://127.0.0.1:9200/mcp`，令牌文件 `/etc/rongos/toolsvc.token`），不再指向 `rongos-mcp-tools`；探活是真实 MCP `initialize` + `tools/list` 并核对声明的方法；`factory/toolbus/tests/deploy_manifests.rs` 静态校验随包清单；`deploy/install-toolsvc.sh` 负责安装二进制、清单、令牌与 systemd 单元。没有在 factoryd 内对真实服务实测过探活（全链路测试里的插件按约束是不可达 URL，探活报不健康）。
 - [ ] 五态每态均有真实后端通过端到端验收（2026-12-17 `agentd/tests/p3_toolchain_hotswap.rs` 实测通过：`kb_search` / `arch_validate` / `secret_scan` / `run_tests` / `health_probe` 全 5 态真实执行）；
   - 审计判定：宿主侧命令执行已移除（`run_tests` / `git_status` 删除），Tool Proxy 改为方法级白名单 + schema + root 约束 + 超时，`qa.test` 槽位留空。四个槽位仍指向两个小二进制，功能是子串检索、关键词存在性检查、4 条规则的密钥扫描、ELF 打包、HTTP GET。演示通过，未达工程项要求。
   - 复核判定（`54704d2`）：未达成。`run_tests` 已随 C1 删除，本条门禁列的证据不复存在；只有 4 个槽位，质量验证态没有插件；后端是子串检索、关键词存在性检查、4 条规则的密钥扫描、HTTP GET、ELF 拷贝。
-- [ ] 热替换槽位实现零停机、在跑 Agent 零中断（`stage1-kb.toml` 从 `0.1.0` 热重载至 `0.2.0` 实测通过）。
+  - 2026-12-18 复测（P3-a）：仍未达成。原证据 `p3_toolchain_hotswap.rs` 已随三份玩具清单删除；现在只有 `kb.docs` 一个槽位有真实后端（`kb_search`）。端到端验收（真实模型 → 阶段 Agent → Tool Proxy → 真实工具服务）受“测试用的工具插件一律不可达 URL”约束阻塞，没有跑。
+- [x] 热替换槽位实现零停机、在跑 Agent 零中断（`stage1-kb.toml` 从 `0.1.0` 热重载至 `0.2.0` 实测通过）。
   - 审计判定：测试中没有在跑 Agent，“在跑 Agent 零中断”未验证。
   - 复核判定（`54704d2`）：部分达成。`ToolReload` 不重启即生效；测试里没有在跑 Agent；工具调用仍在全局服务锁内（H2 已于 2026-12-18 修复并合入本地 `master`，见审计报告 10.10）。
+  - 2026-12-18 复测（P3-a）：达成。`agentd/tests/p3_hotswap_running_agent.rs`（agentd + gateway + factoryd + worker 全链路，脚本上游）在不重启 agentd/factoryd 的前提下两次热替换 `kb.docs` 槽位：在跑 Agent A 的两次调用都记在旧插件 `kb-v1` 上，新派发的 B 记在新插件 `kb-v2` 上。旧插件 URL 按约束不可达，所以 A 的调用是 `allowed: true` + `tool_error`，没有证明“替换后对旧插件的一次成功调用”。快照语义下，热替换不能再收紧在跑 Agent 的权限（换掉的白名单、撤销的令牌文件、删掉的方法对已在跑的 Agent 仍然可用），要立刻切断得撤销授权或终止 Agent。
 
 ---
 

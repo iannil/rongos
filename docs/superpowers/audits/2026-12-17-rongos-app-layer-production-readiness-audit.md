@@ -310,9 +310,9 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 | P2-1 真实 MCP Server 经 Tool Proxy 被真实 worker 调用 | 字面达成 | 存档日志通过；上游是测试内的脚本 SSE 服务；未设 `RONGOS_SANDBOX`，零外网未验证 |
 | P2-2 五态闭环与 DEEP 跨重启续跑 | 部分达成 | 门禁已由流程强制（C3）；resume 在同一 agentd 进程内；未开沙箱；脚本上游；真实需求场景未跑。2026-12-18 复测：字面条件达成并存档（沙箱、跨 agentd 重启、真实上游，见 10.15）；真实需求场景仍未跑 |
 | P2-3 账本按空间归集 Token | 字面达成 | 用量来自脚本上游的 `usage` 字段。2026-12-18 复测：真实模型 `qwen4:latest` 的用量也已归集（5473 token 全部归到 `dept-sbx`，见 10.15） |
-| P3-1 `tools.d` 无占位、真 `initialize` 探活 | 字面达成 | 4 份清单都指向 `rongos-mcp-tools`；没有任何东西把它装到 `/usr/local/bin`，也没有测试加载 `deploy/tools.d` |
-| P3-2 五态每态真实后端 | 未达成 | 只有 4 个槽位，质量验证态没有插件；后端是子串检索、关键词检查、4 条规则密钥扫描、HTTP GET、ELF 拷贝；`run_tests` 已随 C1 删除，路线图里列的证据不复存在 |
-| P3-3 热替换零停机、在跑 Agent 零中断 | 部分达成 | 测试里没有在跑 Agent；工具调用仍在全局服务锁内 |
+| P3-1 `tools.d` 无占位、真 `initialize` 探活 | 字面达成 | 4 份清单都指向 `rongos-mcp-tools`；没有任何东西把它装到 `/usr/local/bin`，也没有测试加载 `deploy/tools.d`。2026-12-18（P3-a）：随包清单只剩 `stage1-kb-docs.toml`（`mcp_http` → `rongos-toolsvc`），三份玩具清单已删，有静态校验测试与安装脚本；对真实服务的探活没有在 factoryd 内实测，见 10.16 |
+| P3-2 五态每态真实后端 | 未达成 | 只有 4 个槽位，质量验证态没有插件；后端是子串检索、关键词检查、4 条规则密钥扫描、HTTP GET、ELF 拷贝；`run_tests` 已随 C1 删除，路线图里列的证据不复存在。2026-12-18（P3-a）：仍未达成；只有 `kb.docs` 一个槽位有真实后端，端到端验收未跑，见 10.16 |
+| P3-3 热替换零停机、在跑 Agent 零中断 | 部分达成 | 测试里没有在跑 Agent；工具调用仍在全局服务锁内。2026-12-18（P3-a）：字面条件达成，在跑 Agent 跨两次热替换的全链路测试通过；旧插件不可达，没有证明替换后对旧插件的成功调用，见 10.16 |
 | P4-1 核心操作都能在门户完成 | 未达成 | 15 个路由门户只用 9 个；缺工单创建/推进/挂起/重试、派发、资产注册/晋升、工具注册/重载、审计页、Agent 树、日志终端 |
 | P4-2 效能大盘可溯源 | 部分达成 | 校准仍是估算与全局均值对半混合（`factory/core/src/metrics.rs:111`），单价由调用方传入；一次通过率、复用率、审批等待、预算水位没有 |
 | P5-1 分厂 A 固件包 | 字面达成 | 产物是 worker ELF 的拷贝加 `SHA256SUMS` 与 `ab-slot.json`，不可启动；无交叉编译、QEMU、启动、回滚验证 |
@@ -372,7 +372,7 @@ N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送
 3. N1–N3：`GovernanceCheck` 的审计记录用认证身份；`tools.d` 加载失败拒绝启动；`SpaceArchive` 在查询失败时拒绝归档。—— 已修（已合入本地 `master` `a058aa8`，未推送），见 10.12。
 4. P1-1：补一次特权容器的 EROFS 实测并存档。—— 已补（2026-12-18，分支 `chore/p1-1-privileged-erofs-evidence`，未合入本地 `master`、未推送），见 10.14。
 5. P2：开沙箱跑一遍，跨 agentd 重启续跑，替换脚本上游。—— 已补（2026-12-18，分支 `feat/p2-sandbox-deep-gate`，未合入本地 `master`、未推送），见 10.15。
-6. P3、P4、P5：接真实工具链、补门户、把固件与部署引擎做实；按修订后的 P5-2 在沙箱内做健康检查。
+6. P3、P4、P5：接真实工具链、补门户、把固件与部署引擎做实；按修订后的 P5-2 在沙箱内做健康检查。—— P3 的第一段已做（2026-12-18，分支 `feat/p3-tool-service-layer`，未合入本地 `master`、未推送）：工具服务层与第一个真实后端，见 10.16；P3 其余后端、P4、P5 未动。
 7. P6：安装与 systemd、24h 压测、红队、双架构 CI，然后推送让 CI 真正跑一次。
 
 ### 10.9 H1 修复（2026-12-18）
@@ -650,3 +650,101 @@ docker run --rm --privileged --cgroupns=host --platform linux/arm64 \
 - 门禁计数（10.1 的 7 达成 / 3 部分 / 4 未达成）没有因这次实测重算。10.3 的“复核判定”列是 2026-12-17 的结论；路线图门禁 2 的勾选以 2026-12-18 复测为准。
 
 Open item（待用户裁定，本轮未动）：`agentd/tests/p2_factory_real_mcp.rs` 注册 `ToolTransport::McpStdio`（真实 `mcp-fs-git` 子进程），与"测试用的工具插件一律 `mcp_http` + 不可达 URL（`http://127.0.0.1:1/`），不允许 `mcp_stdio`"的约束冲突。本轮按用户指示不动该文件。
+
+### 10.16 P3-a 工具服务层（2026-12-18）
+
+分支 `feat/p3-tool-service-layer`，基线本地 `master` `8541e16`；未合入本地 `master`、未推送 origin。计划 `docs/superpowers/plans/2026-12-18-rongos-p3-tool-service-layer.md`（设计裁定 R-1..R-8 与执行中改正的七处计划缺陷见该计划）。
+
+**交付内容**
+
+| 部分 | 内容 |
+|---|---|
+| 客户端 | `factory/toolbus/src/mcp_http.rs`：`mcp_http` 传输升级为真实 MCP Streamable HTTP（协议版本 `2025-03-26`）。每次调用一个独立会话：`initialize` → `notifications/initialized` → `tools/call`，结束时若服务端给过 `Mcp-Session-Id` 就尽力 `DELETE`。支持 JSON 与 SSE 两种响应，响应上限 4 MiB，不重试。令牌只从 root:root、权限不含组/其他位的密钥文件读取，文件不合规时调用失败，不降级为匿名；不读环境变量代理 |
+| 健康检查 | `mcp_http` 插件的 `ToolHealthCheck` 改为真实探活（`initialize` + `tools/list`，核对清单声明的方法齐全）；`ToolReload` 仍只校验并整体换表 |
+| 工具服务 | 新 crate `rongos-toolsvc`（`toolsvc/`）：手写 HTTP/1.1 服务器、JSON-RPC 会话（上限 64、TTL 60 秒）、Bearer 鉴权、第一个真实后端 `kb_search`（BM25 全文检索，索引按内容摘要版本化，原子落盘）。随包 `deploy/systemd/rongos-toolsvc.service` 与 `deploy/install-toolsvc.sh` |
+| 热替换 | 派发时把"槽位 → 插件"快照绑进授权；在跑 Agent 一直用快照里的插件，新派发用新注册表，重启后从 WAL 恢复的授权按当前注册表解析 |
+| 随包清单 | 只剩 `deploy/tools.d/stage1-kb-docs.toml`（`mcp_http` → `http://127.0.0.1:9200/mcp`）；三份指向 `rongos-mcp-tools` 的玩具清单已删；新增 `factory/toolbus/tests/deploy_manifests.rs` 做静态校验 |
+
+**实测**
+
+提交与树见各日志首行。三条命令都在修复波之后的代码树 `6e72d9c` 上跑；其后只提交了文档与证据日志。
+
+- 常规门禁 `make test-cargo`（x86_64 容器）：退出码 0，393 通过、0 失败、3 忽略，warning 0。日志 `docs/superpowers/audits/evidence/p3-make-test-cargo-2026-12-18.log`。
+- aarch64：与 `make test-cargo-aarch64` 相同的预构建，再加 `cargo test --workspace --no-run`（`RUSTFLAGS="-D warnings"`）：退出码 0，warning 0。日志 `docs/superpowers/audits/evidence/p3-aarch64-build-2026-12-18.log`。aarch64 上只编译，没有跑测试。
+- 工具服务冒烟（容器内真实 TCP，不经 factoryd）：带令牌的 `probe` 返回 `server=rongos-toolsvc tools=kb_search`；两次 `kb_search` 各命中一份文档并带 `index_revision`；不带令牌的 `probe` 得 401；未知工具得 `-32602`；索引文件权限 0600；代理环境变量指向死端口时 `probe` 仍成功（客户端不读环境变量代理；修复前同一探活以 `Connection refused` 失败）。日志 `docs/superpowers/audits/evidence/p3-toolsvc-smoke-2026-12-18.log`。
+- 在跑 Agent 跨热替换：`agentd/tests/p3_hotswap_running_agent.rs` 通过（agentd + gateway + factoryd + worker 全链路，脚本上游）。不重启 agentd/factoryd，两次热替换 `kb.docs` 槽位后，在跑 Agent A 的两次调用都记在旧插件 `kb-v1` 上，新派发的 B 记在新插件 `kb-v2` 上。
+
+**证明了什么、没证明什么**
+
+- **P3-1**（`tools.d` 无占位、真 `initialize` 探活）：清单层面达成。没有占位二进制，随包清单指向真实可编译产物，并有静态校验测试守护。"经 `ToolHealthCheck` 对真实服务探活"没有在 factoryd 内实测：探活与冒烟示例用的是同一个函数，但全链路测试里的插件按约束是不可达 URL，探活报不健康。
+- **P3-2**（五态每态真实后端）：未达成。只有项目管理态的 `kb.docs` 槽位有真实后端；架构设计态、开发构建态、质量验证态、运行维护态没有随包工具。端到端验收（真实模型 → 阶段 Agent → Tool Proxy → 真实工具服务）没有跑，受"测试用的工具插件一律不可达 URL"约束阻塞，待裁定。原证据 `p3_toolchain_hotswap.rs` 已随玩具清单删除。
+- **P3-3**（热替换零停机、在跑 Agent 零中断）：字面达成。没证明的是在跑 Agent 在替换后对旧插件的一次**成功**调用——旧插件 URL 不可达，A 的两次调用都记为 `allowed: true` + `tool_error`。
+- 快照语义的后果：热替换不能再收紧在跑 Agent 的任何东西——换掉的白名单、撤销的令牌文件、删掉的方法对已在跑的 Agent 仍然可用；要立刻切断得撤销授权或终止 Agent。快照只在 factoryd 进程内有效。
+- systemd 单元与安装脚本只做了语法检查和容器内路径演练（安装、令牌 `600 root:root`、二次安装保留令牌、已安装的二进制能启动），没有在真实 systemd 上启动过；`SystemCallFilter=@system-service` 是否覆盖工具服务用到的系统调用无法静态确认。
+- `rongos-toolsvc` 是手写 HTTP/1.1 服务器：只支持 `Content-Length` 请求体，不支持 `Transfer-Encoding` 与 `Expect: 100-continue`，每个响应后关闭连接。
+- 真实 TCP 传输（`UreqTransport`）只由冒烟示例验证，没有自动化测试；客户端与服务端的协议对接由内存流测试覆盖。
+- 索引复用靠 `(路径, 大小, mtime)` 判断，同一 mtime 时刻内等尺寸的修改可能不被察觉；索引在锁内重建，大语料下查询会等重建完成。
+- 10.1 的门禁计数没有因本轮重算；10.3 的"复核判定"列是 2026-12-17 的结论。
+
+**与约束的冲突登记**
+
+约束原文："宿主侧不得新增任何执行命令的路径。测试用的工具插件一律 `mcp_http` + 不可达 URL（`http://127.0.0.1:1/`），不允许 `mcp_stdio`。"
+
+- 本轮新增的测试（`p3_hotswap_running_agent.rs`、`deploy_manifests.rs`、`toolsvc/tests/mcp_wire.rs`、`mcp_http.rs` 的单元测试）没有 `mcp_stdio` 插件，没有可达的工具插件 URL，不监听端口（对接测试走内存流）。
+- 改动的既有断言一处：`factory/daemon/tests/h2_tool_call_outside_lock.rs` 里两条"不可达 URL 的 `mcp_http` 插件探活为健康"翻转为"不健康"（真实探活的必然结果，各加一行带日期的注释）。
+- 既有、本轮未动、仍与约束冲突的：`agentd/tests/p2_factory_real_mcp.rs`、`factory/toolbus/tests/health_check.rs`、`factory/toolbus/tests/tool_binaries.rs`、`factory/daemon/tests/c1_tool_proxy_capability.rs`、`factory/daemon/tests/c2_control_plane_auth.rs`、`factory/toolbus/src/proxy.rs` 的单元测试仍注册 `mcp_stdio` 插件；`factory/daemon/tests/h2_tool_call_real_process.rs` 用测试进程内可达的 `mcp_http` 端点（H2 轮引入，本轮只做协议适配）。
+- `mcp_stdio` 传输代码与其余测试本轮未动。
+
+**整分支终审与修复**
+
+五个任务级评审之后做了一次整分支终审：0 Critical、2 Important、7 Minor，结论是可接受。两条 Important 都在随后的唯一一轮修复里改掉：
+
+- 客户端沿用 ureq 的环境变量代理：factoryd 的环境里有 `http_proxy` 且 `NO_PROXY` 不含回环时，`Authorization: Bearer <令牌>` 会随请求发给代理，调用同时失败。修复前实测：代理变量指向 `127.0.0.1:1` 时探活以 `Connection refused` 失败。修复是显式关闭代理；工具服务恒在本机回环。
+- 发布归档带了工具服务的 systemd 单元（被 `*.service` 通配带入），却没带它的二进制、安装脚本和清单，从发布包无法安装工具服务。修复是把这三样一并打进归档，缺二进制时打包直接报错。
+
+同一轮修复还处理了 8 条延后项：旧清单字段 `auth_header_env` 的迁移错误、客户端格式化、两条测试的时序与会话回收、`accept` 持续失败时的空转、随包清单 lint 的三条断言、安装脚本的祖先目录权限、令牌临时文件的清理。升级机残留的玩具清单改为安装时检测并警告（不自动删除）。
+
+**已知限制与延后项（Minor，未修）**
+
+终审列出的 37 条延后项里 8 条已在修复波修掉；其余 29 条与终审新发现的 7 条 Minor 全部接受为已知限制（其中"升级机残留玩具清单"一条改为安装时检测并警告，不在表里）。下表另含四条部署与验证上的限制（真实 TCP 传输与 SSE 的覆盖、`SystemCallFilter` 未验证、factoryd 必须以 root 运行、安装脚本退出清理的退出码）。
+
+| 位置 | 限制 |
+|---|---|
+| `mcp_http.rs` | 探活分支与执行器分支没有直接的单元测试（经全链路测试与冒烟间接覆盖）；探活的"服务端缺方法"分支没有测试 |
+| `mcp_http.rs` | 若干边界没有测试 |
+| `mcp_http.rs` | 令牌文件权限报错写"必须是 0600"，实际检查是 `mode & 0o077 == 0` |
+| `mcp_http.rs` | 会话号校验排在协议版本校验之前，报错顺序与文档不一致 |
+| `mcp_http.rs` | 响应体读取阶段的超时记成 `tool_error` 而不是 `timeout`，只影响审计分类 |
+| `mcp_http.rs` | 真实 TCP 传输没有自动化测试，只由冒烟示例验证；SSE 解析没有对真实服务端跑过（服务端从不发 SSE） |
+| `toolsvc/src/http.rs` | 早期错误响应（413/431/411/Expect、503）在大请求体下可能被 TCP RST 吞掉；客户端的请求体远小于 1 MiB |
+| `toolsvc/src/auth.rs` | `load_token_file` 先 stat 再读；令牌文件在 root-only 目录里 |
+| `toolsvc/src/auth.rs` | 权限报错措辞与客户端那条相同 |
+| `toolsvc/src/http.rs` | 401 没有 `WWW-Authenticate` 头 |
+| `toolsvc/src/mcp.rs` | 显式 `"id": null` 的请求被当作请求处理 |
+| `toolsvc/src/http.rs` | 请求体截断或读超时时不发响应直接关连接 |
+| `toolsvc/src/auth.rs` | auth 测试的临时路径只用 pid |
+| `toolsvc/src/mcp.rs` | JSON-RPC 输入校验偏松：不检查 `jsonrpc` 字段与 `Content-Type`，标量体回 `-32700` 而不是 `-32600` |
+| `toolsvc/src/mcp.rs` | 协议版本协商对不支持的版本回错误，而不是回一个自己支持的版本（规范措辞未离线核实；两端都钉死在 `2025-03-26`） |
+| `toolsvc/src/auth.rs` | 令牌比较泄露长度；两端加载器只拒控制字符、不拒非 ASCII |
+| `rongos-toolsvc.service`、`kb.rs` | 单元没有 `MemoryMax`；索引文件整读整解析，没有大小上限 |
+| `toolsvc/src/kb.rs` | 片段读取失败会让整次检索失败（窗口是扫描之后、排序之前文件被删） |
+| `toolsvc/src/kb.rs` | `path_prefix` 是原始字符串前缀：`a` 也匹配 `abc.md`，按目录限定时要以 `/` 结尾。它只用于 `starts_with`，不参与拼路径 |
+| `toolsvc/src/kb.rs` | 索引 rename 前没有 `fsync`；掉电最坏是索引损坏后重建 |
+| `toolsvc/src/kb.rs` | 临时索引文件名只用 pid |
+| `toolsvc/tests/mcp_wire.rs` | 对接测试的临时目录只在成功路径删除 |
+| `toolsvc/src/kb.rs` | 分词后为空的查询（如 `!!!`）返回空结果而不是报错 |
+| `toolsvc/src/kb.rs` | 只对最后一级路径用 `O_NOFOLLOW`；中间目录被换成符号链接时，root 身份的服务可能读到根目录之外。默认部署下知识库根是 0700 root，没有可利用的写权限 |
+| `factory/toolbus/src/proxy.rs` | `prepare` 第 2 步重复查一次授权并克隆整个插件 |
+| `factory/toolbus/src/proxy.rs` | 快照缺槽位时 `no_plugin` 的提示文字仍说"槽位 X 当前无已注册插件"；生产路径走不到（槽位与快照出自同一份解析结果） |
+| `factory/toolbus/src/proxy.rs` | `grant_bound` 不校验快照的键覆盖槽位；唯一调用点是派发 |
+| `agentd/tests/p3_hotswap_running_agent.rs` | 上游线程里的断言失败只表现为轮询超时 |
+| `agentd/tests/p3_hotswap_running_agent.rs` | 测试清理只在成功路径执行 |
+| `agentd/tests/p3_hotswap_running_agent.rs` | 日志断言只读最后 200 行 |
+| `agentd/tests/p3_hotswap_running_agent.rs` | 全链路测试走的是锁内入口（`handle_uds`），不是生产的放锁入口（`handle_uds_unlocked`）；放锁执行那一段由 `h2_tool_call_real_process.rs` 覆盖 |
+| `deploy/install-toolsvc.sh` | 脚本按自身位置定位仓库根，经符号链接或拷到仓外调用时 glob 不匹配、裸报错退出 |
+| `deploy/install-toolsvc.sh` | `SKIP_SYSTEMD=1` 或覆盖路径时仍无条件打印 `systemctl enable --now` |
+| `deploy/install-toolsvc.sh` | 同名令牌临时文件已存在时只截断不改模式（目录 root-only） |
+| `deploy/install-toolsvc.sh` | 退出清理里的 `rm -f` 若失败（临时令牌文件存在且删不掉），会把脚本退出码改成 1；只在 `$ETC` 不可写的异常情况下可达 |
+| `rongos-toolsvc.service` | `SystemCallFilter=@system-service` 是否覆盖工具服务用到的系统调用，没有在真实 systemd 上验证 |
+| 部署前提 | factoryd 必须以 root 运行：客户端要求令牌文件属于 root:root。factoryd 目前没有 systemd 单元；将来若配非 root 用户，`kb.docs` 槽位的每次调用与探活都会以"令牌文件必须属于 root:root"失败 |
+| 快照语义 | 已写进上面的"证明了什么、没证明什么"：热替换不能再收紧在跑 Agent 的任何东西，快照只在 factoryd 进程内有效 |

@@ -929,3 +929,16 @@ git commit -m "deploy: ship the knowledge-base tool over HTTP and install the to
 7. 架构设计态、开发构建态、运行维护态暂时没有随包工具（玩具清单已删）。
 8. 索引复用靠 `(路径, 大小, mtime)` 判断；同一 mtime 时刻内等尺寸的修改可能不被察觉。
 9. systemd 单元与安装脚本只做了语法检查和容器内路径演练，没有在真实 systemd 上启动过。
+
+## 评审后修订（执行中发现的计划缺陷）
+
+下面是执行过程中发现并已改正的计划缺陷。每一条都在 SDD 台账里有对应的裁定行；这里只记"计划哪里写错了、改成什么"，不改上面的任务正文。
+
+1. **Task 1 的 DELETE 缺鉴权**（起飞前扫描发现）。计划里终止会话的 `DELETE` 不带 `Authorization`，而 Task 2 的服务端对 `/mcp` 的每个方法都鉴权，对接测试又断言会话已被关闭。改为：DELETE 携带 `Mcp-Session-Id`、`MCP-Protocol-Version` 与 `Authorization`，不带 `Content-Type` 与 `Accept`。
+2. **Task 2 的 `serve` 用了 `Arc::try_unwrap`**（起飞前扫描发现）。`serve` 自己持有 `Arc<App>`，`try_unwrap` 永远失败。改为每个连接 `Arc::clone`；同时明确 `Request::header` 大小写不敏感。
+3. **Task 5 的令牌生成命令在 `set -euo pipefail` 下必然失败**（派发前发现）。`head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'` 里 `head` 读满 32 字节先退出，`od` 继续读 `/dev/urandom` 直到收到 SIGPIPE（退出码 141），`pipefail` 让脚本中止。改为 `od -An -tx1 -N 32 /dev/urandom | tr -d ' \n'`。
+4. **Task 5 的令牌文件措辞自相矛盾**（派发前发现）。定为：令牌文件不存在时 `install -m 600 /dev/null` 建空文件，写入十六进制，再无条件 `chown root:root` 与 `chmod 0600`；已存在则不动内容。任务级评审随后指出这个顺序在"建空文件"与"写入"之间中断会留下 0 字节令牌，而两端加载器都拒绝空文件、重跑又不会自愈；终审修复波改为：不存在或为空时生成，先写同目录临时文件（`umask 077` 下创建）、用 `grep -Eq '^[0-9a-f]{64}$'` 校验通过后再 `mv` 就位，退出时清理临时文件。
+5. **Task 4 的日志断言用了错误的 step 编号**（实现时发现）。计划假设工具调用记为 `step=0` 与 `step=1`；worker 在每轮 LLM 调用前自增 `state.step`（`agents/worker/src/main.rs:566`），两次调用实际记为 1 与 2。断言改为"恰好两条 `tool=mcp_call]` 行，且含 `step=1` 与 `step=2`"。
+6. **计划写"不改任何现有测试"，但有两条现有断言与真实探活冲突**（Task 1 实现时发现）。`factory/daemon/tests/h2_tool_call_outside_lock.rs` 里有两条断言期望不可达 URL 的 `mcp_http` 插件探活为健康，真实探活后必然失败。只翻转这两条断言为"不健康"，各加一行带日期的注释，其余一字未动。
+7. **两处文件清单遗漏**。Task 2 的提交清单漏了 `Cargo.lock`；Task 3 的 Files 漏了 `toolsvc/Cargo.toml`（要用 `abi` 的 SHA-256，必须加这个工作区内路径依赖）与 `Cargo.lock`。两处都补了提交，`Cargo.lock` 没有新增第三方包。
+

@@ -1,0 +1,50 @@
+# P3-a 工具服务冒烟（容器内真实 TCP，不经 factoryd，2026-12-18）
+commit=6e72d9c31d1f7813d78a574dc8da229e1fd50907
+tree=7cc3d91d1d7b8b142bf74196eeb3c4e6a69151a2
+date=2026-12-18T15:43:58Z
+docker_server=29.8.2
+image=sha256:04fb3facb2502dea5e31238f4163a1b2e449bbc1fddeec1238e1d10d98f60c3d [rongos/build@sha256:04fb3facb2502dea5e31238f4163a1b2e449bbc1fddeec1238e1d10d98f60c3d] linux/amd64
+command: docker run --rm --platform linux/amd64 -v <repo>:/w -v <home>/.cargo/registry:/usr/local/cargo/registry -w /w rongos/build sh -c 'set -u; export RUSTFLAGS="-D warnings"; T=x86_64-unknown-linux-musl; BIN=./target/$T/debug; SMOKE="cargo run -q -p factory-toolbus --example mcp_http_smoke --target $T --offline --"; cargo build -p rongos-toolsvc -p factory-toolbus --target $T --offline; rm -rf /tmp/smoke; mkdir -p /tmp/smoke/kb /tmp/smoke/idx; printf "RongOS tool service smoke document about hot swap of tool plugins.\n" > /tmp/smoke/kb/a.md; printf "The knowledge base index is versioned by a content digest.\n" > /tmp/smoke/kb/b.md; od -An -tx1 -N 32 /dev/urandom | tr -d " \n" > /tmp/smoke/token; chmod 0600 /tmp/smoke/token; $BIN/rongos-toolsvc --listen 127.0.0.1:9200 --token-file /tmp/smoke/token --kb-root /tmp/smoke/kb --kb-index /tmp/smoke/idx > /tmp/smoke/server.log 2>&1 & SRV=$!; sleep 1; $SMOKE probe http://127.0.0.1:9200/mcp /tmp/smoke/token; $SMOKE call http://127.0.0.1:9200/mcp /tmp/smoke/token kb_search "{\"query\":\"hot swap\",\"top_k\":3}"; $SMOKE call http://127.0.0.1:9200/mcp /tmp/smoke/token kb_search "{\"query\":\"versioned index\",\"top_k\":3,\"path_prefix\":\"b\"}"; $SMOKE probe http://127.0.0.1:9200/mcp -; $SMOKE call http://127.0.0.1:9200/mcp /tmp/smoke/token no_such_tool "{}"; env -u NO_PROXY -u no_proxy http_proxy=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 $SMOKE probe http://127.0.0.1:9200/mcp /tmp/smoke/token; kill $SRV; wait $SRV; cat /tmp/smoke/server.log; ls -l /tmp/smoke/idx'
+summary: probe-exit=0 call-exit=0 call2-exit=0 notoken-exit=1 unknown-exit=1 proxy-probe-exit=0
+=== toolsvc smoke over real TCP head=6e72d9c ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.27s
+--- probe (with token) ---
+server=rongos-toolsvc tools=kb_search
+probe-exit=0
+--- call kb_search hot swap ---
+{
+  "content": [
+    {
+      "text": "{\"hits\":[{\"matched_terms\":2,\"path\":\"a.md\",\"score\":1.3598,\"snippet\":\"…ongOS tool service smoke document about hot swap of tool plugins.\"}],\"index_revision\":\"9db6cdbf56a106bbcf1a3c375b1fd1b861b1c7a6972811cfd5c447fab2fabdae\",\"query\":\"hot swap\",\"total_docs\":2}",
+      "type": "text"
+    }
+  ],
+  "isError": false
+}
+call-exit=0
+--- call kb_search versioned index (path_prefix b) ---
+{
+  "content": [
+    {
+      "text": "{\"hits\":[{\"matched_terms\":2,\"path\":\"b.md\",\"score\":1.4138,\"snippet\":\"The knowledge base index is versioned by a content digest.\"}],\"index_revision\":\"9db6cdbf56a106bbcf1a3c375b1fd1b861b1c7a6972811cfd5c447fab2fabdae\",\"query\":\"versioned index\",\"total_docs\":2}",
+      "type": "text"
+    }
+  ],
+  "isError": false
+}
+call2-exit=0
+--- probe without token (expect failure) ---
+MCP HTTP 状态码 401 (http://127.0.0.1:9200/mcp): {"error":"unauthorized"}
+notoken-exit=1
+--- call with unknown method (expect failure) ---
+MCP 返回错误 -32602: Unknown tool: no_such_tool
+unknown-exit=1
+--- probe with dead proxy env (expect success: client must not use a proxy) ---
+server=rongos-toolsvc tools=kb_search
+proxy-probe-exit=0
+--- server log ---
+rongos-toolsvc: listening on 127.0.0.1:9200
+--- index dir ---
+total 4
+-rw------- 1 root root 741 Dec 18 15:43 kb-index.json
+smoke-docker-exit=0
