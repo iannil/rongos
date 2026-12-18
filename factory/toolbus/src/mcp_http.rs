@@ -14,7 +14,7 @@ pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 const CLIENT_NAME: &str = "rongos-factoryd";
 const CLIENT_VERSION: &str = "0.1.0";
-/// 结束会话的 DELETE 最多等这么久，且不占用调用方给的时限。
+/// 结束会话的 DELETE 最多等这么久；实际超时取它与调用方剩余预算里较小的那个。
 const DELETE_LIMIT: Duration = Duration::from_secs(2);
 /// 错误信息里带的响应体片段长度。
 const SNIPPET_BYTES: usize = 200;
@@ -144,8 +144,8 @@ impl<T: HttpTransport> McpHttpClient<T> {
         Ok((name, tools))
     }
 
-    /// 握手 → 通知 → 一次 id=2 的请求，成功后回收会话。
-    /// 返回 (initialize 的 `result`, 该请求的 `result`)。
+    /// 握手 → 通知 → 一次 id=2 的请求，返回 (initialize 的 `result`, 该请求的 `result`)。
+    /// 无论成败，结束时都回收会话（预算耗尽时由 `Session::close` 自己跳过）。
     fn session(
         &self,
         url: &str,
@@ -155,11 +155,9 @@ impl<T: HttpTransport> McpHttpClient<T> {
         params: Value,
     ) -> Result<(Value, Value), ToolExecError> {
         let mut session = Session::new(&self.transport, url, bearer, limit);
-        let init = session.initialize()?;
-        session.notify_initialized()?;
-        let result = session.request(2, method, params)?;
+        let outcome = session.run(method, params);
         session.close();
-        Ok((init, result))
+        outcome
     }
 }
 
@@ -186,6 +184,14 @@ impl<'a, T: HttpTransport> Session<'a, T> {
         }
     }
 
+    /// 握手 → 通知 → 一次 id=2 的请求。
+    fn run(&mut self, method: &str, params: Value) -> Result<(Value, Value), ToolExecError> {
+        let init = self.initialize()?;
+        self.notify_initialized()?;
+        let result = self.request(2, method, params)?;
+        Ok((init, result))
+    }
+
     fn initialize(&mut self) -> Result<Value, ToolExecError> {
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -195,15 +201,16 @@ impl<'a, T: HttpTransport> Session<'a, T> {
         let resp = self.send_post(&rpc(1, "initialize", params))?;
         let session_header = header_value(&resp.headers, "mcp-session-id").map(str::to_string);
         let result = read_response(resp, 1, self.url)?;
-        let version = result.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
-        if version != PROTOCOL_VERSION {
-            return Err(ToolExecError::Tool(format!("MCP 服务端协议版本不支持: {version}")));
-        }
+        // 会话号先收下：后面任何一步失败都要用它回收会话
         if let Some(sid) = session_header {
-            if sid.is_empty() || sid.len() > 256 || !sid.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            if !is_valid_session_id(&sid) {
                 return Err(ToolExecError::Tool("MCP 服务端返回的 Mcp-Session-Id 非法".into()));
             }
             self.session_id = Some(sid);
+        }
+        let version = result.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
+        if version != PROTOCOL_VERSION {
+            return Err(ToolExecError::Tool(format!("MCP 服务端协议版本不支持: {version}")));
         }
         self.after_initialize = true;
         Ok(result)
@@ -227,9 +234,13 @@ impl<'a, T: HttpTransport> Session<'a, T> {
     }
 
     /// 结束会话：只带会话号、协议版本与鉴权头，不带请求体。任何错误都忽略。
+    /// 调用方的预算已经用完时直接跳过——不发零超时的请求。
     fn close(&self) {
         let Some(session_id) = &self.session_id else { return };
-        let timeout = self.deadline.saturating_duration_since(Instant::now()).min(DELETE_LIMIT);
+        let Some(remaining) = self.deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            return;
+        };
+        let timeout = remaining.min(DELETE_LIMIT);
         let mut headers = vec![
             ("Mcp-Session-Id".to_string(), session_id.clone()),
             ("MCP-Protocol-Version".to_string(), PROTOCOL_VERSION.to_string()),
@@ -283,6 +294,11 @@ fn header_value<'h>(headers: &'h [(String, String)], name: &str) -> Option<&'h s
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+/// 会话号必须是 1..=256 个可见 ASCII 字符。
+fn is_valid_session_id(sid: &str) -> bool {
+    !sid.is_empty() && sid.len() <= 256 && sid.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 /// 读一次响应：先看状态码，再按 content-type 分流解析，最后取 `result`。
@@ -461,6 +477,8 @@ mod tests {
     enum Preset {
         Reply(u16, Vec<(String, String)>, Vec<u8>),
         Fail(TransportError),
+        /// 先睡一会儿再回一个传输错误（模拟 ureq 的 timeout_global 到期）。
+        SlowFail(Duration, TransportError),
     }
 
     #[derive(Default)]
@@ -498,6 +516,10 @@ mod tests {
                     body: Box::new(Cursor::new(body)),
                 }),
                 Some(Preset::Fail(e)) => Err(e),
+                Some(Preset::SlowFail(delay, e)) => {
+                    std::thread::sleep(delay);
+                    Err(e)
+                }
                 None => panic!("夹具没有为第 {nth} 个请求预设响应"),
             }
         }
@@ -679,6 +701,51 @@ mod tests {
         let client = McpHttpClient::new(FixtureTransport::with(presets));
         assert_eq!(call(&client, None).expect("调用应成功"), json!({ "ok": true }));
         assert_eq!(client.transport.requests().len(), 3, "服务端没给会话号就不发 DELETE");
+    }
+
+    #[test]
+    fn failed_tools_call_still_closes_the_session() {
+        let presets = vec![
+            init_reply(Some("S1")),
+            notif_reply(),
+            json_reply(
+                200,
+                vec![("content-type".to_string(), "application/json".to_string())],
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "error": { "code": -32602, "message": "Invalid params" }
+                }),
+            ),
+            Preset::Reply(404, Vec::new(), Vec::new()),
+        ];
+        let client = McpHttpClient::new(FixtureTransport::with(presets));
+        match call(&client, Some("tok")) {
+            Err(ToolExecError::Tool(m)) => assert!(m.contains("-32602"), "{m}"),
+            other => panic!("JSON-RPC error 应是工具错误: {other:?}"),
+        }
+        let reqs = client.transport.requests();
+        assert_eq!(reqs.len(), 4, "调用失败也要回收会话");
+        assert_eq!(reqs[3].method, "DELETE");
+        assert_eq!(header(&reqs[3], "mcp-session-id"), Some("S1"));
+        assert_eq!(header(&reqs[3], "mcp-protocol-version"), Some(PROTOCOL_VERSION));
+        assert_eq!(header(&reqs[3], "authorization"), Some("Bearer tok"));
+    }
+
+    #[test]
+    fn exhausted_budget_skips_the_session_close() {
+        let presets = vec![
+            init_reply(Some("S1")),
+            notif_reply(),
+            Preset::SlowFail(
+                Duration::from_millis(100),
+                TransportError::Timeout(format!("MCP HTTP 调用超时 ({URL})")),
+            ),
+        ];
+        let client = McpHttpClient::new(FixtureTransport::with(presets));
+        let outcome = client.call_tool(URL, Some("tok"), "kb_search", &json!({}), Duration::from_millis(50));
+        assert!(matches!(outcome, Err(ToolExecError::Timeout(_))), "{outcome:?}");
+        assert_eq!(client.transport.requests().len(), 3, "预算已用完，不再发 DELETE");
     }
 
     #[test]
@@ -944,24 +1011,35 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, "tok").unwrap();
 
+        // 权限检查排在属主检查之前：任何 uid 下 0644 都必须被拒
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
         let err = load_bearer_token(&path).unwrap_err();
         assert!(err.contains("0600"), "{err}");
 
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let oversized = "t".repeat(4097);
         if unsafe { libc::geteuid() } == 0 {
             assert_eq!(load_bearer_token(&path).unwrap(), "tok");
+
+            // 长度与内容检查排在属主检查之后：只有 root 才能走到它们
+            std::fs::write(&path, "").unwrap();
+            assert!(load_bearer_token(&path).is_err(), "空文件必须被拒");
+
+            std::fs::write(&path, &oversized).unwrap();
+            assert!(load_bearer_token(&path).is_err(), "超过 4096 字节必须被拒");
+
+            std::fs::write(&path, "to\nk").unwrap();
+            let err = load_bearer_token(&path).unwrap_err();
+            assert!(err.contains("令牌文件内容非法"), "{err}");
         } else {
+            // 非 root：属主检查先命中，下面这些输入只能断言「被拒」
             let err = load_bearer_token(&path).unwrap_err();
             assert!(err.contains("root:root"), "{err}");
+            for content in ["", oversized.as_str(), "to\nk"] {
+                std::fs::write(&path, content).unwrap();
+                assert!(load_bearer_token(&path).is_err(), "非 root 下 {content:?} 也必须被拒");
+            }
         }
-
-        std::fs::write(&path, "").unwrap();
-        assert!(load_bearer_token(&path).is_err(), "空文件必须被拒");
-
-        std::fs::write(&path, "to\nk").unwrap();
-        let err = load_bearer_token(&path).unwrap_err();
-        assert!(err.contains("令牌文件内容非法"), "{err}");
 
         let _ = std::fs::remove_file(&path);
     }
