@@ -300,7 +300,8 @@ fn health_check_begin_only_snapshots_the_registry() {
     assert_eq!(plugins.len(), 1);
     let reports: Vec<_> = plugins.iter().map(ToolPlugin::health_check).collect();
     assert_eq!(reports, g.tools.health_check_all());
-    assert!(reports[0].healthy);
+    // 2026-12-18 起 mcp_http 健康检查是真实 MCP 探活，测试插件的 URL 不可达，所以报不健康
+    assert!(!reports[0].healthy, "不可达 URL 的真实探活必须报不健康: {:?}", reports[0]);
 }
 
 #[test]
@@ -338,7 +339,8 @@ fn the_http_unlocked_entry_runs_a_health_check_and_denies_tool_proxy() {
     match health {
         FactoryResponse::ToolHealth(reports) => {
             assert_eq!(reports.len(), 1);
-            assert!(reports[0].healthy);
+            // 2026-12-18 起 mcp_http 健康检查是真实 MCP 探活，测试插件的 URL 不可达，所以报不健康
+            assert!(!reports[0].healthy, "不可达 URL 的真实探活必须报不健康: {:?}", reports[0]);
         }
         other => panic!("预期 ToolHealth，得到 {other:?}"),
     }

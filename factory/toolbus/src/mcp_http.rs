@@ -103,11 +103,13 @@ impl<T: HttpTransport> McpHttpClient<T> {
         arguments: &Value,
         limit: Duration,
     ) -> Result<Value, ToolExecError> {
-        let mut session = Session::new(&self.transport, url, bearer, limit);
-        session.initialize()?;
-        session.notify_initialized()?;
-        let result = session.request(2, "tools/call", json!({ "name": method, "arguments": arguments }))?;
-        session.close();
+        let (_, result) = self.session(
+            url,
+            bearer,
+            limit,
+            "tools/call",
+            json!({ "name": method, "arguments": arguments }),
+        )?;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
             return Err(ToolExecError::Tool(format!("MCP 工具返回错误: {}", tool_error_text(&result))));
         }
@@ -121,10 +123,9 @@ impl<T: HttpTransport> McpHttpClient<T> {
         bearer: Option<&str>,
         limit: Duration,
     ) -> Result<(String, BTreeSet<String>), String> {
-        let mut session = Session::new(&self.transport, url, bearer, limit);
-        let init = session.initialize().map_err(|e| e.to_string())?;
-        session.notify_initialized().map_err(|e| e.to_string())?;
-        let list = session.request(2, "tools/list", json!({})).map_err(|e| e.to_string())?;
+        let (init, list) = self
+            .session(url, bearer, limit, "tools/list", json!({}))
+            .map_err(|e| e.to_string())?;
         let name = init
             .get("serverInfo")
             .and_then(|s| s.get("name"))
@@ -141,6 +142,24 @@ impl<T: HttpTransport> McpHttpClient<T> {
             })
             .unwrap_or_default();
         Ok((name, tools))
+    }
+
+    /// 握手 → 通知 → 一次 id=2 的请求，成功后回收会话。
+    /// 返回 (initialize 的 `result`, 该请求的 `result`)。
+    fn session(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+        limit: Duration,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Value), ToolExecError> {
+        let mut session = Session::new(&self.transport, url, bearer, limit);
+        let init = session.initialize()?;
+        session.notify_initialized()?;
+        let result = session.request(2, method, params)?;
+        session.close();
+        Ok((init, result))
     }
 }
 
@@ -855,7 +874,7 @@ mod tests {
     #[test]
     fn probe_returns_server_name_and_tool_names() {
         let presets = vec![
-            init_reply(Some("S9")),
+            init_reply(None),
             notif_reply(),
             json_reply(
                 200,
@@ -880,6 +899,43 @@ mod tests {
         assert_eq!(reqs.len(), 3);
         assert_eq!(body_json(&reqs[2])["method"], json!("tools/list"));
         assert_eq!(body_json(&reqs[2])["params"], json!({}));
+    }
+
+    #[test]
+    fn probe_deletes_the_session_when_the_server_gave_one() {
+        let list = || {
+            json_reply(
+                200,
+                vec![("content-type".to_string(), "application/json".to_string())],
+                json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": [ { "name": "kb_search" } ] } }),
+            )
+        };
+
+        // 服务端给了会话号：tools/list 之后再发一个 DELETE
+        let client = McpHttpClient::new(FixtureTransport::with(vec![
+            init_reply(Some("S9")),
+            notif_reply(),
+            list(),
+            Preset::Reply(404, Vec::new(), Vec::new()),
+        ]));
+        let (name, tools) = client.probe(URL, Some("tok"), Duration::from_secs(5)).expect("探活应成功");
+        assert_eq!(name, "fixture");
+        assert_eq!(tools, ["kb_search".to_string()].into_iter().collect::<BTreeSet<_>>());
+        let reqs = client.transport.requests();
+        assert_eq!(reqs.len(), 4, "三次 POST 加一个 DELETE");
+        let del = &reqs[3];
+        assert_eq!(del.method, "DELETE");
+        assert!(del.body.is_empty());
+        assert_eq!(header(del, "mcp-session-id"), Some("S9"));
+        assert_eq!(header(del, "mcp-protocol-version"), Some(PROTOCOL_VERSION));
+        assert_eq!(header(del, "authorization"), Some("Bearer tok"));
+        assert_eq!(header(del, "content-type"), None);
+        assert_eq!(header(del, "accept"), None);
+
+        // 服务端没给会话号：只有三次请求
+        let client = McpHttpClient::new(FixtureTransport::with(vec![init_reply(None), notif_reply(), list()]));
+        client.probe(URL, None, Duration::from_secs(5)).expect("探活应成功");
+        assert_eq!(client.transport.requests().len(), 3, "没有会话号就不发 DELETE");
     }
 
     #[test]
