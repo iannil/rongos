@@ -828,6 +828,23 @@ mod tests {
         proxy.audit_log.iter().map(|e| e.deny_reason.as_str()).collect()
     }
 
+    /// 进程内测试用的插件：mcp_http + 不可达 URL，宿主上不执行任何命令。
+    fn http_plugin(id: &str, slot: &str, methods: Vec<ToolMethod>) -> ToolPlugin {
+        ToolPlugin {
+            id: id.into(),
+            name: id.into(),
+            stage: Stage::DevBuild,
+            slot: slot.into(),
+            version: "0.1.0".into(),
+            transport: ToolTransport::McpHttp {
+                url: "http://127.0.0.1:1/".into(),
+                auth_header_env: None,
+            },
+            policy: ToolPolicy::default(),
+            methods,
+        }
+    }
+
     fn invoke_req(aid: Aid) -> ToolProxyRequest {
         ToolProxyRequest::Invoke {
             aid,
@@ -847,10 +864,9 @@ mod tests {
     #[test]
     fn the_seventeenth_in_flight_call_is_denied_and_slots_come_back() {
         let mut reg = ToolRegistry::default();
-        reg.register(stdio_plugin(
+        reg.register(http_plugin(
             "kb",
             "kb.docs",
-            ToolRoot::Workspace,
             vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
         ))
         .unwrap();
@@ -896,10 +912,9 @@ mod tests {
     #[test]
     fn finish_maps_timeout_and_tool_errors_to_the_same_audit_and_response() {
         let mut reg = ToolRegistry::default();
-        reg.register(stdio_plugin(
+        reg.register(http_plugin(
             "kb",
             "kb.docs",
-            ToolRoot::Workspace,
             vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
         ))
         .unwrap();
