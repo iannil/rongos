@@ -366,6 +366,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rongos-toolsvc"
+version = "0.3.0"
+dependencies = [
+ "factory-toolbus",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rustls"
 version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
