@@ -711,7 +711,7 @@ git commit -m "fix(factoryd): cap the health probes waiting for the gate"
 
 use factory_core::governance::ActorRole;
 use factoryd::auth::TokenStore;
-use factoryd::limits::{MAX_HTTP_CONNECTIONS, MAX_UDS_CONNECTIONS};
+use factoryd::limits::{ReadTimeout, MAX_HTTP_CONNECTIONS, MAX_UDS_CONNECTIONS};
 use factoryd::{FactoryRequest, FactoryResponse};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -836,7 +836,7 @@ fn healthz(port: u16) -> String {
 
 /// 第 `cap + 1` 个连接：服务端应立即关闭它，不写任何字节。
 /// 返回"是否被关闭"；被保留（读超时）或收到字节时直接 panic。HTTP 与 UDS 通用。
-fn assert_dropped<S: Read>(mut s: S, cap: usize) {
+fn assert_dropped<S: Read + ReadTimeout>(mut s: S, cap: usize) {
     s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let start = Instant::now();
     let mut buf = [0u8; 64];
@@ -941,7 +941,7 @@ fn the_uds_loop_drops_connections_beyond_the_cap() {
 }
 ```
 
-`assert_dropped` 用到 `set_read_timeout`：它在 `TcpStream` 与 `UnixStream` 上是各自固有的方法，不来自 `Read`，所以泛型参数只约束 `Read`。
+`assert_dropped` 用到 `set_read_timeout`：它在 `TcpStream` 与 `UnixStream` 上是各自固有的方法，泛型参数上取不到，所以签名是 `assert_dropped<S: Read + ReadTimeout>`，并在导入里加 `ReadTimeout`（`factoryd::limits` 的公开 trait）。
 
 - [ ] **Step 2: 运行测试确认失败**
 
