@@ -1,5 +1,6 @@
 use abi::{read_msg, write_msg};
 use factory_core::runtime::LocalLibrongosClient;
+use factoryd::limits::{ConnSlots, DeadlineReader, MAX_UDS_CONNECTIONS, REQUEST_READ_BUDGET, RESPONSE_WRITE_TIMEOUT};
 use factoryd::{
     cred::peer_caller, factory_sock_path, FactoryRequest, FactoryResponse, FactoryService,
     DEFAULT_ACTORS_PATH, DEFAULT_SHARED_ROOT, DEFAULT_STATE_PATH, DEFAULT_TOKENS_PATH,
@@ -108,10 +109,16 @@ fn main() {
     }
     eprintln!("factoryd: listening on {sock}");
 
+    let slots = ConnSlots::new(MAX_UDS_CONNECTIONS);
     for stream in listener.incoming() {
         let Ok(mut s) = stream else { continue };
+        let Some(slot) = slots.acquire() else {
+            drop(s); // 满额：直接关闭，不起线程
+            continue;
+        };
         let svc = svc.clone();
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _slot = slot;
             let Some(caller) = peer_caller(&s) else {
                 let _ = write_msg(
                     &mut s,
@@ -122,7 +129,10 @@ fn main() {
                 );
                 return;
             };
-            let Ok(req) = read_msg::<FactoryRequest>(&mut s) else { return };
+            let _ = s.set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT));
+            let Ok(req) = read_msg::<FactoryRequest>(&mut DeadlineReader::new(&mut s, REQUEST_READ_BUDGET)) else {
+                return;
+            };
             let resp = factoryd::handle_uds_unlocked(&svc, caller, req);
             let halted = svc.lock().unwrap().is_halted();
             let _ = write_msg(&mut s, &resp);
@@ -131,5 +141,8 @@ fn main() {
                 std::process::exit(1);
             }
         });
+        if let Err(e) = spawned {
+            eprintln!("factoryd: UDS 起线程失败: {e}");
+        }
     }
 }
