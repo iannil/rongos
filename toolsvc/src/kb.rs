@@ -705,17 +705,19 @@ fn distinct_terms(query: &str) -> Vec<String> {
 
 /// 转小写后的文本，以及小写文本里每个字符在原文中的起始字节偏移。
 ///
-/// 逐字符转小写并记录偏移，是因为有的字符小写后变长（如 `İ`），
-/// 不能拿整篇小写文本的字节偏移直接去切原文。
+/// 偏移按产出的每个小写字符记录：每个小写字符都指回产生它的那个原文字符。
+/// 不能按原文字符数去数小写文本里的位置，因为有的字符小写后变长（如 `İ` → `i` + U+0307）。
+/// 末尾多记一个 `text.len()`，所以"小写文本里前 n 个字符"的下标 n 永远在表内。
 fn lowercase_with_offsets(text: &str) -> (String, Vec<usize>) {
     let mut lower = String::with_capacity(text.len());
     let mut offsets = Vec::new();
     for (offset, c) in text.char_indices() {
-        offsets.push(offset);
         for lower_char in c.to_lowercase() {
+            offsets.push(offset);
             lower.push(lower_char);
         }
     }
+    offsets.push(text.len());
     (lower, offsets)
 }
 
@@ -728,10 +730,8 @@ fn snippet(text: &str, terms: &[String]) -> String {
         .filter_map(|term| lower.find(term.as_str()))
         .min();
     // 命中位置在原文里的字节偏移；找不到就是 0。
-    let found_byte = found.map_or(0, |pos| {
-        let index = lower[..pos].chars().count();
-        offsets.get(index).copied().unwrap_or(0)
-    });
+    // `pos` 是小写文本里的字符边界，它前面的字符数不会超过偏移表的长度（含末尾哨兵）。
+    let found_byte = found.map_or(0, |pos| offsets[lower[..pos].chars().count()]);
 
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let found_index = chars.partition_point(|(offset, _)| *offset < found_byte);
@@ -983,13 +983,22 @@ mod tests {
         assert_eq!(paths(&result), ["a.md"]);
         assert_eq!(kb.build_count(), 2, "解析失败应丢弃重建");
 
-        // 分词版本不符同样丢弃重建。
+        // 分词版本不符同样丢弃重建。多写一个字节，让文件长度也变，不依赖时间戳精度。
         let mut stored: Value = serde_json::from_slice(&fs::read(&index_file).expect("读索引"))
             .expect("重建后的索引应是合法 JSON");
         stored["tokenizer"] = json!(TOKENIZER_VERSION + 1);
-        fs::write(&index_file, serde_json::to_vec(&stored).expect("序列化")).expect("写回");
-        kb.search("egress", 10, None).expect("检索应成功");
-        assert_eq!(kb.build_count(), 3);
+        let mut bytes = serde_json::to_vec(&stored).expect("序列化");
+        bytes.push(b'\n');
+        fs::write(&index_file, bytes).expect("写回");
+        let result = kb.search("egress", 10, None).expect("检索应成功");
+        assert_eq!(paths(&result), ["a.md"]);
+        assert_eq!(kb.build_count(), 3, "分词版本不符应丢弃重建");
+
+        // 重建后的索引又能被新实例直接读回。
+        let reloaded = open(&f);
+        let result = reloaded.search("egress", 10, None).expect("检索应成功");
+        assert_eq!(paths(&result), ["a.md"]);
+        assert_eq!(reloaded.build_count(), 0);
     }
 
     #[test]
@@ -1130,12 +1139,16 @@ mod tests {
 
     #[test]
     fn snippet_maps_lowercase_offsets_back_to_the_original() {
-        // `İ` 小写后是两个字符；整篇转小写再拿字节偏移切原文会错位。
-        let text = format!("{}İstanbul needle", "é".repeat(50));
-        let snippet = snippet(&text, &["needle".to_string()]);
-        assert!(snippet.contains("İstanbul needle"), "{snippet}");
-        assert!(snippet.contains("é"), "{snippet}");
-        assert!(snippet.starts_with('…'), "{snippet}");
+        // `İ` 小写后是两个字符（`i` + U+0307）；按原文字符数去数小写文本里的位置会错位。
+        // 命中词落在开头 40 个字符之内，片段从原文开头起，所以整段文本能钉住映射出来的位置。
+        let near = format!("İ{}needle {}", "a".repeat(39), "b".repeat(100));
+        let near_expected = format!("İ{}needle {}…", "a".repeat(39), "b".repeat(73));
+        assert_eq!(snippet(&near, &["needle".to_string()]), near_expected);
+
+        // 错位超过 40 个字符时，命中词会被挤出片段。
+        let far = format!("{}needle {}", "İ".repeat(45), "b".repeat(100));
+        let far_expected = format!("…{}needle {}…", "İ".repeat(40), "b".repeat(73));
+        assert_eq!(snippet(&far, &["needle".to_string()]), far_expected);
     }
 
     #[test]
