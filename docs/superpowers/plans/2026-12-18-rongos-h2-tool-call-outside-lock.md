@@ -100,7 +100,6 @@
         reg.register(http_plugin(
             "kb",
             "kb.docs",
-            ToolRoot::Workspace,
             vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
         ))
         .unwrap();
@@ -149,7 +148,6 @@
         reg.register(http_plugin(
             "kb",
             "kb.docs",
-            ToolRoot::Workspace,
             vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
         ))
         .unwrap();
