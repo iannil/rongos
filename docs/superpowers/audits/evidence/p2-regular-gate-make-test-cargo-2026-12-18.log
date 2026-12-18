@@ -1,0 +1,722 @@
+# P2 常规门禁回归（make test-cargo，x86_64 容器，2026-12-18）
+commit=b4d7d78
+tree=a8e1a20
+date=2026-12-18T12:36:28Z
+docker_server=29.8.2
+command: make test-cargo
+summary: exit=0; 64 行 test result 全部 ok; passed=303 failed=0 ignored=3; p2_deep_gate_sandbox_restart 以 ignored 出现; warning 行数=0
+docker run --rm --platform linux/amd64 -v /Users/rong.zhu/Code/zhurong/rongos:/w -v $HOME/.cargo/registry:/usr/local/cargo/registry -w /w rongos/build sh -c 'rustup target add x86_64-unknown-linux-musl && cargo build -p agent-echo -p agent-longrun -p agent-counter -p agent-llm-demo -p agent-llm-loop -p agent-health -p agent-worker -p factory-toolbus --target x86_64-unknown-linux-musl --offline && cargo test --target x86_64-unknown-linux-musl --offline'
+info: component rust-std for target x86_64-unknown-linux-musl is up to date
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.54s
+   Compiling agentd v0.3.0 (/w/agentd)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.96s
+     Running unittests src/lib.rs (target/x86_64-unknown-linux-musl/debug/build/abi/13727119ae62e7a0/out/abi-13727119ae62e7a0)
+
+running 8 tests
+test tests::quota_default_and_unspecified ... ok
+test tests::read_msg_rejects_oversized_frame ... ok
+test tests::kill_tree_and_checkpoint_roundtrip ... ok
+test tests::v02_suspend_and_checkpoint_fields_roundtrip ... ok
+test tests::request_response_roundtrip ... ok
+test tests::m11_stream_and_cancel_frames_roundtrip ... ok
+test tests::a1_labels_and_ro_mounts_compat_and_validation ... ok
+test tests::v03_gateway_contract_and_quota_tokens ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-ckpt/808dc0b380ca9391/out/ckpt-808dc0b380ca9391)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-counter/2a1d868cd563f38b/out/counter-2a1d868cd563f38b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-echo/9ab3ec026949edae/out/echo-9ab3ec026949edae)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-health/aefe37efdd33384f/out/health-aefe37efdd33384f)
+
+running 7 tests
+test tests::idle_low_cpu_long_run_suspends_deep ... ok
+test tests::idle_rule_gated_on_full_rss_window ... ok
+test tests::rss_flat_or_below_threshold_is_ok ... ok
+test tests::busy_agent_not_idle ... ok
+test tests::proc_wall_ms_whitelist_and_cooldown ... ok
+test tests::rss_monotonic_rise_beyond_threshold_kills ... ok
+test tests::suspended_deep_not_judged ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-llm-demo/5f3f817404f7f14b/out/llm_demo-5f3f817404f7f14b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-llm-loop/ba7aae68e4eeff1e/out/llm_loop-ba7aae68e4eeff1e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-longrun/86da132333ce921d/out/longrun-86da132333ce921d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-memhog/2f5f3991118a3744/out/memhog-2f5f3991118a3744)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-parent/34d1bd3365f5d59d/out/parent-34d1bd3365f5d59d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-spin/09e1dc7e8d78c340/out/spin-09e1dc7e8d78c340)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agent-worker/94ca29f47dc5d1e8/out/worker-94ca29f47dc5d1e8)
+
+running 4 tests
+test tests::parse_args_extracts_flags_and_task ... ok
+test tests::mcp_call_description_lists_methods_and_schema ... ok
+test tests::worker_state_checkpoint_roundtrip ... ok
+test tests::workspace_containment_blocks_escape_and_symlinks ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running unittests src/lib.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/cc8a20eaeda3cc47/out/agentd-cc8a20eaeda3cc47)
+
+running 31 tests
+test cgroup::tests::pids_max_format_and_apply ... ok
+test checkpoint::tests::check_disk_quota_enforces_limit_and_allows_overwrite ... ok
+test cgroup::tests::sweep_orphans_removes_only_empty_untracked_aid_dirs ... ok
+test auth::tests::agent_cannot_spoof_checkpoint_or_kill_unrelated_peer ... ok
+test checkpoint::tests::concurrent_stores_never_tear_the_final_file ... ok
+test checkpoint::tests::store_is_atomic_and_overwrites ... ok
+test manifest::tests::inherit_child_explicit_zero_capped_by_parent ... ok
+test manifest::tests::bundle_sha256_verifies_and_rejects_tampered_entry ... ok
+test manifest::tests::inherit_zero_parent_quota_is_not_a_cap ... ok
+test manifest::tests::inherited_quota_takes_min_with_parent ... ok
+test manifest::tests::load_bundle_missing_entry_fails ... ok
+test manifest::tests::manifest_explicit_zero_overrides_default ... ok
+test manifest::tests::load_bundle_allows_internal_symlink_and_canonicalizes ... ok
+test manifest::tests::parse_manifest ... ok
+test manifest::tests::quota_precedence_requested_over_manifest_over_default ... ok
+test manifest::tests::load_bundle_rejects_escaping_entries ... ok
+test sandbox::tests::disabled_policy_is_inactive ... ok
+test sandbox::tests::seccomp_program_builds_valid_bpf_structure ... ok
+test procexport::tests::procexport_suspended_labels_match_display ... ok
+test state::tests::illegal_transitions ... ok
+test state::tests::legal_transitions ... ok
+test sandbox::tests::prepare_ro_mounts_enforces_isolate_mnt_and_shared_root ... ok
+test table::tests::adopt_suspended_rebuilds_avoids_aid_and_reparents_orphans ... ok
+test table::tests::adopt_live_recovers_alive_and_cleans_dead ... ok
+test table::tests::reparent_children_moves_live_and_zombie_kids_to_init ... ok
+test server::tests::read_log_tail_bounds_large_files_and_handles_non_utf8 ... ok
+test table::tests::subtree_live_walks_parent_chain_and_skips_zombies ... ok
+test table::tests::reap_expired_zombies_only_takes_stale_ones ... ok
+test telemetry::tests::prometheus_format_and_audit_rotation ... ok
+test runtime::tests::runtime_snapshot_atomic_roundtrip_and_corrupt_tolerance ... ok
+test checkpoint::tests::entry_roundtrip_load_and_scan ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/1fca5c0494580b92/out/agentd-1fca5c0494580b92)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/a1_labels_mounts.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/5978291044886e9b/out/a1_labels_mounts-5978291044886e9b)
+
+running 2 tests
+test p1_ro_mount_child_helper ... ignored
+test p1_labels_and_ro_mounts_real_agentd ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+     Running tests/it.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/ff8e97d49d7c3375/out/it-ff8e97d49d7c3375)
+
+running 1 test
+[aid=1 longrun] sleeping forever
+[aid=2 echo] 
+[aid=3 longrun] sleeping forever
+test full_m1_lifecycle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.05s
+
+     Running tests/m10_sandbox_logs.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/f24dc0e210b82848/out/m10_sandbox_logs-f24dc0e210b82848)
+
+running 2 tests
+test m10_child_logs_auth_helper ... ignored
+test m10_logs_auth_and_sandbox ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests/m11_stream_cancel.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/76b9028d5f97c5cd/out/m11_stream_cancel-76b9028d5f97c5cd)
+
+running 1 test
+test m11_streaming_sse_cancel_and_local_fallback ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running tests/m12_worker_openai.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/1b6b7c7305e54c5c/out/m12_worker_openai-1b6b7c7305e54c5c)
+
+running 1 test
+test m12_worker_openai_tool_loop_and_budget_stop ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests/m2_ckpt.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/c5647c3bcfe50b99/out/m2_ckpt-c5647c3bcfe50b99)
+
+running 1 test
+[aid=1 longrun] sleeping forever
+test m2_checkpoint_and_containment ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+     Running tests/m2_family.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/531194c5a074382f/out/m2_family-531194c5a074382f)
+
+running 1 test
+[aid=1 longrun] sleeping forever
+[aid=2 longrun] sleeping forever
+[aid=3 longrun] sleeping forever
+[aid=4 longrun] sleeping forever
+[aid=5 longrun] sleeping forever
+test full_m2_family ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests/m3_suspend.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/57e56911942dbdd9/out/m3_suspend-57e56911942dbdd9)
+
+running 1 test
+[aid=1 longrun] sleeping forever
+[aid=3 counter] tick 1
+[aid=3 counter] tick 2
+test m3_deep_suspend_full_chain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s
+
+     Running tests/m3b_quota.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/e277f21e9ac76169/out/m3b_quota-e277f21e9ac76169)
+
+running 1 test
+mock-reply
+[tokens] input=100 output=20
+tick 1: mock-reply [tokens] in=100 out=20
+resumed from tick 1
+llm-loop: quota exceeded at tick 2
+test m3b_quota_full_chain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+
+     Running tests/m6_ha_quota.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/f2d8b5dfd5dcb446/out/m6_ha_quota-f2d8b5dfd5dcb446)
+
+running 1 test
+[aid=8 longrun] sleeping forever
+test m6_disk_quota_and_crash_readopt ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/m7_security.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/eb7ee873885fbd87/out/m7_security-eb7ee873885fbd87)
+
+running 1 test
+test m7_bundle_integrity_and_seccomp_sandbox ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/p2_deep_gate_sandbox_restart.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/c063a177030c44a7/out/p2_deep_gate_sandbox_restart-c063a177030c44a7)
+
+running 1 test
+test p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream ... ignored, 需要真实上游与特权 aarch64 容器；运行命令见 docs/superpowers/plans/2026-12-18-rongos-p2-sandbox-deep-gate.md
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p2_factory_real_mcp.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/f1be63519a5f5ee0/out/p2_factory_real_mcp-f1be63519a5f5ee0)
+
+running 1 test
+test p2_real_agentd_gateway_factoryd_worker_mcp_e2e ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+     Running tests/p2_workflow_deep_gate.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/d82fda295d6a2035/out/p2_workflow_deep_gate-d82fda295d6a2035)
+
+running 1 test
+test p2_real_five_stage_workflow_with_deep_suspend_resume_gate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+
+     Running tests/p3_toolchain_hotswap.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/c4cc9a102096c704/out/p3_toolchain_hotswap-c4cc9a102096c704)
+
+running 1 test
+test p3_real_toolchain_healthcheck_and_hot_swap ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+     Running tests/p4_web_portal_api.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/85ee0fc6587a19f5/out/p4_web_portal_api-85ee0fc6587a19f5)
+
+running 1 test
+test p4_real_http_web_portal_rbac_and_calibrated_pricing ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests/p5_branch_factories_real.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/c76a6c181294562b/out/p5_branch_factories_real-c76a6c181294562b)
+
+running 1 test
+test p5_real_embedded_firmware_packager_and_component_assembly_e2e ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.79s
+
+     Running unittests src/lib.rs (target/x86_64-unknown-linux-musl/debug/build/agsh/fff7337ca627e5c9/out/agsh-fff7337ca627e5c9)
+
+running 16 tests
+test tests::nl_route_bypasses_agent_exit_help ... ok
+test tests::nl_route_mock_hits_fixed_table ... ok
+test tests::nl_route_mock_miss_falls_to_hint ... ok
+test tests::nl_route_off_is_deterministic_hint ... ok
+test tests::parse_aid ... ok
+test tests::fmt_info_includes_tokens_in_quota_tuple ... ok
+test tests::parse_quota_no_args ... ok
+test tests::flow_tri_state_for_c_mode ... ok
+test tests::parse_parent_and_inherit_keys ... ok
+test tests::parse_quota_unknown_key_rejected ... ok
+test tests::parse_quota_overrides_and_args ... ok
+test tests::parse_spawn_rest_quota_tokens_key ... ok
+test tests::parse_do_rest_and_bypass_nl ... ok
+test tests::state_label_suspended_deep_marker ... ok
+test tests::nl_request_body_carries_no_think_guards ... ok
+test tests::suspend_args_parse_deep_flag ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/agsh/02b8863f4a1c841b/out/agsh-02b8863f4a1c841b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/x86_64-unknown-linux-musl/debug/build/factory-core/9b12b14a98049bb5/out/factory_core-9b12b14a98049bb5)
+
+running 54 tests
+test assets::tests::register_rejects_unsafe_fields_duplicates_and_self_verification ... ok
+test assets::tests::register_search_and_promote_branch_asset ... ok
+test audit::tests::read_tail_reports_unreadable_files_and_tolerates_torn_utf8 ... ok
+test budget::tests::department_of_returns_the_lineage_root ... ok
+test budget::tests::departments_without_pool_lists_only_departments ... ok
+test budget::tests::set_removes_the_pool_at_zero ... ok
+test budget::tests::department_members_cover_the_subtree_and_archived_spaces ... ok
+test budget::tests::status_ignores_agents_without_a_space_label ... ok
+test budget::tests::status_reports_unbounded_live_agents ... ok
+test budget::tests::status_saturates_instead_of_overflowing ... ok
+test budget::tests::status_without_a_pool_has_no_available ... ok
+test budget::tests::status_counts_spent_tokens_once ... ok
+test audit::tests::audit_log_persists_with_0600_and_rotates ... ok
+test governance::tests::rbac_enforces_separation_of_duties ... ok
+test ids::tests::safe_ids_reject_traversal_and_shell_metacharacters ... ok
+test ids::tests::safe_versions_reject_traversal_and_separators ... ok
+test ids::tests::safe_rel_paths_require_safe_segments ... ok
+test metrics::tests::pricing_applies_line_factor_and_reuse_discount ... ok
+test roles::tests::six_roles_have_least_privilege_defaults ... ok
+test lines::tests::assembly_plan_enforces_verified_assets_and_edge_ab_rollback ... ok
+test space::tests::space_ids_and_shared_asset_names_reject_traversal ... ok
+test lines::tests::build_deployment_rejects_unsafe_ids_wrong_kind_duplicates_and_reports_not_found ... ok
+test runtime::tests::wait_errors_are_split_into_transient_and_final ... ok
+test budget::tests::read_budget_view_is_strict ... ok
+test space::tests::three_tier_space_quota_capping_and_hierarchy ... ok
+test tickets::tests::tri_party_ticket_lifecycle ... ok
+test space::tests::space_store_atomic_roundtrip ... ok
+test wal::tests::a_snapshot_without_budgets_loads_as_empty ... ok
+test wal::tests::a_torn_tail_does_not_swallow_the_next_appended_op ... ok
+test wal::tests::append_reports_failure_when_the_wal_path_is_a_directory ... ok
+test wal::tests::archiving_a_space_keeps_its_department_in_the_budget_store ... ok
+test wal::tests::budget_set_replay_sets_and_clears_the_pool ... ok
+test wal::tests::append_reports_compaction_failure_with_the_op_on_disk ... ok
+test wal::tests::append_compacts_after_writing_with_the_op_in_the_snapshot ... ok
+test wal::tests::a_marker_with_a_different_id_does_not_stop_replay ... ok
+test wal::tests::budget_set_survives_a_wal_round_trip ... ok
+test wal::tests::compaction_marker_and_snapshot_carry_the_same_id ... ok
+test wal::tests::compaction_reports_failure_when_the_wal_cannot_be_written ... ok
+test wal::tests::compaction_marker_is_on_disk_when_the_snapshot_step_fails ... ok
+test wal::tests::load_rejects_corrupt_or_unreadable_snapshot ... ok
+test wal::tests::load_rejects_unreadable_wal_but_tolerates_corrupt_lines ... ok
+test wal::tests::load_returns_empty_state_when_snapshot_is_missing ... ok
+test wal::tests::load_tolerates_a_tail_truncated_inside_a_multibyte_character ... ok
+test wal::tests::load_skips_a_line_with_invalid_utf8_inside_a_string ... ok
+test wal::tests::tool_grant_records_replay_and_are_validated ... ok
+test wal::tests::wal_recovers_uncompacted_ops_and_tolerates_truncated_tail ... ok
+test wal::tests::replay_is_unaffected_when_the_wal_has_no_matching_marker ... ok
+test wal::tests::wal_replay_reports_records_rejected_by_current_validation ... ok
+test wal::tests::compaction_marker_keeps_replay_from_duplicating_records ... ok
+test wal::tests::compaction_does_not_duplicate_a_pushed_record_on_replay ... ok
+test workflow::tests::work_item_without_last_exit_deserialises_and_with_exit_round_trips ... ok
+test workflow::tests::five_stage_progression_order_and_persistence ... ok
+test runtime::tests::mock_info_is_unknown_until_exit_and_wait_blocks_until_then ... ok
+test wal::tests::wal_replays_stage_exit_records_including_clears ... ok
+
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/assembler_hardening.rs (target/x86_64-unknown-linux-musl/debug/build/factory-core/7ab82cfe75c62fe0/out/assembler_hardening-7ab82cfe75c62fe0)
+
+running 10 tests
+test app_id_traversal_creates_nothing_outside_the_dist_root ... ok
+test injected_asset_id_is_rejected_even_when_it_bypassed_register ... ok
+test setuid_component_file_is_rejected ... ok
+test stale_old_package_is_restored_when_the_next_assembly_fails ... ok
+test dist_root_symlink_is_rejected_and_nothing_is_written_through_it ... ok
+test symlinks_and_unverified_components_are_rejected ... ok
+test world_writable_component_file_is_normalized_in_the_package ... ok
+test stale_old_package_is_dropped_when_the_next_assembly_succeeds ... ok
+test failed_reassembly_keeps_the_old_package_and_success_replaces_it ... ok
+test assembles_a_static_package_and_never_runs_it ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src/lib.rs (target/x86_64-unknown-linux-musl/debug/build/factory-toolbus/f7fa1a4b5a9f958f/out/factory_toolbus-f7fa1a4b5a9f958f)
+
+running 18 tests
+test pathconf::tests::confine_path_covers_six_cases ... ok
+test lines::tests::line_packs_register_cleanly ... ok
+test proxy::tests::list_tools_does_not_write_audit ... ok
+test proxy::tests::finish_maps_timeout_and_tool_errors_to_the_same_audit_and_response ... ok
+test proxy::tests::proxy_enforces_grants_approval_gate_and_audits ... ok
+test proxy::tests::root_resolves_per_grant_and_missing_root_is_denied ... ok
+test proxy::tests::the_seventeenth_in_flight_call_is_denied_and_slots_come_back ... ok
+test proxy::tests::path_args_are_confined_and_replaced_with_canonical_path ... ok
+test proxy::tests::undeclared_method_and_schema_violations_are_denied ... ok
+test proxy::tests::url_args_must_match_allowlist_prefix ... ok
+test schema::tests::args_validation_handles_arrays_and_nested_objects ... ok
+test schema::tests::args_validation_enforces_required_additional_and_types ... ok
+test schema::tests::schema_accepts_supported_subset_and_rejects_unknown_keywords ... ok
+test proxy::tests::new_audit_entries_are_queued_and_the_memory_list_is_capped ... ok
+test tests::parse_hot_swap_and_prune_by_role_and_space ... ok
+test tests::registration_rejects_unsafe_manifests ... ok
+test sha256::tests::sha256_matches_nist_vectors ... ok
+test proxy::tests::stdio_call_times_out_and_kills_child ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+     Running unittests src/bin/mcp-fs-git.rs (target/x86_64-unknown-linux-musl/debug/build/factory-toolbus/7a0722f638894b21/out/mcp_fs_git-7a0722f638894b21)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/rongos-mcp-tools.rs (target/x86_64-unknown-linux-musl/debug/build/factory-toolbus/c777ae79a89b33b7/out/rongos_mcp_tools-c777ae79a89b33b7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/health_check.rs (target/x86_64-unknown-linux-musl/debug/build/factory-toolbus/43753c4e92f63b0f/out/health_check-43753c4e92f63b0f)
+
+running 2 tests
+test health_check_requires_server_to_expose_declared_methods ... ok
+test health_check_obeys_wall_clock_limit ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+     Running tests/tool_binaries.rs (target/x86_64-unknown-linux-musl/debug/build/factory-toolbus/ad08766482ab1d4f/out/tool_binaries-ad08766482ab1d4f)
+
+running 5 tests
+test repo_search_reads_only_root_and_skips_symlinks ... ok
+test firmware_packaging_uses_pure_rust_sha256 ... ok
+test command_execution_methods_are_gone ... ok
+test scanners_do_not_follow_symlinks ... ok
+     Running unittests src/lib.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/dde8951d8d21258d/out/factoryd-dde8951d8d21258d)
+test path_args_outside_root_are_rejected_by_the_tool_itself ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+
+running 57 tests
+test auth::tests::generate_token_yields_distinct_hex_tokens ... ok
+test cred::tests::peer_caller_reads_kernel_identity ... ok
+test auth::tests::actor_directory_resolves_root_and_mapped_uids_only ... ok
+test cred::tests::verify_pid_owns_aid_matches_procexport_and_blocks_spoof ... ok
+test auth::tests::token_store_verifies_only_known_tokens ... ok
+test http::tests::a_body_that_stops_short_is_incomplete ... ok
+test http::tests::a_complete_request_is_parsed ... ok
+test http::tests::a_request_cut_off_by_the_client_is_incomplete ... ok
+test http::tests::budget_routes_parse_their_bodies ... ok
+test http::tests::busy_errors_map_to_conflict ... ok
+test auth::tests::actor_directory_rejects_bad_entries_and_files ... ok
+test http::tests::loopback_addresses_are_recognised ... ok
+test http::tests::portal_page_uses_bearer_token_and_escapes_api_data ... ok
+test http::tests::headers_past_the_limit_are_rejected ... ok
+test auth::tests::token_store_round_trips_through_a_private_file ... ok
+test limits::tests::data_within_the_deadline_is_read ... ok
+test limits::tests::slots_run_out_and_come_back ... ok
+test tests::a2_five_stage_workflow_deep_gate_tool_proxy_and_assets_e2e ... ok
+test tests::a3_and_a4_pricing_tickets_lines_and_efficiency_e2e ... ok
+test tests::a_broken_tool_manifest_stops_construction ... ok
+test tests::a_department_without_a_pool_dispatches_as_before ... ok
+test tests::a_fifth_health_probe_waiting_for_the_gate_is_refused ... ok
+test tests::a_live_unlimited_agent_blocks_dispatch_under_a_pool ... ok
+test tests::a_missing_tool_directory_is_an_empty_registry ... ok
+test tests::a_pool_admits_dispatches_until_the_budget_is_spoken_for ... ok
+test tests::a_pool_only_counts_its_own_department ... ok
+test tests::a_space_with_child_spaces_cannot_be_archived ... ok
+test tests::a_workflow_is_not_created_when_the_budget_refuses_its_first_agent ... ok
+test tests::advance_requires_a_normal_stage_exit ... ok
+test tests::advancing_into_a_stage_the_budget_cannot_cover_is_refused ... ok
+test tests::an_archived_space_id_cannot_be_reused_under_another_department ... ok
+test tests::an_unlimited_request_is_refused_under_a_pool ... ok
+test tests::an_unqueryable_runtime_refuses_dispatch_under_a_pool ... ok
+test tests::an_unreadable_ledger_refuses_dispatch_under_a_pool ... ok
+test tests::archiving_a_space_does_not_refund_its_consumption ... ok
+test tests::concurrent_dispatches_cannot_overspend_the_pool ... ok
+test http::tests::a_request_that_stops_mid_headers_times_out ... ok
+test tests::dispatch_is_refused_while_a_declared_shared_asset_is_missing ... ok
+test tests::dispatch_rejects_workspace_outside_root_missing_or_symlinked ... ok
+test tests::end_to_end_dispatch_applies_three_tier_quota_labels_mounts_and_tool_pruning ... ok
+test tests::governance_check_answers_for_the_authenticated_caller_only ... ok
+test limits::tests::a_silent_peer_times_out_at_the_deadline ... ok
+test tests::http_tokens_decide_role_and_token_add_is_admin_only ... ok
+test tests::gate_stages_enter_awaiting_approval_and_only_the_right_role_advances ... ok
+test tests::mapped_uid_gets_its_role_and_tool_proxy_needs_a_pid ... ok
+test tests::p1_mandatory_rbac_so_peercred_wal_crash_recovery_and_audit_log ... ok
+test tests::pause_needs_a_running_agent_and_approval_of_a_failed_stage_is_refused ... ok
+test tests::retrying_a_stage_waits_for_the_killed_agent_to_leave_the_runtime ... ok
+test tests::retry_redispatches_the_same_stage_and_prompt_carries_context ... ok
+test tests::setting_a_budget_needs_space_manage_and_survives_restart ... ok
+test tests::space_archive_refuses_while_the_runtime_cannot_be_queried ... ok
+test tests::tokens_already_spent_by_a_live_agent_are_counted_once ... ok
+test tests::unregistered_uid_is_denied_and_never_reaches_dispatch ... ok
+test tests::with_auth_loads_both_tables ... ok
+test http::tests::a_dripping_client_still_times_out_on_the_total_budget ... ok
+test limits::tests::a_dripping_peer_still_hits_the_deadline ... ok
+test tests::health_probe_gate_serializes_probes_without_holding_the_service_lock ... ok
+
+test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+
+     Running unittests src/bin/factoryctl.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/7dfc3aeae4543f9f/out/factoryctl-7dfc3aeae4543f9f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/6641f76baf915251/out/factoryd-6641f76baf915251)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/c1_tool_proxy_capability.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/056b97589a9a7c34/out/c1_tool_proxy_capability-056b97589a9a7c34)
+
+running 1 test
+test c1_capability_model_blocks_escape_and_keeps_safe_tools_working ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/c2_control_plane_auth.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/aebcb5506cdae833/out/c2_control_plane_auth-aebcb5506cdae833)
+
+running 2 tests
+test http_requires_a_valid_token_and_enforces_its_role ... ok
+test unregistered_uid_cannot_reach_host_commands_but_keeps_its_tool_proxy ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+     Running tests/c3_gate_enforcement.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/75e9f1c80451016b/out/c3_gate_enforcement-75e9f1c80451016b)
+
+running 6 tests
+test non_gate_stage_prompt_carries_description_artifacts_and_previous_log_tail ... ok
+test abnormal_exit_blocks_advance_and_retry_redispatches_the_same_stage ... ok
+test in_flight_pause_approval_only_resumes_and_exit_gate_follows ... ok
+test running_stage_cannot_advance_until_the_watcher_records_a_normal_exit ... ok
+test restart_restores_gate_state_and_exit_record ... ok
+test design_gate_needs_an_architect_and_ops_gate_needs_an_ops_engineer ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+
+     Running tests/c4_assembly_hardening.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/38400cb2a764aee8/out/c4_assembly_hardening-38400cb2a764aee8)
+
+running 5 tests
+test space_create_fails_when_the_space_path_is_a_regular_file ... ok
+test registration_writes_the_stored_record_into_the_wal ... ok
+test unsafe_identifiers_are_rejected_and_unknown_space_is_not_found ... ok
+test dispatch_is_refused_while_a_declared_shared_asset_is_missing ... ok
+test self_verified_registration_cannot_assemble_until_promoted_and_host_runs_nothing ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/h1_crash_recovery.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/9e879b99aaec22a4/out/h1_crash_recovery-9e879b99aaec22a4)
+
+running 6 tests
+test corrupt_snapshot_makes_factoryd_refuse_to_start ... ok
+test audit_write_failure_returns_eio_then_the_process_exits ... ok
+test metrics_halt_answers_503_then_the_process_exits ... ok
+test wal_write_failure_returns_eio_then_the_process_exits ... ok
+test restored_grant_is_visible_to_the_tool_proxy_after_sigkill ... ok
+test state_grants_audits_and_watchers_survive_sigkill ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests/h1_persistence_fail_stop.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/37f032d5a524886b/out/h1_persistence_fail_stop-37f032d5a524886b)
+
+running 18 tests
+test a_grant_rejected_by_validation_fails_the_dispatch_without_halting ... ok
+test a_grant_that_triggers_compaction_is_not_lost ... ok
+test audit_write_failure_returns_eio_and_stops_the_service ... ok
+test direct_dispatch_grants_are_not_restored ... ok
+test every_persistence_call_site_handles_its_error ... ok
+test governance_audit_list_is_reloaded_from_disk ... ok
+test grants_are_restored_for_an_awaiting_approval_stage_unless_its_agent_already_exited ... ok
+test service_construction_refuses_corrupt_snapshot ... ok
+test the_record_that_triggers_compaction_survives_a_restart ... ok
+test tool_grants_survive_restart_only_for_the_current_stage_agent ... ok
+test tool_proxy_audit_entries_are_reloaded_from_disk ... ok
+test unreadable_audit_log_makes_construction_fail ... ok
+test wal_write_failure_returns_eio_and_stops_the_service ... ok
+test watchers_are_re_attached_after_restart ... ok
+test a_watcher_does_not_write_after_a_halt ... ok
+test audit_list_is_capped_at_the_memory_limit ... ok
+test a_re_attached_watcher_survives_a_temporarily_unreachable_runtime ... ok
+test a_watcher_gives_up_when_the_agent_is_gone ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.10s
+
+     Running tests/h2_tool_call_outside_lock.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/42c6e4a2cd6b8a37/out/h2_tool_call_outside_lock-42c6e4a2cd6b8a37)
+
+running 8 tests
+test entry_points_do_not_call_the_locked_handlers ... ok
+test a_call_in_flight_survives_a_revocation ... ok
+test a_call_that_finishes_after_a_halt_is_not_persisted ... ok
+test health_check_begin_only_snapshots_the_registry ... ok
+test the_http_unlocked_entry_runs_a_health_check_and_denies_tool_proxy ... ok
+test control_plane_is_not_blocked_while_a_tool_call_runs ... ok
+test tool_proxy_through_the_http_path_is_denied ... ok
+test the_seventeenth_concurrent_call_is_rejected_and_the_slot_comes_back ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+     Running tests/h2_tool_call_real_process.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/79af35b65ed2276c/out/h2_tool_call_real_process-79af35b65ed2276c)
+
+running 1 test
+test healthz_answers_while_a_tool_call_is_in_flight ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.10s
+
+     Running tests/h3_connection_limits.rs (target/x86_64-unknown-linux-musl/debug/build/factoryd/d7e1bdddde98bd4e/out/h3_connection_limits-d7e1bdddde98bd4e)
+
+running 4 tests
+test the_http_portal_drops_connections_beyond_the_cap ... ok
+test the_uds_loop_drops_connections_beyond_the_cap ... ok
+test a_slow_http_client_gets_a_request_timeout ... ok
+test a_silent_uds_client_is_disconnected ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.42s
+
+     Running unittests src/lib.rs (target/x86_64-unknown-linux-musl/debug/build/gateway/2991e9edf0d71915/out/gateway-2991e9edf0d71915)
+
+running 16 tests
+test cred::tests::aid_for_pid_maps_procexport_layout ... ok
+test ledger::tests::handle_falls_back_to_local_only_when_enabled ... ok
+test ledger::tests::journal_wal_recovers_uncompacted_ops_and_tolerates_truncated_tail ... ok
+test ledger::tests::ledger_register_min_debit_and_persist ... ok
+test ledger::tests::a1_space_label_token_accounting_and_wal_recovery ... ok
+test telemetry::tests::renders_gateway_prometheus_metrics ... ok
+test upstream::tests::anthropic_sse_honors_callback_and_atomic_cancel ... ok
+test upstream::tests::anthropic_sse_streams_text_tool_calls_and_usage ... ok
+test upstream::tests::openai_sse_streams_deltas_and_usage ... ok
+test upstream::tests::openai_translation_normalizes_tools_messages_and_sse_tool_calls ... ok
+test upstream::tests::parses_anthropic_and_mock_response_shape ... ok
+test upstream::tests::retry_only_on_transient_errors ... ok
+test ledger::tests::m11_stream_cancel_settles_and_enforces_peercred ... ok
+test ledger::tests::handle_rejects_depleted_and_spoofed_aid ... ok
+test upstream::tests::circuit_breaker_opens_and_recovers ... ok
+test ledger::tests::concurrent_reserve_blocks_overdraft_and_releases_lock_during_upstream ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running unittests src/main.rs (target/x86_64-unknown-linux-musl/debug/build/gateway/2d3eea40cafc0084/out/gateway-2d3eea40cafc0084)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/mock-upstream.rs (target/x86_64-unknown-linux-musl/debug/build/gateway/1f448883ba7060bd/out/mock_upstream-1f448883ba7060bd)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/x86_64-unknown-linux-musl/debug/build/librongos/c35099f29088f8b7/out/librongos-c35099f29088f8b7)
+
+running 8 tests
+test tests::err_from_maps_all_errnos ... ok
+test tests::list_via_fake_server ... ok
+test tests::llm_chat_and_logs_wire_format ... ok
+test tests::suspend_requested_flag_and_checkpoint_path ... ok
+test tests::llm_call_wire_format_and_quota_mapping ... ok
+test tests::checkpoint_sends_aid_and_payload ... ok
+test tests::llm_stream_and_cancel_wire_format ... ok
+test tests::suspend_deep_and_checkpoint_suspend_wire_format ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+   Doc-tests abi
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests agentd
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests agsh
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests factory_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests factory_toolbus
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests factoryd
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gateway
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests librongos
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+exit=0
