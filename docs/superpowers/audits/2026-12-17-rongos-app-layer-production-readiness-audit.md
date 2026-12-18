@@ -610,7 +610,7 @@ docker run --rm --privileged --platform linux/amd64 \
 
 分支 `feat/p2-sandbox-deep-gate`，基线本地 `master` `c3ecd6f`；未合入本地 `master`、未推送 origin。计划 `docs/superpowers/plans/2026-12-18-rongos-p2-sandbox-deep-gate.md`。测试文件经任务级评审后修订了 7 处（清单见计划文档的“评审后修订”），下面记录的是修订后那次门禁的结果。
 
-新增 `agentd/tests/p2_deep_gate_sandbox_restart.rs`（`#[ignore]`），与 `p2_workflow_deep_gate.rs` 并存，后者一字未改，常规门禁不受影响（最终树 `b4d7d78` 上 `make test-cargo` 退出码 0，303 通过、0 失败、3 忽略；新测试在常规门禁里只以 ignored 出现）。
+新增 `agentd/tests/p2_deep_gate_sandbox_restart.rs`（`#[ignore]`），与 `p2_workflow_deep_gate.rs` 并存，后者一字未改，常规门禁不受影响（最终树 `b4d7d78` 上 `make test-cargo` 退出码 0，303 通过、0 失败、3 忽略；新测试在常规门禁里只以 ignored 出现；日志 `docs/superpowers/audits/evidence/p2-regular-gate-make-test-cargo-2026-12-18.log`）。
 
 实测命令：
 
@@ -642,10 +642,11 @@ docker run --rm --privileged --cgroupns=host --platform linux/arm64 \
 - 工具调用：五个阶段的日志都是 `[worker] done steps=1`，没有任何 `[worker step=` 行（测试对两者都有断言）。
 - 没证明工程项 4 的真实需求场景：五个阶段模型都只回了一句话，没有调用任何工具，没有改文件，没有跑 `cargo test`。
 - `run_cmd`：角色配置给 `ai-code` 与 `ai-test` 开了 `allow_exec`（`factory/core/src/roles.rs:122`、`:138`，factoryd 据此传 `--allow-exec`），这两个阶段的模型被提供了 `run_cmd` 工具但没有调用；"在沙箱内执行命令"这条路径这次没有被实际走到。
+- 沙箱的两个限制这次没有覆盖：测试没有断言挂载命名空间与只读挂载；worker 未降权（测试未设 `RONGOS_AGENT_UID` / `RONGOS_AGENT_GID`，沙箱内仍是 uid 0），模型若调用 `run_cmd` 就是在沙箱里以 root 执行。
 - 没覆盖 MCP / Tool Proxy 路径（P2-1 维持原判定）；测试没有注册任何工具插件。
 - factoryd 与 gateway 是测试进程内的真实代码，不是独立进程；只有 agentd 是独立进程并被重启。
 - 只在 aarch64 实测；x86_64 容器在 Rosetta 下 seccomp 不可用，这条门禁没有 x86_64 覆盖。
 - 只跑了一次、一个模型（`qwen4:latest`，思考型）。模型行为不确定：思考阶段网关不向 worker 转发 chunk，测试等日志出现内容后才暂停，暂停前一刻复查 worker 是否仍在推理；模型答得太快时会以专用信息失败。门禁命令要求显式设 `P2_ALLOW_CHECKPOINT_WIPE=1`，因为测试会清空硬编码的 `/var/lib/rongos/agents`。
-- 门禁计数（10.1 的 7 达成 / 3 部分 / 4 未达成）没有因这次实测重算。
+- 门禁计数（10.1 的 7 达成 / 3 部分 / 4 未达成）没有因这次实测重算。10.3 的“复核判定”列是 2026-12-17 的结论；路线图门禁 2 的勾选以 2026-12-18 复测为准。
 
 Open item（待用户裁定，本轮未动）：`agentd/tests/p2_factory_real_mcp.rs` 注册 `ToolTransport::McpStdio`（真实 `mcp-fs-git` 子进程），与"测试用的工具插件一律 `mcp_http` + 不可达 URL（`http://127.0.0.1:1/`），不允许 `mcp_stdio`"的约束冲突。本轮按用户指示不动该文件。
