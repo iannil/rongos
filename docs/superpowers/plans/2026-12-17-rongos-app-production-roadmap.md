@@ -126,7 +126,7 @@ flowchart LR
 
 **阶段状态（2026-12-17 复核）**：未达成。门禁 1 字面达成，门禁 2 未达成，门禁 3 部分达成；工程项 1–5 所列子系统仍未接入。
 
-**阶段状态（2026-12-18 P3-a，分支 `feat/p3-tool-service-layer`，未合入本地 `master`、未推送）**：部分达成。项目管理态的知识库槽位 `kb.docs` 接了真实后端（`rongos-toolsvc` 的 BM25 全文检索，经真实 MCP Streamable HTTP）；其余四态没有随包工具（三份玩具清单已删）；端到端验收未跑。详见审计报告 10.16。
+**阶段状态（2026-12-18 P3-a，原分支 `feat/p3-tool-service-layer`；已于 2026-12-18 快进合入本地 `master` `c0de517`、分支已删除、未推送 origin）**：部分达成。项目管理态的知识库槽位 `kb.docs` 接了真实后端（`rongos-toolsvc` 的 BM25 全文检索，经真实 MCP Streamable HTTP）；其余四态没有随包工具（三份玩具清单已删）；端到端验收未跑。详见审计报告 10.16。
 
 **P3 硬门禁（Go/No-Go）**：
 - [x] `deploy/tools.d/*.toml` 已清理全部占位二进制，全部指向真实可编译产物 `rongos-mcp-tools` 并经 `ToolHealthCheck` 真 MCP `initialize` 探活验证（注：`factory/toolbus/src/lines.rs` 中的分厂插件将在 P5 替换为真实嵌入式/构件式可执行 Bundle）；

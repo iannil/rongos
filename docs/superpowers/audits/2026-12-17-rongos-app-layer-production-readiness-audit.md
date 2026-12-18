@@ -372,7 +372,7 @@ N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送
 3. N1–N3：`GovernanceCheck` 的审计记录用认证身份；`tools.d` 加载失败拒绝启动；`SpaceArchive` 在查询失败时拒绝归档。—— 已修（已合入本地 `master` `a058aa8`，未推送），见 10.12。
 4. P1-1：补一次特权容器的 EROFS 实测并存档。—— 已补（2026-12-18，分支 `chore/p1-1-privileged-erofs-evidence`，未合入本地 `master`、未推送），见 10.14。
 5. P2：开沙箱跑一遍，跨 agentd 重启续跑，替换脚本上游。—— 已补（2026-12-18，分支 `feat/p2-sandbox-deep-gate`，未合入本地 `master`、未推送），见 10.15。
-6. P3、P4、P5：接真实工具链、补门户、把固件与部署引擎做实；按修订后的 P5-2 在沙箱内做健康检查。—— P3 的第一段已做（2026-12-18，分支 `feat/p3-tool-service-layer`，未合入本地 `master`、未推送）：工具服务层与第一个真实后端，见 10.16；P3 其余后端、P4、P5 未动。
+6. P3、P4、P5：接真实工具链、补门户、把固件与部署引擎做实；按修订后的 P5-2 在沙箱内做健康检查。—— P3 的第一段已做（2026-12-18，分支 `feat/p3-tool-service-layer`；已于 2026-12-18 快进合入本地 `master` `c0de517`、分支已删除、未推送 origin）：工具服务层与第一个真实后端，见 10.16；P3 其余后端、P4、P5 未动。
 7. P6：安装与 systemd、24h 压测、红队、双架构 CI，然后推送让 CI 真正跑一次。
 
 ### 10.9 H1 修复（2026-12-18）
@@ -653,7 +653,7 @@ Open item（待用户裁定，本轮未动）：`agentd/tests/p2_factory_real_mc
 
 ### 10.16 P3-a 工具服务层（2026-12-18）
 
-分支 `feat/p3-tool-service-layer`，基线本地 `master` `8541e16`；未合入本地 `master`、未推送 origin。计划 `docs/superpowers/plans/2026-12-18-rongos-p3-tool-service-layer.md`（设计裁定 R-1..R-8 与执行中改正的七处计划缺陷见该计划）。
+分支 `feat/p3-tool-service-layer`，基线本地 `master` `8541e16`；已于 2026-12-18 快进合入本地 `master` `c0de517`、分支已删除、未推送 origin。计划 `docs/superpowers/plans/2026-12-18-rongos-p3-tool-service-layer.md`（设计裁定 R-1..R-8 与执行中改正的七处计划缺陷见该计划）。
 
 **交付内容**
 
