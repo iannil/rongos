@@ -114,6 +114,18 @@ fn status_for_resp(resp: &FactoryResponse) -> &'static str {
     }
 }
 
+/// 两个预算路由的请求体解析（纯函数）。`set = false` 是查询，`set = true` 是设池：
+/// `token_budget` 缺失或不是非负整数时报错，不默认成 0（0 是"取消池"）。
+fn parse_budget_request(body: &str, set: bool) -> Result<FactoryRequest, String> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("预算请求 JSON 非法: {e}"))?;
+    let space_id = v["space_id"].as_str().unwrap_or("").to_string();
+    if !set {
+        return Ok(FactoryRequest::SpaceBudget { space_id });
+    }
+    let token_budget = v["token_budget"].as_u64().ok_or("token_budget 必须是非负整数")?;
+    Ok(FactoryRequest::SpaceSetBudget { space_id, token_budget })
+}
+
 /// 停机后结束进程：HTTP 线程已经把 503 应答写回客户端。
 fn exit_if_halted<R: RuntimeClient + 'static, E: ToolExecutor + 'static>(
     svc: &Arc<Mutex<FactoryService<R, E>>>,
@@ -239,6 +251,8 @@ where
                             .map(FactoryRequest::SpaceCreate)
                             .map_err(|e| format!("Space JSON 非法: {e}"))
                     }
+                    ("POST", "/api/v1/spaces/budget") => parse_budget_request(&body, false),
+                    ("POST", "/api/v1/spaces/budget/set") => parse_budget_request(&body, true),
                     ("GET", "/api/v1/workflows") => Ok(FactoryRequest::WorkflowList),
                     ("POST", "/api/v1/workflows/approve") => {
                         serde_json::from_str::<serde_json::Value>(&body)
@@ -313,7 +327,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback, read_http, status_for_resp, ReadError, PORTAL_HTML};
+    use super::{is_loopback, parse_budget_request, read_http, status_for_resp, ReadError, PORTAL_HTML};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
@@ -325,6 +339,31 @@ mod tests {
         }
         for a in ["0.0.0.0:9108", "10.0.0.5:9108", "[::]:9108", "example.com:80", "9108"] {
             assert!(!is_loopback(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn budget_routes_parse_their_bodies() {
+        use crate::FactoryRequest;
+        match parse_budget_request(r#"{"space_id":"dept-x"}"#, false) {
+            Ok(FactoryRequest::SpaceBudget { space_id }) => assert_eq!(space_id, "dept-x"),
+            other => panic!("{other:?}"),
+        }
+        match parse_budget_request(r#"{"space_id":"dept-x","token_budget":50000}"#, true) {
+            Ok(FactoryRequest::SpaceSetBudget { space_id, token_budget }) => {
+                assert_eq!(space_id, "dept-x");
+                assert_eq!(token_budget, 50_000);
+            }
+            other => panic!("{other:?}"),
+        }
+        // 缺 token_budget、负数、小数、坏 JSON 都报错；不默认成 0（0 是"取消池"）
+        for body in [
+            r#"{"space_id":"dept-x"}"#,
+            r#"{"space_id":"dept-x","token_budget":-1}"#,
+            r#"{"space_id":"dept-x","token_budget":1.5}"#,
+            "not json",
+        ] {
+            assert!(parse_budget_request(body, true).is_err(), "{body}");
         }
     }
 
