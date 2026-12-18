@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -346,21 +346,63 @@ pub struct ToolGrant {
     pub workspace: PathBuf,
 }
 
+/// 同时在途（已通过校验、正在执行）的 Agent 工具调用上限。
+pub const MAX_INFLIGHT_TOOL_CALLS: usize = 16;
+
 pub struct ToolProxyEngine<E: ToolExecutor> {
-    pub executor: E,
+    pub executor: Arc<E>,
     pub grants: BTreeMap<Aid, ToolGrant>,
     pub audit_log: Vec<ToolAuditEntry>,
     /// handle 之后尚未被调用方取走的审计条目
     pending_audit: Vec<ToolAuditEntry>,
+    /// 当前在途调用数；`InflightPermit` 持有同一份计数。
+    inflight: Arc<AtomicUsize>,
+}
+
+/// `prepare` 的结果：当场可答，或可以放到锁外执行的调用。
+pub enum Prepared<E: ToolExecutor> {
+    Immediate(ToolProxyResponse),
+    Run(PreparedCall<E>),
+}
+
+/// 一次已通过全部校验的工具调用。拥有执行所需的一切，不借用引擎。
+pub struct PreparedCall<E: ToolExecutor> {
+    pub aid: Aid,
+    pub slot: String,
+    pub plugin_id: String,
+    pub method: String,
+    pub args_sha256: String,
+    plugin: ToolPlugin,
+    arguments: serde_json::Value,
+    root: Option<PathBuf>,
+    executor: Arc<E>,
+    _permit: InflightPermit,
+}
+
+impl<E: ToolExecutor> PreparedCall<E> {
+    /// 执行工具。只碰执行器，不碰任何服务状态。
+    pub fn run(&self) -> Result<serde_json::Value, ToolExecError> {
+        self.executor.execute(&self.plugin, &self.method, &self.arguments, self.root.as_deref())
+    }
+}
+
+/// 在途名额。`Drop` 时归还：无论调用是跑完、被消费还是被丢弃，名额都不会泄漏。
+struct InflightPermit(Arc<AtomicUsize>);
+
+impl Drop for InflightPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl<E: ToolExecutor> ToolProxyEngine<E> {
     pub fn new(executor: E) -> Self {
         Self {
-            executor,
+            executor: Arc::new(executor),
             grants: BTreeMap::new(),
             audit_log: Vec::new(),
             pending_audit: Vec::new(),
+            inflight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -421,29 +463,45 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
         ToolProxyResponse::Err { code, message }
     }
 
-    pub fn handle(&mut self, registry: &ToolRegistry, req: ToolProxyRequest) -> ToolProxyResponse {
+    /// 校验一次请求并决定是当场回答还是放行执行。不执行工具。
+    pub fn prepare(&mut self, registry: &ToolRegistry, req: ToolProxyRequest) -> Prepared<E> {
         match req {
             ToolProxyRequest::ListTools { aid } => {
                 let Some(grant) = self.grants.get(&aid) else {
-                    return ToolProxyResponse::Tools(vec![]);
+                    return Prepared::Immediate(ToolProxyResponse::Tools(vec![]));
                 };
                 let tools = grant
                     .slots
                     .iter()
                     .filter_map(|slot| registry.get_slot(slot).cloned())
                     .collect();
-                ToolProxyResponse::Tools(tools)
+                Prepared::Immediate(ToolProxyResponse::Tools(tools))
             }
             ToolProxyRequest::Invoke { aid, slot, method, arguments } => {
                 let args_sha256 = crate::sha256::sha256_hex(
                     serde_json::to_string(&arguments).unwrap_or_default().as_bytes(),
                 );
 
+                // 0. 并发上限：先于七步校验
+                let inflight = self.inflight.load(Ordering::SeqCst);
+                if inflight >= MAX_INFLIGHT_TOOL_CALLS {
+                    return Prepared::Immediate(self.deny(
+                        aid,
+                        &slot,
+                        "",
+                        &method,
+                        &args_sha256,
+                        "inflight_limit",
+                        abi::EAGAIN,
+                        format!("工具调用并发已达上限: 在途 {inflight} / 上限 {MAX_INFLIGHT_TOOL_CALLS}"),
+                    ));
+                }
+
                 // 1. 槽位授权
                 let workspace = match self.grants.get(&aid) {
                     Some(g) if g.slots.contains(&slot) => g.workspace.clone(),
                     _ => {
-                        return self.deny(
+                        return Prepared::Immediate(self.deny(
                             aid,
                             &slot,
                             "",
@@ -452,13 +510,13 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                             "ungranted",
                             abi::EPERM,
                             format!("越权调用: aid={aid} 未获授权槽位 {slot}"),
-                        );
+                        ));
                     }
                 };
 
                 // 2. 槽位有已注册插件
                 let Some(plugin) = registry.get_slot(&slot) else {
-                    return self.deny(
+                    return Prepared::Immediate(self.deny(
                         aid,
                         &slot,
                         "",
@@ -467,13 +525,13 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                         "no_plugin",
                         abi::ESRCH,
                         format!("槽位 {slot} 当前无已注册插件"),
-                    );
+                    ));
                 };
                 let plugin_id = plugin.id.clone();
 
                 // 3. 审批门禁
                 if plugin.policy.requires_approval {
-                    return self.deny(
+                    return Prepared::Immediate(self.deny(
                         aid,
                         &slot,
                         &plugin_id,
@@ -482,12 +540,12 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                         "requires_approval",
                         abi::EPERM,
                         format!("工具 {plugin_id} 需经人工审批门禁放行"),
-                    );
+                    ));
                 }
 
                 // 4. 方法已声明
                 let Some(m) = plugin.methods.iter().find(|m| m.name == method) else {
-                    return self.deny(
+                    return Prepared::Immediate(self.deny(
                         aid,
                         &slot,
                         &plugin_id,
@@ -496,12 +554,12 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                         "undeclared_method",
                         abi::EPERM,
                         format!("插件 {plugin_id} 未声明方法 {method}"),
-                    );
+                    ));
                 };
 
                 // 5. 参数通过 schema
                 if let Err(e) = crate::schema::validate_args(&m.args_schema, &arguments) {
-                    return self.deny(
+                    return Prepared::Immediate(self.deny(
                         aid,
                         &slot,
                         &plugin_id,
@@ -510,7 +568,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                         "schema",
                         abi::EINVAL,
                         format!("参数不合 schema: {e}"),
-                    );
+                    ));
                 }
 
                 // 解析本次调用的 root（mcp_stdio 必有）
@@ -523,7 +581,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                     Some(r) => match r.canonicalize() {
                         Ok(c) => Some(c),
                         Err(_) => {
-                            return self.deny(
+                            return Prepared::Immediate(self.deny(
                                 aid,
                                 &slot,
                                 &plugin_id,
@@ -532,7 +590,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                                 "root_unavailable",
                                 abi::EPERM,
                                 format!("根目录不可用: {}", r.display()),
-                            );
+                            ));
                         }
                     },
                     None => None,
@@ -543,7 +601,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                 if let Some(root) = &root {
                     for name in &m.path_args {
                         let Some(v) = arguments.get(name).and_then(|v| v.as_str()) else {
-                            return self.deny(
+                            return Prepared::Immediate(self.deny(
                                 aid,
                                 &slot,
                                 &plugin_id,
@@ -552,7 +610,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                                 "schema",
                                 abi::EINVAL,
                                 format!("路径参数 {name} 必须是字符串"),
-                            );
+                            ));
                         };
                         match crate::pathconf::confine_path(root, v) {
                             Ok(p) => {
@@ -560,7 +618,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                                     serde_json::Value::String(p.to_string_lossy().into_owned());
                             }
                             Err(_) => {
-                                return self.deny(
+                                return Prepared::Immediate(self.deny(
                                     aid,
                                     &slot,
                                     &plugin_id,
@@ -569,7 +627,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                                     "path_escape",
                                     abi::EPERM,
                                     format!("路径参数 {name} 越界"),
-                                );
+                                ));
                             }
                         }
                     }
@@ -578,7 +636,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                 // 7. url_args 按前缀匹配白名单
                 for name in &m.url_args {
                     let Some(v) = arguments.get(name).and_then(|v| v.as_str()) else {
-                        return self.deny(
+                        return Prepared::Immediate(self.deny(
                             aid,
                             &slot,
                             &plugin_id,
@@ -587,10 +645,10 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                             "schema",
                             abi::EINVAL,
                             format!("URL 参数 {name} 必须是字符串"),
-                        );
+                        ));
                     };
                     if !m.url_allowlist.iter().any(|p| v.starts_with(p.as_str())) {
-                        return self.deny(
+                        return Prepared::Immediate(self.deny(
                             aid,
                             &slot,
                             &plugin_id,
@@ -599,31 +657,64 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                             "url_not_allowed",
                             abi::EPERM,
                             format!("URL 参数 {name} 不在白名单"),
-                        );
+                        ));
                     }
                 }
 
-                // 8. 带超时执行，参数用替换后的副本
-                let (deny_reason, detail, result) = match self.executor.execute(plugin, &method, &sanitized, root.as_deref()) {
-                    Ok(output) => ("", "ok".to_string(), ToolProxyResponse::Result { ok: true, output }),
-                    Err(ToolExecError::Timeout(msg)) => {
-                        ("timeout", msg.clone(), ToolProxyResponse::Err { code: abi::EINVAL, message: msg })
-                    }
-                    Err(ToolExecError::Tool(msg)) => {
-                        ("tool_error", msg.clone(), ToolProxyResponse::Err { code: abi::EINVAL, message: msg })
-                    }
-                };
-                self.record(ToolAuditEntry {
+                // 8. 放行：占一个在途名额，参数用替换后的副本
+                self.inflight.fetch_add(1, Ordering::SeqCst);
+                Prepared::Run(PreparedCall {
                     aid,
                     slot,
                     plugin_id,
                     method,
                     args_sha256,
-                    allowed: true,
-                    deny_reason: deny_reason.to_string(),
-                    detail,
-                });
-                result
+                    plugin: plugin.clone(),
+                    arguments: sanitized,
+                    root,
+                    executor: self.executor.clone(),
+                    _permit: InflightPermit(self.inflight.clone()),
+                })
+            }
+        }
+    }
+
+    /// 记账一次已执行的调用并给出响应。`call` 在函数结束时被丢弃，名额归还。
+    pub fn finish(
+        &mut self,
+        call: PreparedCall<E>,
+        outcome: Result<serde_json::Value, ToolExecError>,
+    ) -> ToolProxyResponse {
+        let PreparedCall { aid, slot, plugin_id, method, args_sha256, .. } = call;
+        let (deny_reason, detail, result) = match outcome {
+            Ok(output) => ("", "ok".to_string(), ToolProxyResponse::Result { ok: true, output }),
+            Err(ToolExecError::Timeout(msg)) => {
+                ("timeout", msg.clone(), ToolProxyResponse::Err { code: abi::EINVAL, message: msg })
+            }
+            Err(ToolExecError::Tool(msg)) => {
+                ("tool_error", msg.clone(), ToolProxyResponse::Err { code: abi::EINVAL, message: msg })
+            }
+        };
+        self.record(ToolAuditEntry {
+            aid,
+            slot,
+            plugin_id,
+            method,
+            args_sha256,
+            allowed: true,
+            deny_reason: deny_reason.to_string(),
+            detail,
+        });
+        result
+    }
+
+    /// 锁内包装：准备 → 执行 → 记账。
+    pub fn handle(&mut self, registry: &ToolRegistry, req: ToolProxyRequest) -> ToolProxyResponse {
+        match self.prepare(registry, req) {
+            Prepared::Immediate(resp) => resp,
+            Prepared::Run(call) => {
+                let outcome = call.run();
+                self.finish(call, outcome)
             }
         }
     }
@@ -735,6 +826,104 @@ mod tests {
 
     fn reasons<E: ToolExecutor>(proxy: &ToolProxyEngine<E>) -> Vec<&str> {
         proxy.audit_log.iter().map(|e| e.deny_reason.as_str()).collect()
+    }
+
+    fn invoke_req(aid: Aid) -> ToolProxyRequest {
+        ToolProxyRequest::Invoke {
+            aid,
+            slot: "kb.docs".into(),
+            method: "kb_search".into(),
+            arguments: json!({}),
+        }
+    }
+
+    fn prepared_call<E: ToolExecutor>(p: Prepared<E>) -> PreparedCall<E> {
+        match p {
+            Prepared::Run(call) => call,
+            Prepared::Immediate(other) => panic!("应放行执行，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_seventeenth_in_flight_call_is_denied_and_slots_come_back() {
+        let mut reg = ToolRegistry::default();
+        reg.register(stdio_plugin(
+            "kb",
+            "kb.docs",
+            ToolRoot::Workspace,
+            vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
+        ))
+        .unwrap();
+        let mut proxy = ToolProxyEngine::new(MockExec);
+        proxy.grant(1, ["kb.docs".to_string()], std::env::temp_dir());
+
+        let mut calls: Vec<PreparedCall<MockExec>> = (0..MAX_INFLIGHT_TOOL_CALLS)
+            .map(|_| prepared_call(proxy.prepare(&reg, invoke_req(1))))
+            .collect();
+
+        match proxy.prepare(&reg, invoke_req(1)) {
+            Prepared::Immediate(ToolProxyResponse::Err { code, message }) => {
+                assert_eq!(code, abi::EAGAIN);
+                assert_eq!(message, "工具调用并发已达上限: 在途 16 / 上限 16");
+            }
+            _ => panic!("第 17 个在途调用必须被拒"),
+        }
+        let last = proxy.audit_log.last().unwrap();
+        assert!(!last.allowed);
+        assert_eq!(last.deny_reason, "inflight_limit");
+        assert_eq!(last.plugin_id, "", "上限拒绝发生在插件解析之前");
+
+        // ListTools 不占名额
+        assert!(matches!(
+            proxy.prepare(&reg, ToolProxyRequest::ListTools { aid: 1 }),
+            Prepared::Immediate(ToolProxyResponse::Tools(_))
+        ));
+
+        // 丢弃一个在途调用（不 finish）：名额归还
+        drop(calls.pop());
+        calls.push(prepared_call(proxy.prepare(&reg, invoke_req(1))));
+
+        // finish 一个：名额归还，审计记 allowed: true
+        let done = calls.remove(0);
+        let outcome = done.run();
+        assert!(matches!(proxy.finish(done, outcome), ToolProxyResponse::Result { ok: true, .. }));
+        assert!(proxy.audit_log.last().unwrap().allowed);
+        calls.push(prepared_call(proxy.prepare(&reg, invoke_req(1))));
+
+        drop(calls);
+    }
+
+    #[test]
+    fn finish_maps_timeout_and_tool_errors_to_the_same_audit_and_response() {
+        let mut reg = ToolRegistry::default();
+        reg.register(stdio_plugin(
+            "kb",
+            "kb.docs",
+            ToolRoot::Workspace,
+            vec![method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[]))],
+        ))
+        .unwrap();
+        let mut proxy = ToolProxyEngine::new(MockExec);
+        proxy.grant(1, ["kb.docs".to_string()], std::env::temp_dir());
+
+        for (err, reason, text) in [
+            (ToolExecError::Timeout("超时".into()), "timeout", "超时"),
+            (ToolExecError::Tool("失败".into()), "tool_error", "失败"),
+        ] {
+            let call = prepared_call(proxy.prepare(&reg, invoke_req(1)));
+            match proxy.finish(call, Err(err)) {
+                ToolProxyResponse::Err { code, message } => {
+                    assert_eq!(code, abi::EINVAL);
+                    assert_eq!(message, text);
+                }
+                other => panic!("工具错误必须映射为 Err: {other:?}"),
+            }
+            let last = proxy.audit_log.last().unwrap();
+            assert!(last.allowed);
+            assert_eq!(last.deny_reason, reason);
+            assert_eq!(last.detail, text);
+        }
+        assert_eq!(proxy.drain_new_audit().len(), 2, "两条都进待取队列");
     }
 
     #[test]
