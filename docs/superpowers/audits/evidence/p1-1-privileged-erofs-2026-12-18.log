@@ -1,0 +1,34 @@
+commit=e142875401ceae98825e6f0290796e73ba0d446e
+tree=3a2581a3022af13afd546e72a6472a894ebee881
+date=2026-12-18T11:34:43Z
+docker_server=29.8.2
+image=sha256:04fb3facb2502dea5e31238f4163a1b2e449bbc1fddeec1238e1d10d98f60c3d [rongos/build@sha256:04fb3facb2502dea5e31238f4163a1b2e449bbc1fddeec1238e1d10d98f60c3d] amd64/linux
+--- git status --porcelain
+?? .DS_Store
+?? .agents/
+?? agentd/.DS_Store
+?? agents/.DS_Store
+?? board/.DS_Store
+?? deploy/.DS_Store
+?? docs/superpowers/audits/evidence/p1-1-privileged-erofs-2026-12-18.log
+--- command
+docker run --rm --privileged --platform linux/amd64 -v <repo>:/w -v <home>/.cargo/registry:/usr/local/cargo/registry -w /w -e P1_REQUIRE_REAL_EROFS=1 rongos/build sh -c 'rustup target add x86_64-unknown-linux-musl && cargo test -p agentd --target x86_64-unknown-linux-musl --offline --test a1_labels_mounts -- --nocapture'
+--- docker run
+info: component rust-std for target x86_64-unknown-linux-musl is up to date
+   Compiling factory-core v0.1.0 (/w/factory/core)
+   Compiling factory-toolbus v0.1.0 (/w/factory/toolbus)
+   Compiling factoryd v0.1.0 (/w/factory/daemon)
+   Compiling agentd v0.3.0 (/w/agentd)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.15s
+     Running tests/a1_labels_mounts.rs (target/x86_64-unknown-linux-musl/debug/build/agentd/5978291044886e9b/out/a1_labels_mounts-5978291044886e9b)
+
+running 2 tests
+test p1_ro_mount_child_helper ... ignored
+gw_notify: gateway 不在(记账缺席,LLM 诚实降级)
+gw_notify: gateway 不在(记账缺席,LLM 诚实降级)
+p1_labels_mounts: REAL Linux CLONE_NEWNS ro_mount EROFS verified (exit=0)!
+test p1_labels_and_ro_mounts_real_agentd ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+exit=0
