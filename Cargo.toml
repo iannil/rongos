@@ -6,6 +6,7 @@ members = [
     "agents/parent", "agents/ckpt", "gateway",
     "agents/llm-demo", "agents/llm-loop", "agents/health", "agents/worker",
     "factory/core", "factory/toolbus", "factory/daemon",
+    "toolsvc",
 ]
 
 [workspace.package]

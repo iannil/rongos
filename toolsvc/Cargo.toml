@@ -1,0 +1,13 @@
+[package]
+name = "rongos-toolsvc"
+version = "0.3.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+factory-toolbus = { path = "../factory/toolbus" }
