@@ -1181,33 +1181,24 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
             FactoryRequest::GovernanceCheck { action, target } => {
                 // 预检按认证身份裁决并落审计：请求里没有自称身份的空间。
-                match authorize(role, action) {
-                    Ok(()) => {
-                        if let Err(e) = self.record_audit(GovernanceAudit {
-                            actor: actor.into(),
-                            actor_role: Some(role),
-                            action,
-                            target,
-                            allowed: true,
-                            reason: "ok".into(),
-                        }) {
-                            return FactoryResponse::Err { code: abi::EIO, message: e };
-                        }
-                        FactoryResponse::Ok
-                    }
-                    Err(msg) => {
-                        if let Err(e) = self.record_audit(GovernanceAudit {
-                            actor: actor.into(),
-                            actor_role: Some(role),
-                            action,
-                            target,
-                            allowed: false,
-                            reason: msg.clone(),
-                        }) {
-                            return FactoryResponse::Err { code: abi::EIO, message: e };
-                        }
-                        FactoryResponse::Err { code: abi::EPERM, message: msg }
-                    }
+                let (allowed, reason) = match authorize(role, action) {
+                    Ok(()) => (true, "ok".to_string()),
+                    Err(msg) => (false, msg),
+                };
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action,
+                    target,
+                    allowed,
+                    reason: reason.clone(),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                if allowed {
+                    FactoryResponse::Ok
+                } else {
+                    FactoryResponse::Err { code: abi::EPERM, message: reason }
                 }
             }
             FactoryRequest::AuditList => FactoryResponse::Audits(self.audits.clone()),
