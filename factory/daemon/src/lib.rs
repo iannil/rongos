@@ -471,7 +471,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_PROC_DIR));
-        let tools = ToolRegistry::load_dir(&tools_dir).unwrap_or_default();
+        let tools = ToolRegistry::load_dir(&tools_dir)
+            .map_err(|e| format!("加载工具目录 {} 失败: {e}", tools_dir.display()))?;
         // 恢复工具授权：只认工单——当前阶段 Agent 仍在 Running / AwaitingApproval 且没有已记录的退出。
         // 直接 DispatchTask 的授权与孤儿授权一律作废。
         let live_aids = live_stage_aids(&recovered.workflows);
@@ -3233,6 +3234,39 @@ mod tests {
         assert_eq!(last.actor_role, Some(ActorRole::Admin));
         assert!(last.allowed);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_tool_manifest_stops_construction() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-tools-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools.d")).unwrap();
+        std::fs::write(dir.join("tools.d").join("broken.toml"), "not = [toml").unwrap();
+        let err = FactoryService::with_executor(
+            MockRuntimeClient::default(),
+            MockExec,
+            dir.join("factory.state.json"),
+            dir.join("audit.jsonl"),
+            dir.join("spaces"),
+            dir.join("tools.d"),
+            dir.join("shared"),
+            dir.join("workspaces"),
+        )
+        .err()
+        .expect("工具清单写坏必须让构造失败");
+        assert!(err.contains("broken.toml"), "错误文本应带文件名: {err}");
+        assert!(err.contains("tools.d"), "错误文本应带目录: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_tool_directory_is_an_empty_registry() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-tools-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let svc = mk_svc(&dir);
+        assert!(svc.tools.list().is_empty(), "目录不存在视为未配置工具");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
