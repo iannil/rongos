@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod auth;
 pub mod cred;
@@ -63,6 +64,9 @@ const AUDIT_TAIL_LINES: usize = 2 * AUDIT_MEM_CAP;
 const WAIT_RETRY_MAX: u32 = 30;
 const WAIT_RETRY_BASE_MS: u64 = 200;
 const WAIT_RETRY_CAP_MS: u64 = 5_000;
+
+/// 同时等待健康探测门闩的探测数上限。超出立即返回 `EAGAIN`，不让健康探测占满监听器的连接名额。
+const MAX_HEALTH_WAITERS: usize = 4;
 
 pub fn factory_sock_path() -> String {
     std::env::var("RONGOS_FACTORY_SOCK")
@@ -364,6 +368,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     exit_on_halt: bool,
     /// 健康探测门闩：同一时刻只允许一个探测在途。它不是服务锁，探测期间控制面照常响应。
     health_gate: Arc<Mutex<()>>,
+    /// 正在等健康探测门闩的探测数。
+    health_waiters: Arc<AtomicUsize>,
 }
 
 impl<R: RuntimeClient + 'static> FactoryService<R, LocalToolExecutor> {
@@ -516,6 +522,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             halted: None,
             exit_on_halt: false,
             health_gate: Arc::new(Mutex::new(())),
+            health_waiters: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -977,11 +984,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 let outcome = call.run();
                 self.finish_tool(call, outcome)
             }
-            Deferred::Health(plugins) => {
-                // 探测不回调服务，持服务锁等门闩不会成环。
-                let _gate = self.health_gate.lock().unwrap_or_else(|e| e.into_inner());
-                FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
-            }
+            Deferred::Health(plugins) => probe_health(&self.health_gate, &self.health_waiters, &plugins),
         }
     }
 
@@ -2068,6 +2071,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 }
 
+/// 门闩下的健康探测：等待名额有上限，超出立即返回 `EAGAIN`；拿到门闩后逐个探测。
+/// 探测不碰服务状态，所以持门闩期间不会与服务锁形成环。
+fn probe_health(gate: &Mutex<()>, waiters: &AtomicUsize, plugins: &[ToolPlugin]) -> FactoryResponse {
+    if waiters.fetch_add(1, Ordering::SeqCst) >= MAX_HEALTH_WAITERS {
+        waiters.fetch_sub(1, Ordering::SeqCst);
+        return FactoryResponse::Err {
+            code: abi::EAGAIN,
+            message: format!("健康探测繁忙: 已有 {MAX_HEALTH_WAITERS} 个探测在等待"),
+        };
+    }
+    let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+    waiters.fetch_sub(1, Ordering::SeqCst);
+    FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
+}
+
 /// 锁外补完第一阶段的结果：执行慢工作，再锁内记账。两个放锁入口共用这一段，
 /// “执行时不持锁、只在做账时重新加锁”的顺序只写在这一处。
 fn complete_unlocked<R, E>(
@@ -2085,10 +2103,12 @@ where
             svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
         }
         Deferred::Health(plugins) => {
-            // 门闩只在短持服务锁时克隆；探测期间既不持服务锁，也只占门闩。
-            let gate = svc.lock().unwrap().health_gate.clone();
-            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
-            FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
+            // 门闩与等待计数只在短持服务锁时克隆；探测期间既不持服务锁，也只占门闩。
+            let (gate, waiters) = {
+                let g = svc.lock().unwrap();
+                (g.health_gate.clone(), g.health_waiters.clone())
+            };
+            probe_health(&gate, &waiters, &plugins)
         }
     }
 }
@@ -2257,6 +2277,67 @@ mod tests {
             other => panic!("预期 ToolHealth，得到 {other:?}"),
         }
         worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 等待门闩的探测有上限：第 5 个立即得到 EAGAIN，放开门闩后前 4 个依次完成。
+    #[test]
+    fn a_fifth_health_probe_waiting_for_the_gate_is_refused() {
+        let dir = std::env::temp_dir().join(format!("rongos-h3-health-waiters-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let svc = Arc::new(Mutex::new(mk_svc(&dir)));
+
+        // 测试线程先占住门闩：之后进来的探测只能等。
+        let (gate, waiters) = {
+            let g = svc.lock().unwrap();
+            (g.health_gate.clone(), g.health_waiters.clone())
+        };
+        let held = gate.lock().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..MAX_HEALTH_WAITERS {
+            let worker_svc = svc.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let plugins = vec![http_plugin("kb-docs", "kb.docs", "read")];
+                let _ = tx.send(complete_unlocked(&worker_svc, Deferred::Health(plugins)));
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while waiters.load(Ordering::SeqCst) < MAX_HEALTH_WAITERS {
+            assert!(std::time::Instant::now() < deadline, "4 个探测应在 5 秒内开始等待");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // 第 5 个：立即 EAGAIN，不等门闩。放在线程里收，为的是没有上限时也不会卡死测试。
+        let (tx5, rx5) = std::sync::mpsc::channel();
+        let svc5 = svc.clone();
+        let fifth = std::thread::spawn(move || {
+            let plugins = vec![http_plugin("kb-docs", "kb.docs", "read")];
+            let _ = tx5.send(complete_unlocked(&svc5, Deferred::Health(plugins)));
+        });
+        match rx5
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("第 5 个探测应立即被拒绝，而不是等门闩")
+        {
+            FactoryResponse::Err { code, .. } => assert_eq!(code, abi::EAGAIN),
+            other => panic!("第 5 个探测应被拒绝，得到 {other:?}"),
+        }
+        assert_eq!(waiters.load(Ordering::SeqCst), MAX_HEALTH_WAITERS, "被拒绝的探测不得占等待名额");
+        fifth.join().unwrap();
+
+        drop(held);
+        for _ in 0..MAX_HEALTH_WAITERS {
+            match rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("放开门闩后探测必须完成")
+            {
+                FactoryResponse::ToolHealth(reports) => assert_eq!(reports.len(), 1),
+                other => panic!("预期 ToolHealth，得到 {other:?}"),
+            }
+        }
+        assert_eq!(waiters.load(Ordering::SeqCst), 0, "探测完成后等待名额应归零");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
