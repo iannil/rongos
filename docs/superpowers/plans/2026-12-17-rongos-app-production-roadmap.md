@@ -14,9 +14,9 @@
 | 层级 | 当前状态 | 真实能力边界 | 能否生产发布 |
 |---|---|---|---|
 | **L0–L1 底座（v0.3.0 + A1 增量）** | 底座 v0.3.0 已发布；`labels` / `ro_mounts` / 账本按空间归集已实现，已提交到本地 `master`（未推送） | `agentd`/`gateway` 主体经双架构与实网验收；`ro_mounts` 的真 `EROFS` 测试存在且由 `P1_REQUIRE_REAL_EROFS=1` 门控，声称的特权实测无日志存档，8 份日志均非特权、真实 EROFS 断言未执行 | 底座 v0.3.0 可用；A1 增量已提交，特权实测待补存档 |
-| **L2–L4 应用层（`factory/*`，A1–A4）** | **端到端演示原型**：有真实进程参与的集成测试；C1–C4 四个阻断级安全缺陷已关闭并合入本地 `master`（未推送） | 控制面认证、审批门禁、组装路径已按 C1–C4 修复。持久化、并发、配额等高危问题仍在（H5；H1、H2、H3 已关闭并合入本地 `master`，未推送）。工具链与分厂产线仍为演示级实现 | **❌ 严禁发布（NO-GO）** |
+| **L2–L4 应用层（`factory/*`，A1–A4）** | **端到端演示原型**：有真实进程参与的集成测试；C1–C4 四个阻断级安全缺陷已关闭并合入本地 `master`（未推送） | 控制面认证、审批门禁、组装路径已按 C1–C4 修复。持久化、并发、配额等高危问题仍在（H5；H1、H2、H3 已关闭并合入本地 `master`，未推送；N1–N3 已修复，在分支 `fix/n1-n3-control-plane-integrity`，未合入、未推送）。工具链与分厂产线仍为演示级实现 | **❌ 严禁发布（NO-GO）** |
 
-2026-12-17 复核后的状态：C1–C4 已关闭，本机 95 个测试、容器 197 个测试通过。发布前必须先关闭 H5 与 N1–N3（H1、H2、H3 已于 2026-12-18 关闭并合入本地 `master`，未推送），再按[审计报告](../audits/2026-12-17-rongos-app-layer-production-readiness-audit.md)第 10.8 节的顺序推进 P1–P6。详见 [审计报告](../audits/2026-12-17-rongos-app-layer-production-readiness-audit.md)。
+2026-12-17 复核后的状态：C1–C4 已关闭，本机 95 个测试、容器 197 个测试通过。发布前必须先关闭 H5（N1–N3 已于 2026-12-18 修复，在分支 `fix/n1-n3-control-plane-integrity`，未合入、未推送；H1、H2、H3 已于 2026-12-18 关闭并合入本地 `master`，未推送），再按[审计报告](../audits/2026-12-17-rongos-app-layer-production-readiness-audit.md)第 10.8 节的顺序推进 P1–P6。详见 [审计报告](../audits/2026-12-17-rongos-app-layer-production-readiness-audit.md)。
 
 ### 核心发版铁律（Release Policy）
 1. **禁止 Mock 替代验收**：任何阶段的生产验收必须运行在真实 Linux（`cgroup v2` + `RONGOS_SANDBOX=1`）+ 真实 `agentd`/`gateway`/`factoryd`/`worker` 进程 + 真实工具链与真实存储上。
@@ -66,7 +66,7 @@ flowchart LR
   - 复核判定（`54704d2`）：未达成。8 份存档日志的 `docker run` 都没有 `--privileged`，真实 EROFS 断言 `p1_ro_mount_child_helper` 每次都是 `ignored`；“DEEP 重启后挂载仍只读”没有测试。
 - [ ] `Developer` / `EndUser` / 未授权 `aid` 越权调用任意写接口或 Tool Proxy 均返回 `EPERM` 并写入落盘 `audit.jsonl`（`p1_mandatory_rbac_so_peercred_wal_crash_recovery_and_audit_log` 通过）；
   - 审计判定：单元测试通过，落盘审计已实现。但 UDS 信任请求里自称的 `actor_role`，HTTP 信任 `X-Rongos-Role` 头，没有凭证校验，拦截只在“自称角色”层面成立（C2）。
-  - 复核判定（`54704d2`）：达成，有一处例外。C2 之后身份取内核给出的对端 uid 与 Bearer 令牌，未登记 uid 一律 EPERM 并落审计。一处例外是 `GovernanceCheck`：它免 RBAC，任何已登记 uid 都能把自称的 actor 与 role 写进审计（审计报告 N1）。UDS 回归用测试替身注入对端身份，真实 `SO_PEERCRED` 路径由 `p2_factory_real_mcp` 覆盖。
+  - 复核判定（`54704d2`）：达成，有一处例外。C2 之后身份取内核给出的对端 uid 与 Bearer 令牌，未登记 uid 一律 EPERM 并落审计。一处例外是 `GovernanceCheck`：它免 RBAC，任何已登记 uid 都能把自称的 actor 与 role 写进审计（审计报告 N1；已于 2026-12-18 修复，在分支 `fix/n1-n3-control-plane-integrity`，未合入、未推送，见审计报告 10.12）。UDS 回归用测试替身注入对端身份，真实 `SO_PEERCRED` 路径由 `p2_factory_real_mcp` 覆盖。
 - [ ] `kill -9 factoryd` 重启后，空间/工单/资产/审计记录 100% 无损恢复（WAL 截断容忍 + 未压缩恢复实测通过）。
   - 审计判定：恢复测试是单元测试里 `drop` 服务，不是 `kill -9` 真实进程，且只校验一个空间。11 处 WAL 写入错误被忽略，快照损坏时静默清空，工具授权与审计列表不持久化（H1）。
   - 复核判定（`54704d2`）：部分达成。C3 把门禁状态与退出记录写进 WAL，C4 让重放时被拒的记录带行号记日志；仍没有测试杀过 factoryd 进程，20 处 WAL 写入里 14 处吞掉错误，快照损坏仍静默清空，工具授权与审计列表仍不持久化（H1）。
