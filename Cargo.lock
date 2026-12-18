@@ -369,6 +369,7 @@ dependencies = [
 name = "rongos-toolsvc"
 version = "0.3.0"
 dependencies = [
+ "abi",
  "factory-toolbus",
  "libc",
  "serde",
