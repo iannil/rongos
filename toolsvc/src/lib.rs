@@ -1,10 +1,11 @@
 //! rongos-toolsvc：给 factoryd 调用的本地 MCP 工具服务。
 //!
-//! 三个模块各管一件事：`auth` 负责 Bearer 令牌，`http` 是手写的最小 HTTP/1.1
-//! 服务端，`mcp` 负责 JSON-RPC 会话与工具调用。
+//! 四个模块各管一件事：`auth` 负责 Bearer 令牌，`http` 是手写的最小 HTTP/1.1
+//! 服务端，`mcp` 负责 JSON-RPC 会话与工具调用，`kb` 是知识库全文检索后端。
 
 pub mod auth;
 pub mod http;
+pub mod kb;
 pub mod mcp;
 
 /// 本服务的版本号。

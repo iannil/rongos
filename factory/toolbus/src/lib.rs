@@ -13,7 +13,7 @@ pub mod mcp_http;
 pub mod pathconf;
 pub mod proxy;
 pub mod schema;
-pub mod sha256;
+pub use abi::sha256;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]

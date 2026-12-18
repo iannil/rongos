@@ -3,6 +3,7 @@
 
 use factory_toolbus::mcp_http::{HttpRequest, HttpResponse, HttpTransport, McpHttpClient, TransportError};
 use factory_toolbus::proxy::ToolExecError;
+use rongos_toolsvc::kb::{Kb, KbTool, Limits};
 use rongos_toolsvc::mcp::{Tool, ToolSpec};
 use rongos_toolsvc::{http, App};
 use serde_json::{json, Value};
@@ -148,6 +149,49 @@ fn probe_lists_registered_tools() {
     assert_eq!(name, "rongos-toolsvc");
     assert_eq!(tools, ["echo".to_string()].into_iter().collect());
     assert_eq!(app.sessions.len(), 0, "探活结束后会话也应被回收");
+}
+
+#[test]
+fn kb_search_over_the_wire_returns_ranked_hits() {
+    let base = std::env::temp_dir().join(format!("rongos-kb-wire-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let index = base.join("index");
+    std::fs::create_dir_all(&root).expect("建 root");
+    std::fs::create_dir_all(&index).expect("建 index");
+    std::fs::write(root.join("policy.md"), "Agents run with zero egress by default.\n").expect("写文档");
+    std::fs::write(root.join("notes.md"), "The build uses a pinned toolchain.\n").expect("写文档");
+
+    let kb = Arc::new(Kb::open(&root, &index, Limits::default()).expect("打开知识库"));
+    let app = Arc::new(App::new(TOKEN.to_string()).with_tool(Box::new(KbTool::new(kb))));
+    let client = McpHttpClient::new(LoopbackTransport {
+        app: Arc::clone(&app),
+    });
+
+    let result = client
+        .call_tool(
+            URL,
+            Some(TOKEN),
+            "kb_search",
+            &json!({ "query": "zero egress", "top_k": 5 }),
+            Duration::from_secs(5),
+        )
+        .expect("调用应成功");
+    assert_eq!(result["isError"], json!(false));
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("content[0].text 应是字符串");
+    let payload: Value = serde_json::from_str(text).expect("text 应是 JSON");
+    assert_eq!(payload["hits"][0]["path"], json!("policy.md"));
+    assert_eq!(payload["hits"][0]["matched_terms"], json!(2));
+    assert_eq!(payload["total_docs"], json!(2));
+    let revision = payload["index_revision"]
+        .as_str()
+        .expect("index_revision 应是字符串");
+    assert_eq!(revision.len(), 64);
+    assert!(revision.chars().all(|c| c.is_ascii_hexdigit()));
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]

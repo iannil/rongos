@@ -1,5 +1,6 @@
 //! rongos-toolsvc 入口：解析参数、加载令牌、检查目录、绑定端口并进入服务循环。
 
+use rongos_toolsvc::kb::{Kb, KbTool, Limits};
 use rongos_toolsvc::{auth, http, App};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -71,6 +72,14 @@ fn main() {
         std::process::exit(1);
     }
 
+    let kb = match Kb::open(&args.kb_root, &args.kb_index, Limits::default()) {
+        Ok(kb) => Arc::new(kb),
+        Err(e) => {
+            eprintln!("rongos-toolsvc: {e}");
+            std::process::exit(1);
+        }
+    };
+
     let listener = match TcpListener::bind(&args.listen) {
         Ok(listener) => listener,
         Err(e) => {
@@ -84,8 +93,7 @@ fn main() {
     };
     eprintln!("rongos-toolsvc: listening on {addr}");
 
-    // 本任务不注册任何工具；KB 工具由后续任务接入
-    let app = Arc::new(App::new(token));
+    let app = Arc::new(App::new(token).with_tool(Box::new(KbTool::new(kb))));
     if let Err(e) = http::serve(listener, app) {
         eprintln!("rongos-toolsvc: 服务循环出错: {e}");
         std::process::exit(1);

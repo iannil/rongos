@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
+pub mod sha256;
+
 pub type Aid = u32;
 
 /// errno 对齐(未来内核语义)
