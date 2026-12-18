@@ -10,7 +10,7 @@
 
 ## 1. 结论
 
-**复核结论（基线 `54704d2`，详见第 10 节）**：仍是 NO-GO。C1–C4 四个阻断级缺陷已关闭；路线图 14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 仍在，另有三处新发现（N1–N3）；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复，在分支 `fix/h3-http-connection-limits` 上，未合入、未推送，见 10.11。
+**复核结论（基线 `54704d2`，详见第 10 节）**：仍是 NO-GO。C1–C4 四个阻断级缺陷已关闭；路线图 14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 仍在，另有三处新发现（N1–N3）；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复并合入本地 `master`（`c7a27c1`，未推送），见 10.11。
 
 **首轮结论（基线 `63ff042`）**：应用层未达到生产就绪。`factory/*` 是一套能跑通端到端演示的原型：五态流水线、DEEP 审批门禁，Tool Proxy、Web 门户都有真实进程参与的集成测试，本机 19 个单元测试全部通过。但它存在三个阻断级安全缺陷，持久化与并发方面有多处高危问题，运维交付（P6）完全未开始。路线图 P1–P5 的勾选与代码实际能力不符，已按本报告修订。
 
@@ -290,7 +290,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 
 ### 10.1 结论
 
-**仍是 NO-GO。** 控制面认证、审批门禁、组装路径的修复是真的，四个阻断级缺陷已不存在。但按路线图的发版铁律，14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 仍在；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复，在分支 `fix/h3-http-connection-limits` 上，未合入、未推送，见 10.11。差距不是“再补几个洞”：P3 的真实工具链、P4 的门户、P5 的可启动固件与部署引擎、P6 的安装、压测、红队都尚未实现。
+**仍是 NO-GO。** 控制面认证、审批门禁、组装路径的修复是真的，四个阻断级缺陷已不存在。但按路线图的发版铁律，14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H5 仍在；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复并合入本地 `master`（`cb853ba`，未推送），见 10.10；H3 已于 2026-12-18 修复并合入本地 `master`（`c7a27c1`，未推送），见 10.11。差距不是“再补几个洞”：P3 的真实工具链、P4 的门户、P5 的可启动固件与部署引擎、P6 的安装、压测、红队都尚未实现。
 
 ### 10.2 范围与方法
 
@@ -328,7 +328,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 |---|---|---|
 | H1 | 已修（已合入本地 `master` `d9b267c`，未推送；见 10.9） | 复核时的位置：`factory/core/src/wal.rs:127`（快照损坏静默清空）；`factory/daemon/src/lib.rs:915` 等 14 处（吞掉 WAL 写入错误，首轮为 11 处）；`factory/toolbus/src/proxy.rs:348`（工具授权只在内存） |
 | H2 | 已修（已合入本地 `master` `cb853ba`，未推送；见 10.10） | 复核时的位置：stdio 超时与杀进程组已加（`factory/toolbus/src/proxy.rs:129`，默认 30 秒）；工具调用仍在全局服务锁内（`factory/daemon/src/main.rs:115`） |
-| H3 | 已修（在分支 `fix/h3-http-connection-limits`，未合入、未推送；见 10.11） | 复核时的位置：HTTP 认证与门户转义已修；连接无读超时（`factory/daemon/src/http.rs:20`）、每连接一线程且无上限（`factory/daemon/src/http.rs:124`）仍在 |
+| H3 | 已修（已合入本地 `master` `c7a27c1`，未推送；见 10.11） | 复核时的位置：HTTP 认证与门户转义已修；连接无读超时（`factory/daemon/src/http.rs:20`）、每连接一线程且无上限（`factory/daemon/src/http.rs:124`）仍在 |
 | H4 | 已修 | 四项均已强制 |
 | H5 | 仍在 | 配额只是单 Agent 上限，没有部门预算池与派发前余额校验（`factory/daemon/src/lib.rs:1046`） |
 
@@ -366,7 +366,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 ### 10.8 发布前门槛（按顺序）
 
 1. H1：快照损坏报错而不是清空；处理 WAL 写入错误；工具授权与审计列表持久化；用真实 `kill -9` 做恢复测试。—— 已修（已合入本地 `master` `d9b267c`，未推送），见 10.9。
-2. H2、H3：工具调用移出全局服务锁；HTTP 连接加超时与线程上限。—— H2 已修（已合入本地 `master` `cb853ba`，未推送），见 10.10；H3 已修（在分支 `fix/h3-http-connection-limits`，未合入、未推送），见 10.11。
+2. H2、H3：工具调用移出全局服务锁；HTTP 连接加超时与线程上限。—— H2 已修（已合入本地 `master` `cb853ba`，未推送），见 10.10；H3 已修（已合入本地 `master` `c7a27c1`，未推送），见 10.11。
 3. N1–N3：`GovernanceCheck` 的审计记录用认证身份；`tools.d` 加载失败拒绝启动；`SpaceArchive` 在查询失败时拒绝归档。
 4. P1-1：补一次特权容器的 EROFS 实测并存档。
 5. P2：开沙箱跑一遍，跨 agentd 重启续跑，替换脚本上游。
@@ -448,7 +448,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 
 ### 10.11 H3 修复（2026-12-18）
 
-分支 `fix/h3-http-connection-limits`，基线本地 `master` `6be974f`；**尚未合入本地 `master`，未推送 origin**。计划 `docs/superpowers/plans/2026-12-18-rongos-h3-http-connection-limits.md`；没有独立规格文件，设计在对话里经用户批准，要点写在计划的 Global Constraints 里。
+原分支 `fix/h3-http-connection-limits`，基线本地 `master` `6be974f`，7 个提交；已快进合入本地 `master`（`c7a27c1`），分支已删除，未推送 origin。计划 `docs/superpowers/plans/2026-12-18-rongos-h3-http-connection-limits.md`；没有独立规格文件，设计在对话里经用户批准，要点写在计划的 Global Constraints 里。
 
 10.8 第 2 项里属于 H3 的要求逐条对应：
 
@@ -468,7 +468,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 - 等待健康探测门闩的探测超过 4 个时返回 `EAGAIN`。
 - 另有两处不在上面四条里、但同属这一轮：读端不读的连接 10 秒后丢掉响应（此前线程永久阻塞）；起线程失败时记一行日志并继续接入（此前 `thread::spawn` 失败会 panic，HTTP 接入循环静默死掉或进程退出）。
 
-评审与验证：四个任务的任务级评审均为 0 Critical、0 Important，14 条 Minor 全部延后。整分支终审 0 Critical、0 Important、7 Minor，判定可合入；14 条延后 Minor 逐条裁定均可保留。验证：macOS 本机 `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline` 164 通过、0 失败、0 警告；容器 `make test-cargo` `exit=0`，268 通过、0 失败、2 忽略（日志 `docs/superpowers/audits/evidence/h3-fix-make-test-cargo-2026-12-18.log`，与代码同一个提交）。真实进程测试 `factory/daemon/tests/h3_connection_limits.rs`（4 条）在 macOS 与 Linux 容器都跑。
+评审与验证：四个任务的任务级评审均为 0 Critical、0 Important，14 条 Minor 全部延后。整分支终审 0 Critical、0 Important、7 Minor，判定可合入；14 条延后 Minor 逐条裁定均可保留。验证：macOS 本机 `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline` 164 通过、0 失败、0 警告；容器 `make test-cargo` `exit=0`，268 通过、0 失败、2 忽略（日志 `docs/superpowers/audits/evidence/h3-fix-make-test-cargo-2026-12-18.log`，与代码同一个提交）。真实进程测试 `factory/daemon/tests/h3_connection_limits.rs`（4 条）在 macOS 与 Linux 容器都跑。合并到本地 `master` 后重跑同一命令，164 通过、0 失败、0 警告。
 
 残余风险：
 
