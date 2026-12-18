@@ -1053,21 +1053,26 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         message: format!("空间不存在: {space_id}"),
                     };
                 }
-                // 归档前校验底座无该空间活体 Agent
-                if let Ok(live) = self.runtime.list() {
-                    let active: Vec<Aid> = live
-                        .iter()
-                        .filter(|a| {
-                            a.labels.get("rongos.space").map(String::as_str) == Some(space_id.as_str())
-                        })
-                        .map(|a| a.aid)
-                        .collect();
-                    if !active.is_empty() {
+                // 归档前校验底座无该空间活体 Agent；查不到就拒绝，不能跳过校验
+                let live = match self.runtime.list() {
+                    Ok(live) => live,
+                    Err(e) => {
                         return FactoryResponse::Err {
                             code: abi::EAGAIN,
-                            message: format!("空间 {space_id} 仍有活体 Agent {active:?}，禁止归档"),
+                            message: format!("无法确认空间 {space_id} 是否仍有活体 Agent（底座查询失败: {e}），拒绝归档"),
                         };
                     }
+                };
+                let active: Vec<Aid> = live
+                    .iter()
+                    .filter(|a| a.labels.get("rongos.space").map(String::as_str) == Some(space_id.as_str()))
+                    .map(|a| a.aid)
+                    .collect();
+                if !active.is_empty() {
+                    return FactoryResponse::Err {
+                        code: abi::EAGAIN,
+                        message: format!("空间 {space_id} 仍有活体 Agent {active:?}，禁止归档"),
+                    };
                 }
                 self.spaces.spaces.remove(&space_id);
                 if let Err(msg) = self.persist_wal(&FactoryWalOp::SpaceArchive { space_id }) {
@@ -3267,6 +3272,114 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let svc = mk_svc(&dir);
         assert!(svc.tools.list().is_empty(), "目录不存在视为未配置工具");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `list()` 返回固定结果的底座替身；其余方法委托给 `MockRuntimeClient`。
+    struct FixedListRuntime {
+        inner: MockRuntimeClient,
+        list_result: Result<Vec<abi::AgentInfo>, String>,
+    }
+
+    impl RuntimeClient for FixedListRuntime {
+        fn spawn(&self, spec: &abi::AgentSpec) -> Result<abi::Aid, String> {
+            self.inner.spawn(spec)
+        }
+        fn suspend(&self, aid: abi::Aid, deep: bool) -> Result<(), String> {
+            self.inner.suspend(aid, deep)
+        }
+        fn resume(&self, aid: abi::Aid) -> Result<(), String> {
+            self.inner.resume(aid)
+        }
+        fn kill_tree(&self, aid: abi::Aid) -> Result<(), String> {
+            self.inner.kill_tree(aid)
+        }
+        fn info(&self, aid: abi::Aid) -> Result<abi::AgentInfo, String> {
+            self.inner.info(aid)
+        }
+        fn list(&self) -> Result<Vec<abi::AgentInfo>, String> {
+            self.list_result.clone()
+        }
+        fn logs(&self, aid: abi::Aid, tail_lines: usize) -> Result<String, String> {
+            self.inner.logs(aid, tail_lines)
+        }
+        fn wait(&self, aid: abi::Aid) -> Result<abi::ExitStatus, String> {
+            self.inner.wait(aid)
+        }
+    }
+
+    fn svc_with_list(
+        dir: &Path,
+        list_result: Result<Vec<abi::AgentInfo>, String>,
+    ) -> FactoryService<FixedListRuntime, MockExec> {
+        FactoryService::with_executor(
+            FixedListRuntime { inner: MockRuntimeClient::default(), list_result },
+            MockExec,
+            dir.join("factory.state.json"),
+            dir.join("audit.jsonl"),
+            dir.join("spaces"),
+            dir.join("tools.d"),
+            dir.join("shared"),
+            dir.join("workspaces"),
+        )
+        .expect("测试目录状态可加载")
+    }
+
+    fn agent_in_space(aid: abi::Aid, space_id: &str) -> abi::AgentInfo {
+        abi::AgentInfo {
+            aid,
+            parent: 0,
+            name: format!("mock-{aid}"),
+            state: abi::AgentState::Running,
+            quota: abi::Quota::unspecified(),
+            pid: None,
+            exit: None,
+            labels: BTreeMap::from([("rongos.space".to_string(), space_id.to_string())]),
+        }
+    }
+
+    #[test]
+    fn space_archive_refuses_while_the_runtime_cannot_be_queried() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 底座查询失败：拒绝归档，空间仍在
+        let mut svc = svc_with_list(&dir, Err("agentd 不可达".into()));
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sample_space("dept-x"))),
+            FactoryResponse::Ok
+        ));
+        let refused = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceArchive { space_id: "dept-x".into() },
+        );
+        assert!(
+            matches!(refused, FactoryResponse::Err { code, ref message } if code == abi::EAGAIN && message.contains("agentd 不可达")),
+            "{refused:?}"
+        );
+        assert!(svc.spaces.get("dept-x").is_some(), "拒绝归档后空间必须仍在");
+        drop(svc);
+
+        // 底座可达且该空间有活体 Agent：仍然拒绝
+        let mut svc = svc_with_list(&dir, Ok(vec![agent_in_space(7, "dept-x")]));
+        let busy = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceArchive { space_id: "dept-x".into() },
+        );
+        assert!(matches!(busy, FactoryResponse::Err { code, .. } if code == abi::EAGAIN), "{busy:?}");
+        assert!(svc.spaces.get("dept-x").is_some());
+        drop(svc);
+
+        // 底座可达且无活体 Agent：放行
+        let mut svc = svc_with_list(&dir, Ok(vec![]));
+        let ok = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceArchive { space_id: "dept-x".into() },
+        );
+        assert!(matches!(ok, FactoryResponse::Ok), "{ok:?}");
+        assert!(svc.spaces.get("dept-x").is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
