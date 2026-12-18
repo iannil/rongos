@@ -119,6 +119,14 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
     let model = env_required("P2_UPSTREAM_MODEL");
     let api_key = env_required("P2_UPSTREAM_KEY");
 
+    // 本测试会清空硬编码的 checkpoint 根目录：必须由门禁命令显式确认在独占容器里运行
+    assert_eq!(
+        std::env::var("P2_ALLOW_CHECKPOINT_WIPE").ok().as_deref(),
+        Some("1"),
+        "本测试会清空 {CHECKPOINT_ROOT}，必须在独占容器里运行并设 P2_ALLOW_CHECKPOINT_WIPE=1"
+    );
+    eprintln!("p2_sandbox: upstream={upstream_url} model={model}");
+
     // checkpoint 根目录硬编码在 agentd 里，没有环境变量可改：清空它，本测试必须独占容器
     let _ = std::fs::remove_dir_all(CHECKPOINT_ROOT);
     std::fs::create_dir_all(CHECKPOINT_ROOT).expect("创建 checkpoint 根目录");
@@ -270,6 +278,7 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
         }
         other => panic!("Advance 到 ArchDesign 失败: {other:?}"),
     };
+    assert_sandboxed(aid2);
     // 等 worker 开始输出（真实模型已在流式返回），最多等 30 秒；随后立刻暂停
     for _ in 0..1500 {
         if librongos::logs(aid2, 5).map(|s| !s.trim().is_empty()).unwrap_or(false) {
@@ -277,9 +286,14 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    // 暂停前一刻复查：模型可能已经答完，此时失败原因是"没能在途构造挂起"，不是挂起本身
     let running = librongos::info(aid2).expect("aid2 状态可读");
-    assert!(running.pid.is_some(), "暂停前 aid={aid2} 应仍在运行（state={:?}）", running.state);
-    assert_sandboxed(aid2);
+    let logs_now = librongos::logs(aid2, 5).unwrap_or_default();
+    assert!(
+        running.pid.is_some() && !logs_now.contains("[worker] done"),
+        "模型答得太快，aid={aid2} 已不在推理途中，未能构造在途挂起（state={:?}）",
+        running.state
+    );
     assert!(matches!(
         call(
             root,
@@ -302,7 +316,10 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(deeply_suspended, "aid={aid2} 应真实进入 SUSPENDED deep=1 且释放进程");
+    if !deeply_suspended {
+        let state = librongos::info(aid2).ok().map(|i| i.state);
+        panic!("aid={aid2} 应真实进入 SUSPENDED deep=1 且释放进程（当前 state={state:?}；Suspended{{deep:false}} 表示 5 秒内没等到 worker 响应 SIGUSR1，退化成了浅挂起）");
+    }
 
     // 跨 agentd 重启：kill -9 后用同样的环境拉起新进程
     let aid2_dir = Path::new(CHECKPOINT_ROOT).join(aid2.to_string());
@@ -340,6 +357,8 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
         matches!(resumed, FactoryResponse::Workflow(ref item) if matches!(item.status, WorkItemStatus::Running { aid } if aid == aid2)),
         "{resumed:?}"
     );
+    // 续跑进程由重启后的 agentd 拉起，同样必须在沙箱里
+    assert_sandboxed(aid2);
     wait_exit("wf-sbx-1", aid2);
     assert_eq!(exit_code("wf-sbx-1", aid2), Some(0), "aid2 应从 checkpoint 续跑后正常退出");
     let aid2_logs = librongos::logs(aid2, 200).unwrap_or_default();
@@ -365,6 +384,7 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
         }
         other => panic!("Architect 审批失败: {other:?}"),
     };
+    assert_sandboxed(aid3);
     wait_exit("wf-sbx-1", aid3);
     assert_eq!(exit_code("wf-sbx-1", aid3), Some(0));
 
@@ -379,6 +399,7 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
         }
         other => panic!("Stage 4 失败: {other:?}"),
     };
+    assert_sandboxed(aid4);
     wait_exit("wf-sbx-1", aid4);
     assert_eq!(exit_code("wf-sbx-1", aid4), Some(0));
 
@@ -393,6 +414,7 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
         }
         other => panic!("Stage 5 失败: {other:?}"),
     };
+    assert_sandboxed(aid5);
     wait_exit("wf-sbx-1", aid5);
     assert_eq!(exit_code("wf-sbx-1", aid5), Some(0));
 
@@ -409,7 +431,8 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
     // 五个阶段都以"无工具调用的一轮真实回答"正常结束
     for aid in [aid1, aid2, aid3, aid4, aid5] {
         let logs = librongos::logs(aid, 200).unwrap_or_default();
-        assert!(logs.contains("[worker] done"), "aid={aid} 应以无工具调用的一轮回答正常结束，日志:\n{logs}");
+        assert!(!logs.contains("[worker step="), "aid={aid} 不应调用任何工具，日志:\n{logs}");
+        assert!(logs.contains("[worker] done steps=1 "), "aid={aid} 应以一轮无工具调用的回答正常结束，日志:\n{logs}");
     }
 
     // 网关账本：真实模型的全部 Token 都归到 dept-sbx
@@ -420,6 +443,12 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
     let view = factory_core::budget::read_budget_view(&ledger_path).expect("网关账本可读");
     assert_eq!(view.space_tokens.len(), 1, "全部 Token 应归到 dept-sbx: {:?}", view.space_tokens);
     assert_eq!(view.space_tokens.get("dept-sbx"), Some(&total));
+    assert_eq!(
+        view.used_by_aid.values().sum::<u64>(),
+        total,
+        "每个 Agent 的用量都应归到 dept-sbx（aid → 用量: {:?}）",
+        view.used_by_aid
+    );
     eprintln!("p2_sandbox: ledger dept-sbx tokens={total}");
 
     agentd.kill();
