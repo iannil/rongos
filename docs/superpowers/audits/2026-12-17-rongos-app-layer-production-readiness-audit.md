@@ -10,7 +10,7 @@
 
 ## 1. 结论
 
-**复核结论（基线 `54704d2`，详见第 10 节）**：仍是 NO-GO。C1–C4 四个阻断级缺陷已关闭；路线图 14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H2（全局锁）、H3（连接）、H5 仍在，另有三处新发现（N1–N3）；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9。
+**复核结论（基线 `54704d2`，详见第 10 节）**：仍是 NO-GO。C1–C4 四个阻断级缺陷已关闭；路线图 14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H3（连接）、H5 仍在，另有三处新发现（N1–N3）；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复，在分支 `fix/h2-tool-call-outside-lock` 上，未合入、未推送，见 10.10。
 
 **首轮结论（基线 `63ff042`）**：应用层未达到生产就绪。`factory/*` 是一套能跑通端到端演示的原型：五态流水线、DEEP 审批门禁，Tool Proxy、Web 门户都有真实进程参与的集成测试，本机 19 个单元测试全部通过。但它存在三个阻断级安全缺陷，持久化与并发方面有多处高危问题，运维交付（P6）完全未开始。路线图 P1–P5 的勾选与代码实际能力不符，已按本报告修订。
 
@@ -290,7 +290,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 
 ### 10.1 结论
 
-**仍是 NO-GO。** 控制面认证、审批门禁、组装路径的修复是真的，四个阻断级缺陷已不存在。但按路线图的发版铁律，14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H2（全局锁）、H3（连接）、H5 仍在；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9。差距不是“再补几个洞”：P3 的真实工具链、P4 的门户、P5 的可启动固件与部署引擎、P6 的安装、压测、红队都尚未实现。
+**仍是 NO-GO。** 控制面认证、审批门禁、组装路径的修复是真的，四个阻断级缺陷已不存在。但按路线图的发版铁律，14 个门禁里 6 个字面达成、4 个部分达成、4 个未达成，P6 未开始；高危项 H3（连接）、H5 仍在；H1 已于 2026-12-18 关闭并合入本地 `master`（`d9b267c`，未推送），见 10.9；H2 已于 2026-12-18 修复，在分支 `fix/h2-tool-call-outside-lock` 上，未合入、未推送，见 10.10。差距不是“再补几个洞”：P3 的真实工具链、P4 的门户、P5 的可启动固件与部署引擎、P6 的安装、压测、红队都尚未实现。
 
 ### 10.2 范围与方法
 
@@ -327,7 +327,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 | 编号 | 复核状态 | 位置 |
 |---|---|---|
 | H1 | 已修（已合入本地 `master` `d9b267c`，未推送；见 10.9） | 复核时的位置：`factory/core/src/wal.rs:127`（快照损坏静默清空）；`factory/daemon/src/lib.rs:915` 等 14 处（吞掉 WAL 写入错误，首轮为 11 处）；`factory/toolbus/src/proxy.rs:348`（工具授权只在内存） |
-| H2 | 部分修复 | stdio 超时与杀进程组已加（`factory/toolbus/src/proxy.rs:129`，默认 30 秒）；工具调用仍在全局服务锁内（`factory/daemon/src/main.rs:115`） |
+| H2 | 已修（在分支 `fix/h2-tool-call-outside-lock`，未合入、未推送；见 10.10） | 复核时的位置：stdio 超时与杀进程组已加（`factory/toolbus/src/proxy.rs:129`，默认 30 秒）；工具调用仍在全局服务锁内（`factory/daemon/src/main.rs:115`） |
 | H3 | 部分修复 | HTTP 认证与门户转义已修；连接无读超时（`factory/daemon/src/http.rs:20`）、每连接一线程且无上限（`factory/daemon/src/http.rs:124`）仍在 |
 | H4 | 已修 | 四项均已强制 |
 | H5 | 仍在 | 配额只是单 Agent 上限，没有部门预算池与派发前余额校验（`factory/daemon/src/lib.rs:1046`） |
@@ -366,7 +366,7 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 ### 10.8 发布前门槛（按顺序）
 
 1. H1：快照损坏报错而不是清空；处理 WAL 写入错误；工具授权与审计列表持久化；用真实 `kill -9` 做恢复测试。—— 已修（已合入本地 `master` `d9b267c`，未推送），见 10.9。
-2. H2、H3：工具调用移出全局服务锁；HTTP 连接加超时与线程上限。
+2. H2、H3：工具调用移出全局服务锁；HTTP 连接加超时与线程上限。—— H2 已修（在分支 `fix/h2-tool-call-outside-lock`，未合入、未推送），见 10.10；H3 未动。
 3. N1–N3：`GovernanceCheck` 的审计记录用认证身份；`tools.d` 加载失败拒绝启动；`SpaceArchive` 在查询失败时拒绝归档。
 4. P1-1：补一次特权容器的 EROFS 实测并存档。
 5. P2：开沙箱跑一遍，跨 agentd 重启续跑，替换脚本上游。
@@ -408,3 +408,40 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 - 真实进程测试里 factoryd 与测试同 uid 运行；Tool Proxy 黑盒只在 Linux 容器门禁里跑。
 
 偏离计划的一处：为让容器门禁重新编译通过，改了 agentd 的五个测试文件（`ad850c4`，只加 `.expect(...)`），agentd 生产代码未动。
+
+### 10.10 H2 修复（2026-12-18）
+
+分支 `fix/h2-tool-call-outside-lock`，基线本地 `master` `18463dd`，12 个提交；未合入本地 `master`，未推送 origin。规格 `docs/superpowers/specs/2026-12-18-rongos-h2-tool-call-outside-lock-design.md`，计划 `docs/superpowers/plans/2026-12-18-rongos-h2-tool-call-outside-lock.md`。
+
+10.8 第 2 项里属于 H2 的要求逐条对应：
+
+| 要求 | 现状 |
+|---|---|
+| 工具执行期间不持有全局服务锁 | 三段式：锁内准备（`begin_*` / `ToolProxyEngine::prepare`）、锁外执行（`PreparedCall::run`）、锁内记账（`finish_*`）；UDS 与 HTTP 两个生产入口改调 `handle_uds_unlocked` / `handle_http_unlocked` |
+| 健康探测期间不持有全局服务锁 | `begin_as` 只快照工具表，探测在锁外执行；同一时刻只允许一个探测在途（专用门闩，不是服务锁） |
+| 工具调用并发有上限 | 同时在途的 Agent `Invoke` 上限 16，超限拒绝（`EAGAIN`，审计 `deny_reason: "inflight_limit"`）；名额随 `PreparedCall` 走，丢弃即归还 |
+| 现有语义不变 | 停机即拒绝、失败即停、审计逐条落盘、授权与对端 pid 防伪、超时与错误码均不变 |
+
+唯一的行为变化：直接向 `handle_http` 传 `ToolProxy` 请求现在返回 `EPERM`（此前不做 pid 防伪就执行；`http.rs` 的路由不构造这种请求，经 HTTP 服务不可达）。
+
+终审与修复：整分支终审 0 Critical、1 Important、5 Minor。Important 是这轮改动自己引入的：健康探测移出锁后失去唯一的界限，而 `ToolHealthCheck` 只需 `MetricsRead` 权限（`EndUser` 就有），`mcp_stdio` 探测会拉起进程组做 30 秒握手。修复为按服务实例加专用门闩串行探测（`d506f45`），范围复审判定已解决、无新问题。任务级评审的 16 条 Minor 全部延后，终审判定分级正确。
+
+验证：macOS 本机 `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline` 149 通过、0 失败、0 警告；容器 `make test-cargo` `exit=0`，253 通过、0 失败、2 忽略（日志 `docs/superpowers/audits/evidence/h2-fix-make-test-cargo-2026-12-18.log`，树 `d506f45`）。真实进程测试 `factory/daemon/tests/h2_tool_call_real_process.rs` 只在容器门禁里跑。
+
+残余风险（规格 §6）：
+
+- 不取消在途调用：撤销或停机后，stdio 工具子进程最多再活约 32 秒。
+- 停机退出或 factoryd 被 `kill -9` 时，在途的 stdio 工具子进程成为孤儿：它们自成进程组，看门狗线程随 factoryd 消失。本轮不处理。
+- 工具进程仍在宿主以 factoryd 身份运行，未进沙箱。
+- 并发上限是常量 16，不读配置。`mcp_http` 打到同一服务时的并发由插件承受。
+- 健康探测不计入上限；同一时刻只允许一个健康探测在途（专用门闩，不占服务锁），并发探测不会同时拉起多个 stdio 探测进程。`mcp_http` 探测只校验 URL 格式，不发请求。
+- 真实进程测试只在 Linux 容器门禁里跑；macOS 取不到对端 pid，Tool Proxy 不可用。
+
+延后项（终审判定不阻断合入）：
+
+- `ToolProxyEngine.executor` 字段类型由 `E` 改为 `Arc<E>`（规格 §3.1 要求；仓内只有测试读它）。
+- 在途调用数没有可观测指标，撞上限时只有 `inflight_limit` 审计行和 Agent 侧的 `EAGAIN`。
+- 停机后打印的那行 stderr 在服务锁内写出（与既有 `halt()` 同形）。
+- 源码门禁是字面子串检查（规格 §5.1 第 6 条的形状）。
+- 真实进程测试在 panic 时不清理 factoryd 子进程，临时目录只进不出，子进程 stderr 不排空。
+- 门闩在 `finish_locked` 上的取用与中毒恢复没有测试覆盖；门闩测试的 300 毫秒窗口在调度延迟时可能空过。
