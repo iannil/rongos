@@ -65,3 +65,88 @@ pub fn load_token_file(path: &Path) -> Result<String, String> {
     }
     Ok(token.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_strings() {
+        assert!(constant_time_eq("tok", "tok"));
+        assert!(constant_time_eq("", ""), "两个空串相等");
+        assert!(constant_time_eq("带空格 的令牌", "带空格 的令牌"));
+        assert!(!constant_time_eq("tok", "tok1"), "长度不同直接 false");
+        assert!(!constant_time_eq("tok", "toK"), "同长度但有一个字节不同");
+        assert!(!constant_time_eq("abcdef", "abcdeg"), "只在末尾不同");
+        assert!(!constant_time_eq("tok", ""));
+    }
+
+    #[test]
+    fn bearer_token_accepts_only_the_bearer_scheme() {
+        assert_eq!(bearer_token(Some("Bearer tok")), Some("tok"));
+        assert_eq!(bearer_token(Some("bearer tok")), Some("tok"));
+        assert_eq!(bearer_token(Some("BEARER tok")), Some("tok"));
+        assert_eq!(bearer_token(Some("Basic tok")), None);
+        assert_eq!(bearer_token(Some("Bearer")), None, "没有空格也没有值");
+        assert_eq!(bearer_token(Some("Bearer ")), None, "值是空的");
+        assert_eq!(bearer_token(None), None, "没有这个头");
+
+        // 头值先去首尾空白，再查前缀
+        assert_eq!(bearer_token(Some("  Bearer tok \t")), Some("tok"));
+
+        // 前缀之后的文本原样保留，不再二次去空白
+        assert_eq!(bearer_token(Some("Bearer  tok")), Some(" tok"));
+        assert_eq!(bearer_token(Some("Bearer tok extra")), Some("tok extra"));
+    }
+
+    /// 不开套接字、不联网；按 uid 分支，任何 uid 下都应通过。
+    #[test]
+    fn load_token_file_rejects_unsafe_files() {
+        let path = std::env::temp_dir().join(format!("rongos-toolsvc-token-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "tok").unwrap();
+
+        // 权限检查排在属主检查之前：任何 uid 下 0644 都必须被拒
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        let err = load_token_file(&path).unwrap_err();
+        assert!(err.contains("0600"), "{err}");
+
+        // 目录不是普通文件
+        let dir = std::env::temp_dir().join(format!("rongos-toolsvc-token-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let err = load_token_file(&dir).unwrap_err();
+        assert!(err.contains("不是普通文件"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let oversized = "t".repeat(4097);
+        if unsafe { libc::geteuid() } == 0 {
+            assert_eq!(load_token_file(&path).unwrap(), "tok");
+
+            // 长度与内容检查排在属主检查之后：只有 root 才能走到它们
+            std::fs::write(&path, "").unwrap();
+            let err = load_token_file(&path).unwrap_err();
+            assert!(err.contains("为空或超过 4096 字节"), "空文件必须被拒: {err}");
+
+            std::fs::write(&path, &oversized).unwrap();
+            let err = load_token_file(&path).unwrap_err();
+            assert!(err.contains("为空或超过 4096 字节"), "超过 4096 字节必须被拒: {err}");
+
+            for content in ["to\nk", "to\tk"] {
+                std::fs::write(&path, content).unwrap();
+                let err = load_token_file(&path).unwrap_err();
+                assert!(err.contains("令牌文件内容非法"), "{content:?} 应被拒: {err}");
+            }
+        } else {
+            // 非 root：测试自己建的文件就属于本进程，属主检查过得去，
+            // 所以这里只断言不合规的输入都被拒，不绑定具体是哪条错误
+            for content in ["", oversized.as_str(), "to\nk", "to\tk"] {
+                std::fs::write(&path, content).unwrap();
+                assert!(load_token_file(&path).is_err(), "非 root 下 {content:?} 也必须被拒");
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+}

@@ -653,6 +653,34 @@ mod tests {
     }
 
     #[test]
+    fn tools_call_without_arguments_passes_empty_object() {
+        let app = app().with_tool(Box::new(StubTool {
+            name: "alpha",
+            description: "甲",
+            fail: false,
+        }));
+        let session = open_session(&app);
+        // 不带 arguments：工具拿到的是空对象，结果是正常的成功形状
+        let resp = post(
+            &app,
+            Some(&session),
+            &rpc(2, "tools/call", json!({ "name": "alpha" })),
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            body_json(&resp),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "content": [ { "type": "text", "text": r#"{"echo":{}}"# } ],
+                    "isError": false
+                }
+            })
+        );
+    }
+
+    #[test]
     fn valid_notification_is_202_with_empty_body() {
         let app = app();
         let session = open_session(&app);
