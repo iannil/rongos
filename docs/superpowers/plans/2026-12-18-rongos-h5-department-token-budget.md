@@ -461,7 +461,7 @@ pub fn department_members(spaces: &SpaceStore, budgets: &BudgetStore, department
     let mut out: BTreeSet<String> = spaces
         .spaces
         .keys()
-        .filter(|id| spaces.department_of(id).as_deref() == Ok(department))
+        .filter(|id| spaces.department_of(id.as_str()).as_deref() == Ok(department))
         .cloned()
         .collect();
     out.extend(
@@ -1314,7 +1314,7 @@ Expected: 编译错误（`SpaceSetBudget`、`SpaceBudget`、`check_budget`、`bu
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `cargo test -p factory-core -p factory-toolbus -p factoryd -p agent-worker --offline`
-Expected: 全部通过，输出无 `warning`。本任务新增 13 条测试通过。
+Expected: 全部通过，输出无 `warning`。本任务新增 14 条测试通过。
 
 - [ ] **Step 5: 提交**
 
