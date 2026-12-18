@@ -1082,6 +1082,20 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         message: format!("空间不存在: {space_id}"),
                     };
                 }
+                // 有子空间先拒绝：归档父空间会让子空间成孤儿，它们的消耗将不计入任何部门池
+                let children: Vec<String> = self
+                    .spaces
+                    .spaces
+                    .values()
+                    .filter(|sp| sp.parent_id.as_deref() == Some(space_id.as_str()))
+                    .map(|sp| sp.id.clone())
+                    .collect();
+                if !children.is_empty() {
+                    return FactoryResponse::Err {
+                        code: abi::EAGAIN,
+                        message: format!("空间 {space_id} 仍有子空间 {children:?}，禁止归档"),
+                    };
+                }
                 // 归档前校验底座无该空间活体 Agent；查不到就拒绝，不能跳过校验
                 let live = match self.runtime.list() {
                     Ok(live) => live,
@@ -3778,6 +3792,31 @@ mod tests {
         let ok = svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(project_space("proj-a", "dept-x")));
         assert!(matches!(ok, FactoryResponse::Ok), "{ok:?}");
         assert_eq!(svc.spaces.get("proj-a").unwrap().parent_id.as_deref(), Some("dept-x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_space_with_child_spaces_cannot_be_archived() {
+        let (dir, mut svc, _ws) = budget_env("h5-children");
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(project_space("proj-a", "dept-x"))),
+            FactoryResponse::Ok
+        ));
+        let refused = svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceArchive { space_id: "dept-x".into() });
+        match &refused {
+            FactoryResponse::Err { code, message } => {
+                assert_eq!(*code, abi::EAGAIN);
+                assert!(message.contains("proj-a"), "{message}");
+            }
+            other => panic!("有子空间时应拒绝归档，得到 {other:?}"),
+        }
+        assert!(svc.spaces.get("dept-x").is_some(), "被拒的归档不得删空间");
+        assert!(svc.spaces.get("proj-a").is_some());
+        // 先归档叶子，再归档父空间
+        let leaf = svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceArchive { space_id: "proj-a".into() });
+        assert!(matches!(leaf, FactoryResponse::Ok), "{leaf:?}");
+        let parent = svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceArchive { space_id: "dept-x".into() });
+        assert!(matches!(parent, FactoryResponse::Ok), "{parent:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
