@@ -1,6 +1,6 @@
 //! H1 回归：状态损坏拒绝启动、持久化失败即停、授权与审计列表跨重启保留、监视线程重接。
 
-use factory_core::governance::{Action, ActorRole};
+use factory_core::governance::Action;
 use factory_core::roles::RoleKind;
 use factory_core::roles::Stage;
 use factory_core::runtime::{MockRuntimeClient, RuntimeClient};
@@ -460,8 +460,6 @@ fn audit_list_is_capped_at_the_memory_limit() {
         let resp = call(
             &svc,
             FactoryRequest::GovernanceCheck {
-                actor: "a".into(),
-                actor_role: ActorRole::Admin,
                 action: Action::SpaceManage,
                 target: format!("space:{i}"),
             },

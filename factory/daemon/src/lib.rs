@@ -145,8 +145,6 @@ pub enum FactoryRequest {
     ToolProxy(ToolProxyRequest),
     // —— 体制规制、定价分析、效能度量与运行侧三方工单 ——
     GovernanceCheck {
-        actor: String,
-        actor_role: ActorRole,
         action: Action,
         target: String,
     },
@@ -289,7 +287,8 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::PriceEstimate(_)
         | FactoryRequest::EfficiencyReport
         | FactoryRequest::AuditList => Some((Action::MetricsRead, "metrics".into())),
-        // GovernanceCheck 自行校验传入参数；ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
+        // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
+        // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
     }
 }
@@ -926,7 +925,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 code: abi::EPERM,
                 message: "Tool Proxy 只能经 UDS 调用".into(),
             }),
-            other => Deferred::Immediate(self.dispatch_inner(other, actor)),
+            other => Deferred::Immediate(self.dispatch_inner(other, actor, role)),
         }
     }
 
@@ -1031,7 +1030,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         Ok(canon)
     }
 
-    fn dispatch_inner(&mut self, req: FactoryRequest, actor: &str) -> FactoryResponse {
+    fn dispatch_inner(&mut self, req: FactoryRequest, actor: &str, role: ActorRole) -> FactoryResponse {
         match req {
             FactoryRequest::SpaceCreate(space) => {
                 if let Err(msg) = self.spaces.create(space.clone()) {
@@ -1180,12 +1179,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 message: "Tool Proxy 只能经 UDS 调用".into(),
             },
 
-            FactoryRequest::GovernanceCheck { actor, actor_role, action, target } => {
-                match authorize(actor_role, action) {
+            FactoryRequest::GovernanceCheck { action, target } => {
+                // 预检按认证身份裁决并落审计：请求里没有自称身份的空间。
+                match authorize(role, action) {
                     Ok(()) => {
                         if let Err(e) = self.record_audit(GovernanceAudit {
-                            actor,
-                            actor_role: Some(actor_role),
+                            actor: actor.into(),
+                            actor_role: Some(role),
                             action,
                             target,
                             allowed: true,
@@ -1197,8 +1197,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     }
                     Err(msg) => {
                         if let Err(e) = self.record_audit(GovernanceAudit {
-                            actor,
-                            actor_role: Some(actor_role),
+                            actor: actor.into(),
+                            actor_role: Some(role),
                             action,
                             target,
                             allowed: false,
@@ -3208,6 +3208,40 @@ mod tests {
 
         let bare = mk_svc(&dir).with_auth(&dir.join("missing.toml"), None).unwrap();
         assert!(bare.actors.is_empty() && bare.tokens.is_empty() && bare.tokens_path.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn governance_check_answers_for_the_authenticated_caller_only() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-govcheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut svc = mk_svc(&dir);
+        svc.actors = ActorDirectory::from_entries(vec![(1001, "dev-tom".into(), ActorRole::Developer)]).unwrap();
+
+        // Developer 无 SpaceManage 权限：按认证角色裁决，审计记认证身份
+        let denied = svc.handle_uds(
+            UdsCaller { uid: 1001, gid: 1001, pid: None },
+            FactoryRequest::GovernanceCheck { action: Action::SpaceManage, target: "space:dept-x".into() },
+        );
+        assert!(matches!(denied, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{denied:?}");
+        let last = svc.audits.last().expect("拒绝也要落审计");
+        assert_eq!(last.actor, "dev-tom");
+        assert_eq!(last.actor_role, Some(ActorRole::Developer));
+        assert_eq!(last.action, Action::SpaceManage);
+        assert_eq!(last.target, "space:dept-x");
+        assert!(!last.allowed);
+
+        // root（uid 0）恒为 Admin：放行，审计同样记认证身份
+        let ok = svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::GovernanceCheck { action: Action::SpaceManage, target: "space:dept-x".into() },
+        );
+        assert!(matches!(ok, FactoryResponse::Ok), "{ok:?}");
+        let last = svc.audits.last().expect("放行也要落审计");
+        assert_eq!(last.actor, "root");
+        assert_eq!(last.actor_role, Some(ActorRole::Admin));
+        assert!(last.allowed);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
