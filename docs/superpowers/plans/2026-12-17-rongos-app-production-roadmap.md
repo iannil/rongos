@@ -94,13 +94,16 @@ flowchart LR
 
 **阶段状态（2026-12-17 复核）**：部分达成。门禁 1、3 字面达成，门禁 2 部分达成；工程项 1 的子进程池、超时熔断、崩溃自愈仍未实现（stdio 超时已加）；工程项 3、4 未变。
 
+**阶段状态（2026-12-18 门禁 2 复测）**：门禁 2 的字面条件达成并存档；门禁 1、3 维持原判定。工程项 1 的子进程池、超时熔断、崩溃自愈仍未实现；工程项 3 的角色提示仍是一句话；工程项 4 的真实需求场景仍未跑。
+
 **P2 硬门禁（Go/No-Go）**：
 - [x] 至少 1 个真实 MCP Server（`mcp-fs-git`，完整 `initialize` → `notifications/initialized` → `tools/call`）经 `factoryd` UDS Tool Proxy（含真实 `SO_PEERCRED` 防伪）被真实 `worker` 成功调用（2026-12-17 `agentd/tests/p2_factory_real_mcp.rs` 在 Linux `aarch64` 实测通过）；
   - 审计判定：测试代码与声明一致，本轮未复跑。上游 LLM 是测试内的脚本 SSE 服务。
   - 复核判定（`54704d2`）：字面达成。存档日志通过；上游仍是测试内的脚本 SSE 服务；测试未设 `RONGOS_SANDBOX`，零外网未验证。
-- [ ] 真实 `agentd` + `gateway` + `factoryd` + `worker` 无 Mock 跑通完整五态闭环与 `DEEP` 跨重启审批续跑（2026-12-17 `agentd/tests/p2_workflow_deep_gate.rs` 在 Linux `aarch64` 实测通过：`SIGUSR1` 真实进入 `SUSPENDED deep=1` 且 `pid=None`、`Developer` 越权审批被 `EPERM` 拦截、`Architect` 审批 `resume` 输出 `resumed from checkpoint` 并串联跑通全部 5 态至 `Completed`）；
+- [x] 真实 `agentd` + `gateway` + `factoryd` + `worker` 无 Mock 跑通完整五态闭环与 `DEEP` 跨重启审批续跑（2026-12-17 `agentd/tests/p2_workflow_deep_gate.rs` 在 Linux `aarch64` 实测通过：`SIGUSR1` 真实进入 `SUSPENDED deep=1` 且 `pid=None`、`Developer` 越权审批被 `EPERM` 拦截、`Architect` 审批 `resume` 输出 `resumed from checkpoint` 并串联跑通全部 5 态至 `Completed`）；
   - 审计判定：五态闭环成立，但 resume 在同一 `agentd` 进程内完成，没有重启 `agentd`，“跨重启”未验证。测试未设 `RONGOS_SANDBOX=1`，零外网未验证。门禁由测试脚本显式触发，流程本身不强制（C3）。
   - 复核判定（`54704d2`）：部分达成。门禁已由流程强制（C3）：推进要求阶段 Agent 正常退出，门禁阶段转 `AwaitingApproval`。resume 仍在同一 agentd 进程内完成；未开沙箱；脚本上游；真实需求场景未跑。
+  - 复测（2026-12-18）：字面条件达成并已存档。新增 `agentd/tests/p2_deep_gate_sandbox_restart.rs`（`#[ignore]`，只在特权 aarch64 容器里单独跑）：agentd 是真实子进程并开 `RONGOS_SANDBOX=1` + `RONGOS_CGROUP=on`，六个 worker 进程（五个阶段加重启后的续跑进程）都位于独立网络命名空间、只有 `lo`、`Seccomp: 2`、`NoNewPrivs: 1`；`aid=2` DEEP 挂起后 `kill -9` agentd 并重启，重启后仍是 `SUSPENDED deep=1` 且 `pid=None`，Architect 审批后在新进程上 `resumed from checkpoint` 并正常退出，五态跑到 `Completed`；上游是本机 ollama 的 `qwen4:latest`，账本 5473 token 全部归到 `dept-sbx`。`docker run --rm --privileged --cgroupns=host --platform linux/arm64 …` `exit=0`（日志 `docs/superpowers/audits/evidence/p2-sandbox-deep-gate-2026-12-18.log`，提交 `b4d7d78`，树 `a8e1a20`）。勾选只针对门禁的字面条件；工程项 4 的真实需求场景（编码改文件、跑 `cargo test`）没有跑，五个阶段模型都没有调用工具（测试断言日志不含 `[worker step=` 且都是 `[worker] done steps=1`），`run_cmd` 虽被提供给 `ai-code` / `ai-test` 两个角色但未被调用；只在 aarch64 实测；factoryd 与 gateway 跑在测试进程内，只有 agentd 是独立进程。分支 `feat/p2-sandbox-deep-gate`，未合入本地 `master`、未推送。
 - [x] `gateway` 账本精确按 `rongos.space` 归集全流程真实 Token 消耗（`p2_factory_real_mcp` 与 `p2_workflow_deep_gate` 实测精确对账）。
   - 审计判定：对账逻辑成立。用量来自脚本上游的 `usage` 字段。
   - 复核判定（`54704d2`）：字面达成。用量来自脚本上游的 `usage` 字段。

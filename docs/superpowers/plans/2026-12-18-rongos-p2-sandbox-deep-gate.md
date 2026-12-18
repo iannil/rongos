@@ -511,6 +511,18 @@ git add agentd/tests/p2_deep_gate_sandbox_restart.rs
 git commit -m "test(agentd): add the sandboxed deep-gate test with a real agentd restart"
 ```
 
+**评审后修订（2026-12-18）**：任务级评审提出 2 条 Important、5 条 Minor，控制者逐条裁定为"修"。实现与上面 Step 1 的代码块在以下 7 处不同，以 `agentd/tests/p2_deep_gate_sandbox_restart.rs` 为准：
+
+1. 开头要求环境变量 `P2_ALLOW_CHECKPOINT_WIPE=1`，否则 panic（测试会清空硬编码的 `/var/lib/rongos/agents`，防止在非独占环境误删真实检查点）；Task 2 的门禁命令相应加了 `-e P2_ALLOW_CHECKPOINT_WIPE=1`。
+2. 证据行增加 `p2_sandbox: upstream=<URL> model=<模型名>`。
+3. 沙箱采样：`aid=2` 的采样挪到等输出之前；审批恢复后对续跑的 `aid=2` 再采样一次；`aid=3` / `aid=4` / `aid=5` 各采样一次。
+4. 暂停前一刻复查 pid 仍在且日志里没有 `[worker] done`，不满足时以"模型答得太快，未能构造在途挂起"的专用信息失败。
+5. DEEP 挂起失败信息区分 `Suspended{deep:false}`（5 秒内没等到 worker 响应 SIGUSR1，退化为浅挂起）。
+6. "无工具调用"改成真断言：日志不含 `[worker step=`，且含 `[worker] done steps=1 `。
+7. 账本对账补 `sum(used_by_aid) == total`（查出未归到空间的用量）。
+
+没有采纳的一条建议：给真实模型的流式加节流代理来把暂停窗口做成确定性。那会在网关与模型之间插入非模型组件，改变这条门禁"上游是真实模型"的含义，超出已确认的设计；残余竞态保留在"残余风险"里。
+
 ---
 
 ### Task 2: 在特权 aarch64 容器里跑门禁并存档（控制者执行，不派实现者）
@@ -545,13 +557,14 @@ LOG=docs/superpowers/audits/evidence/p2-sandbox-deep-gate-2026-12-18.log
   echo "docker_server=$(docker version --format '{{.Server.Version}}')"
   echo "image=$(docker image inspect rongos/build-arm64 --format '{{.Id}}')"
   echo "upstream_model=qwen4:latest"
-  echo "command: docker run --rm --privileged --cgroupns=host --platform linux/arm64 -v \$PWD:/w -v \$HOME/.cargo/registry:/usr/local/cargo/registry -w /w -e P2_UPSTREAM_URL=http://host.docker.internal:11434/v1/chat/completions -e P2_UPSTREAM_MODEL=qwen4:latest -e P2_UPSTREAM_KEY=ollama rongos/build-arm64 sh -c 'rustup target add aarch64-unknown-linux-musl && cargo build -p agent-worker --target aarch64-unknown-linux-musl --offline && cargo test -p agentd --target aarch64-unknown-linux-musl --offline --test p2_deep_gate_sandbox_restart -- --ignored --nocapture --test-threads=1'"
+  echo "command: docker run --rm --privileged --cgroupns=host --platform linux/arm64 -v \$PWD:/w -v \$HOME/.cargo/registry:/usr/local/cargo/registry -w /w -e P2_UPSTREAM_URL=http://host.docker.internal:11434/v1/chat/completions -e P2_UPSTREAM_MODEL=qwen4:latest -e P2_UPSTREAM_KEY=ollama -e P2_ALLOW_CHECKPOINT_WIPE=1 rongos/build-arm64 sh -c 'rustup target add aarch64-unknown-linux-musl && cargo build -p agent-worker --target aarch64-unknown-linux-musl --offline && cargo test -p agentd --target aarch64-unknown-linux-musl --offline --test p2_deep_gate_sandbox_restart -- --ignored --nocapture --test-threads=1'"
 } > "$LOG"
 docker run --rm --privileged --cgroupns=host --platform linux/arm64 \
   -v "$PWD:/w" -v "$HOME/.cargo/registry:/usr/local/cargo/registry" -w /w \
   -e P2_UPSTREAM_URL=http://host.docker.internal:11434/v1/chat/completions \
   -e P2_UPSTREAM_MODEL=qwen4:latest \
   -e P2_UPSTREAM_KEY=ollama \
+  -e P2_ALLOW_CHECKPOINT_WIPE=1 \
   rongos/build-arm64 sh -c \
   'rustup target add aarch64-unknown-linux-musl && cargo build -p agent-worker --target aarch64-unknown-linux-musl --offline && cargo test -p agentd --target aarch64-unknown-linux-musl --offline --test p2_deep_gate_sandbox_restart -- --ignored --nocapture --test-threads=1' \
   > /tmp/p2-sandbox-gate.out 2>&1

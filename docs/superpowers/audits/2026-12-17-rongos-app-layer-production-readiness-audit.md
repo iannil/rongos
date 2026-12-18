@@ -308,8 +308,8 @@ C1–C4 全部关闭并合入本地 `master` 之后，按首轮同一范围重�
 | P1-2 越权写接口与 Tool Proxy 皆 EPERM 并落盘审计 | 达成，有一处例外 | 身份取内核给出的对端 uid 与 Bearer 令牌（`factory/daemon/src/lib.rs:548`）；例外见 N1 |
 | P1-3 `kill -9` 后无损恢复 | 部分达成 | 没有测试杀过 factoryd 进程；快照损坏静默清空（`factory/core/src/wal.rs:127`）；20 处 WAL 写入里 14 处吞掉错误；工具授权与审计列表不持久化 |
 | P2-1 真实 MCP Server 经 Tool Proxy 被真实 worker 调用 | 字面达成 | 存档日志通过；上游是测试内的脚本 SSE 服务；未设 `RONGOS_SANDBOX`，零外网未验证 |
-| P2-2 五态闭环与 DEEP 跨重启续跑 | 部分达成 | 门禁已由流程强制（C3）；resume 在同一 agentd 进程内；未开沙箱；脚本上游；真实需求场景未跑 |
-| P2-3 账本按空间归集 Token | 字面达成 | 用量来自脚本上游的 `usage` 字段 |
+| P2-2 五态闭环与 DEEP 跨重启续跑 | 部分达成 | 门禁已由流程强制（C3）；resume 在同一 agentd 进程内；未开沙箱；脚本上游；真实需求场景未跑。2026-12-18 复测：字面条件达成并存档（沙箱、跨 agentd 重启、真实上游，见 10.15）；真实需求场景仍未跑 |
+| P2-3 账本按空间归集 Token | 字面达成 | 用量来自脚本上游的 `usage` 字段。2026-12-18 复测：真实模型 `qwen4:latest` 的用量也已归集（5473 token 全部归到 `dept-sbx`，见 10.15） |
 | P3-1 `tools.d` 无占位、真 `initialize` 探活 | 字面达成 | 4 份清单都指向 `rongos-mcp-tools`；没有任何东西把它装到 `/usr/local/bin`，也没有测试加载 `deploy/tools.d` |
 | P3-2 五态每态真实后端 | 未达成 | 只有 4 个槽位，质量验证态没有插件；后端是子串检索、关键词检查、4 条规则密钥扫描、HTTP GET、ELF 拷贝；`run_tests` 已随 C1 删除，路线图里列的证据不复存在 |
 | P3-3 热替换零停机、在跑 Agent 零中断 | 部分达成 | 测试里没有在跑 Agent；工具调用仍在全局服务锁内 |
@@ -371,7 +371,7 @@ N1–N3 已于 2026-12-18 修复并合入本地 `master`（`a058aa8`，未推送
 2. H2、H3：工具调用移出全局服务锁；HTTP 连接加超时与线程上限。—— H2 已修（已合入本地 `master` `cb853ba`，未推送），见 10.10；H3 已修（已合入本地 `master` `c7a27c1`，未推送），见 10.11。
 3. N1–N3：`GovernanceCheck` 的审计记录用认证身份；`tools.d` 加载失败拒绝启动；`SpaceArchive` 在查询失败时拒绝归档。—— 已修（已合入本地 `master` `a058aa8`，未推送），见 10.12。
 4. P1-1：补一次特权容器的 EROFS 实测并存档。—— 已补（2026-12-18，分支 `chore/p1-1-privileged-erofs-evidence`，未合入本地 `master`、未推送），见 10.14。
-5. P2：开沙箱跑一遍，跨 agentd 重启续跑，替换脚本上游。
+5. P2：开沙箱跑一遍，跨 agentd 重启续跑，替换脚本上游。—— 已补（2026-12-18，分支 `feat/p2-sandbox-deep-gate`，未合入本地 `master`、未推送），见 10.15。
 6. P3、P4、P5：接真实工具链、补门户、把固件与部署引擎做实；按修订后的 P5-2 在沙箱内做健康检查。
 7. P6：安装与 systemd、24h 压测、红队、双架构 CI，然后推送让 CI 真正跑一次。
 
@@ -605,3 +605,47 @@ docker run --rm --privileged --platform linux/amd64 \
 - 没证明"DEEP 挂起重启恢复后挂载依然只读有效"：工程项 1 的这一条仍没有测试。
 - 子 Agent 的标准输出进的是容器内的 Agent 日志，测试结束时随临时目录删除，所以存档里没有子进程自己的 `test p1_ro_mount_child_helper ... ok` 那一行；证据是父测试的断言与上面那行标记。
 - 门禁计数（10.1 的 7 达成 / 3 部分 / 4 未达成）没有因这次实测重算。
+
+### 10.15 P2 沙箱 / 跨 agentd 重启 / 真实上游实测（2026-12-18）
+
+分支 `feat/p2-sandbox-deep-gate`，基线本地 `master` `c3ecd6f`；未合入本地 `master`、未推送 origin。计划 `docs/superpowers/plans/2026-12-18-rongos-p2-sandbox-deep-gate.md`。测试文件经任务级评审后修订了 7 处（清单见计划文档的“评审后修订”），下面记录的是修订后那次门禁的结果。
+
+新增 `agentd/tests/p2_deep_gate_sandbox_restart.rs`（`#[ignore]`），与 `p2_workflow_deep_gate.rs` 并存，后者一字未改，常规门禁不受影响（最终树 `b4d7d78` 上 `make test-cargo` 退出码 0，303 通过、0 失败、3 忽略；新测试在常规门禁里只以 ignored 出现）。
+
+实测命令：
+
+```
+docker run --rm --privileged --cgroupns=host --platform linux/arm64 \
+  -v <repo>:/w -v <home>/.cargo/registry:/usr/local/cargo/registry -w /w \
+  -e P2_UPSTREAM_URL=http://host.docker.internal:11434/v1/chat/completions \
+  -e P2_UPSTREAM_MODEL=qwen4:latest \
+  -e P2_UPSTREAM_KEY=ollama \
+  -e P2_ALLOW_CHECKPOINT_WIPE=1 \
+  rongos/build-arm64 sh -c \
+  'rustup target add aarch64-unknown-linux-musl && cargo build -p agent-worker --target aarch64-unknown-linux-musl --offline && cargo test -p agentd --target aarch64-unknown-linux-musl --offline --test p2_deep_gate_sandbox_restart -- --ignored --nocapture --test-threads=1'
+```
+
+结果：`exit=0`，`test result: ok. 1 passed; 0 failed; 0 ignored`，用时 26.50 秒。日志 `docs/superpowers/audits/evidence/p2-sandbox-deep-gate-2026-12-18.log`，首行记录了提交 `b4d7d78`、树 `a8e1a20`、Docker 29.8.2 与镜像 digest `sha256:5175549f…`。
+
+门禁 2 的三件事与实测到的证据（日志里的 `p2_sandbox:` 行）：
+
+| 门禁 2 的三件事 | 实测到的证据 |
+|---|---|
+| 开沙箱 | 六个 worker 进程各有一行 `p2_sandbox: aid=N pid=P netns="net:[…]" ifaces=["lo"] seccomp=2 no_new_privs=1`：`aid=1`、`aid=2`（重启前）、`aid=2`（重启后的续跑进程）、`aid=3`、`aid=4`、`aid=5`。测试断言 worker 与测试进程的网络命名空间不同、网卡列表只有 `lo`、`Seccomp: 2`、`NoNewPrivs: 1`。日志里不同进程出现相同的命名空间编号是先后复用（前一进程退出后命名空间销毁），每次断言比的都是当时测试进程自己的命名空间 |
+| 跨 agentd 重启续跑 | `agentd restarted; aid=2 still SUSPENDED deep=1 pid=None`；随后 `aid=2 resumed from checkpoint on the restarted agentd and exited 0` |
+| 真实上游 | 证据行 `p2_sandbox: upstream=http://host.docker.internal:11434/v1/chat/completions model=qwen4:latest`；网关启动行 `provider=OpenAi, upstream=http://host.docker.internal:11434/v1/chat/completions, model=qwen4:latest`；`ledger dept-sbx tokens=5473`，账本里只有 `dept-sbx` 一个空间，各 Agent 用量之和等于 5473 |
+
+这次实测证明了什么、没证明什么：
+
+- 证明了 10.8 第 5 项与 P2 硬门禁 2 的字面条件：真实 agentd（独立子进程，`RONGOS_SANDBOX=1` + `RONGOS_CGROUP=on`）、真实 gateway、真实 factoryd、真实 worker 二进制跑通五态到 `Completed`；`aid=2` 在真实推理途中 DEEP 挂起，`kill -9` agentd 后重启，状态由 `entry.toml` 重建，审批与 resume 发生在重启后的进程上；上游是真实模型。
+- cgroup：agentd 以 `RONGOS_CGROUP=on` 运行，cgroup 创建失败即拒绝拉起（`agentd/src/server.rs:576-580`），worker 正常拉起说明每个 Agent 的 cgroup 都建成了；测试没有断言限额本身，也没有做超限行为测试。容器必须带 `--cgroupns=host`，默认 cgroup 命名空间下这一步会失败。
+- 工具调用：五个阶段的日志都是 `[worker] done steps=1`，没有任何 `[worker step=` 行（测试对两者都有断言）。
+- 没证明工程项 4 的真实需求场景：五个阶段模型都只回了一句话，没有调用任何工具，没有改文件，没有跑 `cargo test`。
+- `run_cmd`：角色配置给 `ai-code` 与 `ai-test` 开了 `allow_exec`（`factory/core/src/roles.rs:122`、`:138`，factoryd 据此传 `--allow-exec`），这两个阶段的模型被提供了 `run_cmd` 工具但没有调用；"在沙箱内执行命令"这条路径这次没有被实际走到。
+- 没覆盖 MCP / Tool Proxy 路径（P2-1 维持原判定）；测试没有注册任何工具插件。
+- factoryd 与 gateway 是测试进程内的真实代码，不是独立进程；只有 agentd 是独立进程并被重启。
+- 只在 aarch64 实测；x86_64 容器在 Rosetta 下 seccomp 不可用，这条门禁没有 x86_64 覆盖。
+- 只跑了一次、一个模型（`qwen4:latest`，思考型）。模型行为不确定：思考阶段网关不向 worker 转发 chunk，测试等日志出现内容后才暂停，暂停前一刻复查 worker 是否仍在推理；模型答得太快时会以专用信息失败。门禁命令要求显式设 `P2_ALLOW_CHECKPOINT_WIPE=1`，因为测试会清空硬编码的 `/var/lib/rongos/agents`。
+- 门禁计数（10.1 的 7 达成 / 3 部分 / 4 未达成）没有因这次实测重算。
+
+Open item（待用户裁定，本轮未动）：`agentd/tests/p2_factory_real_mcp.rs` 注册 `ToolTransport::McpStdio`（真实 `mcp-fs-git` 子进程），与"测试用的工具插件一律 `mcp_http` + 不可达 URL（`http://127.0.0.1:1/`），不允许 `mcp_stdio`"的约束冲突。本轮按用户指示不动该文件。
