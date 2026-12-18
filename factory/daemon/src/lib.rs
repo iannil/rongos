@@ -361,6 +361,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     halted: Option<String>,
     /// 为真时，退出等待线程在停机后立即结束进程（只有 main.rs 打开）
     exit_on_halt: bool,
+    /// 健康探测门闩：同一时刻只允许一个探测在途。它不是服务锁，探测期间控制面照常响应。
+    health_gate: Arc<Mutex<()>>,
 }
 
 impl<R: RuntimeClient + 'static> FactoryService<R, LocalToolExecutor> {
@@ -512,6 +514,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             watched: BTreeSet::new(),
             halted: None,
             exit_on_halt: false,
+            health_gate: Arc::new(Mutex::new(())),
         })
     }
 
@@ -974,6 +977,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 self.finish_tool(call, outcome)
             }
             Deferred::Health(plugins) => {
+                // 探测不回调服务，持服务锁等门闩不会成环。
+                let _gate = self.health_gate.lock().unwrap_or_else(|e| e.into_inner());
                 FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
             }
         }
@@ -2079,6 +2084,9 @@ where
             svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
         }
         Deferred::Health(plugins) => {
+            // 门闩只在短持服务锁时克隆；探测期间既不持服务锁，也只占门闩。
+            let gate = svc.lock().unwrap().health_gate.clone();
+            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
             FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
         }
     }
@@ -2178,6 +2186,77 @@ mod tests {
             dir.join("workspaces"),
         )
         .expect("测试目录状态可加载")
+    }
+
+    /// `mcp_http` + 不可达 URL：探测只校验 URL 格式，不发请求、不执行任何命令。
+    fn http_plugin(id: &str, slot: &str, method: &str) -> ToolPlugin {
+        ToolPlugin {
+            id: id.into(),
+            name: id.into(),
+            stage: Stage::DevBuild,
+            slot: slot.into(),
+            version: "0.1.0".into(),
+            transport: ToolTransport::McpHttp {
+                url: "http://127.0.0.1:1/".into(),
+                auth_header_env: None,
+            },
+            policy: ToolPolicy::default(),
+            methods: vec![ToolMethod {
+                name: method.into(),
+                kind: MethodKind::Read,
+                path_args: vec![],
+                url_args: vec![],
+                url_allowlist: vec![],
+                args_schema: serde_json::json!({ "type": "object", "additionalProperties": false }),
+            }],
+        }
+    }
+
+    /// 健康探测门闩：同一时刻只有一个探测在途，但门闩不是服务锁，控制面照常响应。
+    #[test]
+    fn health_probe_gate_serializes_probes_without_holding_the_service_lock() {
+        let dir = std::env::temp_dir().join(format!("rongos-h2-health-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let svc = Arc::new(Mutex::new(mk_svc(&dir)));
+
+        // 测试线程先占住门闩：之后进来的探测必须等，放行前一个都跑不完。
+        let gate = svc.lock().unwrap().health_gate.clone();
+        let held = gate.lock().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_svc = svc.clone();
+        let plugins = vec![http_plugin("kb-docs", "kb.docs", "read")];
+        let worker = std::thread::spawn(move || {
+            let resp = complete_unlocked(&worker_svc, Deferred::Health(plugins));
+            let _ = tx.send(resp);
+        });
+
+        assert!(
+            matches!(
+                rx.recv_timeout(std::time::Duration::from_millis(300)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "门闩被占时探测不得完成"
+        );
+
+        // 门闩不是服务锁：控制面请求照常在 1 秒内完成。
+        let start = std::time::Instant::now();
+        let resp = handle_uds_unlocked(&svc, UdsCaller::root(None), FactoryRequest::SpaceList);
+        let elapsed = start.elapsed();
+        assert!(matches!(resp, FactoryResponse::Spaces(_)), "控制面请求应正常返回: {resp:?}");
+        assert!(elapsed < std::time::Duration::from_secs(1), "探测在途时控制面被阻塞了 {elapsed:?}");
+
+        drop(held);
+        let resp = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("放开门闩后探测必须完成");
+        match resp {
+            FactoryResponse::ToolHealth(reports) => assert_eq!(reports.len(), 1),
+            other => panic!("预期 ToolHealth，得到 {other:?}"),
+        }
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

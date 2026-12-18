@@ -121,7 +121,7 @@ pub enum Deferred<E: ToolExecutor> {
 - `finish_tool(&mut self, call: PreparedCall<E>, outcome: Result<serde_json::Value, ToolExecError>) -> FactoryResponse`：
   1. 已停机：不写内存、不写盘；打印 `factoryd: 服务已停机，工具调用结果未落盘: aid={aid} slot={slot} method={method} ({停机原因})`；返回 `FactoryResponse::Err { code: abi::EIO, message: "服务已停机: {停机原因}" }`。`call` 在此处丢弃，名额归还。
   2. 未停机：`let resp = self.proxy.finish(call, outcome);`，再 `persist_tool_audit()`，失败则返回它的 `EIO`；否则返回 `FactoryResponse::ToolProxy(resp)`。
-- `finish_locked(&mut self, d: Deferred<E>) -> FactoryResponse`：`Immediate` 直接返回；`Tool(call)` 执行后 `finish_tool`；`Health(plugins)` 返回 `FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())`。
+- `finish_locked(&mut self, d: Deferred<E>) -> FactoryResponse`：`Immediate` 直接返回；`Tool(call)` 执行后 `finish_tool`；`Health(plugins)` 先取健康探测门闩 `let _gate = self.health_gate.lock().unwrap_or_else(|e| e.into_inner());`，再返回 `FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())`。探测不回调服务，持服务锁等门闩不会成环。
 - `handle_uds` = `begin_uds` + `finish_locked`；`handle_http` = `begin_http` + `finish_locked`。两者的签名与对外行为不变。
 - `dispatch_inner` 不再执行 `ToolProxy` 与 `ToolHealthCheck`，它们在 `begin_*` 里处理。这两个变体在 `dispatch_inner` 的 `match` 里返回 `EPERM`（防御性；`begin_as` 已在前面拦截）。
 
@@ -145,6 +145,9 @@ where
             svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
         }
         Deferred::Health(plugins) => {
+            // 门闩只在短持服务锁时克隆；探测期间既不持服务锁，也只占门闩。
+            let gate = svc.lock().unwrap().health_gate.clone();
+            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
             FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
         }
     }
@@ -168,7 +171,7 @@ where
 | `begin` | 是 | 停机检查、身份与防伪、授权审计、并发上限、七步校验、构造 `PreparedCall` |
 | `run` | 否 | 执行器调用（stdio 进程或 HTTP） |
 | `finish` | 是 | 停机检查、记审计、审计落盘 |
-| 健康探测 | 否 | 逐个 `ToolPlugin::health_check` |
+| 健康探测 | 否 | 逐个 `ToolPlugin::health_check`；同一时刻只有一个探测在途（专用门闩，不占服务锁） |
 
 普通请求全程持锁，行为不变。
 
@@ -187,6 +190,7 @@ where
 
 - `begin` 之前已停机：照旧 `EIO`。
 - `begin` 之后、`finish_tool` 之前停机：不写内存、不写盘，stderr 打印一行，返回 `EIO`。
+- 健康探测在 `begin` 之后停机：探测只读、不写任何状态，照常返回结果，进程随后按停机退出。
 - `finish_tool` 自己的审计写入失败：照旧 `halt` 并返回 `EIO`。
 - 等待线程与其他请求不受在途调用影响。
 
@@ -228,7 +232,7 @@ where
 - 停机退出或 factoryd 被 `kill -9` 时，在途的 stdio 工具子进程成为孤儿：它们自成进程组，看门狗线程随 factoryd 消失。本轮不处理。
 - 工具进程仍在宿主以 factoryd 身份运行，未进沙箱。
 - 并发上限是常量 16，不读配置。`mcp_http` 打到同一服务时的并发由插件承受。
-- 健康探测不计入上限；探测数量受已注册插件数限制。
+- 健康探测不计入上限；同一时刻只允许一个健康探测在途（专用门闩，不占服务锁），并发探测不会同时拉起多个 stdio 探测进程。`mcp_http` 探测只校验 URL 格式，不发请求。
 - 真实进程测试只在 Linux 容器门禁里跑；macOS 取不到对端 pid，Tool Proxy 不可用。
 
 ## 7. 验证
