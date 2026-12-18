@@ -408,7 +408,10 @@ use factory_core::runtime::MockRuntimeClient;
 use factory_toolbus::proxy::{ToolExecError, ToolExecutor, MAX_INFLIGHT_TOOL_CALLS};
 use factory_toolbus::{ToolPlugin, ToolProxyRequest, ToolProxyResponse};
 use factoryd::cred::UdsCaller;
-use factoryd::{handle_uds_unlocked, Deferred, FactoryRequest, FactoryResponse, FactoryService};
+use factoryd::{
+    handle_http_unlocked, handle_uds_unlocked, Deferred, FactoryRequest, FactoryResponse,
+    FactoryService,
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -721,6 +724,46 @@ fn tool_proxy_through_the_http_path_is_denied() {
         _ => panic!("HTTP 路径的 Tool Proxy 必须当场被拒"),
     }
 }
+
+#[test]
+fn the_http_unlocked_entry_runs_a_health_check_and_denies_tool_proxy() {
+    let dir = tmp("http-entry");
+    let (svc, _gate) = boot(&dir);
+    svc.lock()
+        .unwrap()
+        .tokens
+        .insert("h2-token", "h2-test".into(), ActorRole::Admin)
+        .expect("令牌可登记");
+
+    let health =
+        handle_http_unlocked(&svc, Some("Bearer h2-token"), FactoryRequest::ToolHealthCheck).expect("令牌有效");
+    match health {
+        FactoryResponse::ToolHealth(reports) => {
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].healthy);
+        }
+        other => panic!("预期 ToolHealth，得到 {other:?}"),
+    }
+
+    let denied = handle_http_unlocked(
+        &svc,
+        Some("Bearer h2-token"),
+        FactoryRequest::ToolProxy(ToolProxyRequest::ListTools { aid: 1 }),
+    )
+    .expect("令牌有效");
+    match denied {
+        FactoryResponse::Err { code, message } => {
+            assert_eq!(code, abi::EPERM);
+            assert_eq!(message, "Tool Proxy 只能经 UDS 调用");
+        }
+        other => panic!("HTTP 入口的 Tool Proxy 必须被拒，得到 {other:?}"),
+    }
+
+    assert!(
+        handle_http_unlocked(&svc, None, FactoryRequest::SpaceList).is_err(),
+        "没有令牌必须认证失败"
+    );
+}
 ```
 
 - [ ] **Step 2: 跑测试确认失败**
@@ -874,7 +917,8 @@ pub enum Deferred<E: ToolExecutor> {
     }
 
     /// Tool Proxy 的第一阶段（持锁）：并发上限与七步校验。当场可答的请求在这里落审计。
-    pub fn begin_tool_proxy(&mut self, preq: ToolProxyRequest) -> Deferred<E> {
+    /// 不做对端 pid 防伪：只有 `begin_uds` 在校验通过后才调用它。
+    fn begin_tool_proxy(&mut self, preq: ToolProxyRequest) -> Deferred<E> {
         match self.proxy.prepare(&self.tools, preq) {
             Prepared::Immediate(resp) => {
                 if let Some(err) = self.persist_tool_audit() {
@@ -969,6 +1013,28 @@ pub enum Deferred<E: ToolExecutor> {
 `impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>` 块结束后，加入两个放锁入口：
 
 ```rust
+/// 锁外补完第一阶段的结果：执行慢工作，再锁内记账。两个放锁入口共用这一段，
+/// “执行时不持锁、只在做账时重新加锁”的顺序只写在这一处。
+fn complete_unlocked<R, E>(
+    svc: &Arc<Mutex<FactoryService<R, E>>>,
+    deferred: Deferred<E>,
+) -> FactoryResponse
+where
+    R: RuntimeClient + 'static,
+    E: ToolExecutor + 'static,
+{
+    match deferred {
+        Deferred::Immediate(resp) => resp,
+        Deferred::Tool(call) => {
+            let outcome = call.run(); // 锁外
+            svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
+        }
+        Deferred::Health(plugins) => {
+            FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
+        }
+    }
+}
+
 /// UDS 放锁入口：锁内准备 → 锁外执行 → 锁内记账。
 pub fn handle_uds_unlocked<R, E>(
     svc: &Arc<Mutex<FactoryService<R, E>>>,
@@ -980,16 +1046,7 @@ where
     E: ToolExecutor + 'static,
 {
     let deferred = svc.lock().unwrap().begin_uds(caller, request);
-    match deferred {
-        Deferred::Immediate(resp) => resp,
-        Deferred::Tool(call) => {
-            let outcome = call.run(); // 锁外
-            svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
-        }
-        Deferred::Health(plugins) => {
-            FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
-        }
-    }
+    complete_unlocked(svc, deferred)
 }
 
 /// HTTP 放锁入口：锁内准备 → 锁外执行 → 锁内记账。认证失败返回 `Err`。
@@ -1003,16 +1060,7 @@ where
     E: ToolExecutor + 'static,
 {
     let deferred = svc.lock().unwrap().begin_http(authorization, request)?;
-    Ok(match deferred {
-        Deferred::Immediate(resp) => resp,
-        Deferred::Tool(call) => {
-            let outcome = call.run(); // 锁外
-            svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
-        }
-        Deferred::Health(plugins) => {
-            FactoryResponse::ToolHealth(plugins.iter().map(ToolPlugin::health_check).collect())
-        }
-    })
+    Ok(complete_unlocked(svc, deferred))
 }
 ```
 
