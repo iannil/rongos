@@ -142,7 +142,7 @@ pub fn load_bearer_token(path: &std::path::Path) -> Result<String, String>;
    - `initialize`，id=1，params `{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"rongos-factoryd","version":"0.1.0"}}`。响应的 `result.protocolVersion` 必须等于 `2025-03-26`，否则报错 `MCP 服务端协议版本不支持: {v}`。从响应头 `mcp-session-id`（不区分大小写）取会话号；值必须是 1..=256 个可见 ASCII 字符，否则报错 `MCP 服务端返回的 Mcp-Session-Id 非法`。
    - `notifications/initialized`，无 id。响应状态码必须 2xx，响应体不看；否则报错 `MCP notifications/initialized 被拒绝: HTTP {status}`。
    - `tools/call`，id=2，params `{"name":<method>,"arguments":<arguments>}`。
-   - 成功拿到响应后，如果有过会话号，发一个 `DELETE`（带会话号与协议版本头），超时取"剩余时间与 2 秒里较小的那个"；它的任何错误都忽略。
+   - 成功拿到响应后，如果有过会话号，发一个 `DELETE`（带会话号、协议版本头，`bearer` 非空时同样带 `Authorization: Bearer <值>`；不带 `Content-Type` 与 `Accept`），超时取"剩余时间与 2 秒里较小的那个"；它的任何错误都忽略。
    - `probe` 走同样的握手，第二步换成 `tools/list`（id=2，params `{}`），返回 `serverInfo.name`（缺失时用 `"mcp-server"`）与 `result.tools[].name` 的集合。
    - 整个会话共用一个 `limit`：每次 `transport.send` 前算剩余时间，剩余 ≤ 0 时直接返回 `ToolExecError::Timeout("MCP HTTP 调用超时 ({url})")`。
 3. **响应解析**。按响应头 `content-type`（值转小写后）分流：
@@ -167,7 +167,7 @@ pub fn load_bearer_token(path: &std::path::Path) -> Result<String, String>;
 
 - `call_tool_sends_handshake_then_tools_call_and_returns_result`：预设 initialize（200，带 `Mcp-Session-Id: S1`）、通知（202，空体）、tools/call（200，`result` 为 `{"ok":true}`）。断言收到 3 个 POST，body 的 `method` 依次是 `initialize` / `notifications/initialized` / `tools/call`；第 1 个没有 `Mcp-Session-Id` 与 `MCP-Protocol-Version`，第 2、3 个都有且会话号是 `S1`；带 bearer 时三个请求都有 `Authorization: Bearer tok`，不带时都没有；返回值等于 `{"ok":true}`。
 - `call_tool_reads_sse_response`：tools/call 的响应是 `text/event-stream`，内容含注释行、一个 id=99 的无关事件、一个由两行 `data:` 拼成且 id=2 的事件，行尾用 `\r\n`。断言返回值等于该事件的 `result`。
-- `call_tool_deletes_the_session_when_the_server_gave_one` / `call_tool_skips_delete_without_session`：有会话号时成功后收到第 4 个请求，方法是 `DELETE` 且带会话号；DELETE 预设成传输错误时调用仍然成功。没有会话号时只有 3 个请求。
+- `call_tool_deletes_the_session_when_the_server_gave_one` / `call_tool_skips_delete_without_session`：有会话号时成功后收到第 4 个请求，方法是 `DELETE` 且带会话号与 `Authorization: Bearer tok`；DELETE 预设成传输错误时调用仍然成功。没有会话号时只有 3 个请求。
 - `jsonrpc_error_response_is_a_tool_error`（断言错误信息含错误码）、`mismatched_id_is_rejected`（含"id 不匹配"）、`missing_result_is_rejected`。
 - `non_2xx_status_is_a_tool_error_with_status_and_snippet`（401，信息里含 `401` 与响应体片段）。
 - `notification_rejected_status_fails_the_call`。
@@ -370,7 +370,7 @@ pub const MAX_CONNECTIONS: usize = 32;
 pub const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct Request { pub method: String, pub target: String, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
-impl Request { pub fn header(&self, name: &str) -> Option<&str>; }
+impl Request { pub fn header(&self, name: &str) -> Option<&str>; } // 名字不区分大小写
 
 pub struct Response { pub status: u16, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
 impl Response {
@@ -432,7 +432,7 @@ factory-toolbus = { path = "../factory/toolbus" }
   - `GET /healthz`（免令牌）→ 200 `{"status":"ok","service":"rongos-toolsvc","version":"0.3.0"}`。
   - target 恰为 `/mcp` 时：先鉴权——`auth::bearer_token(req.header("authorization"))` 与 `app.token` 做 `constant_time_eq`；缺头或不等 → 401 `{"error":"unauthorized"}`。通过后：`POST` → `mcp::handle_post(app, req.header("mcp-session-id"), &req.body, Instant::now())`；`DELETE` → `mcp::handle_delete(app, req.header("mcp-session-id"))`；`GET` → 405 `{"error":"method_not_allowed"}` 并带 `Allow: POST, DELETE`。
   - 其他 target → 404 `{"error":"not_found"}`。
-- `serve`：accept 循环，每个连接一个线程。活跃连接数用 `Arc<AtomicUsize>` 记；达到 `MAX_CONNECTIONS` 时直接写 `503` `{"error":"busy"}` 并关闭。套接字设 `set_read_timeout` / `set_write_timeout` 为 `IO_TIMEOUT`。先 `Arc::try_unwrap` 或 clone `App`（`App` 放在 `Arc` 里）。
+- `serve`：accept 循环，每个连接一个线程。活跃连接数用 `Arc<AtomicUsize>` 记；达到 `MAX_CONNECTIONS` 时直接写 `503` `{"error":"busy"}` 并关闭。套接字设 `set_read_timeout` / `set_write_timeout` 为 `IO_TIMEOUT`。每个连接线程拿一份 `Arc::clone(&app)`，不要 `try_unwrap`（`serve` 自己还持有一份）。
 
 - [ ] **Step 3: 写 `mcp.rs`**
 
