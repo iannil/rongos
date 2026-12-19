@@ -19,12 +19,13 @@ if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
 fi
 
 if [ "${1:-}" = "--uninstall" ]; then
-  systemctl disable --now rongos-agentd.service rongos-gateway.service >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/rongos-agentd.service /etc/systemd/system/rongos-gateway.service
+  systemctl disable --now rongos-agentd.service rongos-gateway.service rongos-llama.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/rongos-agentd.service /etc/systemd/system/rongos-gateway.service /etc/systemd/system/rongos-llama.service
   systemctl daemon-reload >/dev/null 2>&1 || true
   rm -f "$PREFIX/rongos-agentd" "$PREFIX/rongos-gateway" "$PREFIX/agsh" "$PREFIX/rongos-mock-upstream"
+  rm -f /usr/bin/rongos-model /usr/lib/rongos/llama-server
   rm -rf /opt/rongos/agents
-  echo "rongos 已卸载。/etc/rongos(密钥与配置)与 /var/lib/rongos(数据)保留,需要时请手工删除。"
+  echo "rongos 已卸载。/etc/rongos(密钥与配置)与 /var/lib/rongos(数据,含模型)保留,需要时请手工删除。"
   exit 0
 fi
 
@@ -58,6 +59,16 @@ if [ -x "$BIN_DIR/mock-upstream" ]; then
   install -Dm755 "$BIN_DIR/mock-upstream" "$PREFIX/rongos-mock-upstream"
 fi
 
+# 线 2:模型供给三件(rongos-model + llama-server + rongos-llama.service)
+HAVE_MODEL_SUPPLY=0
+if [ -x "$BIN_DIR/rongos-model" ] && [ -x "$BIN_DIR/llama-server" ]; then
+  install -Dm755 "$BIN_DIR/rongos-model" /usr/bin/rongos-model
+  install -Dm755 "$BIN_DIR/llama-server" /usr/lib/rongos/llama-server
+  HAVE_MODEL_SUPPLY=1
+else
+  echo "warning: $BIN_DIR 下没有 rongos-model 或 llama-server,跳过模型供给三件(装大模型需要它们)" >&2
+fi
+
 # 发布包自带预构建内置 agent bundles(./agents/<name>/agent)时一并安装到 /opt/rongos/agents
 if [ -d "./agents" ]; then
   for d in ./agents/*; do
@@ -78,7 +89,7 @@ AGENT_UID=$(id -u rongos-agent 2>/dev/null || true)
 AGENT_GID=$(id -g rongos-agent 2>/dev/null || true)
 
 install -dm750 /etc/rongos /etc/rongos/secrets /var/lib/rongos/agents /var/lib/rongos/gateway
-install -dm755 /var/log/rongos /var/log/rongos/agents /var/lib/rongos/workspaces
+install -dm755 /var/log/rongos /var/log/rongos/agents /var/lib/rongos/workspaces /var/lib/rongos/models
 if [ -n "$AGENT_UID" ] && [ -n "$AGENT_GID" ]; then
   chown "$AGENT_UID:$AGENT_GID" /var/lib/rongos/workspaces
 fi
@@ -92,10 +103,17 @@ fi
 
 install -Dm644 deploy/systemd/rongos-agentd.service  /etc/systemd/system/rongos-agentd.service
 install -Dm644 deploy/systemd/rongos-gateway.service /etc/systemd/system/rongos-gateway.service
+if [ "$HAVE_MODEL_SUPPLY" -eq 1 ]; then
+  install -Dm644 deploy/systemd/rongos-llama.service /etc/systemd/system/rongos-llama.service
+fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   systemctl daemon-reload
+  if [ "$HAVE_MODEL_SUPPLY" -eq 1 ]; then
+    systemctl enable --now rongos-llama.service
+  fi
 fi
 echo "rongos host runtime installed."
-echo "Next: put API key in /etc/rongos/secrets/anthropic_key (chmod 600), then:"
+echo "Next: put API key in /etc/rongos/secrets/llm_key (chmod 600), then:"
 echo "  systemctl enable --now rongos-agentd rongos-gateway"
+echo "  rongos-model install 8b   # 可选:装本地大模型(30b 需 32 GiB 内存)"

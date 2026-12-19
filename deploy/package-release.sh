@@ -9,10 +9,11 @@
 # --check 的判据(门禁 D1-5):
 #   1. 目录里恰好 20 个文件(19 个产物 + SHA256SUMS)
 #   2. SHA256SUMS 恰好 19 行、覆盖这 19 个名字、逐个校验通过
-#   3. 四个原始镜像的字节数与 GPT 分区布局;两个 qcow2 的虚拟大小
+#   3. 四个原始镜像的字节数与 GPT 分区布局;两个 qcow2 的虚拟大小(线 2:32 GiB)
 #   4. OVA 的三个条目与顺序、.mf 里的两个 SHA-256、OVF 钉的外设与固件
 #   5. deb 的 Architecture/Depends、rpm 的 ARCH/Requires
-#   6. tarball 里没有 mock-upstream 与密钥文件,底座带 11 个 Agent,应用层带门户与安装脚本
+#   6. tarball 里没有 mock-upstream 与密钥文件,底座带 11 个 Agent 与模型供给三件,应用层带门户与安装脚本
+#   7. 线 2:两个 qcow2 与 OVF 的 ovf:capacity 都是 32 GiB;deb / rpm / tarball 带 rongos-model、llama-server 与 rongos-llama.service;任何产物里都没有 mock-openai-upstream
 set -euo pipefail
 
 VERSION="${1:?用法: package-release.sh <version> <dist_dir> [--check]}"
@@ -83,11 +84,21 @@ chk() {
   a=$(dpkg-deb -f "/dist/$1" Architecture); [ "$a" = "$2" ] || { echo "$1 架构 $a,应为 $2" >&2; exit 1; }
   d=$(dpkg-deb -f "/dist/$1" Depends)
   case "$d" in *"$3"*) ;; *) echo "$1 的 Depends 里没有 $3: $d" >&2; exit 1 ;; esac
+  case "$(dpkg-deb -c "/dist/$1")" in *mock-openai-upstream*) echo "$1 里含 mock-openai-upstream" >&2; exit 1 ;; esac
+}
+need() {
+  f="$1"; shift
+  l=$(dpkg-deb -c "/dist/$f")
+  for p in "$@"; do
+    case "$l" in *"$p"*) ;; *) echo "$f 里没有 $p" >&2; exit 1 ;; esac
+  done
 }
 chk "rongos_'"$VERSION"'_amd64.deb"         amd64 "systemd"
 chk "rongos_'"$VERSION"'_arm64.deb"         arm64 "systemd"
 chk "rongos-factory_'"$VERSION"'_amd64.deb" amd64 "rongos (= '"$VERSION"')"
 chk "rongos-factory_'"$VERSION"'_arm64.deb" arm64 "rongos (= '"$VERSION"')"
+need "rongos_'"$VERSION"'_amd64.deb" /usr/bin/rongos-model /usr/lib/rongos/llama-server /usr/lib/systemd/system/rongos-llama.service
+need "rongos_'"$VERSION"'_arm64.deb" /usr/bin/rongos-model /usr/lib/rongos/llama-server /usr/lib/systemd/system/rongos-llama.service
 echo DEB-OK
 '
 RPM_CHECK='
@@ -95,11 +106,21 @@ set -eu
 chk() {
   a=$(rpm -qp --qf "%{ARCH}\n" "/dist/$1"); [ "$a" = "$2" ] || { echo "$1 架构 $a,应为 $2" >&2; exit 1; }
   rpm -qp --requires "/dist/$1" | grep -q -F "$3" || { echo "$1 的 Requires 里没有 $3" >&2; exit 1; }
+  case "$(rpm -qlp "/dist/$1")" in *mock-openai-upstream*) echo "$1 里含 mock-openai-upstream" >&2; exit 1 ;; esac
+}
+need() {
+  f="$1"; shift
+  l=$(rpm -qlp "/dist/$f")
+  for p in "$@"; do
+    case "$l" in *"$p"*) ;; *) echo "$f 里没有 $p" >&2; exit 1 ;; esac
+  done
 }
 chk "rongos-'"$VERSION"'-1.x86_64.rpm"          x86_64  "systemd"
 chk "rongos-'"$VERSION"'-1.aarch64.rpm"         aarch64 "systemd"
 chk "rongos-factory-'"$VERSION"'-1.x86_64.rpm"  x86_64  "rongos = '"$VERSION"'"
 chk "rongos-factory-'"$VERSION"'-1.aarch64.rpm" aarch64 "rongos = '"$VERSION"'"
+need "rongos-'"$VERSION"'-1.x86_64.rpm" /usr/bin/rongos-model /usr/lib/rongos/llama-server /usr/lib/systemd/system/rongos-llama.service
+need "rongos-'"$VERSION"'-1.aarch64.rpm" /usr/bin/rongos-model /usr/lib/rongos/llama-server /usr/lib/systemd/system/rongos-llama.service
 echo RPM-OK
 '
 
@@ -135,7 +156,7 @@ $actual"
   for q in vm-x86_64.qcow2 vm-aarch64.qcow2; do
     # qemu-img 的 JSON 里 children[0].info 的 "virtual-size"(= 文件长度)排在顶层 "virtual-size" 之前,不锚定缩进会取错
     vs=$(qemu-img info --output=json "$DIST/rongos-${VERSION}-$q" | sed -n 's/^    "virtual-size": *\([0-9]*\).*/\1/p' | head -1)
-    [ "$vs" = 2147483648 ] || fail "rongos-${VERSION}-$q 虚拟大小 $vs,应为 2147483648"
+    [ "$vs" = 34359738368 ] || fail "rongos-${VERSION}-$q 虚拟大小 $vs,应为 34359738368"
   done
 
   # 4. OVA
@@ -158,8 +179,8 @@ $entries"
   grep -q '<rasd:ResourceSubType>AHCI</rasd:ResourceSubType>' "$tmp/$base.ovf" || fail "OVF 磁盘控制器不是 AHCI"
   grep -q 'ovf:key="firmware" ovf:value="efi"' "$tmp/$base.ovf" || fail "OVF 未声明 UEFI"
   # OVF 声明的磁盘容量与文件大小必须与实际一致(Task 5 首轮把 qcow2 文件长度写进过 ovf:capacity,当时没有自动门禁能发现)
-  [ "$(sed -n 's/.*ovf:capacity="\([0-9]*\)".*/\1/p' "$tmp/$base.ovf" | head -1)" = 2147483648 ] \
-    || fail "OVF 的 ovf:capacity 不是 2147483648"
+  [ "$(sed -n 's/.*ovf:capacity="\([0-9]*\)".*/\1/p' "$tmp/$base.ovf" | head -1)" = 34359738368 ] \
+    || fail "OVF 的 ovf:capacity 不是 34359738368"
   [ "$(sed -n "s/.*ovf:href=\"$base\.vmdk\"[^>]*ovf:size=\"\([0-9]*\)\".*/\1/p" "$tmp/$base.ovf" | head -1)" = "$(size_of "$tmp/$base.vmdk")" ] \
     || fail "OVF 的 ovf:size 与 VMDK 实际字节数不一致"
 
@@ -175,6 +196,7 @@ $entries"
     list="$tmp/$t.list"
     tar -tzf "$DIST/$t" > "$list" || fail "$t 读不出条目"
     if grep -q 'mock-upstream' "$list"; then fail "$t 里含 mock-upstream"; fi
+    if grep -q 'mock-openai-upstream' "$list"; then fail "$t 里含 mock-openai-upstream"; fi
     if grep -Eq '(^|/)\.anthropic_key$|\.key$' "$list"; then fail "$t 里含疑似密钥文件"; fi
     case "$t" in
       rongos-factory-*)
@@ -182,10 +204,19 @@ $entries"
         grep -q "factory/web/index.html" "$list" || fail "$t 缺 factory/web/index.html" ;;
       rongos-*)
         grep -q "deploy/install-host.sh" "$list" || fail "$t 缺 deploy/install-host.sh"
+        grep -q "/bin/rongos-model$" "$list" || fail "$t 缺 bin/rongos-model"
+        grep -q "/bin/llama-server$" "$list" || fail "$t 缺 bin/llama-server"
+        grep -q "deploy/systemd/rongos-llama.service$" "$list" || fail "$t 缺 deploy/systemd/rongos-llama.service"
         for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker; do
           grep -q "/agents/$a/agent$" "$list" || fail "$t 缺 Agent $a"
         done ;;
     esac
+  done
+
+  # 7. 线 2:门禁用的 mock-openai-upstream 不得进任何产物(镜像按字节 grep;deb / rpm / tarball 已在上面按条目名拦过)
+  for f in $ALL; do
+    case "$f" in *.deb|*.rpm|*.tar.gz) continue ;; esac
+    if LC_ALL=C grep -qa 'mock-openai-upstream' "$DIST/$f"; then fail "$f 里含 mock-openai-upstream"; fi
   done
 
   echo "RELEASE-CHECK-OK: $DIST (19 个产物 + SHA256SUMS)"

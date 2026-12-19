@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # packaging/make-tarballs.sh — 构建 rongos 与 rongos-factory 的用户态 tarball。
 # 用法: make-tarballs.sh <version> <arch:x86_64|aarch64> <outdir>
-# 底座:   bin/{agentd,gateway,agsh} agents/<name>/{agent,manifest.toml} deploy/{install-host.sh,systemd,config} 文档 VERSION
+# 底座:   bin/{agentd,gateway,agsh,rongos-model,llama-server} agents/<name>/{agent,manifest.toml} deploy/{install-host.sh,systemd,config} 文档 VERSION
 # 应用层: bin/{factoryd,factoryctl,rongos-toolsvc} factory/web/index.html
 #         deploy/{install-factory.sh,systemd,config,tools.d} 文档 VERSION
 # mock-upstream 不进任何 tarball(全局约束)。安装脚本按当前目录找 agents/ 与 deploy/,解压后 cd 进去再执行。
@@ -31,9 +31,11 @@ make_tar() {
   fi
 }
 
-for b in agentd gateway agsh factoryd factoryctl rongos-toolsvc; do
+for b in agentd gateway agsh factoryd factoryctl rongos-toolsvc rongos-model; do
   [ -f "$REL/$b" ] || { echo "error: 缺少 $REL/$b,请先 cargo build --release --target ${ARCH}-unknown-linux-musl" >&2; exit 1; }
 done
+case "$ARCH" in x86_64) LLAMA_SRC="$ROOT/build/llama-server-amd64" ;; *) LLAMA_SRC="$ROOT/build/llama-server-aarch64" ;; esac
+[ -f "$LLAMA_SRC" ] || { echo "error: 缺少 $LLAMA_SRC,请先 make build/llama-server-$( [ "$ARCH" = x86_64 ] && echo amd64 || echo aarch64 )" >&2; exit 1; }
 for d in $DOCS; do [ -f "$ROOT/$d" ] || { echo "error: 缺少 $d" >&2; exit 1; }; done
 
 mkdir -p "$OUT"; OUT_ABS="$(cd "$OUT" && pwd)"
@@ -47,13 +49,15 @@ mkdir -p "$stage/bin" "$stage/deploy/systemd" "$stage/deploy/config"
 install -m755 "$REL/agentd" "$stage/bin/agentd"
 install -m755 "$REL/gateway" "$stage/bin/gateway"
 install -m755 "$REL/agsh" "$stage/bin/agsh"
+install -m755 "$REL/rongos-model" "$stage/bin/rongos-model"
+install -m755 "$LLAMA_SRC" "$stage/bin/llama-server"
 for a in $AGENTS; do
   install -d "$stage/agents/$a"
   install -m755 "$REL/$a" "$stage/agents/$a/agent"
   install -m644 "$ROOT/agents/$a/manifest.toml" "$stage/agents/$a/manifest.toml"
 done
 install -m755 "$ROOT/deploy/install-host.sh" "$stage/deploy/install-host.sh"
-install -m644 "$ROOT/deploy/systemd/rongos-agentd.service" "$ROOT/deploy/systemd/rongos-gateway.service" "$stage/deploy/systemd/"
+install -m644 "$ROOT/deploy/systemd/rongos-agentd.service" "$ROOT/deploy/systemd/rongos-gateway.service" "$ROOT/deploy/systemd/rongos-llama.service" "$stage/deploy/systemd/"
 install -m644 "$ROOT/deploy/config/agentd.env.example" "$ROOT/deploy/config/gateway.env.example" "$stage/deploy/config/"
 for d in $DOCS; do install -m644 "$ROOT/$d" "$stage/"; done
 printf '%s\n' "$VERSION" > "$stage/VERSION"

@@ -6,7 +6,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/rongos/gateway.env
+# 线 2(裁定 R-5-2):不要用 EnvironmentFile 把 /etc/rongos/gateway.env 导进网关的进程环境——网关自己读这个文件
+# (Environment=RONGOS_LLM_ENV_FILE);导进环境后外网四键按 L2-10「环境变量优先于文件」永远停在开机值,
+# rongos-model upstream set / clear 写完文件发 SIGHUP 也不生效(与镜像里 init.sh 的同一处缺陷)。
+# 这六个键网关只认环境变量,取值与 deploy/config/gateway.env.example 一致
+# (注意 RONGOS_PROC_DIR 的代码缺省是 /proc/fs/agents,不能靠缺省)。
+Environment=RONGOS_GATEWAY_SOCK=/run/rongos/gateway.sock
+Environment=RONGOS_PROC_DIR=/run/rongos/agents
+Environment=RONGOS_LEDGER_PATH=/var/lib/rongos/gateway/ledger.json
+Environment=RONGOS_GATEWAY_METRICS_ADDR=127.0.0.1:9109
+Environment=RONGOS_GATEWAY_AUDIT_LOG=/var/log/rongos/gateway-audit.jsonl
+Environment=RONGOS_ANTHROPIC_KEY_FILE=/etc/rongos/secrets/anthropic_key
+Environment=RONGOS_LLM_ENV_FILE=/etc/rongos/gateway.env
 ExecStart=/usr/local/bin/rongos-gateway
 Restart=always
 RestartSec=2

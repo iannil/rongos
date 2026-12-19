@@ -31,21 +31,23 @@ getent passwd rongos-agent >/dev/null 2>&1 || \
 AGENT_UID=$(id -u rongos-agent)
 AGENT_GID=$(id -g rongos-agent)
 install -d -m 0750 -o root -g root /etc/rongos /etc/rongos/secrets
-install -d -m 0755 -o root -g root /var/lib/rongos /var/lib/rongos/agents /var/lib/rongos/gateway /var/log/rongos /var/log/rongos/agents
+install -d -m 0755 -o root -g root /var/lib/rongos /var/lib/rongos/agents /var/lib/rongos/gateway /var/lib/rongos/models /var/log/rongos /var/log/rongos/agents
 install -d -m 0755 -o "$AGENT_UID" -g "$AGENT_GID" /var/lib/rongos/workspaces
 grep -q '^RONGOS_AGENT_UID=' /etc/rongos/agentd.env || {
   echo "RONGOS_AGENT_UID=$AGENT_UID" >> /etc/rongos/agentd.env
   echo "RONGOS_AGENT_GID=$AGENT_GID" >> /etc/rongos/agentd.env
 }
 systemctl daemon-reload
-echo "rongos 已安装(未启动)。下一步:"
+systemctl enable --now rongos-llama.service
+echo "rongos 已安装(rongos-llama 已启用,其余服务未启动)。下一步:"
 echo "  1. 把模型密钥放进 /etc/rongos/secrets/llm_key (chmod 600)"
 echo "  2. systemctl enable --now rongos-agentd rongos-gateway"
+echo "  3. 可选:rongos-model install 8b(或 30b)装本地大模型"
 exit 0
 
 %preun
 if [ "$1" -eq 0 ]; then
-  systemctl disable --now rongos-agentd.service rongos-gateway.service >/dev/null 2>&1 || :
+  systemctl disable --now rongos-agentd.service rongos-gateway.service rongos-llama.service >/dev/null 2>&1 || :
 fi
 exit 0
 
@@ -65,6 +67,10 @@ cp -a %{_sourcedir}/rootfs-rongos/. %{buildroot}/
 /usr/bin/rongos-agentd
 /usr/bin/rongos-gateway
 /usr/bin/agsh
+/usr/bin/rongos-model
+%dir /usr/lib/rongos
+/usr/lib/rongos/llama-server
 /usr/lib/systemd/system/rongos-agentd.service
 /usr/lib/systemd/system/rongos-gateway.service
+/usr/lib/systemd/system/rongos-llama.service
 /opt/rongos/agents

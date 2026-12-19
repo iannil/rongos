@@ -99,6 +99,14 @@ for u in $UNITS; do
   [ "$(systemctl is-active "$u" 2>/dev/null || true)" != active ] || fail "$u 安装后不应已 active"
 done
 ok "安装后未自动启动"
+# 线 2:rongos-llama 随包启用并启动(没有模型时空转),与上面四个单元相反
+[ "$(systemctl is-enabled rongos-llama 2>/dev/null || true)" = enabled ] || fail "rongos-llama 安装后应已 enable"
+[ "$(systemctl is-active rongos-llama 2>/dev/null || true)" = active ] \
+  || fail "rongos-llama 安装后应已 active: $(systemctl status rongos-llama 2>&1 | tail -5 || true)"
+[ -x /usr/bin/rongos-model ] || fail "缺 /usr/bin/rongos-model"
+[ -x /usr/lib/rongos/llama-server ] || fail "缺 /usr/lib/rongos/llama-server"
+[ -d /var/lib/rongos/models ] || fail "缺模型目录 /var/lib/rongos/models"
+ok "rongos-llama 随包启用并运行,模型供给三件已落盘"
 
 # 2. 放密钥与数据标记,启动,验服务与控制面
 echo "rongos-test-key-not-a-secret" > /etc/rongos/secrets/llm_key
@@ -130,6 +138,10 @@ for u in $UNITS; do
 done
 [ ! -e "$BIN/rongos-agentd" ] || fail "底座二进制未删"
 [ ! -e "$BIN/factoryd" ] || fail "应用层二进制未删"
+[ ! -e /usr/bin/rongos-model ] || fail "rongos-model 未删"
+[ ! -e /usr/lib/rongos/llama-server ] || fail "llama-server 未删"
+[ "$(systemctl is-active rongos-llama 2>/dev/null || true)" != active ] || fail "rongos-llama 卸载后仍 active"
+[ "$(systemctl is-enabled rongos-llama 2>/dev/null || true)" != enabled ] || fail "rongos-llama 卸载后仍 enabled"
 [ -f /etc/rongos/secrets/llm_key ] || fail "密钥被删"
 [ -f /var/lib/rongos/workspaces/d1-3-marker ] || fail "数据被删"
 ok "卸载后服务停、文件删、密钥与数据保留"
@@ -138,6 +150,8 @@ ok "卸载后服务停、文件删、密钥与数据保留"
 install_pkgs || fail "重装失败"
 [ -f /var/lib/rongos/workspaces/d1-3-marker ] || fail "重装后数据丢了"
 systemctl enable --now $UNITS || fail "重装后 enable --now 失败"
+[ "$(systemctl is-enabled rongos-llama 2>/dev/null || true)" = enabled ] || fail "重装后 rongos-llama 应已 enable"
+[ "$(systemctl is-active rongos-llama 2>/dev/null || true)" = active ] || fail "重装后 rongos-llama 应已 active"
 wait_active || fail "重装后服务未全部 active"
 stable || fail "重装后服务不稳定(见上)"
 ok "重装后数据仍在、四个服务 active"

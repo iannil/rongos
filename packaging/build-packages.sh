@@ -8,15 +8,16 @@ VERSION="${1:?version}"; ARCH="${2:?arch}"; OUT="${3:?outdir}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/packaging/containers.env"
 case "$ARCH" in
-  x86_64) DEB_ARCH=amd64; PLATFORM=linux/amd64; RPM_TARGET=x86_64 ;;
-  aarch64) DEB_ARCH=arm64; PLATFORM=linux/arm64; RPM_TARGET=aarch64 ;;
+  x86_64) DEB_ARCH=amd64; PLATFORM=linux/amd64; RPM_TARGET=x86_64; LLAMA_SRC="$ROOT/build/llama-server-amd64" ;;
+  aarch64) DEB_ARCH=arm64; PLATFORM=linux/arm64; RPM_TARGET=aarch64; LLAMA_SRC="$ROOT/build/llama-server-aarch64" ;;
   *) echo "error: arch 只能是 x86_64 或 aarch64" >&2; exit 2 ;;
 esac
 REL="$ROOT/target/${ARCH}-unknown-linux-musl/release"
 AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker"
-for b in agentd gateway agsh factoryd factoryctl rongos-toolsvc; do
+for b in agentd gateway agsh factoryd factoryctl rongos-toolsvc rongos-model; do
   [ -f "$REL/$b" ] || { echo "error: 缺少 $REL/$b,请先 cargo build --release --target ${ARCH}-unknown-linux-musl" >&2; exit 1; }
 done
+[ -f "$LLAMA_SRC" ] || { echo "error: 缺少 $LLAMA_SRC,请先 make build/llama-server-$( [ "$ARCH" = x86_64 ] && echo amd64 || echo aarch64 )" >&2; exit 1; }
 mkdir -p "$OUT"; OUT_ABS="$(cd "$OUT" && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/rongos-pkg.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -25,10 +26,12 @@ unit_subst() { sed 's#/usr/local/bin/#/usr/bin/#g' "$1"; }
 
 stage_base() {
   local r="$1"
-  install -d "$r/usr/bin" "$r/opt/rongos/agents" "$r/etc/rongos" "$r/usr/lib/systemd/system"
+  install -d "$r/usr/bin" "$r/usr/lib/rongos" "$r/opt/rongos/agents" "$r/etc/rongos" "$r/usr/lib/systemd/system"
   install -m755 "$REL/agentd" "$r/usr/bin/rongos-agentd"
   install -m755 "$REL/gateway" "$r/usr/bin/rongos-gateway"
   install -m755 "$REL/agsh" "$r/usr/bin/agsh"
+  install -m755 "$REL/rongos-model" "$r/usr/bin/rongos-model"
+  install -m755 "$LLAMA_SRC" "$r/usr/lib/rongos/llama-server"
   for a in $AGENTS; do
     install -d "$r/opt/rongos/agents/$a"
     install -m755 "$REL/$a" "$r/opt/rongos/agents/$a/agent"
@@ -38,6 +41,11 @@ stage_base() {
   install -m640 "$ROOT/deploy/config/gateway.env.example" "$r/etc/rongos/gateway.env"
   unit_subst "$ROOT/deploy/systemd/rongos-agentd.service" > "$r/usr/lib/systemd/system/rongos-agentd.service"
   unit_subst "$ROOT/deploy/systemd/rongos-gateway.service" > "$r/usr/lib/systemd/system/rongos-gateway.service"
+  unit_subst "$ROOT/deploy/systemd/rongos-llama.service" > "$r/usr/lib/systemd/system/rongos-llama.service"
+  grep -q '^ExecStart=/usr/bin/rongos-model serve$' "$r/usr/lib/systemd/system/rongos-llama.service" \
+    || { echo "error: rongos-llama.service 的 ExecStart 不是 /usr/bin/rongos-model serve" >&2; exit 1; }
+  grep -q '^Environment=RONGOS_LLAMA_BIN=/usr/lib/rongos/llama-server$' "$r/usr/lib/systemd/system/rongos-llama.service" \
+    || { echo "error: rongos-llama.service 的 RONGOS_LLAMA_BIN 不是 /usr/lib/rongos/llama-server" >&2; exit 1; }
 }
 
 stage_factory() {

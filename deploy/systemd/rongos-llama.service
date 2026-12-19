@@ -1,0 +1,20 @@
+[Unit]
+Description=rongos model slots (rongos-model serve)
+Documentation=https://github.com/zhurong/rongos
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/rongos-model serve
+User=rongos-agent
+Restart=always
+RestartSec=2
+RuntimeDirectory=rongos/models
+LogsDirectory=rongos/models
+Environment=RONGOS_LLAMA_BIN=/usr/lib/rongos/llama-server
+Environment=RONGOS_MODEL_LOG_DIR=/var/log/rongos/models
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

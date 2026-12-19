@@ -1,5 +1,5 @@
 #!/bin/sh
 set -e
 case "$1" in remove|deconfigure) ;; *) exit 0 ;; esac
-systemctl disable --now rongos-agentd.service rongos-gateway.service >/dev/null 2>&1 || true
+systemctl disable --now rongos-agentd.service rongos-gateway.service rongos-llama.service >/dev/null 2>&1 || true
 exit 0

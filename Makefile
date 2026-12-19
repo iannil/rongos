@@ -820,7 +820,7 @@ test-routes: build-pc/bzImage build/model.gguf build/llama-server-amd64
 	sh tests/host/d2-routes.sh
 
 # ---- 线 1:1.0 发布汇总与校验 ----
-packages-1.0: bins-in-container bins-aarch64
+packages-1.0: bins-in-container bins-aarch64 build/llama-server-amd64 build/llama-server-aarch64
 	./packaging/build-packages.sh 1.0.0 x86_64 build-pkgs
 	./packaging/build-packages.sh 1.0.0 aarch64 build-pkgs
 	./packaging/make-tarballs.sh 1.0.0 x86_64 build-pkgs
