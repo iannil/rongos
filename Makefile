@@ -30,7 +30,7 @@ KARCH_aarch64 := arm64
 .PHONY: all build-image build-image-aarch64 kernel-bzImage image image-aarch64 \
   bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 demo \
   run-hvf run-hvf-x86 test-hvf test-cargo test-cargo-aarch64 \
-  pc-image run-pc-uefi test-pc-uefi test-vda-gpt test-vda-gpt-nolabel clean
+  pc-image run-pc-uefi test-pc-uefi test-vda-gpt test-vda-gpt-nolabel clean pc-image-min
 
 all: kernel-bzImage
 
@@ -392,6 +392,7 @@ test-cargo-aarch64:
 # 将 initramfs 内嵌至 EFI Stub 内核(单一 BOOTX64.EFI), 叠加 board/configs/x86_64-thinkpad.cfg
 # (UEFI GOP SimpleDRM 亮屏 + PS/2 & USB 键盘 + NVMe/SATA/USB 存储 + Intel e1000e/igc + Realtek r8169 + RTC/ACPI)
 OVMF_CODE ?= /opt/homebrew/share/qemu/edk2-x86_64-code.fd
+PC_NVME_SERIAL := RONGOSPC01
 
 build-pc/initramfs.cpio.gz: build-image bins-in-container
 	$(call fs_recipe,x86_64,build-pc)
@@ -412,27 +413,36 @@ build-pc/bzImage: $(KERNEL_DIR)/Makefile kernel/rongos.cfg board/configs/x86_64-
 	mkdir -p build-pc
 	cp $(KERNEL_DIR)/arch/x86/boot/bzImage build-pc/bzImage
 
-pc-image: build-pc/bzImage
-	chmod +x board/scripts/mk-pc-uefi-image.sh
-	./board/scripts/mk-pc-uefi-image.sh build-pc/bzImage build-pc/rongos-pc-x86_64-uefi.img
+# 标准镜像:2 GiB,含小模型与 llama-server
+pc-image: build-pc/bzImage build/model.gguf build/llama-server-amd64
+	chmod +x board/scripts/mk-uefi-image.sh board/scripts/mk-pc-uefi-image.sh
+	./board/scripts/mk-uefi-image.sh --efi build-pc/bzImage --efi-name BOOTX64.EFI --arch x86_64 \
+	  --disk-mb 2048 --model-gguf build/model.gguf --llama-server build/llama-server-amd64 \
+	  --out build-pc/rongos-pc-x86_64-uefi.img
 
-run-pc-uefi: pc-image
+# 最小镜像:384 MiB,不含模型
+pc-image-min: build-pc/bzImage
+	chmod +x board/scripts/mk-uefi-image.sh board/scripts/mk-pc-uefi-image.sh
+	./board/scripts/mk-uefi-image.sh --efi build-pc/bzImage --efi-name BOOTX64.EFI --arch x86_64 \
+	  --disk-mb 384 --out build-pc/rongos-pc-x86_64-uefi-min.img
+
+run-pc-uefi: pc-image-min
 	qemu-system-x86_64 -M q35 -m 1024M -smp 2 \
 	  -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	  -drive id=nvm0,file=build-pc/rongos-pc-x86_64-uefi.img,format=raw,if=none \
-	  -device nvme,serial=RONGOSPC01,drive=nvm0 \
+	  -drive id=nvm0,file=build-pc/rongos-pc-x86_64-uefi-min.img,format=raw,if=none \
+	  -device nvme,serial=$(PC_NVME_SERIAL),drive=nvm0 \
 	  -netdev user,id=net0 -device e1000e,netdev=net0 \
 	  -nographic -no-reboot
 
 test-pc-uefi: build-pc/bzImage
-	chmod +x board/scripts/mk-pc-uefi-image.sh
+	chmod +x board/scripts/mk-pc-uefi-image.sh board/scripts/mk-uefi-image.sh
 	PC_UEFI_EXTRA_CMDLINE="rongos_test=pc_uefi rongos_llm=mock" \
 	  ./board/scripts/mk-pc-uefi-image.sh build-pc/bzImage build-pc/rongos-pc-x86_64-uefi-test.img
 	rm -f /tmp/rongos-pc-uefi.log
 	qemu-system-x86_64 -M q35 -m 1024M -smp 2 \
 	  -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 	  -drive id=nvm0,file=build-pc/rongos-pc-x86_64-uefi-test.img,format=raw,if=none \
-	  -device nvme,serial=RONGOSPC01,drive=nvm0 \
+	  -device nvme,serial=$(PC_NVME_SERIAL),drive=nvm0 \
 	  -netdev user,id=net0 -device e1000e,netdev=net0 \
 	  -nographic -no-reboot > /tmp/rongos-pc-uefi.log 2>&1 || true
 	grep -q "TEST-RESULT pass pc_uefi" /tmp/rongos-pc-uefi.log || (cat /tmp/rongos-pc-uefi.log; exit 1)
