@@ -261,7 +261,9 @@ fi
 GW_ENV=""
 if [ "$LLM_MODE" = mock ]; then
   (while :; do /mock-upstream >/dev/null 2>&1; sleep 1; done) &
-  GW_ENV="RONGOS_LLM_UPSTREAM=http://127.0.0.1:8300"
+  # 线 2(裁定 R-9-1):mock 模式不让网关读受管的 /var/lib/rongos/gateway.env——镜像种子写的是
+  # provider=openai,而 /mock-upstream 说的是 Anthropic Messages;master 上 mock 模式从不加载这个文件。
+  GW_ENV="RONGOS_LLM_UPSTREAM=http://127.0.0.1:8300 RONGOS_LLM_ENV_FILE=/dev/null"
 else
   if [ -f /var/lib/rongos/secrets/llm_key ]; then
     GW_ENV="RONGOS_LLM_KEY_FILE=/var/lib/rongos/secrets/llm_key"

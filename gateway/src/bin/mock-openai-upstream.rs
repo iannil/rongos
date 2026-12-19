@@ -88,9 +88,19 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// 读一个请求(头 + Content-Length 的体),返回 (首行, 体)。5 秒读超时;读不到完整请求返回 None。
+/// 读一个请求(头 + Content-Length 的体),返回 (首行, 体)。60 秒读超时;读不到完整请求返回 None。
+///
+/// 监听器是非阻塞的(`bind_reuse`),而 macOS 的 `accept` 会把 `O_NONBLOCK` 传给新连接(本机已实测):
+/// 不显式切回阻塞的话,请求字节还没到的连接第一次 `read` 就返回 `WouldBlock`,这里当成读失败直接
+/// 关连接——门禁里表现为网关 `io: Peer disconnected`、mock 计数为 0(连上后立刻发请求能拿到 200,
+/// 晚 0.3 秒发就被关)。Linux 的 `accept` 不继承 `O_NONBLOCK`,所以这条只在宿主上犯。
+/// 读超时与网关的单次调用超时(`upstream::Timeouts::DEFAULT.per_call`)对齐,只对阻塞读生效。
+/// 代价:一个连上却不发数据的连接会占住单线程的 mock 至多 60 秒(每次 `read` 各计一次;
+/// 持续有数据到达的慢连接不会被掐)。
 fn read_request(s: &mut TcpStream, buf: &mut [u8]) -> Option<(String, Vec<u8>)> {
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    // 必须先切回阻塞:非阻塞套接字上 SO_RCVTIMEO 不起作用,读不到数据会立刻返回 WouldBlock。
+    s.set_nonblocking(false).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
     let mut data: Vec<u8> = Vec::new();
     let head_end = loop {
         if let Some(p) = find(&data, b"\r\n\r\n") {
@@ -245,7 +255,10 @@ fn main() {
                         eprintln!("mock: down");
                     }
                     Ctl::Up => {
-                        main_listener = Some(bind_main(main_addr));
+                        // 已经在监听时不重绑:重绑会撞上自己的监听器(EADDRINUSE),bind_main 会打印失败并退出。
+                        if main_listener.is_none() {
+                            main_listener = Some(bind_main(main_addr));
+                        }
                         eprintln!("mock: up");
                     }
                     Ctl::None => {}

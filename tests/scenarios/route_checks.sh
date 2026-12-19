@@ -19,14 +19,26 @@ RELOAD_WAIT="${RONGOS_TEST_RELOAD_WAIT:-2}"
 
 # mock 的计数:一行 "chat=<n> deny=<n>"。控制口经 QEMU 用户网单次读,偶发读空时重试(每次隔 1 秒,共 5 次);
 # 始终读不到就返回空串——调用方按「读不到」判失败,不把空串当 0 算增量。
+# -T 65:单次调用最多等 65 秒(略大于 mock 的 60 秒读超时),免得 mock 卡住时这里无限等下去。
 rc_counts() {
   i=0
   while [ "$i" -lt 5 ]; do
-    c=$(wget -q -O- "$1/count" 2>/dev/null | tr -d '\r\n') || c=""
+    c=$(wget -q -T 65 -O- "$1/count" 2>/dev/null | tr -d '\r\n') || c=""
     case "$c" in chat=*deny=*) printf '%s' "$c"; return 0 ;; esac
     i=$((i+1)); sleep 1
   done
   printf ''
+}
+# 控制口的开关(down / up):与 /count 一样,经 QEMU 用户网单次调用会偶发失败,重试 5 次(每次隔 1 秒)。
+# 成功返回 0;5 次都失败返回 1——调用方按失败判,判据不放宽。down / up 本身是幂等的(重复调用不出错)。
+# -T 65:与 rc_counts 相同,单次调用最多等 65 秒。
+rc_ctl() {
+  i=0
+  while [ "$i" -lt 5 ]; do
+    wget -q -T 65 -O- "$1/control/$2" >/dev/null 2>&1 && return 0
+    i=$((i+1)); sleep 1
+  done
+  return 1
 }
 rc_field() { printf '%s' "$1" | sed -n "s/.*$2=\([0-9][0-9]*\).*/\1/p"; }
 rc_num() { [ -n "$1" ] && printf '%s' "$1" || printf '0'; }
@@ -109,10 +121,10 @@ route_checks() {
   sleep "$RELOAD_WAIT"
 
   # 停掉 mock(外网不可用):remote-first 回落本地
-  wget -q -O- "$RC_CTL_URL/control/down" >/dev/null 2>&1 \
+  rc_ctl "$RC_CTL_URL" down \
     || { echo "ROUTE-INFO fallback-remote-to-local control-down-failed"; RC_FAILED=1; }
   rc_step fallback-remote-to-local remote-first ok 0 0
-  wget -q -O- "$RC_CTL_URL/control/up" >/dev/null 2>&1 \
+  rc_ctl "$RC_CTL_URL" up \
     || { echo "ROUTE-INFO reload control-up-failed"; RC_FAILED=1; }
 
   # 热重载:rongos-model route 之后网关要打印新的 gateway: route= 行(由宿主侧核对)。
