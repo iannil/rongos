@@ -67,8 +67,8 @@
 - **模型落盘与 guest 内推理**：ext4 第二 virtio 盘承载静态 musl `llama-server` 与 `Qwen3-0.6B` Q8 GGUF，guest 内监听 `127.0.0.1:8901`。
 - **硬分层路由**：
   - 系统行为（`agsh` NL 入口、`health` agent）**只走本地**、零远端依赖、不过 `gateway` 记账；本地不可用时诚实降级（输出 `智能功能不可用,确定性命令仍可用`）。
-  - Agent 推理任务**默认远端**，仅在显式开启 `rongos_fallback_local=1`（`cfg.local_url = Some(...)`）时远端失败后回落本地并照常扣账。
-- **`agsh` 自然语言入口**：按 `RONGOS_NL`（`on` / `mock` / `off`，缺省 `mock`）路由非保留字输入；保留字（`agent` / `exit` / `help`）永不被劫持。
+  - Agent 推理任务**默认远端**（`remote-first`）；1.0 线 2 起是否回落本地由四条路由决定（`remote-first` / `remote-only` / `local-first` / `local-only`），装了任务档就自动可回落，不再需要显式开启 `rongos_fallback_local=1`；网关不再读 `RONGOS_LLM_FALLBACK_LOCAL`（见 §10）。
+- **`agsh` 自然语言入口**：按 `RONGOS_NL`（`on` / `mock` / `off`）路由非保留字输入；1.0 线 2 起独立 OS 交互模式下系统槽就绪时缺省 `on`（带 `rongos_test` 的测试场景仍缺省 `mock`）；保留字（`agent` / `exit` / `help`）永不被劫持。
 - **`health` 服务 Agent**：定期扫描全量 agent 的 RSS 与 cgroup `cpu.stat`，RSS 连续上涨超阈值 → `kill_tree`，低 CPU 长运行 → `suspend deep`；完全走公开 ABI，零特权后门。
 
 ---
@@ -157,3 +157,22 @@ stateDiagram-v2
 | 已有 Linux 里的用户态 | `rongos` 与 `rongos-factory` 各 4 个包（deb ×2、rpm ×2、tarball ×2） | `dpkg -i` / `dnf install` / `deploy/install-*.sh` |
 
 门禁 D1-1（x86_64 实机）、D1-2（虚拟机）、D1-3（用户态包）、D1-4（板卡镜像 QEMU 冷启）、D1-5（19 个产物与 `SHA256SUMS`）的定义与判据见线 1 规格第 8 节。
+
+---
+
+## 10. 1.0 线 2：模型供给 `[1.0]`
+
+线 2 在 1.0 的四种交付形态上补齐「模型供给」：大模型的下载、校验、落盘、激活与换档，本地推理的两个槽位，以及网关的四种路由与回落。规格见 `docs/superpowers/specs/2026-12-19-rongos-1.0-line2-model-supply-design.md`（线 2 规格：模型供给）。
+
+| 能力 | 内容 |
+|---|---|
+| `rongos-model` | 独立静态 musl 二进制（命令行 + `serve` 守护 + 内嵌清单）；`list` / `status` / `install` / `use` / `route` / `upstream`；断点续传、双镜像站、SHA-256 校验、硬件门槛（`--force` 放行）、`gateway.env` 保行原子写与 SIGHUP |
+| 两个推理槽位 | 系统槽 `127.0.0.1:8901`（小模型，命令翻译）与任务槽 `127.0.0.1:8902`（`8b` / `30b` 任务档，同一时刻只激活一个）；就绪文件在 `/run/rongos/models/` |
+| 网关四条路由 | `remote-first`（缺省）/ `remote-only` / `local-first` / `local-only`；401 / 403 与 4xx 请求错误不回落；外网未配置等同外网不可用；SIGHUP 热重载，在途请求用旧配置 |
+| 装机那一步 | `rongos-install install` 由八步变九步，第 6 步「可选的大模型」（`--model` 取 `8b`、`30b` 或 `skip`）；下载失败不中止安装 |
+| 用户态 | 底座包带 `rongos-model`、`/usr/lib/rongos/llama-server` 与 `rongos-llama.service`（以 `rongos-agent` 运行，随包启用，无模型时空转）；安装模型要 root |
+| 虚拟盘 | 两个 qcow2 与 OVA 的虚拟盘标称 32 GiB（稀疏）；PC 原始镜像与板卡镜像不变 |
+
+对既有条目的修正：§3.7 的「仅在显式开启 `rongos_fallback_local=1` 时回落本地」与「`RONGOS_NL` 缺省 `mock`」两条已按线 2 更新；网关不再读 `RONGOS_LLM_FALLBACK_LOCAL`。
+
+门禁 D2-1（离线冷启、下载链路、用户态）、D2-2（镜像与用户态的路由）与 D2-3（30B 清单核对，不下载）的判据见线 2 规格第 9 节；真实 8B、装机那一步与 x86_64 真实翻译只能人工跑，清单在 [线 2 人工门禁](docs/superpowers/plans/2026-12-19-rongos-1.0-line2-manual-gates.md)。

@@ -125,6 +125,46 @@ Deep-dive docs: [Architecture Blueprint (`CONTEXT.md`)](CONTEXT.md) · [Original
 
 ---
 
+## Model Supply
+
+`rongos-model` installs, verifies, activates and switches local large models and keeps the gateway's routing keys in sync. Both deployment forms run the same static binary: the standalone OS images ship it at `/usr/bin/rongos-model`, the user-space packages ship it together with `llama-server` and the `rongos-llama.service` unit (see [deploy/README.md](deploy/README.md)).
+
+### Install a model
+
+    rongos-model list                # per tier: installed? hardware fits? active?
+    sudo rongos-model install 8b     # download → SHA-256 → land → activate (root)
+    rongos-model status              # both inference slots, route, fallback target, upstream, hardware (user-space packages: needs sudo)
+
+Tiers are the manifest ids `small` (system slot, command translation), `8b` and `30b` (task slot, agent inference) and `test` (gates only). `8b` needs 16 GiB RAM and 8 GiB free disk, `30b` needs 32 GiB and 20 GiB; below the threshold the command exits `3` and prints how much is missing — `--force` overrides it and is logged. A failed download exits `1`, a SHA-256 mismatch exits `4` and deletes the partial file, and an already installed tier is not downloaded again. The manifest is embedded in the binary; `/etc/rongos/models.toml` can override or add tiers, which is where a different model of the same class goes. Models land in `/var/lib/rongos/models` (images: `/models`), runtime state in `/run/rongos/models`, logs in `/var/log/rongos`. Only one task tier can be active at a time.
+
+### Switch tiers
+
+    sudo rongos-model use 30b        # switch between installed tiers
+    sudo rongos-model use --none     # stop the task slot
+
+Switching stops the old `llama-server` and starts the new one; until the new tier is ready the task slot is `down` and local fallback counts as unavailable (30B takes tens of seconds to load). After `install`, `use` and `use --none`, `rongos-model` rewrites `RONGOS_LLM_LOCAL_UPSTREAM` and `RONGOS_LLM_LOCAL_MODEL` in `gateway.env` and sends the gateway `SIGHUP`; if the gateway is not running the command exits `5` and the new configuration takes effect at its next start.
+
+### Four routes
+
+    sudo rongos-model route remote-first    # the default
+
+| Route | Tries first | Switches to the other side when | Without a target |
+|---|---|---|---|
+| `remote-first` | remote | the remote fails before anything was sent to the caller and a task tier is active | fails |
+| `remote-only` | remote | never | fails |
+| `local-first` | local | the local model fails before anything was sent and a remote upstream is configured | fails |
+| `local-only` | local | never — the gateway opens no remote connection at all | fails |
+
+Remote failures that allow a fallback are connect errors, timeouts, 5xx and an open circuit breaker. `401` / `403` and other 4xx request errors go straight back to the caller and are never masked by a local model. An unconfigured remote upstream counts as an unavailable remote. `RONGOS_LLM_FALLBACK_LOCAL` is no longer read: without `RONGOS_LLM_ROUTE`, a configured `RONGOS_LLM_LOCAL_UPSTREAM` means `remote-first` and no local upstream means `remote-only`.
+
+### Offline behaviour
+
+- With a task tier active and the default `remote-first`, an unreachable remote falls back to the local model and the ledger records `upstream=local`; with no task tier a remote failure is an honest failure and the rest of the system keeps running.
+- `local-only` never contacts the remote even when a key is configured — that is the explicitly-local mode.
+- Command translation only needs the system slot. In the standalone OS, `RONGOS_NL` defaults to `on` when the system slot is ready in interactive mode (test scenarios still default to `mock`); when the slot is not ready you get `智能功能不可用,确定性命令仍可用` and deterministic commands keep working.
+
+---
+
 ## Claude Code / AI Agent Integration
 
 Use `rongos` as a **sandboxed, budget-capped execution target** from Claude Code, Codex, CI pipelines, or custom orchestrators so delegated tasks cannot exfiltrate host keys or loop indefinitely.

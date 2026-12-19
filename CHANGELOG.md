@@ -6,6 +6,8 @@ All notable changes to `rongos` are documented in this file.
 
 **生产级 1.0 交付与安装（线 1）**：四种交付形态、19 个发布产物、`rongos-install` 一条命令装到内置盘。
 
+**模型供给（线 2）**：`rongos-model` 装模型、换档、写路由；网关四条路由与 SIGHUP 热重载；装机多一步「可选的大模型」；虚拟机虚拟盘扩到 32 GiB。
+
 ### Added
 - **PC 镜像两档**：`make pc-image`（2 GiB，含小模型与 `llama-server`）与 `make pc-image-min`（384 MiB）；BOOT 分区扩到 128 MiB，DATA 为 ext4。
 - **`rongos-install`**：`status` 与 `install <目标盘>`（预检、确认、分区、写 BOOT、初始化 DATA、导入密钥、校验、收尾八步；失败即停不回滚）。
@@ -14,15 +16,27 @@ All notable changes to `rongos` are documented in this file.
 - **板卡镜像**：`make board-image` / `make board-image-min` 填满四分区（squashfs gzip 根、空 ROOT_B、DATA）；`make test-board` QEMU 直接内核引导冷启验收。
 - **用户态包**：`rongos` 与 `rongos-factory` 的 deb / rpm / tarball 各两个架构；安装前检查 PID 1 是 systemd、cgroup v2、CPU 架构。
 - **`make release-1.0` / `make release-check`**：一次构建 19 个产物并校验 `SHA256SUMS`、分区布局、OVA 结构与依赖声明。
+- **`rongos-model`（线 2）**：内嵌清单的静态 musl 二进制（命令行 + `serve` 守护）；`list` / `status` / `install` / `use` / `route` / `upstream`；断点续传下载、双镜像站、SHA-256 校验、硬件门槛（`--force` 放行）、`gateway.env` 保行原子写与 SIGHUP。
+- **两个推理槽位（线 2）**：系统槽 8901（小模型，命令翻译）与任务槽 8902（`8b` / `30b`）；`rongos-model serve` 托管 `llama-server`，就绪与 pid 文件落 `/run/rongos/models/`，日志落 `/var/log/rongos/`。
+- **网关四条路由（线 2）**：`remote-first` / `remote-only` / `local-first` / `local-only`；401 / 403 与 4xx 请求错误不回落；外网未配置等同外网不可用。
+- **装机第 6 步「可选的大模型」（线 2）**：`rongos-install install` 由八步变九步，`--model 8b|30b|skip`；下载失败不中止安装。
+- **用户态模型供给（线 2）**：底座包带 `rongos-model`、`/usr/lib/rongos/llama-server` 与 `rongos-llama.service`（不带模型）。
+- **虚拟机虚拟盘 32 GiB（线 2）**：两个 qcow2 与 OVA 用 `--disk-mb 32768` 单独构建稀疏原始盘再转换。
+- **门禁 D2-1 / D2-2 / D2-3（线 2）**：`make check-manifest`、`make test-nl-hvf`、`make test-x86-ready`、`make test-model-supply`、`make test-routes` 与 `sh tests/host/d2-user-space.sh build-pkgs 1.0.0 aarch64`；真实 8B、装机那一步、x86_64 真实翻译与 30B 清单的人工清单见 `docs/superpowers/plans/2026-12-19-rongos-1.0-line2-manual-gates.md`。
 
 ### Changed
 - `deploy/package-release.sh` 改为 1.0 的产物汇总与校验入口（`package-release.sh <version> <dist_dir> [--check]`）；旧的 `v0.3.0` 四归档打包不再提供。
 - `deploy/install-host.sh` 增加安装前检查与 `--uninstall`；`deploy/install-toolsvc.sh` 并入新的 `deploy/install-factory.sh`。
 - `image/init.sh` 先按 GPT 分区名找持久盘（带 GPT 的 `/dev/vda` 不再被 `mkfs.minix` 抹掉），并支持只读 squashfs 根。
 - `board/scripts/mk-pc-uefi-image.sh` 变成参数化 `board/scripts/mk-uefi-image.sh` 的兼容入口；`board/scripts/mk-board-image.sh` 改为容器内格式化并填充分区。
+- `gateway`（线 2）读 `RONGOS_LLM_ENV_FILE`（缺省 `/var/lib/rongos/gateway.env`，不存在取 `/etc/rongos/gateway.env`）；路由三键文件优先于环境变量；启动时把 pid 写到 `RONGOS_LLM_PID_FILE`（缺省 `/run/rongos/gateway.pid`）；SIGHUP 热重载，在途请求继续用旧配置。
+- 记账与可观测（线 2）：账本与审计日志加「上游」字段（`remote` / `local`），指标加 `rongos_gateway_local_first_total` 与 `rongos_gateway_local_only_total`。
+- `image/init.sh`（线 2）：模型启动段改由 `rongos-model serve` 托管；独立 OS 交互模式下系统槽就绪时 `RONGOS_NL` 缺省 `on`；`agsh` 的就绪文件改读 `RONGOS_MODEL_SYSTEM_READY`（缺省 `/run/rongos/models/system.ready`）。
+- `deploy/install-host.sh`（线 2）：同步装 `rongos-model`、`llama-server` 与 `rongos-llama.service`，提示里的 `anthropic_key` 改成 `llm_key`；`rongos-gateway.service` 加 `Environment=RONGOS_LLM_ENV_FILE=/etc/rongos/gateway.env`。
 
 ### Removed
 - `deploy/install-toolsvc.sh`（职责并入 `deploy/install-factory.sh`）。
+- `RONGOS_LLM_FALLBACK_LOCAL`（线 2）：网关不再读这个键，远端失败是否回落本地改由 `RONGOS_LLM_ROUTE` 决定。
 
 ## [0.3.0] - 2026-12-12
 

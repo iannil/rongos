@@ -9,7 +9,7 @@
 | `p1` | `BOOT` | FAT32 | 128 MiB | Linux `Image`、`extlinux/extlinux.conf`、空目录 `dtbs/`、`rongos/{gateway.env,README-SETUP.txt}`（1.0；`rongos/ab_state.env` 留给线 4） |
 | `p2` | `ROOT_A` | SquashFS（gzip，裸写在分区内） | 256 MiB | 只读根文件系统槽 A（系统二进制 + BusyBox + init）；内核按 `root=PARTLABEL=ROOT_A` 直接挂 |
 | `p3` | `ROOT_B` | ext4（空） | 256 MiB | 只读根文件系统槽 B（原子升级目标槽）；1.0 留空 |
-| `p4` | `DATA` | ext4 (rw) | 剩余空间 | `/var/lib/rongos`（checkpoint / `entry.toml` / `ledger.json`+`ledger.jsonl`）与 `models/`（`llama-server` + `model.gguf`），跨升级保留 |
+| `p4` | `DATA` | ext4 (rw) | 剩余空间 | `/var/lib/rongos`（checkpoint / `entry.toml` / `ledger.json`+`ledger.jsonl`）与 `models/`（`llama-server` + `model.gguf`；线 2 起还有任务档 `<id>/model.gguf`、`<id>/model.sha256` 与 `active-task`），跨升级保留 |
 
 ## 2. 参考板卡 BSP
 
@@ -93,9 +93,33 @@ sudo dd if=build-pc/rongos-pc-x86_64-uefi.img of=/dev/sdX bs=4M status=progress 
 
 1. 用上面的镜像从 U 盘开机，进 `rongos>`。
 2. `rongos-install status`：列出所有块设备、容量、哪块是当前启动盘、是否可装。
-3. `rongos-install install /dev/nvme0n1`：整盘覆盖目标盘；按提示键入设备名确认（`--yes` 跳过确认）。八步走完会回读 `BOOTX64.EFI` 的 SHA-256 并检查两个文件系统。目标盘至少 400 MiB（从带模型的标准镜像安装时还要加模型体积，脚本会算出并提示）；启动盘与有已挂载分区的盘一律拒绝，`--force` 也不放行。
+3. `rongos-install install /dev/nvme0n1`：整盘覆盖目标盘；按提示键入设备名确认（`--yes` 跳过确认）。九步走完会回读 `BOOTX64.EFI` 的 SHA-256 并检查两个文件系统；第 6 步是「可选的大模型」（见下节）。目标盘至少 400 MiB（从带模型的标准镜像安装时还要加模型体积，脚本会算出并提示）；启动盘与有已挂载分区的盘一律拒绝，`--force` 也不放行。
 4. 失败即停、不回滚；重跑会重新抹目标盘。除目标盘外不写任何盘。例外：机器上已有另一块带 rongos 分区名的盘（上次装成，或上次装到一半）时，`status` 把启动盘显示为 `unknown`、`install` 一律拒绝，重跑前先按下面的「重装与失败后重跑」清掉旧盘上的分区名。
 5. 完成后关机、拔 U 盘，再从内置盘开机。密钥只落在内置盘的 `secrets/llm_key`（`0600`），U 盘 ESP 上不写明文。
+
+### 装机时选模型与 `rongos-model`（线 2）
+
+`rongos-install install` 从八步变九步：第 5 步（初始化 DATA）之后、第 6 步（导入密钥）之前插入 **`[6/9] 可选的大模型`**，其后各步顺延。
+
+1. 这一步读总内存和目标 DATA 的可用空间，列出 `8b`、`30b`，各标「可装 / 内存不足（差 N）/ 磁盘不足（差 N）」，默认项是第一个可装的；一个都没有就只列「跳过」。
+2. 交互时由你选；`--yes` 时由 `--model 8b|30b|skip` 决定，缺省 `skip`。选「跳过」什么都不做。
+3. 选某档：把 live 的 `gateway.env` 落到目标 DATA，再 `rongos-model --root "$TGT_DATA_MNT/models" --gateway-env "$TGT_DATA_MNT/gateway.env" --no-signal install <id>`（只写目标盘，不给 live 网关发信号）。
+4. 下载失败或校验不过**不中止安装**：打印原因继续装完，装完后可 `rongos-model install <id>` 重试。
+
+装完开机后用 `rongos-model` 管理模型（写操作要 root）：
+
+    rongos-model list                          # 各档是否已装、硬件够不够、是否激活
+    rongos-model status                        # 两个槽位、路由、回落目标、外网配置、硬件
+    rongos-model install 8b                    # 下载 → 校验 → 落盘 → 激活
+    rongos-model use 30b                       # 换档；use --none 停用任务槽
+    rongos-model route local-only              # remote-first | remote-only | local-first | local-only
+
+镜像里的落盘与运行态：
+
+- 模型根目录 `RONGOS_MODEL_ROOT=/models`（模型盘或 DATA 的绑定挂载）：`<root>/model.gguf` 是系统槽小模型，`<root>/<id>/model.gguf` 与 `<root>/<id>/model.sha256` 是任务档各档，`<root>/active-task` 一行写着当前激活的任务档 id（空或不存在表示没有）。
+- 运行态在 `/run/rongos/models/`：`system.ready`、`task.ready`（内容是任务档 id）、`system.pid`、`task.pid`；日志在 `/var/log/rongos/`：`llama.log`（系统槽）、`llama-task.log`（任务槽）、`model.log`（命令行操作）。
+- 系统槽监听 `127.0.0.1:8901`（命令翻译），任务槽监听 `127.0.0.1:8902`（大模型）；换档后任务槽就绪前算不可用。`8b` 与 `30b` 不能同时激活。
+- 独立 OS 交互模式下系统槽就绪时 `RONGOS_NL` 缺省 `on`（带 `rongos_test` 的测试场景仍缺省 `mock`）。
 
 ### 重装与失败后重跑（两块 rongos 盘）
 
@@ -118,9 +142,11 @@ sudo dd if=build-pc/rongos-pc-x86_64-uefi.img of=/dev/sdX bs=4M status=progress 
 
 | 产物 | 来源 | 磁盘 / 网卡 | 固件 |
 |---|---|---|---|
-| `rongos-1.0.0-vm-x86_64.qcow2` | PC 标准镜像 | virtio-blk / virtio-net | UEFI（OVMF），Secure Boot 关 |
-| `rongos-1.0.0-vm-aarch64.qcow2` | aarch64 UEFI 标准镜像 | virtio-blk / virtio-net | UEFI（AAVMF），Secure Boot 关 |
-| `rongos-1.0.0-vm-x86_64.ova` | x86_64 qcow2 → VMDK | **SATA（AHCI）/ Intel e1000e** | UEFI，Secure Boot 关 |
+| `rongos-1.0.0-vm-x86_64.qcow2` | PC 标准镜像 | virtio-blk（32 GiB 虚拟盘）/ virtio-net | UEFI（OVMF），Secure Boot 关 |
+| `rongos-1.0.0-vm-aarch64.qcow2` | aarch64 UEFI 标准镜像 | virtio-blk（32 GiB 虚拟盘）/ virtio-net | UEFI（AAVMF），Secure Boot 关 |
+| `rongos-1.0.0-vm-x86_64.ova` | x86_64 qcow2 → VMDK | **SATA（AHCI，32 GiB 虚拟盘）/ Intel e1000e** | UEFI，Secure Boot 关 |
+
+线 2 起这两个 qcow2 与 OVA 的虚拟盘标称 32 GiB：用 `--disk-mb 32768` 单独构建稀疏的原始盘再转换，不再由 2 GiB 的 PC 镜像转换（2 GiB 装不下 `8b` 档的 5 GB）。PC 原始镜像与板卡镜像的容量不变，产物个数与文件名不变；导入 VirtualBox / VMware 后看到的磁盘容量就是 32 GiB。
 
 OVA 必须钉 SATA 与 e1000e：内核没有 LSI Logic / PVSCSI 控制器与 vmxnet3 驱动，而它们是 VMware 与 VirtualBox 导入时的默认。
 

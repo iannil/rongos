@@ -123,6 +123,46 @@ exit aid=1 code=0 signal=none reason=Normal
 
 ---
 
+## 模型供给
+
+`rongos-model` 负责本地大模型的下载、校验、落盘、激活与换档，并同步网关的路由键。两种形态跑同一个静态二进制：独立 OS 镜像里是 `/usr/bin/rongos-model`；用户态包里它与 `llama-server`、`rongos-llama.service` 一起交付（见 [deploy/README.md](deploy/README.md)）。
+
+### 装模型
+
+    rongos-model list                # 各档：是否已装、硬件够不够、是否激活
+    sudo rongos-model install 8b     # 下载 → SHA-256 → 落盘 → 激活（要 root）
+    rongos-model status              # 两个槽位、路由、回落目标、外网配置、硬件(用户态包里要 sudo)
+
+档位就是清单 id：`small`（系统槽，命令翻译）、`8b` 与 `30b`（任务槽，Agent 推理）、`test`（只给门禁用）。`8b` 要 16 GiB 内存与 8 GiB 空闲磁盘，`30b` 要 32 GiB 与 20 GiB；不达标时退出码 `3` 并打印差多少，`--force` 放行并记日志。下载失败退出码 `1`；SHA-256 不符退出码 `4` 并删掉半截文件；已装的档不重下。清单编在二进制里，`/etc/rongos/models.toml` 可覆盖或新增档位——换同量级的别的型号就改这里。模型落在 `/var/lib/rongos/models`（镜像里是 `/models`），运行态在 `/run/rongos/models`，日志在 `/var/log/rongos`。任务档同一时刻只能激活一个。
+
+### 换档
+
+    sudo rongos-model use 30b        # 在已装的档位间切换
+    sudo rongos-model use --none     # 停用任务槽
+
+换档会停掉旧的 `llama-server` 再按新 id 起新的；新档就绪前任务槽是 `down`，本地回落算不可用（30B 加载是几十秒级）。`install`、`use`、`use --none` 之后，`rongos-model` 同步 `gateway.env` 里的 `RONGOS_LLM_LOCAL_UPSTREAM` 与 `RONGOS_LLM_LOCAL_MODEL` 并给网关发 `SIGHUP`；网关没在运行时退出码 `5`，配置在下次启动时生效。
+
+### 四种路由
+
+    sudo rongos-model route remote-first    # 缺省
+
+| 路由 | 先试 | 换到另一边的条件 | 换不了时 |
+|---|---|---|---|
+| `remote-first` | 远端 | 远端失败，且还没给调用方发出任何内容，本地已配置 | 失败 |
+| `remote-only` | 远端 | 不换 | 失败 |
+| `local-first` | 本地 | 本地失败，且还没发出任何内容，远端已配置 | 失败 |
+| `local-only` | 本地 | 不换，网关不向远端发起任何连接 | 失败 |
+
+可回落的远端失败：连接失败、超时、5xx、熔断器打开。`401` / `403` 与其它 4xx 请求错误直接报错给调用方，绝不被本地模型掩盖。外网未配置等同外网不可用。`RONGOS_LLM_FALLBACK_LOCAL` 不再读：没设 `RONGOS_LLM_ROUTE` 时，有 `RONGOS_LLM_LOCAL_UPSTREAM` 就是 `remote-first`，没有就是 `remote-only`。
+
+### 离线行为
+
+- 装了任务档且用缺省的 `remote-first` 时，远端连不上就回落本地模型，账本记 `upstream=local`；没装任务档时远端失败就是失败，系统其余照常。
+- `local-only` 下即使配了 key 也不连远端——这就是「显式只用本地」。
+- 命令翻译只依赖系统槽。独立 OS 交互模式下系统槽就绪时 `RONGOS_NL` 缺省 `on`（测试场景仍缺省 `mock`）；系统槽没就绪时提示 `智能功能不可用,确定性命令仍可用`，确定性命令照常可用。
+
+---
+
 ## Claude Code / AI Agent 集成
 
 可将 `rongos` 作为 Claude Code、Codex、CI 流水线或外部编排器的**隔离限额执行底座**，确保委派出去的任务既不能窃取宿主机密钥，也不会无限循环烧干额度。
