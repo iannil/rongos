@@ -41,7 +41,12 @@ if [ ! -f /var/lib/rongos/install-info ]; then
   st3=$(/usr/bin/rongos-install status) || fail "清掉第二块 rongos 盘后 status 失败: $st3"
   echo "$st3" | grep -q "^boot-disk: /dev/nvme0n1$" || fail "清掉第二块 rongos 盘后启动盘判定: $st3"
 
-  /usr/bin/rongos-install install /dev/nvme1n1 --yes || fail "安装失败"
+  inst=$(/usr/bin/rongos-install install /dev/nvme1n1 --yes 2>&1) || fail "安装失败: $inst"
+  printf '%s\n' "$inst"
+  # 线 2:第 6 步「可选的大模型」在 --yes 缺省 --model skip 下应跑过,且什么都不做(规格 §5.4)
+  printf '%s\n' "$inst" | grep -q '^\[6/9\] 可选的大模型$' || fail "装机日志缺第 6 步: $inst"
+  [ "$(printf '%s\n' "$inst" | grep -c '^\[[1-9]/9\] ')" = 9 ] || fail "装机应是 9 步: $inst"
+  printf '%s\n' "$inst" | grep -q '已选「跳过」:什么都不做' || fail "缺省应是跳过: $inst"
   mkdir -p /mnt
   mount -t vfat /dev/nvme0n1p1 /mnt || fail "live ESP 挂载失败"
   [ ! -e /mnt/rongos/llm_key ] || fail "live ESP 仍有明文密钥"
@@ -50,6 +55,12 @@ if [ ! -f /var/lib/rongos/install-info ]; then
   [ ! -e /mnt/rongos/llm_key ] || fail "目标 ESP 有明文密钥"
   [ -f /mnt/EFI/BOOT/BOOTX64.EFI ] || fail "目标 ESP 缺 BOOTX64.EFI"
   [ -d /mnt/rongos/boot ] || fail "目标 ESP 缺 \\rongos\\boot 预留目录"
+  umount /mnt
+  mount -t ext4 /dev/nvme1n1p2 /mnt || fail "目标 DATA 挂载失败"
+  [ ! -e /mnt/gateway.env ] || fail "缺省 skip 不应在目标 DATA 写 gateway.env"
+  [ ! -d /mnt/models/8b ] || fail "缺省 skip 不应下载 8b"
+  [ ! -d /mnt/models/30b ] || fail "缺省 skip 不应下载 30b"
+  [ ! -e /mnt/models/active-task ] || fail "缺省 skip 不应写 active-task"
   umount /mnt
   echo "INSTALL-PHASE-OK"
   poweroff -f
