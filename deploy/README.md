@@ -93,6 +93,7 @@ sudo systemctl enable --now rongos-agentd rongos-gateway rongos-toolsvc rongos-f
 ```sh
 sudo systemctl restart rongos-agentd rongos-gateway rongos-toolsvc rongos-factoryd
 ```
+- 升级前把 key 内联写在 `/etc/rongos/gateway.env` 里（`RONGOS_LLM_API_KEY=…` 或 `RONGOS_ANTHROPIC_KEY=…`）的：线 2 起单元不再把这个文件导进网关的进程环境，网关改为自己读它，这三个键仍然有效（环境变量优先，其次文件）。`gateway.env` 里的 `RONGOS_ANTHROPIC_KEY_FILE` 例外——单元钉死了同名环境变量 `/etc/rongos/secrets/anthropic_key`，请把 key 放到那个路径。
 
 ## 卸载
 

@@ -56,4 +56,28 @@ case $rc in 0|5) ;; *) fail "续传 install 退出码 $rc: $out" ;; esac
 echo "$out" | grep -q "rongos-model: resume from 1048576" || fail "没有续传(resume from 1048576): $out"
 echo "$out" | grep -q "rongos-model: installed test sha256=" || fail "续传后没落盘: $out"
 [ ! -e "$PART" ] || fail "落盘后 .part 应不存在"
+
+# ④ 终审修订 F-1:没有 key、上游是出厂缺省、已装模型 → remote-first 直接走本地(L2-9)。
+# 挪走种子 key(路径取自受管 env 文件),切回 remote-first,llm-demo 应 exit 0 且网关走本地。
+GW_ENV=/var/lib/rongos/gateway.env
+KEY=$(sed -n 's/^RONGOS_LLM_KEY_FILE=//p' "$GW_ENV" | tail -1)
+[ -n "$KEY" ] && [ -f "$KEY" ] || fail "找不到种子 key 文件: [$KEY]"
+mv "$KEY" "$KEY.off" || fail "挪不走 key 文件 $KEY"
+i=0
+while [ ! -f "$RUN/task.ready" ]; do
+  i=$((i+1))
+  [ "$i" -gt 600 ] && fail "任务槽 600 秒内没就绪"
+  sleep 1
+done
+out=$("$RM" route remote-first 2>&1); rc=$?
+echo "$out"
+case $rc in 0|5) ;; *) fail "route remote-first 退出码 $rc: $out" ;; esac
+sleep 2   # 等网关收到 SIGHUP 重载
+out=$(agsh -c "agent spawn /agents/llm-demo -- hello" 2>&1)
+echo "$out"
+aid=$(printf '%s\n' "$out" | sed -n 's/.*spawned aid=\([0-9][0-9]*\).*/\1/p' | head -1)
+[ -n "$aid" ] || fail "spawn 失败: $out"
+w=$(agsh -c "agent wait $aid" 2>&1); echo "$w"
+echo "$w" | grep -q "code=0" || fail "无 key 时 remote-first 应走本地并 exit 0: $w"
+mv "$KEY.off" "$KEY"
 echo "TEST-RESULT pass model_supply"

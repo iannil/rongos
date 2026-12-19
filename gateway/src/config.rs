@@ -9,6 +9,11 @@ pub const DEFAULT_DATA_ENV_FILE: &str = "/var/lib/rongos/gateway.env";
 pub const DEFAULT_ETC_ENV_FILE: &str = "/etc/rongos/gateway.env";
 pub const DEFAULT_PID_FILE: &str = "/run/rongos/gateway.pid";
 
+/// 出厂种子写的缺省上游(board/scripts/mk-uefi-image.sh 与 board/scripts/mk-board-image.sh)。
+/// 没有 key 时它必然 401,而 401 不回落——所以「上游仍是它、且没有任何 key」按外网未配置处理
+/// (L2-9 的目的:装了大模型、没配 key 时默认就能离线工作)。
+pub const FACTORY_DEFAULT_UPSTREAM: &str = "https://api.deepseek.com/v1/chat/completions";
+
 /// gateway.env 的全部内容(保序;同名键以后出现的为准)。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileConfig {
@@ -107,9 +112,9 @@ pub fn load_from(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Con
     let model = env_first("RONGOS_LLM_MODEL").unwrap_or_else(|| default_model(provider).to_string());
     let api_key = env_first("RONGOS_LLM_KEY_FILE")
         .and_then(|p| read_key_file(&p))
-        .or_else(|| nonempty(env("RONGOS_ANTHROPIC_KEY_FILE")).and_then(|p| read_key_file(&p)))
-        .or_else(|| nonempty(env("RONGOS_LLM_API_KEY")))
-        .or_else(|| nonempty(env("RONGOS_ANTHROPIC_KEY")));
+        .or_else(|| env_first("RONGOS_ANTHROPIC_KEY_FILE").and_then(|p| read_key_file(&p)))
+        .or_else(|| env_first("RONGOS_LLM_API_KEY"))
+        .or_else(|| env_first("RONGOS_ANTHROPIC_KEY"));
     // 探针只看进程环境:重载不影响它(规格 §6.5)
     let probe = env("RONGOS_LLM_PROBE").as_deref() == Some("1");
     let local_url = file_first("RONGOS_LLM_LOCAL_UPSTREAM");
@@ -124,8 +129,10 @@ pub fn load_from(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Con
         },
         None => Route::compat(local_url.is_some()),
     };
-    // 外网未配置 = 没显式写上游地址、也没有任何 key(L2-9)
-    let remote_configured = upstream_set.is_some() || api_key.is_some();
+    // 外网未配置 = 没显式写上游地址、也没有任何 key(L2-9);上游仍是出厂缺省(FACTORY_DEFAULT_UPSTREAM)
+    // 且没有任何 key 时同样按未配置处理(终审修订 F-1:它必然 401,而 401 不回落)
+    let remote_configured =
+        api_key.is_some() || (upstream_set.is_some() && upstream_url != FACTORY_DEFAULT_UPSTREAM);
     Config { provider, upstream_url, api_key, model, probe, local_url, local_model, route, remote_configured }
 }
 
@@ -242,5 +249,47 @@ mod tests {
         assert!(c5.remote_configured);
         assert_eq!(c5.upstream_url, default_upstream(Provider::Anthropic));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn factory_default_upstream_without_key_counts_as_unconfigured() {
+        let local = "RONGOS_LLM_LOCAL_UPSTREAM=http://127.0.0.1:8902/v1/chat/completions\n";
+        // 出厂种子 + 没 key(指向不存在的 key 文件)+ 已装本地:未配置,remote-first 直接走本地
+        let seed = FileConfig::parse(&format!(
+            "RONGOS_LLM_PROVIDER=openai\nRONGOS_LLM_UPSTREAM={FACTORY_DEFAULT_UPSTREAM}\nRONGOS_LLM_MODEL=deepseek-chat\nRONGOS_LLM_KEY_FILE=/nonexistent/llm_key\n{local}"
+        ));
+        let c = load_from(&seed, &env_of(&[]));
+        assert_eq!(c.api_key, None);
+        assert!(!c.remote_configured);
+        assert_eq!(c.route, Route::RemoteFirst);
+        // 同一个上游,有 key 就是已配置
+        let with_key = load_from(&seed, &env_of(&[("RONGOS_LLM_API_KEY", "k")]));
+        assert!(with_key.remote_configured);
+        // 自定义上游(哪怕没有 key)仍是已配置
+        let custom = FileConfig::parse(&format!("RONGOS_LLM_UPSTREAM=http://my-llm/v1\n{local}"));
+        assert!(load_from(&custom, &env_of(&[])).remote_configured);
+    }
+
+    #[test]
+    fn factory_default_upstream_matches_the_image_seeds() {
+        for seed in ["../board/scripts/mk-uefi-image.sh", "../board/scripts/mk-board-image.sh"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(seed);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("读不到 {}: {e}", path.display()));
+            assert!(text.contains(FACTORY_DEFAULT_UPSTREAM), "{seed} 里没有出厂缺省上游");
+        }
+    }
+
+    #[test]
+    fn key_variables_fall_back_to_the_env_file() {
+        let file = FileConfig::parse("RONGOS_LLM_API_KEY=file-key\nRONGOS_ANTHROPIC_KEY=file-anthropic\n");
+        let c = load_from(&file, &env_of(&[]));
+        assert_eq!(c.api_key.as_deref(), Some("file-key"));
+        // 环境变量仍然优先
+        let c2 = load_from(&file, &env_of(&[("RONGOS_LLM_API_KEY", "env-key")]));
+        assert_eq!(c2.api_key.as_deref(), Some("env-key"));
+        // 只有 RONGOS_ANTHROPIC_KEY 时也能从文件拿到
+        let c3 = load_from(&FileConfig::parse("RONGOS_ANTHROPIC_KEY=file-anthropic\n"), &env_of(&[]));
+        assert_eq!(c3.api_key.as_deref(), Some("file-anthropic"));
     }
 }

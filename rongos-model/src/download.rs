@@ -45,6 +45,12 @@ fn parse_range_start(v: &str) -> Option<u64> {
 
 impl Downloader {
     pub fn new() -> Self {
+        Self::with_read_timeout(Duration::from_secs(60))
+    }
+
+    /// 读超时:body 连续这么久没有任何数据就算卡死(测试用短值)。默认 60 秒。
+    /// 不设 timeout_recv_body:那是对整个 body 的总上限,会误杀慢速的大模型下载。
+    pub fn with_read_timeout(read_timeout: Duration) -> Self {
         Self {
             agent: ureq::Agent::new_with_config(
                 ureq::Agent::config_builder()
@@ -52,6 +58,7 @@ impl Downloader {
                     .timeout_resolve(Some(Duration::from_secs(10)))
                     .timeout_connect(Some(Duration::from_secs(15)))
                     .timeout_recv_response(Some(Duration::from_secs(30)))
+                    .timeout_per_read(Some(read_timeout))
                     .build(),
             ),
         }

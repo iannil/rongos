@@ -2,6 +2,7 @@ use rongos_model::download::{DownloadSink, Downloader};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Recorder {
@@ -213,5 +214,51 @@ fn mismatched_content_range_is_refused_and_part_is_untouched() {
     assert!(reasons[0].contains("content-range"), "{reasons:?}");
     assert_eq!(std::fs::read(&part).unwrap(), &body()[..500]);
     h.join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 一次性 HTTP 服务:收一个请求,回 200 + Content-Length: {total},只发前 {sent} 字节,
+/// 然后不再发任何数据、过几秒后关连接(镜像站发完响应头就卡死的形状)。
+/// 收尾线程不交回给调用方:测试不 join 它。
+fn serve_stalled(total: usize, sent: usize) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if line.trim_end().is_empty() {
+                break;
+            }
+        }
+        let mut sock = sock;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+        let _ = sock.write_all(head.as_bytes());
+        let _ = sock.write_all(&body()[..sent]);
+        let _ = sock.flush();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        // sock 在这里关掉
+    });
+    format!("http://127.0.0.1:{port}/model.gguf")
+}
+
+#[test]
+fn stalled_mirror_times_out_and_keeps_the_part_file() {
+    let dir = tmp("stalled");
+    let part = dir.join("model.gguf.part");
+    let url = serve_stalled(1000, 400);
+    let started = std::time::Instant::now();
+    let mut rec = Recorder::default();
+    let reasons = Downloader::with_read_timeout(Duration::from_millis(300))
+        .fetch(&[url], &part, "t", Some(1000), &mut rec)
+        .expect_err("卡死的镜像站应让 fetch 返回 Err,而不是 Ok");
+    let elapsed = started.elapsed();
+    assert!(reasons[0].contains("读响应失败"), "{reasons:?}");
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), 400, "已写的 400 字节要保留,下次从那里续");
+    assert!(elapsed < Duration::from_secs(2), "整个测试应在几秒内结束(不依赖服务端的 3 秒),实际 {elapsed:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
