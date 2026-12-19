@@ -132,6 +132,9 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
         model: "deepseek-chat".into(),
         probe: false,
         local_url: None,
+        local_model: None,
+        route: gateway::route::Route::RemoteOnly,
+        remote_configured: true,
     };
     let gw_sock_t = gw_sock.clone();
     let proc_dir_t = proc_dir.clone();

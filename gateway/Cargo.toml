@@ -22,3 +22,10 @@ libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ureq = { workspace = true }
+
+[[bin]]
+name = "mock-openai-upstream"
+path = "src/bin/mock-openai-upstream.rs"
+
+[dev-dependencies]
+libc = { workspace = true }

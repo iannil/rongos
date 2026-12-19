@@ -2,15 +2,19 @@
 //! 与 agentd 平级:agentd 仅 Register/Unregister fire-and-forget;agent 经
 //! librongos::llm_call 连入。M6 升级为有界并发连接池 + 上游熔断器。
 
+pub mod config;
 pub mod cred;
 pub mod ledger;
+pub mod route;
 pub mod telemetry;
 pub mod upstream;
 
 use abi::{read_msg, write_msg, GatewayRequest};
+use route::{CallMeta, Route, Upstream};
 use std::io::Result;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// 最大并发在途连接数(防恶意连接风暴耗尽线程)
@@ -42,8 +46,125 @@ pub struct Config {
     pub model: String,
     /// 探针自检:启动即无凭据外发一次,401/403=链路通,打印后退出(spec §3.7)
     pub probe: bool,
-    /// M5:local 第三上游(OpenAI 兼容;Some 才启用回落——显式 opt-in,spec §3.2)
+    /// M5:local 第三上游(OpenAI 兼容;线 2 起由 RONGOS_LLM_LOCAL_UPSTREAM 决定)
     pub local_url: Option<String>,
+    /// 线 2:本地模型名(任务档 id);本地调用一律用它,不看调用方传的 model(L2-14)
+    pub local_model: Option<String>,
+    /// 线 2:路由;没写 RONGOS_LLM_ROUTE 时按兼容规则取(规格 §6.7)
+    pub route: Route,
+    /// 线 2:外网是否配置过(显式写了上游地址或有 key);没配置等同远端不可用(L2-9)
+    pub remote_configured: bool,
+}
+
+/// 线 2:当前生效的配置(规格 §6.5)。每条连接进来时取一份快照;重载只替换这里,在途请求继续用旧快照。
+pub struct ConfigSlot {
+    current: Mutex<Arc<Config>>,
+}
+
+impl ConfigSlot {
+    pub fn new(cfg: Config) -> Self {
+        Self { current: Mutex::new(Arc::new(cfg)) }
+    }
+
+    pub fn load(&self) -> Arc<Config> {
+        self.current.lock().unwrap().clone()
+    }
+
+    fn store(&self, cfg: Config) {
+        *self.current.lock().unwrap() = Arc::new(cfg);
+    }
+}
+
+/// SIGHUP 处理函数只往管道写一个字节(异步信号安全);真正的重载在重载线程里做。
+static SIGHUP_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_sighup(_sig: libc::c_int) {
+    let fd = SIGHUP_PIPE_WRITE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = [0u8; 1];
+        unsafe {
+            let _ = libc::write(fd, b.as_ptr() as *const libc::c_void, 1);
+        }
+    }
+}
+
+/// 装上 SIGHUP 处理并返回管道读端;装不上返回 None(网关照常服务,只是不能热重载)。
+fn install_sighup() -> Option<i32> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        eprintln!("gateway: 装不上 SIGHUP 处理(pipe 失败),热重载不可用");
+        return None;
+    }
+    SIGHUP_PIPE_WRITE.store(fds[1], Ordering::Relaxed);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_sighup as *const () as usize;
+        // SA_RESTART:被信号打断的 accept/read 自动重启,不会误丢在途连接
+        sa.sa_flags = libc::SA_RESTART;
+        if libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut()) != 0 {
+            eprintln!("gateway: 装不上 SIGHUP 处理(sigaction 失败),热重载不可用");
+            return None;
+        }
+    }
+    Some(fds[0])
+}
+
+/// 重载线程:每次被 SIGHUP 唤醒就重读 env 文件、装配新配置、原子替换。
+fn spawn_reloader(slot: Arc<ConfigSlot>, read_fd: i32) {
+    std::thread::spawn(move || loop {
+        let mut buf = [0u8; 64];
+        let n = unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n == 0 {
+            return;
+        }
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        let cfg = config::load_config();
+        eprintln!("{}", route_line(&cfg));
+        slot.store(cfg);
+    });
+}
+
+/// 把自己的 pid 写到 RONGOS_LLM_PID_FILE(缺省 /run/rongos/gateway.pid);rongos-model 靠它发 SIGHUP。
+fn write_pid_file() {
+    let path = config::pid_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::write(&path, format!("{}\n", std::process::id())) {
+        eprintln!("gateway: 写不了 pid 文件 {}: {e};rongos-model 将无法热重载网关", path.display());
+    }
+}
+
+/// 规格 §6.6 的第一行:启动与每次重载后各打一次。
+pub fn route_line(cfg: &Config) -> String {
+    format!(
+        "gateway: route={} local={} local_model={}",
+        cfg.route.as_str(),
+        cfg.local_url.as_deref().unwrap_or("none"),
+        cfg.local_model.as_deref().unwrap_or("none"),
+    )
+}
+
+/// 规格 §6.4:按「路由 + 实际用到的上游」记指标。
+fn count_upstream(metrics: &telemetry::GatewayMetrics, route: Route, meta: &CallMeta) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match (route, meta.upstream) {
+        (Route::LocalFirst, Some(Upstream::Local)) if !meta.fell_back => {
+            metrics.local_first.fetch_add(1, Relaxed);
+        }
+        (Route::LocalOnly, Some(Upstream::Local)) => {
+            metrics.local_only.fetch_add(1, Relaxed);
+        }
+        (Route::RemoteFirst, Some(Upstream::Local)) if meta.fell_back => {
+            metrics.fallback_local.fetch_add(1, Relaxed);
+        }
+        _ => {}
+    }
 }
 
 struct ConnPermit {
@@ -78,6 +199,13 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         // fix-now I-2:探针=无凭据是不变式,须强制剥离
         std::process::exit(upstream::probe(&Config { api_key: None, ..cfg }));
     }
+    // 线 2:先装 SIGHUP 与重载线程、写 pid 文件,再 bind
+    let slot = Arc::new(ConfigSlot::new(cfg));
+    if let Some(read_fd) = install_sighup() {
+        spawn_reloader(slot.clone(), read_fd);
+    }
+    write_pid_file();
+    let c = slot.load();
     if let Some(parent) = sock_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -88,13 +216,14 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
     }
-    if cfg.upstream_url.starts_with("https://") && cfg.api_key.is_none() {
-        eprintln!("gateway: 未配置上游 API Key(RONGOS_LLM_KEY_FILE/RONGOS_ANTHROPIC_KEY_FILE),远端 LLM 调用将以 401 诚实失败");
+    if c.upstream_url.starts_with("https://") && c.api_key.is_none() {
+        eprintln!("gateway: 未配置上游 API Key(RONGOS_LLM_KEY_FILE/RONGOS_ANTHROPIC_KEY_FILE),外网 LLM 调用不可用");
     }
     println!(
         "gateway ready (provider={:?}, upstream={}, model={}, max_conns={MAX_CONCURRENT_CONNS})",
-        cfg.provider, cfg.upstream_url, cfg.model
+        c.provider, c.upstream_url, c.model
     );
+    eprintln!("{}", route_line(&c));
 
     let ledger = Arc::new(Mutex::new(ledger::load(ledger_path)));
     let streams = Arc::new(ledger::StreamRegistry::default());
@@ -110,7 +239,6 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
     let sem = Arc::new((Mutex::new(0usize), Condvar::new()));
     let proc_dir = proc_dir.to_path_buf();
     let ledger_path = ledger_path.to_path_buf();
-    let cfg = Arc::new(cfg);
 
     for stream in listener.incoming() {
         let Ok(mut s) = stream else { continue };
@@ -122,10 +250,12 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         let audit = audit.clone();
         let proc_dir = proc_dir.clone();
         let ledger_path = ledger_path.clone();
-        let cfg = cfg.clone();
+        let slot = slot.clone();
 
         std::thread::spawn(move || {
             let _permit = permit;
+            // 线 2:这条连接用此刻生效的配置快照;之后的热重载不影响它
+            let cfg = slot.load();
             let peer_cred = cred::peer_cred(&s);
             let peer_pid = peer_cred.map(|(pid, _)| pid);
             let Ok(req) = read_msg::<GatewayRequest>(&mut s) else { return };
@@ -146,7 +276,8 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                     let loc = |c: &Config, sys: &str, pr: &str, ms: &[abi::LlmMessage], ts: &[serde_json::Value], mo: Option<&str>, mt: u32, cancel: &std::sync::atomic::AtomicBool, cb: &mut dyn FnMut(upstream::StreamChunk) -> bool| {
                         upstream::call_openai_stream(c, sys, pr, ms, ts, mo, mt, cancel, |ch| cb(ch))
                     };
-                    let (resp, used_local) = ledger::handle_stream(
+                    let mut meta = CallMeta::default();
+                    let resp = ledger::handle_stream(
                         &ledger,
                         &streams,
                         &proc_dir,
@@ -175,9 +306,11 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                         model.as_deref(),
                         max_tokens,
                         1,
+                        &mut meta,
                     );
-                    if used_local {
-                        metrics.fallback_local.fetch_add(1, Relaxed);
+                    let used = meta.upstream.map(|u| u.as_str()).unwrap_or("none");
+                    if matches!(resp, abi::GatewayResponse::LlmDone { cancelled: false, .. }) {
+                        count_upstream(&metrics, cfg.route, &meta);
                     }
                     match &resp {
                         abi::GatewayResponse::LlmDone { input_tokens, output_tokens, cancelled: false, .. } => {
@@ -186,7 +319,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                             metrics.tokens_in.fetch_add(*input_tokens, Relaxed);
                             metrics.tokens_out.fetch_add(*output_tokens, Relaxed);
                             if let Some(a) = audit.as_ref() {
-                                a.record(aid, "ok", *input_tokens, *output_tokens);
+                                a.record(aid, "ok", *input_tokens, *output_tokens, used);
                             }
                         }
                         abi::GatewayResponse::LlmDone { input_tokens, output_tokens, cancelled: true, .. } => {
@@ -194,25 +327,25 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                             metrics.tokens_in.fetch_add(*input_tokens, Relaxed);
                             metrics.tokens_out.fetch_add(*output_tokens, Relaxed);
                             if let Some(a) = audit.as_ref() {
-                                a.record(aid, "cancelled", *input_tokens, *output_tokens);
+                                a.record(aid, "cancelled", *input_tokens, *output_tokens, used);
                             }
                         }
                         abi::GatewayResponse::Err { code, .. } if *code == abi::EAGAIN => {
                             metrics.quota_denied.fetch_add(1, Relaxed);
                             if let Some(a) = audit.as_ref() {
-                                a.record(aid, "quota_denied", 0, 0);
+                                a.record(aid, "quota_denied", 0, 0, used);
                             }
                         }
                         abi::GatewayResponse::Err { code, .. } if *code == abi::EPERM => {
                             metrics.auth_denied.fetch_add(1, Relaxed);
                             if let Some(a) = audit.as_ref() {
-                                a.record(aid, "auth_denied", 0, 0);
+                                a.record(aid, "auth_denied", 0, 0, used);
                             }
                         }
                         abi::GatewayResponse::Err { .. } => {
                             metrics.llm_errors.fetch_add(1, Relaxed);
                             if let Some(a) = audit.as_ref() {
-                                a.record(aid, "error", 0, 0);
+                                a.record(aid, "error", 0, 0, used);
                             }
                         }
                         _ => {}
@@ -227,6 +360,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                         _ => 0,
                     };
                     let is_llm = matches!(other, GatewayRequest::LlmCall { .. });
+                    let mut meta = CallMeta::default();
                     let resp = ledger::handle_concurrent_ext(
                         &ledger,
                         &proc_dir,
@@ -238,33 +372,38 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                         &upstream::call_openai_ext,
                         other,
                         1,
+                        &mut meta,
                     );
                     if is_llm {
+                        let used = meta.upstream.map(|u| u.as_str()).unwrap_or("none");
+                        if matches!(resp, abi::GatewayResponse::LlmResult { .. }) {
+                            count_upstream(&metrics, cfg.route, &meta);
+                        }
                         match &resp {
                             abi::GatewayResponse::LlmResult { input_tokens, output_tokens, .. } => {
                                 metrics.llm_calls.fetch_add(1, Relaxed);
                                 metrics.tokens_in.fetch_add(*input_tokens, Relaxed);
                                 metrics.tokens_out.fetch_add(*output_tokens, Relaxed);
                                 if let Some(a) = audit.as_ref() {
-                                    a.record(req_aid, "ok", *input_tokens, *output_tokens);
+                                    a.record(req_aid, "ok", *input_tokens, *output_tokens, used);
                                 }
                             }
                             abi::GatewayResponse::Err { code, .. } if *code == abi::EAGAIN => {
                                 metrics.quota_denied.fetch_add(1, Relaxed);
                                 if let Some(a) = audit.as_ref() {
-                                    a.record(req_aid, "quota_denied", 0, 0);
+                                    a.record(req_aid, "quota_denied", 0, 0, used);
                                 }
                             }
                             abi::GatewayResponse::Err { code, .. } if *code == abi::EPERM => {
                                 metrics.auth_denied.fetch_add(1, Relaxed);
                                 if let Some(a) = audit.as_ref() {
-                                    a.record(req_aid, "auth_denied", 0, 0);
+                                    a.record(req_aid, "auth_denied", 0, 0, used);
                                 }
                             }
                             abi::GatewayResponse::Err { .. } => {
                                 metrics.llm_errors.fetch_add(1, Relaxed);
                                 if let Some(a) = audit.as_ref() {
-                                    a.record(req_aid, "error", 0, 0);
+                                    a.record(req_aid, "error", 0, 0, used);
                                 }
                             }
                             _ => {}

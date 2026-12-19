@@ -5,6 +5,7 @@
 //!    崩溃窗口内已提交账目在重启 load() 时经 journal 重放完整恢复;
 //! 3. 上游 HTTP I/O 期间不持账本锁,彻底消除单线程阻塞。
 
+use crate::route::{self, CallMeta, Failure, Route, Sides, Upstream};
 use crate::upstream::{CircuitBreaker, StreamChunk, StreamOutcome};
 use abi::{Aid, GatewayRequest, GatewayResponse};
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,9 @@ pub struct Account {
     /// A1:本账户累计消耗 token 数
     #[serde(default)]
     pub used_tokens: u64,
+    /// 线 2:最近一次成功调用打到的上游(remote / local);从没成功过就是 None
+    #[serde(default)]
+    pub upstream: Option<String>,
 }
 
 /// 写前日志单条操作(JSONL)
@@ -75,7 +79,18 @@ pub enum JournalOp {
         labels: BTreeMap<String, String>,
     },
     Unregister { aid: Aid },
-    Debit { aid: Aid, tokens: u64 },
+    Debit {
+        aid: Aid,
+        tokens: u64,
+        /// 线 2:这笔消耗记在哪个上游(remote / local);线 2 之前写的 journal 行没有这个字段,按 remote 记
+        #[serde(default = "default_upstream")]
+        upstream: String,
+    },
+}
+
+/// 线 2:旧 journal 行缺 upstream 时的缺省值
+fn default_upstream() -> String {
+    "remote".into()
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -125,6 +140,7 @@ impl Ledger {
                 remaining,
                 labels,
                 used_tokens: 0,
+                upstream: None,
             },
         );
         format!("register aid={aid} remaining={}", fmt_rem(remaining))
@@ -193,16 +209,27 @@ impl Ledger {
 
     /// 结算(上游成功时调用):释放预扣并按实际 usage 扣账
     pub fn settle(&mut self, aid: Aid, held: u64, actual_tokens: u64) -> String {
+        self.settle_from(aid, held, actual_tokens, "remote")
+    }
+
+    /// 线 2:带「上游」的结算(规格 §6.4)
+    pub fn settle_from(&mut self, aid: Aid, held: u64, actual_tokens: u64, upstream: &str) -> String {
         self.release(aid, held);
-        self.debit(aid, actual_tokens)
+        self.debit_from(aid, actual_tokens, upstream)
     }
 
     /// 扣账(响应成功后);不限账户不减余额但照常计入 used_tokens 与 space_tokens
     pub fn debit(&mut self, aid: Aid, tokens: u64) -> String {
+        self.debit_from(aid, tokens, "remote")
+    }
+
+    /// 线 2:带「上游」的扣账(规格 §6.4)
+    pub fn debit_from(&mut self, aid: Aid, tokens: u64, upstream: &str) -> String {
         let mut space_to_add: Option<String> = None;
         let msg = match self.accounts.get_mut(&aid) {
             Some(a) => {
                 a.used_tokens = a.used_tokens.saturating_add(tokens);
+                a.upstream = Some(upstream.to_string());
                 if let Some(sp) = a.labels.get("rongos.space") {
                     space_to_add = Some(sp.clone());
                 }
@@ -231,8 +258,8 @@ impl Ledger {
             JournalOp::Unregister { aid } => {
                 let _ = self.unregister(*aid);
             }
-            JournalOp::Debit { aid, tokens } => {
-                let _ = self.debit(*aid, *tokens);
+            JournalOp::Debit { aid, tokens, upstream } => {
+                let _ = self.debit_from(*aid, *tokens, upstream);
             }
         }
     }
@@ -339,7 +366,41 @@ pub fn persist_op(path: &Path, ledger: &mut Ledger, op: &JournalOp, compact_ever
     }
 }
 
+/// 线 2:换边日志(规格 §6.6)
+fn log_fallback(aid: Aid, from: Upstream, to: Upstream, reason: &str) {
+    eprintln!("gateway: fallback {}->{} aid={aid} reason={reason}", from.as_str(), to.as_str());
+}
+
+/// 线 2:不换边的日志(规格 §6.6 + 裁定 P-2)。
+/// `*-only` 路由下的可回落失败也打「无…回落目标」那一行:按路由,那边本来就不是目标。
+fn log_no_fallback(aid: Aid, side: Upstream, failure: Failure, reason: &str) {
+    let (side_cn, other_cn) = match side {
+        Upstream::Remote => ("远端", "本地"),
+        Upstream::Local => ("本地", "远端"),
+    };
+    match failure {
+        Failure::Auth => eprintln!("gateway: {side_cn}鉴权失败,不回落 aid={aid}"),
+        Failure::Request => eprintln!("gateway: {side_cn}请求错误,不回落 aid={aid} reason={reason}"),
+        Failure::Eligible => eprintln!("gateway: {side_cn}失败,无{other_cn}回落目标 aid={aid} reason={reason}"),
+    }
+}
+
+/// 线 2:路由点名的那一边没配置、*-first 直接退到另一边时打一行(裁定 P-2)
+fn log_skipped(aid: Aid, route: Route, first: Upstream) {
+    match (route, first) {
+        (Route::RemoteFirst, Upstream::Local) => eprintln!("gateway: 远端未配置,直接走本地 aid={aid}"),
+        (Route::LocalFirst, Upstream::Remote) => eprintln!("gateway: 本地未配置,直接走远端 aid={aid}"),
+        _ => {}
+    }
+}
+
+/// 线 2:成功收尾行(规格 §6.6);取消的请求不打
+fn log_done(aid: Aid, upstream: Upstream, route: Route) {
+    eprintln!("gateway: llm done aid={aid} upstream={} route={}", upstream.as_str(), route.as_str());
+}
+
 /// M10:完整并发请求处理本体(支持多轮 messages / tools / model 透传与 tool_calls 返回)
+#[allow(clippy::too_many_arguments)]
 pub fn handle_concurrent_ext(
     ledger: &Arc<Mutex<Ledger>>,
     proc_dir: &Path,
@@ -351,6 +412,7 @@ pub fn handle_concurrent_ext(
     local: &dyn Fn(&crate::Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32) -> Result<(String, u64, u64, Vec<serde_json::Value>), String>,
     req: GatewayRequest,
     compact_every: usize,
+    meta: &mut CallMeta,
 ) -> GatewayResponse {
     match req {
         GatewayRequest::Register { aid, parent, declared, labels } => {
@@ -416,25 +478,60 @@ pub fn handle_concurrent_ext(
                 }
             };
             // ③ 上游调用(完全不持账本锁!)
-            let remote_res = if breaker.allow() {
-                let res = upstream(cfg, &system, &prompt, &messages, &tools, model.as_deref(), max_tokens);
-                match &res {
-                    Ok(_) => breaker.record_success(),
-                    Err(e) if crate::upstream::is_transient_error(e) => breaker.record_failure(),
-                    Err(_) => {}
+            // ③ 选边(线 2):外网未配置等同远端不可用(L2-9)
+            let sides = Sides { remote: cfg.remote_configured, local: cfg.local_url.is_some() };
+            let first = match route::first_attempt(cfg.route, sides) {
+                Ok(u) => u,
+                Err(reason) => {
+                    ledger.lock().unwrap().release(aid, held);
+                    return GatewayResponse::Err { code: 0, message: format!("无可用上游: {reason}") };
                 }
-                res
-            } else {
-                Err("circuit open".into())
             };
-            let final_res = match remote_res {
-                Ok(v) => Ok(v),
+            log_skipped(aid, cfg.route, first);
+            // ④ 上游调用(完全不持账本锁!);熔断器只管远端
+            let call_side = |side: Upstream| -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+                match side {
+                    Upstream::Remote => {
+                        if !breaker.allow() {
+                            return Err("circuit open".into());
+                        }
+                        let res = upstream(cfg, &system, &prompt, &messages, &tools, model.as_deref(), max_tokens);
+                        match &res {
+                            Ok(_) => breaker.record_success(),
+                            Err(e) if crate::upstream::is_transient_error(e) => breaker.record_failure(),
+                            Err(_) => {}
+                        }
+                        res
+                    }
+                    Upstream::Local => local(cfg, &system, &prompt, &messages, &tools, model.as_deref(), max_tokens),
+                }
+            };
+            let final_res = match call_side(first) {
+                Ok(v) => {
+                    meta.upstream = Some(first);
+                    Ok(v)
+                }
                 Err(e) => {
-                    if cfg.local_url.is_some() {
-                        local(cfg, &system, &prompt, &messages, &tools, model.as_deref(), max_tokens)
-                            .map_err(|e2| format!("upstream: {e} / local: {e2}"))
-                    } else {
-                        Err(format!("upstream: {e}"))
+                    let failure = route::classify(&e);
+                    match route::second_attempt(cfg.route, sides, first, failure, true) {
+                        Some(second) => {
+                            meta.fell_back = true;
+                            log_fallback(aid, first, second, &e);
+                            match call_side(second) {
+                                Ok(v) => {
+                                    meta.upstream = Some(second);
+                                    Ok(v)
+                                }
+                                Err(e2) => {
+                                    log_no_fallback(aid, second, route::classify(&e2), &e2);
+                                    Err(format!("{}: {e} / {}: {e2}", first.as_str(), second.as_str()))
+                                }
+                            }
+                        }
+                        None => {
+                            log_no_fallback(aid, first, failure, &e);
+                            Err(format!("{}: {e}", first.as_str()))
+                        }
                     }
                 }
             };
@@ -443,8 +540,12 @@ pub fn handle_concurrent_ext(
             match final_res {
                 Ok((text, it, ot, tool_calls)) => {
                     let tokens = it + ot;
-                    let _ = l.settle(aid, held, tokens);
-                    persist_op(ledger_path, &mut l, &JournalOp::Debit { aid, tokens }, compact_every);
+                    let up = meta.upstream.map(|u| u.as_str()).unwrap_or("remote");
+                    let _ = l.settle_from(aid, held, tokens, up);
+                    persist_op(ledger_path, &mut l, &JournalOp::Debit { aid, tokens, upstream: up.to_string() }, compact_every);
+                    if let Some(u) = meta.upstream {
+                        log_done(aid, u, cfg.route);
+                    }
                     GatewayResponse::LlmResult { ok: true, text, input_tokens: it, output_tokens: ot, tool_calls }
                 }
                 Err(message) => {
@@ -489,7 +590,7 @@ pub fn handle_cancel(
 }
 
 /// M11:流式请求处理本体(SO_PEERCRED → reserve → 注册取消句柄 → 逐 chunk 透传 → settle/release)
-/// 返回 (最终收尾帧 LlmDone/Err, 是否发生过本地回落)
+/// 线 2:按 cfg.route 选上游,实际用到的上游写进 `meta`。
 #[allow(clippy::too_many_arguments)]
 pub fn handle_stream<U, L, Emit>(
     ledger: &Arc<Mutex<Ledger>>,
@@ -511,7 +612,8 @@ pub fn handle_stream<U, L, Emit>(
     model: Option<&str>,
     max_tokens: u32,
     compact_every: usize,
-) -> (GatewayResponse, bool)
+    meta: &mut CallMeta,
+) -> GatewayResponse
 where
     U: Fn(&crate::Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32, &AtomicBool, &mut dyn FnMut(StreamChunk) -> bool) -> Result<StreamOutcome, String>,
     L: Fn(&crate::Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32, &AtomicBool, &mut dyn FnMut(StreamChunk) -> bool) -> Result<StreamOutcome, String>,
@@ -520,13 +622,10 @@ where
     // ① SO_PEERCRED 验身
     let verified = peer_pid.is_some_and(|p| crate::cred::aid_for_pid_retry(proc_dir, p, aid));
     if !verified {
-        return (
-            GatewayResponse::Err {
-                code: abi::EPERM,
-                message: format!("SO_PEERCRED 校验失败: aid={aid} 与对端进程不符"),
-            },
-            false,
-        );
+        return GatewayResponse::Err {
+            code: abi::EPERM,
+            message: format!("SO_PEERCRED 校验失败: aid={aid} 与对端进程不符"),
+        };
     }
     // ② 预扣防并发超刷
     let held = {
@@ -534,83 +633,103 @@ where
         match l.reserve(aid, max_tokens as u64) {
             Ok(h) => h,
             Err(abi::EPERM) => {
-                return (
-                    GatewayResponse::Err {
-                        code: abi::EPERM,
-                        message: format!("aid={aid} 无户头(记账缺席)"),
-                    },
-                    false,
-                );
+                return GatewayResponse::Err {
+                    code: abi::EPERM,
+                    message: format!("aid={aid} 无户头(记账缺席)"),
+                };
             }
             Err(code) => {
-                return (
-                    GatewayResponse::Err {
-                        code,
-                        message: "quota exceeded".into(),
-                    },
-                    false,
-                );
+                return GatewayResponse::Err {
+                    code,
+                    message: "quota exceeded".into(),
+                };
             }
         }
     };
 
     // ③ 注册在途取消句柄(RAII 自动清理)
     let (cancel_flag, _guard) = streams.register(aid, request_id);
-    let mut any_chunk_sent = false;
-    let mut used_local = false;
+    // 回调闭包在 call_side 内部创建,调用结束后还要读这个标志,所以用 Cell
+    let any_chunk_sent = std::cell::Cell::new(false);
 
-    // ④ 锁外流式调用上游
-    let remote_res = if breaker.allow() {
-        let mut cb = |chunk: StreamChunk| -> bool {
+    // ④ 选边(线 2):外网未配置等同远端不可用(L2-9)
+    let sides = Sides { remote: cfg.remote_configured, local: cfg.local_url.is_some() };
+    let first = match route::first_attempt(cfg.route, sides) {
+        Ok(u) => u,
+        Err(reason) => {
+            ledger.lock().unwrap().release(aid, held);
+            return GatewayResponse::Err { code: 0, message: format!("无可用上游: {reason}") };
+        }
+    };
+    log_skipped(aid, cfg.route, first);
+
+    // ⑤ 锁外流式调用上游;熔断器只管远端
+    let call_side = |side: Upstream, cb: &mut dyn FnMut(StreamChunk) -> bool| -> Result<StreamOutcome, String> {
+        let mut wrapped = |chunk: StreamChunk| -> bool {
             if cancel_flag.load(Ordering::Relaxed) {
                 return false;
             }
-            if !emit_chunk(chunk) {
+            if !cb(chunk) {
                 cancel_flag.store(true, Ordering::Relaxed);
                 return false;
             }
-            any_chunk_sent = true;
+            any_chunk_sent.set(true);
             true
         };
-        let res = upstream(cfg, system, prompt, messages, tools, model, max_tokens, &cancel_flag, &mut cb);
-        match &res {
-            Ok(_) => breaker.record_success(),
-            Err(e) if crate::upstream::is_transient_error(e) && !cancel_flag.load(Ordering::Relaxed) => {
-                breaker.record_failure();
+        match side {
+            Upstream::Remote => {
+                if !breaker.allow() {
+                    return Err("circuit open".into());
+                }
+                let res = upstream(cfg, system, prompt, messages, tools, model, max_tokens, &cancel_flag, &mut wrapped);
+                match &res {
+                    Ok(_) => breaker.record_success(),
+                    Err(e) if crate::upstream::is_transient_error(e) && !cancel_flag.load(Ordering::Relaxed) => {
+                        breaker.record_failure();
+                    }
+                    Err(_) => {}
+                }
+                res
             }
-            Err(_) => {}
+            Upstream::Local => local(cfg, system, prompt, messages, tools, model, max_tokens, &cancel_flag, &mut wrapped),
         }
-        res
-    } else {
-        Err("circuit open".into())
     };
-
-    // 仅在尚未向客户端发送任何 chunk 且未取消时允许回落 local 流式(绝不拼接两段不同模型半截输出)
-    let final_res = match remote_res {
-        Ok(v) => Ok(v),
+    let first_res = call_side(first, &mut emit_chunk);
+    let final_res = match first_res {
+        Ok(v) => {
+            meta.upstream = Some(first);
+            Ok(v)
+        }
         Err(e) => {
-            if !any_chunk_sent && !cancel_flag.load(Ordering::Relaxed) && cfg.local_url.is_some() {
-                used_local = true;
-                let mut cb = |chunk: StreamChunk| -> bool {
-                    if cancel_flag.load(Ordering::Relaxed) {
-                        return false;
+            let cancelled = cancel_flag.load(Ordering::Relaxed);
+            let failure = route::classify(&e);
+            // 仅在尚未向客户端发送任何 chunk 且未取消时允许换边(绝不拼接两段不同模型的半截输出)
+            match route::second_attempt(cfg.route, sides, first, failure, !any_chunk_sent.get() && !cancelled) {
+                Some(second) => {
+                    meta.fell_back = true;
+                    log_fallback(aid, first, second, &e);
+                    match call_side(second, &mut emit_chunk) {
+                        Ok(v) => {
+                            meta.upstream = Some(second);
+                            Ok(v)
+                        }
+                        Err(e2) => {
+                            log_no_fallback(aid, second, route::classify(&e2), &e2);
+                            Err(format!("{}: {e} / {}: {e2}", first.as_str(), second.as_str()))
+                        }
                     }
-                    if !emit_chunk(chunk) {
-                        cancel_flag.store(true, Ordering::Relaxed);
-                        return false;
+                }
+                None => {
+                    if !cancelled {
+                        log_no_fallback(aid, first, failure, &e);
                     }
-                    any_chunk_sent = true;
-                    true
-                };
-                local(cfg, system, prompt, messages, tools, model, max_tokens, &cancel_flag, &mut cb)
-                    .map_err(|e2| format!("upstream: {e} / local: {e2}"))
-            } else {
-                Err(format!("upstream: {e}"))
+                    Err(format!("{}: {e}", first.as_str()))
+                }
             }
         }
     };
 
-    // ⑤ 结算或释放预扣
+    // ⑥ 结算或释放预扣
     let mut l = ledger.lock().unwrap();
     let resp = match final_res {
         Ok(mut out) => {
@@ -618,16 +737,12 @@ where
                 out.cancelled = true;
             }
             let tokens = out.input_tokens + out.output_tokens;
-            if out.cancelled {
-                if tokens > 0 {
-                    let _ = l.settle(aid, held, tokens);
-                    persist_op(ledger_path, &mut l, &JournalOp::Debit { aid, tokens }, compact_every);
-                } else {
-                    l.release(aid, held);
-                }
+            let up = meta.upstream.map(|u| u.as_str()).unwrap_or("remote");
+            if out.cancelled && tokens == 0 {
+                l.release(aid, held);
             } else {
-                let _ = l.settle(aid, held, tokens);
-                persist_op(ledger_path, &mut l, &JournalOp::Debit { aid, tokens }, compact_every);
+                let _ = l.settle_from(aid, held, tokens, up);
+                persist_op(ledger_path, &mut l, &JournalOp::Debit { aid, tokens, upstream: up.to_string() }, compact_every);
             }
             GatewayResponse::LlmDone {
                 text: out.text,
@@ -642,7 +757,11 @@ where
             GatewayResponse::Err { code: 0, message }
         }
     };
-    (resp, used_local)
+    drop(l);
+    if let (GatewayResponse::LlmDone { cancelled: false, .. }, Some(u)) = (&resp, meta.upstream) {
+        log_done(aid, u, cfg.route);
+    }
+    resp
 }
 
 /// 兼容 M6 测试签名的薄委托
@@ -664,7 +783,7 @@ pub fn handle_concurrent(
     let loc = |c: &crate::Config, s: &str, p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, mt: u32| {
         local(c, s, p, mt).map(|(text, it, ot)| (text, it, ot, Vec::new()))
     };
-    handle_concurrent_ext(ledger, proc_dir, peer_pid, ledger_path, cfg, breaker, &up, &loc, req, compact_every)
+    handle_concurrent_ext(ledger, proc_dir, peer_pid, ledger_path, cfg, breaker, &up, &loc, req, compact_every, &mut CallMeta::default())
 }
 
 /// 兼容 M3b/M5 测试签名的单线程薄委托
@@ -700,12 +819,23 @@ pub fn handle_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route::{CallMeta, Route, Upstream};
     use crate::Config;
     use std::sync::Barrier;
     use std::time::Duration;
 
     fn cfg() -> Config {
-        Config { provider: crate::Provider::Anthropic, upstream_url: "http://x".into(), api_key: None, model: "m".into(), probe: false, local_url: None }
+        Config {
+            provider: crate::Provider::Anthropic,
+            upstream_url: "http://x".into(),
+            api_key: None,
+            model: "m".into(),
+            probe: false,
+            local_url: None,
+            local_model: None,
+            route: Route::RemoteFirst,
+            remote_configured: true,
+        }
     }
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("gw-{tag}-{}", std::process::id()));
@@ -735,7 +865,7 @@ mod tests {
         let back = load(&p);
         assert_eq!(
             back.accounts.get(&1),
-            Some(&Account { parent: 0, remaining: None, labels: BTreeMap::new(), used_tokens: 0 })
+            Some(&Account { parent: 0, remaining: None, labels: BTreeMap::new(), used_tokens: 0, upstream: None })
         );
         std::fs::write(&p, "not-json").unwrap();
         assert_eq!(load(&p).accounts.len(), 0, "损坏按空账本");
@@ -827,7 +957,7 @@ mod tests {
             10,
         );
         l.debit(1, 120);
-        persist_op(&snap, &mut l, &JournalOp::Debit { aid: 1, tokens: 120 }, 10);
+        persist_op(&snap, &mut l, &JournalOp::Debit { aid: 1, tokens: 120, upstream: "remote".into() }, 10);
         assert!(!snap.exists(), "未达压缩阈值时仅靠 WAL 持久化");
         // 模拟崩溃写出的截断尾行
         let mut f = OpenOptions::new().append(true).open(journal_path(&snap)).unwrap();
@@ -953,10 +1083,10 @@ mod tests {
                 Ok(StreamOutcome { text: "timeout".into(), input_tokens: 0, output_tokens: 0, tool_calls: vec![], cancelled: false })
             };
             let mut chunks = Vec::new();
-            let (resp, _) = handle_stream(
+            let resp = handle_stream(
                 &s1, &st1, &ag1, Some(2001), &lp1, &cfg(), &b1, up, up,
                 |c| { chunks.push(c.text_delta); true },
-                1, 77, "sys", "hi", &[], &[], None, 100, 1,
+                1, 77, "sys", "hi", &[], &[], None, 100, 1, &mut CallMeta::default(),
             );
             (resp, chunks)
         });
@@ -980,10 +1110,10 @@ mod tests {
             let keep = cb(StreamChunk { text_delta: "drop-me".into(), tool_calls_delta: vec![] });
             Ok(StreamOutcome { text: "drop-me".into(), input_tokens: 0, output_tokens: 0, tool_calls: vec![], cancelled: !keep })
         };
-        let (resp2, _) = handle_stream(
+        let resp2 = handle_stream(
             &shared, &streams, &agents, Some(2001), &led_path, &cfg(), &breaker, up_zero, up_zero,
             |_| false,
-            1, 78, "sys", "hi", &[], &[], None, 80, 1,
+            1, 78, "sys", "hi", &[], &[], None, 80, 1, &mut CallMeta::default(),
         );
         assert!(matches!(resp2, GatewayResponse::LlmDone { cancelled: true, .. }));
         let lg = shared.lock().unwrap();
@@ -1010,9 +1140,9 @@ mod tests {
         persist_op(&led_path, &mut l, &JournalOp::Register { aid: 2, parent: 0, declared: 0, labels: lb }, 10);
 
         l.debit(1, 120);
-        persist_op(&led_path, &mut l, &JournalOp::Debit { aid: 1, tokens: 120 }, 10);
+        persist_op(&led_path, &mut l, &JournalOp::Debit { aid: 1, tokens: 120, upstream: "remote".into() }, 10);
         l.debit(2, 350);
-        persist_op(&led_path, &mut l, &JournalOp::Debit { aid: 2, tokens: 350 }, 10);
+        persist_op(&led_path, &mut l, &JournalOp::Debit { aid: 2, tokens: 350, upstream: "remote".into() }, 10);
         l.unregister(1);
         persist_op(&led_path, &mut l, &JournalOp::Unregister { aid: 1 }, 10);
 
@@ -1023,6 +1153,252 @@ mod tests {
         assert_eq!(replayed.space_used_tokens("unknown"), 0);
         assert_eq!(replayed.accounts.get(&2).unwrap().used_tokens, 350);
 
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    type ExtFn = dyn Fn(&Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32) -> Result<(String, u64, u64, Vec<serde_json::Value>), String>;
+
+    /// 跑一笔 aid=1 的 LlmCall(余额 1000),返回 (响应, meta, 账本里记下的上游)。
+    fn run_route(cfg: &Config, remote: &ExtFn, local: &ExtFn) -> (GatewayResponse, CallMeta, Option<String>) {
+        let d = tmp_dir("route");
+        let agents = d.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("1"), "aid=1\nparent=0\nname=x\nstate=Running\npid=3001\n").unwrap();
+        let led_path = d.join("ledger.json");
+        let mut l = Ledger::default();
+        l.register(1, 0, 1000);
+        let shared = Arc::new(Mutex::new(l));
+        let breaker = Arc::new(CircuitBreaker::default_production());
+        let mut meta = CallMeta::default();
+        let resp = handle_concurrent_ext(&shared, &agents, Some(3001), &led_path, cfg, &breaker, remote, local, llm_req(1, 100), 1, &mut meta);
+        let recorded = shared.lock().unwrap().accounts.get(&1).and_then(|a| a.upstream.clone());
+        std::fs::remove_dir_all(&d).ok();
+        (resp, meta, recorded)
+    }
+
+    #[test]
+    fn route_matrix_picks_the_right_side_and_falls_back_only_when_allowed() {
+        let ok_remote = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32| -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+            Ok(("remote".into(), 10, 5, vec![]))
+        };
+        let ok_local = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32| -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+            Ok(("local".into(), 1, 2, vec![]))
+        };
+        let down = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32| -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+            Err("connection refused".into())
+        };
+        let deny = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32| -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+            Err("http 401".into())
+        };
+        let bad = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32| -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+            Err("http 400".into())
+        };
+        let never = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32| -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+            panic!("不该被调用")
+        };
+        let c = |route: Route, remote: bool, local: bool| Config {
+            route,
+            local_url: local.then(|| "http://127.0.0.1:8902/v1/chat/completions".into()),
+            remote_configured: remote,
+            ..cfg()
+        };
+        let text = |r: &GatewayResponse| -> String {
+            match r {
+                GatewayResponse::LlmResult { text, .. } => text.clone(),
+                _ => panic!("期望 LlmResult"),
+            }
+        };
+        let failed = |r: &GatewayResponse| matches!(r, GatewayResponse::Err { code: 0, .. });
+
+        // remote-only:只打远端,失败也不换
+        let (r, m, _) = run_route(&c(Route::RemoteOnly, true, true), &ok_remote, &never);
+        assert_eq!(text(&r), "remote");
+        assert_eq!(m, CallMeta { upstream: Some(Upstream::Remote), fell_back: false });
+        let (r, m, _) = run_route(&c(Route::RemoteOnly, true, true), &down, &ok_local);
+        assert!(failed(&r));
+        assert_eq!(m.upstream, None);
+        assert!(!m.fell_back);
+        // remote-first:远端连不上 → 本地;401 与 400 不换;没配本地不换
+        let (r, m, _) = run_route(&c(Route::RemoteFirst, true, true), &down, &ok_local);
+        assert_eq!(text(&r), "local");
+        assert_eq!(m, CallMeta { upstream: Some(Upstream::Local), fell_back: true });
+        let deny_ref: &ExtFn = &deny;
+        let bad_ref: &ExtFn = &bad;
+        for e in [deny_ref, bad_ref] {
+            let (r, m, _) = run_route(&c(Route::RemoteFirst, true, true), e, &ok_local);
+            assert!(failed(&r), "401/400 不应回落");
+            assert!(!m.fell_back);
+        }
+        let (r, _, _) = run_route(&c(Route::RemoteFirst, true, false), &down, &never);
+        assert!(failed(&r));
+        // remote-first + 远端未配置:直接本地,远端一次都不打
+        let (r, m, _) = run_route(&c(Route::RemoteFirst, false, true), &never, &ok_local);
+        assert_eq!(text(&r), "local");
+        assert!(!m.fell_back);
+        // local-first:本地连不上 → 远端;本地 400 不换;没配本地直接远端
+        let (r, m, _) = run_route(&c(Route::LocalFirst, true, true), &ok_remote, &down);
+        assert_eq!(text(&r), "remote");
+        assert_eq!(m, CallMeta { upstream: Some(Upstream::Remote), fell_back: true });
+        let (r, m, _) = run_route(&c(Route::LocalFirst, true, true), &ok_remote, &bad);
+        assert!(failed(&r));
+        assert!(!m.fell_back);
+        let (r, m, _) = run_route(&c(Route::LocalFirst, true, false), &ok_remote, &never);
+        assert_eq!(text(&r), "remote");
+        assert!(!m.fell_back);
+        // local-only:只打本地
+        let (r, m, _) = run_route(&c(Route::LocalOnly, true, true), &never, &ok_local);
+        assert_eq!(text(&r), "local");
+        assert_eq!(m, CallMeta { upstream: Some(Upstream::Local), fell_back: false });
+        // 两边都没有:直接失败,谁都不打
+        let (r, _, _) = run_route(&c(Route::RemoteFirst, false, false), &never, &never);
+        assert!(failed(&r));
+        let (r, _, _) = run_route(&c(Route::LocalOnly, false, false), &never, &never);
+        assert!(failed(&r));
+    }
+
+    #[test]
+    fn ledger_records_which_upstream_served_the_call() {
+        let ok_remote = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32| -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+            Ok(("remote".into(), 10, 5, vec![]))
+        };
+        let ok_local = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32| -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+            Ok(("local".into(), 1, 2, vec![]))
+        };
+        let down = |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32| -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+            Err("connection refused".into())
+        };
+        let both = |route: Route| Config {
+            route,
+            local_url: Some("http://127.0.0.1:8902/v1/chat/completions".into()),
+            remote_configured: true,
+            ..cfg()
+        };
+
+        let (r, _, recorded) = run_route(&both(Route::RemoteOnly), &ok_remote, &ok_local);
+        assert!(matches!(r, GatewayResponse::LlmResult { ok: true, .. }));
+        assert_eq!(recorded.as_deref(), Some("remote"));
+        let (r, _, recorded) = run_route(&both(Route::RemoteFirst), &down, &ok_local);
+        assert!(matches!(r, GatewayResponse::LlmResult { ok: true, .. }));
+        assert_eq!(recorded.as_deref(), Some("local"));
+        let (r, _, recorded) = run_route(&both(Route::LocalOnly), &ok_remote, &ok_local);
+        assert!(matches!(r, GatewayResponse::LlmResult { ok: true, .. }));
+        assert_eq!(recorded.as_deref(), Some("local"));
+        // 失败的调用不记账
+        let (r, _, recorded) = run_route(&both(Route::RemoteOnly), &down, &ok_local);
+        assert!(matches!(r, GatewayResponse::Err { code: 0, .. }));
+        assert_eq!(recorded, None);
+
+        // 线 2 之前写的 journal 行(没有 upstream 字段)仍能重放,按 remote 记
+        let d = tmp_dir("old-journal");
+        let snap = d.join("ledger.json");
+        std::fs::write(
+            journal_path(&snap),
+            "{\"Register\":{\"aid\":1,\"parent\":0,\"declared\":100}}\n{\"Debit\":{\"aid\":1,\"tokens\":5}}\n",
+        )
+        .unwrap();
+        let l = load(&snap);
+        assert_eq!(l.balance(1), Some(Some(95)));
+        assert_eq!(l.accounts.get(&1).unwrap().upstream.as_deref(), Some("remote"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn stream_follows_the_route_and_never_mixes_two_sides() {
+        fn emit_ok(tag: &'static str) -> impl Fn(&Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32, &AtomicBool, &mut dyn FnMut(StreamChunk) -> bool) -> Result<StreamOutcome, String> {
+            move |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32, _cancel: &AtomicBool, cb: &mut dyn FnMut(StreamChunk) -> bool| -> Result<StreamOutcome, String> {
+                let _ = cb(StreamChunk { text_delta: tag.into(), tool_calls_delta: vec![] });
+                Ok(StreamOutcome { text: tag.into(), input_tokens: 1, output_tokens: 2, tool_calls: vec![], cancelled: false })
+            }
+        }
+
+        fn emit_err(msg: &'static str) -> impl Fn(&Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32, &AtomicBool, &mut dyn FnMut(StreamChunk) -> bool) -> Result<StreamOutcome, String> {
+            move |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32, _cancel: &AtomicBool, _cb: &mut dyn FnMut(StreamChunk) -> bool| -> Result<StreamOutcome, String> {
+                Err(msg.into())
+            }
+        }
+
+        fn emit_half() -> impl Fn(&Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32, &AtomicBool, &mut dyn FnMut(StreamChunk) -> bool) -> Result<StreamOutcome, String> {
+            |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32, _cancel: &AtomicBool, cb: &mut dyn FnMut(StreamChunk) -> bool| -> Result<StreamOutcome, String> {
+                let _ = cb(StreamChunk { text_delta: "half".into(), tool_calls_delta: vec![] });
+                Err("connection reset".into())
+            }
+        }
+
+        fn never() -> impl Fn(&Config, &str, &str, &[abi::LlmMessage], &[serde_json::Value], Option<&str>, u32, &AtomicBool, &mut dyn FnMut(StreamChunk) -> bool) -> Result<StreamOutcome, String> {
+            |_c: &Config, _s: &str, _p: &str, _m: &[abi::LlmMessage], _t: &[serde_json::Value], _mo: Option<&str>, _mt: u32, _cancel: &AtomicBool, _cb: &mut dyn FnMut(StreamChunk) -> bool| -> Result<StreamOutcome, String> {
+                panic!("不该被调用")
+            }
+        }
+
+        let d = tmp_dir("stream-route");
+        let agents = d.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("1"), "aid=1\npid=3001\n").unwrap();
+        let led_path = d.join("ledger.json");
+        let mut l = Ledger::default();
+        l.register(1, 0, 1000);
+        let shared = Arc::new(Mutex::new(l));
+        let streams = Arc::new(StreamRegistry::default());
+        let breaker = Arc::new(CircuitBreaker::default_production());
+        let both = |route: Route| Config {
+            route,
+            local_url: Some("http://l/v1".into()),
+            remote_configured: true,
+            ..cfg()
+        };
+
+        // local-only:只打本地
+        let mut chunks: Vec<String> = Vec::new();
+        let mut meta = CallMeta::default();
+        let resp = handle_stream(
+            &shared, &streams, &agents, Some(3001), &led_path, &both(Route::LocalOnly), &breaker,
+            never(), emit_ok("local"),
+            |c| { chunks.push(c.text_delta); true },
+            1, 1, "sys", "hi", &[], &[], None, 50, 1, &mut meta,
+        );
+        assert!(matches!(resp, GatewayResponse::LlmDone { cancelled: false, .. }));
+        assert_eq!(chunks, ["local"]);
+        assert_eq!(meta.upstream, Some(Upstream::Local));
+
+        // remote-first:远端一个 chunk 都没发就断 → 换本地
+        chunks.clear();
+        let mut meta = CallMeta::default();
+        let resp = handle_stream(
+            &shared, &streams, &agents, Some(3001), &led_path, &both(Route::RemoteFirst), &breaker,
+            emit_err("connection refused"), emit_ok("local"),
+            |c| { chunks.push(c.text_delta); true },
+            1, 2, "sys", "hi", &[], &[], None, 50, 1, &mut meta,
+        );
+        assert!(matches!(resp, GatewayResponse::LlmDone { cancelled: false, .. }));
+        assert_eq!(chunks, ["local"]);
+        assert!(meta.fell_back);
+        assert_eq!(meta.upstream, Some(Upstream::Local));
+
+        // remote-first:远端已经发了一个 chunk 再断 → 不换(不拼两段)
+        chunks.clear();
+        let mut meta = CallMeta::default();
+        let resp = handle_stream(
+            &shared, &streams, &agents, Some(3001), &led_path, &both(Route::RemoteFirst), &breaker,
+            emit_half(), emit_ok("local"),
+            |c| { chunks.push(c.text_delta); true },
+            1, 3, "sys", "hi", &[], &[], None, 50, 1, &mut meta,
+        );
+        assert!(matches!(resp, GatewayResponse::Err { code: 0, .. }));
+        assert_eq!(chunks, ["half"]);
+        assert!(!meta.fell_back);
+
+        // remote-first:远端 401 → 不换,本地一个 chunk 都没收到
+        chunks.clear();
+        let mut meta = CallMeta::default();
+        let resp = handle_stream(
+            &shared, &streams, &agents, Some(3001), &led_path, &both(Route::RemoteFirst), &breaker,
+            emit_err("http 401"), emit_ok("local"),
+            |c| { chunks.push(c.text_delta); true },
+            1, 4, "sys", "hi", &[], &[], None, 50, 1, &mut meta,
+        );
+        assert!(matches!(resp, GatewayResponse::Err { code: 0, .. }));
+        assert!(chunks.is_empty());
+        assert!(!meta.fell_back);
         std::fs::remove_dir_all(&d).ok();
     }
 }

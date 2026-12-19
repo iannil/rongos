@@ -162,6 +162,9 @@ fn m11_streaming_sse_cancel_and_local_fallback() {
         model: "m11-normal".into(),
         probe: false,
         local_url: Some(format!("http://127.0.0.1:{local_port}/v1/chat/completions")),
+        local_model: None,
+        route: gateway::route::Route::RemoteFirst,
+        remote_configured: true,
     };
     let gw_sock_t = gw_sock.clone();
     let proc_dir_t = proc_dir.clone();

@@ -308,6 +308,9 @@ fn p3_hot_swap_spares_the_running_agent_and_reaches_new_dispatches() {
         model: "deepseek-chat".into(),
         probe: false,
         local_url: None,
+        local_model: None,
+        route: gateway::route::Route::RemoteOnly,
+        remote_configured: true,
     };
     let gw_sock_t = gw_sock.clone();
     let proc_dir_t = proc_dir.clone();

@@ -20,6 +20,10 @@ pub struct GatewayMetrics {
     pub quota_denied: AtomicU64,
     pub auth_denied: AtomicU64,
     pub fallback_local: AtomicU64,
+    /// 线 2:local-first 路由下由本地模型成功完成的调用
+    pub local_first: AtomicU64,
+    /// 线 2:local-only 路由下由本地模型成功完成的调用
+    pub local_only: AtomicU64,
     pub tokens_in: AtomicU64,
     pub tokens_out: AtomicU64,
 }
@@ -47,6 +51,12 @@ pub fn render_prometheus(m: &GatewayMetrics) -> String {
          # HELP rongos_gateway_fallback_local_total Total opt-in local fallbacks\n\
          # TYPE rongos_gateway_fallback_local_total counter\n\
          rongos_gateway_fallback_local_total {}\n\
+         # HELP rongos_gateway_local_first_total Successful calls served by the local model on the local-first route\n\
+         # TYPE rongos_gateway_local_first_total counter\n\
+         rongos_gateway_local_first_total {}\n\
+         # HELP rongos_gateway_local_only_total Successful calls served by the local model on the local-only route\n\
+         # TYPE rongos_gateway_local_only_total counter\n\
+         rongos_gateway_local_only_total {}\n\
          # HELP rongos_gateway_tokens_total Total tokens consumed by direction\n\
          # TYPE rongos_gateway_tokens_total counter\n\
          rongos_gateway_tokens_total{{dir=\"input\"}} {}\n\
@@ -58,6 +68,8 @@ pub fn render_prometheus(m: &GatewayMetrics) -> String {
         m.quota_denied.load(Ordering::Relaxed),
         m.auth_denied.load(Ordering::Relaxed),
         m.fallback_local.load(Ordering::Relaxed),
+        m.local_first.load(Ordering::Relaxed),
+        m.local_only.load(Ordering::Relaxed),
         m.tokens_in.load(Ordering::Relaxed),
         m.tokens_out.load(Ordering::Relaxed),
     )
@@ -77,7 +89,8 @@ impl AuditLogger {
             .map(|p| Self { path: PathBuf::from(p), max_bytes: DEFAULT_AUDIT_MAX_BYTES, lock: Mutex::new(()) })
     }
 
-    pub fn record(&self, aid: Aid, status: &str, input_tokens: u64, output_tokens: u64) {
+    /// 线 2:多记一个「上游」(remote / local / none)
+    pub fn record(&self, aid: Aid, status: &str, input_tokens: u64, output_tokens: u64, upstream: &str) {
         let _g = self.lock.lock().unwrap();
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -94,6 +107,7 @@ impl AuditLogger {
             "status": status,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            "upstream": upstream,
         })
         .to_string();
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
@@ -153,12 +167,16 @@ mod tests {
         m.llm_calls.fetch_add(4, Ordering::Relaxed);
         m.llm_stream_calls.fetch_add(2, Ordering::Relaxed);
         m.llm_cancelled.fetch_add(1, Ordering::Relaxed);
+        m.local_first.fetch_add(3, Ordering::Relaxed);
+        m.local_only.fetch_add(5, Ordering::Relaxed);
         m.tokens_in.fetch_add(400, Ordering::Relaxed);
         m.tokens_out.fetch_add(80, Ordering::Relaxed);
         let out = render_prometheus(&m);
         assert!(out.contains("rongos_gateway_llm_calls_total 4"));
         assert!(out.contains("rongos_gateway_llm_stream_calls_total 2"));
         assert!(out.contains("rongos_gateway_llm_cancelled_total 1"));
+        assert!(out.contains("rongos_gateway_local_first_total 3"));
+        assert!(out.contains("rongos_gateway_local_only_total 5"));
         assert!(out.contains("rongos_gateway_tokens_total{dir=\"input\"} 400"));
         assert!(out.contains("rongos_gateway_tokens_total{dir=\"output\"} 80"));
     }

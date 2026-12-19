@@ -121,6 +121,9 @@ pub fn boot_gateway(tmp: &std::path::Path, sock: &std::path::Path) {
         model: "mock".into(),
         probe: false,
         local_url: None,
+        local_model: None,
+        route: gateway::route::Route::RemoteOnly,
+        remote_configured: true,
     };
     let pd = proc_dir.clone();
     let led = ledger.clone();

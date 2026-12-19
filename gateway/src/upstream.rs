@@ -350,6 +350,7 @@ pub fn call_primary_ext(
                     tools,
                     model_override,
                     max_tokens,
+                    Timeouts::DEFAULT,
                 ) {
                     Ok(v) => return Ok(v),
                     Err(e) if attempt < 2 && is_transient_error(&e) => {
@@ -394,6 +395,7 @@ where
             max_tokens,
             cancel,
             on_chunk,
+            Timeouts::DEFAULT,
         ),
     }
 }
@@ -414,7 +416,10 @@ pub fn call_openai_ext(
     max_tokens: u32,
 ) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
     let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
-    call_openai_url_ext(url, None, "local", system, prompt, messages, tools, model_override, max_tokens)
+    // 线 2(L2-14):本地调用一律用 RONGOS_LLM_LOCAL_MODEL,忽略调用方给的模型名
+    let model = cfg.local_model.as_deref().unwrap_or("local");
+    let _ = model_override;
+    call_openai_url_ext(url, None, model, system, prompt, messages, tools, None, max_tokens, Timeouts::LOCAL_NONSTREAM)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -428,8 +433,9 @@ pub fn call_openai_url_ext(
     tools: &[serde_json::Value],
     model_override: Option<&str>,
     max_tokens: u32,
+    timeouts: Timeouts,
 ) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
-    let agent = build_agent();
+    let agent = build_agent_with(timeouts);
     let all_msgs = to_openai_messages(system, prompt, messages);
     let mut payload = serde_json::json!({
         "model": model_override.unwrap_or(default_model),
@@ -447,7 +453,7 @@ pub fn call_openai_url_ext(
     match req.send(&body) {
         Ok(mut resp) => {
             let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("响应非 JSON: {e}"))?;
             let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
             let tool_calls = v["choices"][0]["message"]["tool_calls"]
                 .as_array()
@@ -476,6 +482,7 @@ pub fn probe(cfg: &Config) -> i32 {
             &[],
             None,
             8,
+            Timeouts::DEFAULT,
         )
         .map(|(t, it, ot, _)| (t, it, ot)),
     };
@@ -568,7 +575,10 @@ where
     F: FnMut(StreamChunk) -> bool,
 {
     let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
-    call_openai_url_stream(url, None, "local", system, prompt, messages, tools, model_override, max_tokens, cancel, on_chunk)
+    // 线 2(L2-14):本地调用一律用 RONGOS_LLM_LOCAL_MODEL,忽略调用方给的模型名
+    let model = cfg.local_model.as_deref().unwrap_or("local");
+    let _ = model_override;
+    call_openai_url_stream(url, None, model, system, prompt, messages, tools, None, max_tokens, cancel, on_chunk, Timeouts::LOCAL_STREAM)
 }
 
 /// M12:OpenAI 兼容流式调用(支持远端 DeepSeek/Qwen/OpenRouter Bearer 鉴权 + stream_options.include_usage)
@@ -585,6 +595,7 @@ pub fn call_openai_url_stream<F>(
     max_tokens: u32,
     cancel: &AtomicBool,
     on_chunk: F,
+    timeouts: Timeouts,
 ) -> Result<StreamOutcome, String>
 where
     F: FnMut(StreamChunk) -> bool,
@@ -598,7 +609,7 @@ where
             cancelled: true,
         });
     }
-    let agent = build_agent();
+    let agent = build_agent_with(timeouts);
     let all_msgs = to_openai_messages(system, prompt, messages);
     let mut payload = serde_json::json!({
         "model": model_override.unwrap_or(default_model),
@@ -936,10 +947,47 @@ pub fn parse_openai_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
     })
 }
 
-fn build_agent() -> ureq::Agent {
+/// 线 2:一次 HTTP 调用的三段超时(规格 §6.2、裁定 P-1)。
+#[derive(Clone, Copy, Debug)]
+pub struct Timeouts {
+    pub per_call: Duration,
+    pub connect: Option<Duration>,
+    pub recv_response: Option<Duration>,
+}
+
+impl Timeouts {
+    /// 远端:与线 2 之前完全一致(只有整次调用 60 秒)。
+    pub const DEFAULT: Timeouts = Timeouts {
+        per_call: Duration::from_secs(60),
+        connect: None,
+        recv_response: None,
+    };
+    /// 本地流式:连接 2 秒,首字节 5 秒。
+    pub const LOCAL_STREAM: Timeouts = Timeouts {
+        per_call: Duration::from_secs(60),
+        connect: Some(Duration::from_secs(2)),
+        recv_response: Some(Duration::from_secs(5)),
+    };
+    /// 本地非流式:连接 2 秒;首字节沿用 60 秒(llama-server 生成完才发响应头)。
+    pub const LOCAL_NONSTREAM: Timeouts = Timeouts {
+        per_call: Duration::from_secs(60),
+        connect: Some(Duration::from_secs(2)),
+        recv_response: Some(Duration::from_secs(60)),
+    };
+}
+
+fn build_agent_with(t: Timeouts) -> ureq::Agent {
     ureq::Agent::new_with_config(
-        ureq::Agent::config_builder().timeout_per_call(Some(Duration::from_secs(60))).build(),
+        ureq::Agent::config_builder()
+            .timeout_per_call(Some(t.per_call))
+            .timeout_connect(t.connect)
+            .timeout_recv_response(t.recv_response)
+            .build(),
     )
+}
+
+fn build_agent() -> ureq::Agent {
+    build_agent_with(Timeouts::DEFAULT)
 }
 
 /// Anthropic Messages 响应 → (text, input_tokens, output_tokens, tool_calls)
@@ -982,6 +1030,58 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_call_always_sends_the_local_model_name() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let t = line.trim_end();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(v) = t.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            let mut sock = sock;
+            let resp = r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":2}}"#;
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            String::from_utf8(body).unwrap()
+        });
+        let cfg = crate::Config {
+            provider: crate::Provider::OpenAi,
+            upstream_url: "http://127.0.0.1:1/v1/chat/completions".into(),
+            api_key: None,
+            model: "remote-model".into(),
+            probe: false,
+            local_url: Some(format!("http://127.0.0.1:{port}/v1/chat/completions")),
+            local_model: Some("8b".into()),
+            route: crate::route::Route::LocalOnly,
+            remote_configured: true,
+        };
+        let (text, it, ot, _) = call_openai_ext(&cfg, "s", "p", &[], &[], Some("caller-model"), 16).unwrap();
+        let body = server.join().unwrap();
+        assert_eq!((text.as_str(), it, ot), ("ok", 1, 2));
+        assert!(body.contains("\"model\":\"8b\""), "{body}");
+        assert!(!body.contains("caller-model") && !body.contains("remote-model"), "{body}");
+    }
 
     #[test]
     fn parses_anthropic_and_mock_response_shape() {

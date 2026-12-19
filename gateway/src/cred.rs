@@ -3,11 +3,13 @@
 //! 扫描代价 O(agent 数),原型可接受。
 
 use abi::Aid;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 /// SO_PEERCRED 取对端 (pid, uid)(M7 扩展:供 Register/Unregister 鉴权)
+#[cfg(target_os = "linux")]
 pub fn peer_cred(s: &UnixStream) -> Option<(u32, u32)> {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -21,6 +23,12 @@ pub fn peer_cred(s: &UnixStream) -> Option<(u32, u32)> {
         )
     };
     (rc == 0 && cred.pid > 0).then_some((cred.pid as u32, cred.uid))
+}
+
+/// 非 Linux 宿主(只为在宿主上编出门禁用的 mock-openai-upstream):没有 SO_PEERCRED,一律当作取不到身份。
+#[cfg(not(target_os = "linux"))]
+pub fn peer_cred(_s: &UnixStream) -> Option<(u32, u32)> {
+    None
 }
 
 /// SO_PEERCRED 取对端 pid

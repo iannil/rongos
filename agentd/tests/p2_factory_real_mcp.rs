@@ -173,6 +173,9 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
         model: "deepseek-chat".into(),
         probe: false,
         local_url: None,
+        local_model: None,
+        route: gateway::route::Route::RemoteOnly,
+        remote_configured: true,
     };
     let gw_sock_t = gw_sock.clone();
     let proc_dir_t = proc_dir.clone();
