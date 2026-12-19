@@ -1,0 +1,4 @@
+#!/bin/sh
+# 占位:Task 3 替换为完整实现。
+echo "用法: rongos-install status | rongos-install install <目标盘> [--yes] [--force]" >&2
+exit 2

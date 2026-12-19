@@ -4,3 +4,6 @@
 /build-pc
 /dist
 /kernel/linux-*
+.DS_Store
+/build-arm64-uefi
+/build-pkgs

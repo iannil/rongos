@@ -15,6 +15,8 @@ A_$(1)_QEMU := $(if $(filter aarch64,$(1)),qemu-system-aarch64,qemu-system-x86_6
 A_$(1)_CONSOLE := $(if $(filter aarch64,$(1)),ttyAMA0,ttyS0)
 A_$(1)_MACHINE := $(if $(filter aarch64,$(1)),-M virt -cpu cortex-a72,)
 A_$(1)_CFG := $(if $(filter aarch64,$(1)),kernel/rongos-arm64.cfg,kernel/rongos.cfg)
+A_$(1)_CFG_EXTRA := $(if $(filter aarch64,$(1)),/w/board/configs/aarch64-virt.cfg,)
+A_$(1)_CFG_EXTRA_TEST := $(if $(filter aarch64,$(1)),|| test /w/board/configs/aarch64-virt.cfg -nt .config,)
 A_$(1)_TARGET := $(if $(filter aarch64,$(1)),aarch64-unknown-linux-musl,x86_64-unknown-linux-musl)
 endef
 $(eval $(call archvars,x86_64))
@@ -28,7 +30,7 @@ KARCH_aarch64 := arm64
 .PHONY: all build-image build-image-aarch64 kernel-bzImage image image-aarch64 \
   bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 demo \
   run-hvf run-hvf-x86 test-hvf test-cargo test-cargo-aarch64 \
-  pc-image run-pc-uefi test-pc-uefi clean
+  pc-image run-pc-uefi test-pc-uefi test-vda-gpt test-vda-gpt-nolabel clean
 
 all: kernel-bzImage
 
@@ -50,15 +52,14 @@ $(KERNEL_DIR)/Makefile:
 # KBUILD_BUILD_TIMESTAMP/VERSION 固定沿用原 recipe(x86 段注释:macOS bind mount 的
 # mtime 抖动会触发多余重链,固定后内嵌构建串确定,bzImage/Image 可复现,sha 可比)。
 define kconfig_recipe
-	test "$$(cat $(KERNEL_DIR)/.rongos-arch 2>/dev/null)" = "$(1)" \
-	  || rm -f $(KERNEL_DIR)/.config
 	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR):/w -w /w/$(KERNEL_DIR) \
 	  -e KBUILD_BUILD_TIMESTAMP='Jan 01 2026 00:00:00 UTC' -e KBUILD_BUILD_VERSION=1 \
 	  -e KBUILD_BUILD_USER=rongos -e KBUILD_BUILD_HOST=rongos-build $(A_$(1)_IMAGE) sh -c \
-	  'if ! test -f .config || test /w/$(A_$(1)_CFG) -nt .config; then \
+	  'if [ "$$(cat .rongos-arch 2>/dev/null)" != "$(1)" ]; then rm -f .config; fi; \
+	   if ! test -f .config || test /w/$(A_$(1)_CFG) -nt .config $(A_$(1)_CFG_EXTRA_TEST); then \
 	     make ARCH=$(KARCH_$(1)) mrproper \
 	     && make ARCH=$(KARCH_$(1)) tinyconfig \
-	     && scripts/kconfig/merge_config.sh -m .config /w/$(A_$(1)_CFG) \
+	     && scripts/kconfig/merge_config.sh -m .config /w/$(A_$(1)_CFG) $(A_$(1)_CFG_EXTRA) \
 	     && make ARCH=$(KARCH_$(1)) olddefconfig; fi \
 	   && make -j$$(nproc) $(A_$(1)_KIMG) \
 	   && echo $(1) > /w/$(KERNEL_DIR)/.rongos-arch'
@@ -69,7 +70,7 @@ endef
 build/bzImage: $(KERNEL_DIR)/Makefile kernel/rongos.cfg
 	$(call kconfig_recipe,x86_64)
 
-build-aarch64/Image: $(KERNEL_DIR)/Makefile kernel/rongos-arm64.cfg
+build-aarch64/Image: $(KERNEL_DIR)/Makefile kernel/rongos-arm64.cfg board/configs/aarch64-virt.cfg
 	$(call kconfig_recipe,aarch64)
 
 kernel-bzImage: build/bzImage
@@ -88,55 +89,56 @@ bins-in-container:
 bins-aarch64:
 	$(call bins_recipe,aarch64)
 
-define image_recipe
-	rm -rf $(A_$(1)_BUILDDIR)/fs
-	mkdir -p $(A_$(1)_BUILDDIR)/fs/bin $(A_$(1)_BUILDDIR)/fs/dev \
-	  $(A_$(1)_BUILDDIR)/fs/proc $(A_$(1)_BUILDDIR)/fs/sys
-	mkdir -p $(A_$(1)_BUILDDIR)/fs/run $(A_$(1)_BUILDDIR)/fs/var/lib/rongos/agents
-	mkdir -p $(A_$(1)_BUILDDIR)/fs/opt/rongos/test
-# M3a:16MB 持久盘镜像(agentd checkpoint/entry 跨重启介质);make test 各场景共用,
-# 内容随场景累积(场景隔离靠 run-qemu.sh 判据自包含,不依赖盘初始态)
-	truncate -s 16m $(A_$(1)_BUILDDIR)/persist-disk.img
-	cp image/test/*.sh $(A_$(1)_BUILDDIR)/fs/opt/rongos/test/
-# 场景测试脚本与宿主 harness 同名同源(Task 12):init 经 rongos_test=<name> 调用
-	cp tests/scenarios/*.sh $(A_$(1)_BUILDDIR)/fs/opt/rongos/test/
-	ln -sf busybox $(A_$(1)_BUILDDIR)/fs/bin/sh
+# 线 1:所有形态共用的文件树(底座 + 应用层 + 安装工具 + 分区工具)。
+# $(1)=架构 $(2)=输出目录(build / build-aarch64 / build-pc / build-arm64-uefi)
+define fs_recipe
+	rm -rf $(2)/fs
+	mkdir -p $(2)/fs/bin $(2)/fs/dev $(2)/fs/proc $(2)/fs/sys $(2)/fs/run \
+	  $(2)/fs/var/lib/rongos/agents $(2)/fs/var/lib/rongos/workspaces \
+	  $(2)/fs/opt/rongos/test $(2)/fs/etc/rongos/tools.d $(2)/fs/usr/bin
+	cp image/test/*.sh $(2)/fs/opt/rongos/test/
+	cp tests/scenarios/*.sh $(2)/fs/opt/rongos/test/
+	ln -sf busybox $(2)/fs/bin/sh
 	cp $(RELEASE_$(1))/agentd $(RELEASE_$(1))/agsh $(RELEASE_$(1))/gateway \
-	  $(RELEASE_$(1))/mock-upstream $(A_$(1)_BUILDDIR)/fs/
-# agsh 打包在根目录,bin 里放链接使场景脚本可裸调 agsh(ash PATH 含 /bin 不含 /)
-	ln -sf /agsh $(A_$(1)_BUILDDIR)/fs/bin/agsh
+	  $(RELEASE_$(1))/mock-upstream $(2)/fs/
+	cp $(RELEASE_$(1))/factoryd $(RELEASE_$(1))/factoryctl $(RELEASE_$(1))/rongos-toolsvc $(2)/fs/
+	ln -sf /agsh $(2)/fs/bin/agsh
+	ln -sf /factoryctl $(2)/fs/bin/factoryctl
 	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker; do \
-	  mkdir -p $(A_$(1)_BUILDDIR)/fs/agents/$$a; \
-	  cp $(RELEASE_$(1))/$$a $(A_$(1)_BUILDDIR)/fs/agents/$$a/agent; \
-	  cp agents/$$a/manifest.toml $(A_$(1)_BUILDDIR)/fs/agents/$$a/manifest.toml; \
+	  mkdir -p $(2)/fs/agents/$$a; \
+	  cp $(RELEASE_$(1))/$$a $(2)/fs/agents/$$a/agent; \
+	  cp agents/$$a/manifest.toml $(2)/fs/agents/$$a/manifest.toml; \
 	done
-	cp image/init.sh $(A_$(1)_BUILDDIR)/fs/init
-	chmod +x $(A_$(1)_BUILDDIR)/fs/init
-# M3b:宿主 env 的 ANTHROPIC_API_KEY 条件进镜像(缺省不落文件)。
-# 安全裁定(自动安全审查 2026-11-21):key 经 $$VAR 延迟到 recipe shell 解析,
-# make 回显与子进程 argv 都不含 key 明文;@ 静默 + umask 077 保证文件一出生即 0600。
-# M4 注:原 ifneq 编译期条件搬进 define 模板后失效(探针实证:call 展开文本不回解析
-# make 指令,ifneq 行会原样落 shell 报语法错),改为等价的 shell 侧 test -n 门。
+	cp deploy/tools.d/*.toml $(2)/fs/etc/rongos/tools.d/
+	cp image/init.sh $(2)/fs/init
+	chmod +x $(2)/fs/init
+	$(if $(filter x86_64,$(1)),cp image/rongos-install $(2)/fs/usr/bin/rongos-install && chmod +x $(2)/fs/usr/bin/rongos-install,: rongos-install 不进 aarch64 镜像)
+# M3b:宿主 env 的 ANTHROPIC_API_KEY 条件进镜像(缺省不落文件);@ 静默 + umask 077 保证一出生即 0600。
 	@if test -n "$$ANTHROPIC_API_KEY"; then \
-	   umask 077 && printf '%s' "$$ANTHROPIC_API_KEY" > $(A_$(1)_BUILDDIR)/fs/.anthropic_key; fi
-# busybox 必须用 musl 静态变体(Task 2 裁定);mknod/cpio 必须在容器 overlayfs 内做
-# (macOS Docker bind mount 禁 mknod);所有 docker 命令带 --platform。
-# digest 钉版:本地 RepoDigests[0],防 tag 漂移改变 initramfs 内容。M4 探针⑦:
-# busybox:musl 是多架构 manifest,arm64 变体与 x86 共用同一 digest,不必分叉。
+	   umask 077 && printf '%s' "$$ANTHROPIC_API_KEY" > $(2)/fs/.anthropic_key; fi
+# busybox 必须用 musl 静态变体;digest 钉版防 tag 漂移
 	id=$$(docker create --platform $(A_$(1)_PLATFORM) \
 	  busybox:musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6) \
-	  && docker cp $$id:/bin/busybox $(A_$(1)_BUILDDIR)/fs/bin/busybox && docker rm $$id >/dev/null
-	chmod +x $(A_$(1)_BUILDDIR)/fs/bin/busybox
-	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR)/$(A_$(1)_BUILDDIR):/out $(A_$(1)_IMAGE) sh -c \
+	  && docker cp $$id:/bin/busybox $(2)/fs/bin/busybox && docker rm $$id >/dev/null
+	chmod +x $(2)/fs/bin/busybox
+	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR)/image/fetch-tools.sh:/fetch-tools.sh:ro \
+	  -v $(CURDIR)/$(2)/fs:/out $(ALPINE) sh /fetch-tools.sh /out
+	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR)/$(2):/out $(A_$(1)_IMAGE) sh -c \
 	  'cp -a /out/fs /tmp/fs && cd /tmp/fs && mknod dev/console c 5 1 \
 	   && find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.cpio.gz'
 endef
 
-image: build-image bins-in-container build/bzImage
-	$(call image_recipe,x86_64)
+build/initramfs.cpio.gz: build-image bins-in-container
+	$(call fs_recipe,x86_64,build)
 
-image-aarch64: build-image-aarch64 bins-aarch64 build-aarch64/Image
-	$(call image_recipe,aarch64)
+build-aarch64/initramfs.cpio.gz: build-image-aarch64 bins-aarch64
+	$(call fs_recipe,aarch64,build-aarch64)
+
+image: build/bzImage build/initramfs.cpio.gz
+	truncate -s 16m build/persist-disk.img
+
+image-aarch64: build-aarch64/Image build-aarch64/initramfs.cpio.gz
+	truncate -s 16m build-aarch64/persist-disk.img
 
 define run_recipe
 	$(A_$(1)_QEMU) -m 512M $(A_$(1)_MACHINE) \
@@ -392,38 +394,14 @@ test-cargo-aarch64:
 OVMF_CODE ?= /opt/homebrew/share/qemu/edk2-x86_64-code.fd
 
 build-pc/initramfs.cpio.gz: build-image bins-in-container
-	rm -rf build-pc/fs
-	mkdir -p build-pc/fs/bin build-pc/fs/dev build-pc/fs/proc build-pc/fs/sys \
-	  build-pc/fs/run build-pc/fs/var/lib/rongos/agents build-pc/fs/var/lib/rongos/workspaces \
-	  build-pc/fs/opt/rongos/test
-	cp image/test/*.sh build-pc/fs/opt/rongos/test/
-	cp tests/scenarios/*.sh build-pc/fs/opt/rongos/test/
-	ln -sf busybox build-pc/fs/bin/sh
-	cp $(RELEASE_x86_64)/agentd $(RELEASE_x86_64)/agsh $(RELEASE_x86_64)/gateway \
-	  $(RELEASE_x86_64)/mock-upstream build-pc/fs/
-	ln -sf /agsh build-pc/fs/bin/agsh
-	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker; do \
-	  mkdir -p build-pc/fs/agents/$$a; \
-	  cp $(RELEASE_x86_64)/$$a build-pc/fs/agents/$$a/agent; \
-	  cp agents/$$a/manifest.toml build-pc/fs/agents/$$a/manifest.toml; \
-	done
-	cp image/init.sh build-pc/fs/init
-	chmod +x build-pc/fs/init
-	id=$$(docker create --platform linux/amd64 \
-	  busybox:musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6) \
-	  && docker cp $$id:/bin/busybox build-pc/fs/bin/busybox && docker rm $$id >/dev/null
-	chmod +x build-pc/fs/bin/busybox
-	docker run --rm --platform linux/amd64 -v $(CURDIR)/build-pc:/out $(IMAGE) sh -c \
-	  'cp -a /out/fs /tmp/fs && cd /tmp/fs && mknod dev/console c 5 1 \
-	   && find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.cpio.gz'
+	$(call fs_recipe,x86_64,build-pc)
 
 build-pc/bzImage: $(KERNEL_DIR)/Makefile kernel/rongos.cfg board/configs/x86_64-thinkpad.cfg build-pc/initramfs.cpio.gz
-	test "$$(cat $(KERNEL_DIR)/.rongos-arch 2>/dev/null)" = "x86_64-pc" \
-	  || rm -f $(KERNEL_DIR)/.config
 	docker run --rm --platform linux/amd64 -v $(CURDIR):/w -w /w/$(KERNEL_DIR) \
 	  -e KBUILD_BUILD_TIMESTAMP='Jan 01 2026 00:00:00 UTC' -e KBUILD_BUILD_VERSION=1 \
 	  -e KBUILD_BUILD_USER=rongos -e KBUILD_BUILD_HOST=rongos-pc $(IMAGE) sh -c \
-	  'if ! test -f .config || test /w/kernel/rongos.cfg -nt .config || test /w/board/configs/x86_64-thinkpad.cfg -nt .config; then \
+	  'if [ "$$(cat .rongos-arch 2>/dev/null)" != "x86_64-pc" ]; then rm -f .config; fi; \
+	   if ! test -f .config || test /w/kernel/rongos.cfg -nt .config || test /w/board/configs/x86_64-thinkpad.cfg -nt .config; then \
 	     make ARCH=x86_64 mrproper \
 	     && make ARCH=x86_64 tinyconfig \
 	     && scripts/kconfig/merge_config.sh -m .config /w/kernel/rongos.cfg /w/board/configs/x86_64-thinkpad.cfg \
@@ -459,6 +437,31 @@ test-pc-uefi: build-pc/bzImage
 	  -nographic -no-reboot > /tmp/rongos-pc-uefi.log 2>&1 || true
 	grep -q "TEST-RESULT pass pc_uefi" /tmp/rongos-pc-uefi.log || (cat /tmp/rongos-pc-uefi.log; exit 1)
 	echo "PASS pc_uefi (UEFI + NVMe + e1000e + agsh do)"
+
+# 线 1 回归:带 GPT 的 virtio 整盘走分区挂载,不被 mkfs.minix 抹掉
+test-vda-gpt: image
+	sh tests/host/mk-vda-gpt-disk.sh build/vda-gpt.img
+	rm -f /tmp/rongos-vda-gpt.log
+	qemu-system-x86_64 -m 512M -drive file=build/vda-gpt.img,format=raw,if=virtio \
+	  -nic user,model=virtio-net-pci -kernel build/bzImage -initrd build/initramfs.cpio.gz \
+	  -append "console=ttyS0 rongos_test=vda_gpt rongos_llm=mock panic=-1" \
+	  -display none -chardev file,id=s0,path=/tmp/rongos-vda-gpt.log,append=on -serial chardev:s0 \
+	  -no-reboot >/dev/null 2>&1 || true
+	grep -q "TEST-RESULT pass vda_gpt" /tmp/rongos-vda-gpt.log || (cat /tmp/rongos-vda-gpt.log; exit 1)
+	echo "PASS vda_gpt (GPT vda → /dev/vda1 ext4 挂载)"
+
+# 线 1 回归:带 GPT 但没有 RONGOS_DATA/DATA 分区的 vda 不得被格式化,应用层不启动
+test-vda-gpt-nolabel: image
+	sh tests/host/mk-vda-gpt-disk.sh build/vda-gpt-nolabel.img RONGOS_OTHER OTHER
+	rm -f /tmp/rongos-vda-gpt-nolabel.log
+	qemu-system-x86_64 -m 512M -drive file=build/vda-gpt-nolabel.img,format=raw,if=virtio \
+	  -nic user,model=virtio-net-pci -kernel build/bzImage -initrd build/initramfs.cpio.gz \
+	  -append "console=ttyS0 rongos_test=vda_gpt_nolabel rongos_llm=mock panic=-1" \
+	  -display none -chardev file,id=s0,path=/tmp/rongos-vda-gpt-nolabel.log,append=on -serial chardev:s0 \
+	  -no-reboot >/dev/null 2>&1 || true
+	grep -q "TEST-RESULT pass vda_gpt_nolabel" /tmp/rongos-vda-gpt-nolabel.log || (cat /tmp/rongos-vda-gpt-nolabel.log; exit 1)
+	docker run --rm --platform linux/amd64 -v "$(CURDIR)/build":/img:ro alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc sh -c 'apk add --no-cache sfdisk e2fsprogs e2fsprogs-extra >/dev/null 2>&1 && sfdisk -l -o NAME /img/vda-gpt-nolabel.img | grep -qx RONGOS_OTHER && dd if=/img/vda-gpt-nolabel.img of=/tmp/p.img bs=512 skip=2048 count=126976 status=none && e2fsck -fn /tmp/p.img >/dev/null && debugfs -R "cat /marker" /tmp/p.img 2>/dev/null | grep -qx keep-me'
+	echo "PASS vda_gpt_nolabel (无 DATA 分区的 GPT vda 未被格式化,应用层未启动)"
 
 # M4:双架构产物目录一并清(x86 build/ 与 arm64 build-aarch64/ 同生命周期)
 # M5:model-disk 产物也在 build*/ 下,clean 天然覆盖;clean-model-disk 是"只清模型盘"的精准入口

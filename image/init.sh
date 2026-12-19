@@ -31,7 +31,36 @@ find_part_by_label() {
 # 1) 优先兼容 QEMU virtio-blk (/dev/vda, minix fs),保证全部原有 make test 零回归
 # 2) 真机/UEFI 形态(无 /dev/vda):等待 USB/NVMe 枚举并按 GPT PARTNAME=RONGOS_DATA|DATA 挂 ext4
 PERSIST_MOUNTED=0
-if [ -b /dev/vda ]; then
+# 线 1:先按 GPT 分区名找持久盘,找不到才走旧的 vda-minix 路径。
+# 旧顺序在 /dev/vda 带 GPT 分区表时(虚拟机/板卡镜像)会 mkfs.minix 抹掉整盘。
+DATA_DEV=$(find_part_by_label RONGOS_DATA DATA 2>/dev/null || true)
+if [ -z "$DATA_DEV" ]; then
+  # 真实块设备(无 vda,或 vda 已分区)可能还在枚举,最多等 3s;裸 minix 测试盘不等
+  WAIT_LABELS=0
+  if [ -b /dev/vda ]; then
+    [ -d /sys/class/block/vda/vda1 ] && WAIT_LABELS=1
+  else
+    WAIT_LABELS=1
+  fi
+  if [ "$WAIT_LABELS" = 1 ]; then
+    w=0
+    while [ $w -lt 30 ]; do
+      DATA_DEV=$(find_part_by_label RONGOS_DATA DATA 2>/dev/null || true)
+      [ -n "$DATA_DEV" ] && break
+      sleep 0.1
+      w=$((w+1))
+    done
+  fi
+fi
+if [ -n "$DATA_DEV" ]; then
+  if mount -t ext4 "$DATA_DEV" /var/lib/rongos 2>/dev/null; then
+    PERSIST_MOUNTED=1
+    echo "rongos: persist data ready (dev=$DATA_DEV)"
+  else
+    echo "rongos: persist 挂载失败(dev=$DATA_DEV),checkpoint 深挂起跨重启不可用"
+  fi
+elif [ -b /dev/vda ] && [ ! -d /sys/class/block/vda/vda1 ]; then
+  # 兼容 QEMU virtio-blk (/dev/vda, minix fs),保证全部原有 make test 零回归
   if ! mount -t minix /dev/vda /var/lib/rongos 2>/dev/null; then
     # M5 终审 I-2:格式化回退前先探 ext4(模型盘可能落 vda——单盘形态);ext4 可挂
     # 则 persist 缺席(minix 格式化会毁掉它),诚实跳过,严禁 mkfs.minix 自毁。
@@ -49,26 +78,11 @@ if [ -b /dev/vda ]; then
   else
     PERSIST_MOUNTED=1
   fi
+elif [ -b /dev/vda ]; then
+  # vda 带分区表却找不到 RONGOS_DATA/DATA:可能是别人的盘,绝不 mkfs.minix。
+  echo "rongos: persist 挂载失败(vda 已分区但没有 RONGOS_DATA/DATA 分区,不格式化)"
 else
-  # M13 真机/UEFI 存储探测:最多等 3s 让 USB/NVMe/SATA 分区枚举完成
-  DATA_DEV=""
-  w=0
-  while [ $w -lt 30 ]; do
-    DATA_DEV=$(find_part_by_label RONGOS_DATA DATA 2>/dev/null || true)
-    [ -n "$DATA_DEV" ] && break
-    sleep 0.1
-    w=$((w+1))
-  done
-  if [ -n "$DATA_DEV" ]; then
-    if mount -t ext4 "$DATA_DEV" /var/lib/rongos 2>/dev/null; then
-      PERSIST_MOUNTED=1
-      echo "rongos: persist data ready (dev=$DATA_DEV)"
-    else
-      echo "rongos: persist 挂载失败(dev=$DATA_DEV),checkpoint 深挂起跨重启不可用"
-    fi
-  else
-    echo "rongos: persist 挂载失败,checkpoint 深挂起跨重启不可用"
-  fi
+  echo "rongos: persist 挂载失败,checkpoint 深挂起跨重启不可用"
 fi
 mkdir -p /var/lib/rongos/agents /var/lib/rongos/gateway /var/lib/rongos/workspaces /var/lib/rongos/secrets
 chmod 700 /var/lib/rongos/secrets 2>/dev/null || true
@@ -284,6 +298,34 @@ while [ ! -S /run/rongos/agentd.sock ]; do sleep 0.1; done
 echo "rongos: agentd ready"
 
 grep -q rongos_health=1 /proc/cmdline && /agsh -c "agent spawn /agents/health" >/dev/null 2>&1
+
+# 线 1:应用层(factoryd + toolsvc)。只在持久盘就绪、且支持长文件名(minix v1 名字上限 14 字符)时启动;
+# 没有持久盘时状态是易失的,不得报 ready。
+if [ "$PERSIST_MOUNTED" != 1 ]; then
+  echo "rongos: 应用层未启动(无持久盘)"
+elif mkdir -p /var/lib/rongos/factory /var/lib/rongos/spaces /var/lib/rongos/shared/kb /var/lib/rongos/toolsvc 2>/dev/null \
+   && : > /var/lib/rongos/factory/factory.state.json.probe 2>/dev/null; then
+  rm -f /var/lib/rongos/factory/factory.state.json.probe
+  if [ ! -s /etc/rongos/toolsvc.token ]; then
+    ( umask 077; od -An -tx1 -N 32 /dev/urandom | tr -d ' \n' > /etc/rongos/toolsvc.token )
+  fi
+  chmod 600 /etc/rongos/toolsvc.token
+  ( while :; do
+      /rongos-toolsvc --listen 127.0.0.1:9200 --token-file /etc/rongos/toolsvc.token \
+        --kb-root /var/lib/rongos/shared/kb --kb-index /var/lib/rongos/toolsvc/kb-index \
+        || echo "rongos: toolsvc died — restarting"
+      sleep 1
+    done ) &
+  ( while :; do
+      RONGOS_FACTORY_SOCK_GROUP=root /factoryd || echo "rongos: factoryd died — restarting"
+      sleep 1
+    done ) &
+  i=0
+  while [ ! -S /run/rongos/factoryd.sock ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+  [ -S /run/rongos/factoryd.sock ] && echo "rongos: factoryd ready" || echo "rongos: factoryd 未就绪(应用层降级)"
+else
+  echo "rongos: 应用层未启动(持久盘不支持应用层状态文件)"
+fi
 
 # agentd 崩溃 = 系统级故障(v0 诚实单点):重启系统
 (
