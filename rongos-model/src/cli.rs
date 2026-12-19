@@ -137,6 +137,10 @@ pub fn run_with(paths: Paths, args: &[String], no_signal: bool, out: &mut dyn Wr
         Some("use") => ctx.use_model(&args[1..]),
         Some("route") => ctx.route(&args[1..]),
         Some("upstream") => ctx.upstream(&args[1..]),
+        Some("serve") => {
+            expect_no_extra(&args[1..])?;
+            crate::serve::run(ctx.paths)
+        }
         Some(other) => Err(CliError::Usage(format!("未知命令: {other}"))),
         None => Err(CliError::Usage("缺少命令".into())),
     }

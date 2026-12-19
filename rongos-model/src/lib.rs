@@ -8,4 +8,5 @@ pub mod manifest;
 pub mod oplog;
 pub mod paths;
 pub mod sha256;
+pub mod serve;
 pub mod store;
