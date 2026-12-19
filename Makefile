@@ -31,7 +31,9 @@ KARCH_aarch64 := arm64
   bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 demo \
   run-hvf run-hvf-x86 test-hvf test-cargo test-cargo-aarch64 \
   pc-image run-pc-uefi test-pc-uefi test-vda-gpt test-vda-gpt-nolabel clean pc-image-min \
-  test-pc-install
+  test-pc-install \
+  arm64-uefi-image arm64-uefi-image-full test-arm64-uefi \
+  vm-image-x86_64 vm-image-aarch64 ova test-vm-x86_64 test-vm-aarch64 test-ova-qemu
 
 all: kernel-bzImage
 
@@ -501,6 +503,185 @@ test-pc-install: build-pc/bzImage
 	  -nographic -no-reboot > /tmp/rongos-pc-install-2.log 2>&1 || true
 	grep -q "TEST-RESULT pass pc_install" /tmp/rongos-pc-install-2.log || (cat /tmp/rongos-pc-install-2.log; exit 1)
 	echo "PASS pc_install (live → install → 目标盘冷启)"
+
+# ---- 线 1:aarch64 UEFI(AAVMF)虚拟机镜像 ----
+# arm64 Image 作 BOOTAA64.EFI,内嵌 initramfs(与 build-pc 同法)。
+# 内置 cmdline 保证加载器不给参数时也有控制台;CMDLINE_OVERRIDE 保持 n,固件给的参数优先。
+AAVMF_CODE ?= /opt/homebrew/share/qemu/edk2-aarch64-code.fd
+
+build-arm64-uefi/initramfs.cpio.gz: build-image-aarch64 bins-aarch64
+	$(call fs_recipe,aarch64,build-arm64-uefi)
+
+build-arm64-uefi/Image: $(KERNEL_DIR)/Makefile kernel/rongos-arm64.cfg board/configs/aarch64-virt.cfg build-arm64-uefi/initramfs.cpio.gz
+	docker run --rm --platform linux/arm64 -v $(CURDIR):/w -w /w/$(KERNEL_DIR) \
+	  -e KBUILD_BUILD_TIMESTAMP='Jan 01 2026 00:00:00 UTC' -e KBUILD_BUILD_VERSION=1 \
+	  -e KBUILD_BUILD_USER=rongos -e KBUILD_BUILD_HOST=rongos-arm64-uefi $(A_aarch64_IMAGE) sh -c \
+	  'if [ "$$(cat .rongos-arch 2>/dev/null)" != "aarch64-uefi" ]; then rm -f .config; fi; \
+	   if ! test -f .config || test /w/kernel/rongos-arm64.cfg -nt .config || test /w/board/configs/aarch64-virt.cfg -nt .config; then \
+	     make ARCH=arm64 mrproper \
+	     && make ARCH=arm64 tinyconfig \
+	     && scripts/kconfig/merge_config.sh -m .config /w/kernel/rongos-arm64.cfg /w/board/configs/aarch64-virt.cfg \
+	     && printf "CONFIG_CMDLINE=\"console=ttyAMA0,115200 panic=-1\"\nCONFIG_INITRAMFS_SOURCE=\"/w/build-arm64-uefi/initramfs.cpio.gz\"\nCONFIG_INITRAMFS_COMPRESSION_GZIP=y\n" >> .config \
+	     && make ARCH=arm64 olddefconfig; fi \
+	   && make -j$$(nproc) Image \
+	   && echo aarch64-uefi > /w/$(KERNEL_DIR)/.rongos-arch'
+	mkdir -p build-arm64-uefi
+	cp $(KERNEL_DIR)/arch/arm64/boot/Image build-arm64-uefi/Image
+
+# 最小镜像:384 MiB,不含模型
+arm64-uefi-image: build-arm64-uefi/Image
+	chmod +x board/scripts/mk-uefi-image.sh
+	./board/scripts/mk-uefi-image.sh --efi build-arm64-uefi/Image --efi-name BOOTAA64.EFI --arch aarch64 \
+	  --disk-mb 384 --out build-arm64-uefi/rongos-arm64-uefi-min.img
+
+# 标准镜像:2 GiB,含小模型与 llama-server(aarch64)
+arm64-uefi-image-full: build-arm64-uefi/Image build/model.gguf build/llama-server-aarch64
+	chmod +x board/scripts/mk-uefi-image.sh
+	./board/scripts/mk-uefi-image.sh --efi build-arm64-uefi/Image --efi-name BOOTAA64.EFI --arch aarch64 \
+	  --disk-mb 2048 --model-gguf build/model.gguf --llama-server build/llama-server-aarch64 \
+	  --out build-arm64-uefi/rongos-arm64-uefi.img
+
+test-arm64-uefi: arm64-uefi-image
+	PC_UEFI_EXTRA_CMDLINE="rongos_test=arm64_uefi rongos_llm=mock" \
+	  ./board/scripts/mk-uefi-image.sh --efi build-arm64-uefi/Image --efi-name BOOTAA64.EFI --arch aarch64 \
+	  --disk-mb 384 --out build-arm64-uefi/rongos-arm64-uefi-test.img
+	# 第一段冷启同样有等待上限(600 秒):QEMU 挂死(内核无输出、落到 PXE)时 make 不再无限期挂住。
+	rm -f /tmp/rongos-arm64-uefi.log
+	# UEFI(pflash)下 QEMU 默认 acpi=on,固件不把 FDT 交给 EFI stub(空 DTB → 无控制台无 PCI);内核没编 ACPI,所以关掉。
+	qemu-system-aarch64 -M virt,acpi=off -cpu cortex-a72 -m 1024M \
+	  -drive if=pflash,format=raw,readonly=on,file=$(AAVMF_CODE) \
+	  -drive file=build-arm64-uefi/rongos-arm64-uefi-test.img,format=raw,if=virtio \
+	  -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+	  -nographic -no-reboot > /tmp/rongos-arm64-uefi.log 2>&1 & \
+	QPID=$$!; i=0; \
+	while [ $$i -lt 600 ]; do \
+	  grep -q "TEST-RESULT" /tmp/rongos-arm64-uefi.log && break; \
+	  kill -0 $$QPID 2>/dev/null || break; \
+	  sleep 1; i=$$((i+1)); \
+	done; \
+	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true
+	grep -q "TEST-RESULT pass arm64_uefi" /tmp/rongos-arm64-uefi.log || (cat /tmp/rongos-arm64-uefi.log; exit 1)
+	echo "PASS arm64_uefi (AAVMF + virtio-blk + BOOTAA64.EFI)"
+
+vm-image-x86_64: pc-image
+	qemu-img convert -f raw -O qcow2 build-pc/rongos-pc-x86_64-uefi.img build-pc/rongos-vm-x86_64.qcow2
+
+vm-image-aarch64: arm64-uefi-image-full
+	qemu-img convert -f raw -O qcow2 build-arm64-uefi/rongos-arm64-uefi.img build-arm64-uefi/rongos-vm-aarch64.qcow2
+
+ova: vm-image-x86_64
+	chmod +x board/scripts/mk-ova.sh
+	./board/scripts/mk-ova.sh build-pc/rongos-vm-x86_64.qcow2 build-pc/rongos-vm-x86_64.ova 1.0.0
+
+# 规格 5.3:qcow2 走 virtio-blk + virtio-net,内存 2 GiB。x86 带模型必须 -cpu max(缺省 qemu64 无 AVX,
+# llama-server 静态二进制 SIGILL)。第二段是不带 rongos_test 的冷启,判据是 init 自己的 "rongos ready"。
+test-vm-x86_64: vm-image-x86_64
+	PC_UEFI_EXTRA_CMDLINE="rongos_test=vm_boot rongos_llm=mock" \
+	  ./board/scripts/mk-uefi-image.sh --efi build-pc/bzImage --efi-name BOOTX64.EFI --arch x86_64 \
+	  --disk-mb 2048 --model-gguf build/model.gguf --llama-server build/llama-server-amd64 \
+	  --out build-pc/rongos-vm-x86_64-test.img
+	qemu-img convert -f raw -O qcow2 build-pc/rongos-vm-x86_64-test.img build-pc/rongos-vm-x86_64-test.qcow2
+	# 第一段冷启同样有等待上限(600 秒):QEMU 挂死(内核无输出、落到 PXE)时 make 不再无限期挂住。
+	rm -f /tmp/rongos-vm-x86_64.log
+	qemu-system-x86_64 -M q35 -cpu max -m 2048M -smp 2 \
+	  -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	  -drive file=build-pc/rongos-vm-x86_64-test.qcow2,format=qcow2,if=virtio \
+	  -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+	  -nographic -no-reboot > /tmp/rongos-vm-x86_64.log 2>&1 & \
+	QPID=$$!; i=0; \
+	while [ $$i -lt 600 ]; do \
+	  grep -q "TEST-RESULT" /tmp/rongos-vm-x86_64.log && break; \
+	  kill -0 $$QPID 2>/dev/null || break; \
+	  sleep 1; i=$$((i+1)); \
+	done; \
+	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true
+	grep -q "TEST-RESULT pass vm_boot" /tmp/rongos-vm-x86_64.log || (cat /tmp/rongos-vm-x86_64.log; exit 1)
+	rm -f /tmp/rongos-vm-x86_64-cold.log
+	qemu-system-x86_64 -M q35 -cpu max -m 2048M -smp 2 \
+	  -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	  -drive file=build-pc/rongos-vm-x86_64.qcow2,format=qcow2,if=virtio \
+	  -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+	  -nographic -no-reboot < /dev/null > /tmp/rongos-vm-x86_64-cold.log 2>&1 & \
+	QPID=$$!; i=0; \
+	while [ $$i -lt 420 ]; do \
+	  grep -q "rongos ready" /tmp/rongos-vm-x86_64-cold.log && break; \
+	  kill -0 $$QPID 2>/dev/null || break; \
+	  sleep 1; i=$$((i+1)); \
+	done; \
+	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true; \
+	grep -q "rongos ready" /tmp/rongos-vm-x86_64-cold.log || (cat /tmp/rongos-vm-x86_64-cold.log; exit 1)
+	echo "PASS vm_boot x86_64 (qcow2 + OVMF + virtio;冷启到 rongos ready)"
+
+test-vm-aarch64: vm-image-aarch64
+	PC_UEFI_EXTRA_CMDLINE="rongos_test=vm_boot rongos_llm=mock" \
+	  ./board/scripts/mk-uefi-image.sh --efi build-arm64-uefi/Image --efi-name BOOTAA64.EFI --arch aarch64 \
+	  --disk-mb 2048 --model-gguf build/model.gguf --llama-server build/llama-server-aarch64 \
+	  --out build-arm64-uefi/rongos-vm-aarch64-test.img
+	qemu-img convert -f raw -O qcow2 build-arm64-uefi/rongos-vm-aarch64-test.img build-arm64-uefi/rongos-vm-aarch64-test.qcow2
+	# 第一段冷启同样有等待上限(600 秒):QEMU 挂死(内核无输出、落到 PXE)时 make 不再无限期挂住。
+	rm -f /tmp/rongos-vm-aarch64.log
+	# UEFI(pflash)下 QEMU 默认 acpi=on,固件不把 FDT 交给 EFI stub(空 DTB → 无控制台无 PCI);内核没编 ACPI,所以关掉。
+	qemu-system-aarch64 -M virt,acpi=off -cpu cortex-a72 -m 2048M \
+	  -drive if=pflash,format=raw,readonly=on,file=$(AAVMF_CODE) \
+	  -drive file=build-arm64-uefi/rongos-vm-aarch64-test.qcow2,format=qcow2,if=virtio \
+	  -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+	  -nographic -no-reboot > /tmp/rongos-vm-aarch64.log 2>&1 & \
+	QPID=$$!; i=0; \
+	while [ $$i -lt 600 ]; do \
+	  grep -q "TEST-RESULT" /tmp/rongos-vm-aarch64.log && break; \
+	  kill -0 $$QPID 2>/dev/null || break; \
+	  sleep 1; i=$$((i+1)); \
+	done; \
+	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true
+	grep -q "TEST-RESULT pass vm_boot" /tmp/rongos-vm-aarch64.log || (cat /tmp/rongos-vm-aarch64.log; exit 1)
+	rm -f /tmp/rongos-vm-aarch64-cold.log
+	# UEFI(pflash)下 QEMU 默认 acpi=on,固件不把 FDT 交给 EFI stub(空 DTB → 无控制台无 PCI);内核没编 ACPI,所以关掉。
+	qemu-system-aarch64 -M virt,acpi=off -cpu cortex-a72 -m 2048M \
+	  -drive if=pflash,format=raw,readonly=on,file=$(AAVMF_CODE) \
+	  -drive file=build-arm64-uefi/rongos-vm-aarch64.qcow2,format=qcow2,if=virtio \
+	  -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+	  -nographic -no-reboot < /dev/null > /tmp/rongos-vm-aarch64-cold.log 2>&1 & \
+	QPID=$$!; i=0; \
+	while [ $$i -lt 420 ]; do \
+	  grep -q "rongos ready" /tmp/rongos-vm-aarch64-cold.log && break; \
+	  kill -0 $$QPID 2>/dev/null || break; \
+	  sleep 1; i=$$((i+1)); \
+	done; \
+	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true; \
+	grep -q "rongos ready" /tmp/rongos-vm-aarch64-cold.log || (cat /tmp/rongos-vm-aarch64-cold.log; exit 1)
+	echo "PASS vm_boot aarch64 (qcow2 + AAVMF + virtio;冷启到 rongos ready)"
+
+# OVA 的自动代理:用 OVA 里的 VMDK 按 OVF 声明的外设(SATA AHCI + e1000e)冷启。
+# VirtualBox 与 VMware Workstation 上的两格是人工门禁,见 Task 7 的人工清单。
+test-ova-qemu: vm-image-x86_64
+	PC_UEFI_EXTRA_CMDLINE="rongos_test=vm_boot rongos_llm=mock" \
+	  ./board/scripts/mk-uefi-image.sh --efi build-pc/bzImage --efi-name BOOTX64.EFI --arch x86_64 \
+	  --disk-mb 2048 --model-gguf build/model.gguf --llama-server build/llama-server-amd64 \
+	  --out build-pc/rongos-ova-test.img
+	qemu-img convert -f raw -O qcow2 build-pc/rongos-ova-test.img build-pc/rongos-ova-test.qcow2
+	chmod +x board/scripts/mk-ova.sh
+	./board/scripts/mk-ova.sh build-pc/rongos-ova-test.qcow2 build-pc/rongos-ova-test.ova 1.0.0
+	rm -rf build-pc/ova-test && mkdir -p build-pc/ova-test
+	tar -xf build-pc/rongos-ova-test.ova -C build-pc/ova-test
+	# 第一段冷启同样有等待上限(600 秒):QEMU 挂死(内核无输出、落到 PXE)时 make 不再无限期挂住。
+	rm -f /tmp/rongos-ova.log
+	# streamOptimized VMDK 只能只读:QEMU 写它会报 "Could not write to allocated cluster for streamOptimized",
+	# 随后 BDS 找不到磁盘落到 PXE。snapshot=on 让写入落到临时层,与 VMware / VirtualBox 导入时的只读语义一致。
+	qemu-system-x86_64 -M q35 -cpu max -m 2048M -smp 2 \
+	  -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	  -drive file=build-pc/ova-test/rongos-1.0.0-vm-x86_64.vmdk,format=vmdk,if=none,id=d0,snapshot=on \
+	  -device ahci,id=ahci0 -device ide-hd,drive=d0,bus=ahci0.0 \
+	  -netdev user,id=net0 -device e1000e,netdev=net0 \
+	  -nographic -no-reboot > /tmp/rongos-ova.log 2>&1 & \
+	QPID=$$!; i=0; \
+	while [ $$i -lt 600 ]; do \
+	  grep -q "TEST-RESULT" /tmp/rongos-ova.log && break; \
+	  kill -0 $$QPID 2>/dev/null || break; \
+	  sleep 1; i=$$((i+1)); \
+	done; \
+	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true
+	grep -q "TEST-RESULT pass vm_boot" /tmp/rongos-ova.log || (cat /tmp/rongos-ova.log; exit 1)
+	echo "PASS vm_boot ova (OVA 内 VMDK + AHCI + e1000e)"
 
 # M4:双架构产物目录一并清(x86 build/ 与 arm64 build-aarch64/ 同生命周期)
 # M5:model-disk 产物也在 build*/ 下,clean 天然覆盖;clean-model-disk 是"只清模型盘"的精准入口
