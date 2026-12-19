@@ -1,0 +1,11 @@
+Package: rongos-factory
+Version: @VERSION@
+Section: admin
+Priority: optional
+Architecture: @ARCH@
+Depends: rongos (= @VERSION@), systemd
+Maintainer: rongos maintainers <noreply@rongos.invalid>
+Homepage: https://github.com/zhurong/rongos
+Description: rongos software factory control plane (factoryd, factoryctl, toolsvc)
+ Application layer of rongos: the software factory control plane, its CLI and
+ the local HTTP MCP tool service.

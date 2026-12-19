@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# packaging/build-packages.sh — 构建 rongos 与 rongos-factory 的 deb / rpm。
+# 用法: build-packages.sh <version> <arch:x86_64|aarch64> <outdir>
+# 二进制取自 target/<arch>-unknown-linux-musl/release;deb 用 dpkg-deb、rpm 用 rpmbuild,
+# 都在按 digest 钉住的容器里执行。unit 文件来自 deploy/systemd/*.service,只替换 ExecStart 的前缀。
+set -euo pipefail
+VERSION="${1:?version}"; ARCH="${2:?arch}"; OUT="${3:?outdir}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/packaging/containers.env"
+case "$ARCH" in
+  x86_64) DEB_ARCH=amd64; PLATFORM=linux/amd64; RPM_TARGET=x86_64 ;;
+  aarch64) DEB_ARCH=arm64; PLATFORM=linux/arm64; RPM_TARGET=aarch64 ;;
+  *) echo "error: arch 只能是 x86_64 或 aarch64" >&2; exit 2 ;;
+esac
+REL="$ROOT/target/${ARCH}-unknown-linux-musl/release"
+AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker"
+for b in agentd gateway agsh factoryd factoryctl rongos-toolsvc; do
+  [ -f "$REL/$b" ] || { echo "error: 缺少 $REL/$b,请先 cargo build --release --target ${ARCH}-unknown-linux-musl" >&2; exit 1; }
+done
+mkdir -p "$OUT"; OUT_ABS="$(cd "$OUT" && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/rongos-pkg.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+unit_subst() { sed 's#/usr/local/bin/#/usr/bin/#g' "$1"; }
+
+stage_base() {
+  local r="$1"
+  install -d "$r/usr/bin" "$r/opt/rongos/agents" "$r/etc/rongos" "$r/usr/lib/systemd/system"
+  install -m755 "$REL/agentd" "$r/usr/bin/rongos-agentd"
+  install -m755 "$REL/gateway" "$r/usr/bin/rongos-gateway"
+  install -m755 "$REL/agsh" "$r/usr/bin/agsh"
+  for a in $AGENTS; do
+    install -d "$r/opt/rongos/agents/$a"
+    install -m755 "$REL/$a" "$r/opt/rongos/agents/$a/agent"
+    install -m644 "$ROOT/agents/$a/manifest.toml" "$r/opt/rongos/agents/$a/manifest.toml"
+  done
+  install -m640 "$ROOT/deploy/config/agentd.env.example" "$r/etc/rongos/agentd.env"
+  install -m640 "$ROOT/deploy/config/gateway.env.example" "$r/etc/rongos/gateway.env"
+  unit_subst "$ROOT/deploy/systemd/rongos-agentd.service" > "$r/usr/lib/systemd/system/rongos-agentd.service"
+  unit_subst "$ROOT/deploy/systemd/rongos-gateway.service" > "$r/usr/lib/systemd/system/rongos-gateway.service"
+}
+
+stage_factory() {
+  local r="$1"
+  install -d "$r/usr/bin" "$r/opt/rongos/factory/web" "$r/etc/rongos/tools.d" "$r/usr/lib/systemd/system"
+  install -m755 "$REL/factoryd" "$r/usr/bin/factoryd"
+  install -m755 "$REL/factoryctl" "$r/usr/bin/factoryctl"
+  install -m755 "$REL/rongos-toolsvc" "$r/usr/bin/rongos-toolsvc"
+  install -m644 "$ROOT/factory/web/index.html" "$r/opt/rongos/factory/web/index.html"
+  install -m644 "$ROOT"/deploy/tools.d/*.toml "$r/etc/rongos/tools.d/"
+  install -m640 "$ROOT/deploy/config/factoryd.env.example" "$r/etc/rongos/factoryd.env"
+  unit_subst "$ROOT/deploy/systemd/rongos-factoryd.service" > "$r/usr/lib/systemd/system/rongos-factoryd.service"
+  unit_subst "$ROOT/deploy/systemd/rongos-toolsvc.service" > "$r/usr/lib/systemd/system/rongos-toolsvc.service"
+}
+
+stage_deb() {
+  local pkg="$1" r="$WORK/deb/$1"
+  install -d "$r/DEBIAN"
+  if [ "$pkg" = rongos ]; then stage_base "$r"; else stage_factory "$r"; fi
+  sed -e "s/@VERSION@/$VERSION/g" -e "s/@ARCH@/$DEB_ARCH/g" \
+    "$ROOT/packaging/deb/$pkg/DEBIAN/control" > "$r/DEBIAN/control"
+  cp "$ROOT/packaging/deb/$pkg/DEBIAN/conffiles" "$r/DEBIAN/conffiles"
+  for s in preinst postinst prerm postrm; do
+    install -m755 "$ROOT/packaging/deb/$pkg/DEBIAN/$s" "$r/DEBIAN/$s"
+  done
+}
+stage_deb rongos
+stage_deb rongos-factory
+
+# rpm 的 staging 树不带 DEBIAN/
+mkdir -p "$WORK/rpm/SOURCES" "$WORK/rpm/SPECS" "$WORK/rpm/out-rongos" "$WORK/rpm/out-rongos-factory"
+stage_base "$WORK/rpm/SOURCES/rootfs-rongos"
+stage_factory "$WORK/rpm/SOURCES/rootfs-rongos-factory"
+for p in rongos rongos-factory; do
+  sed -e "s/^Version:.*/Version:        $VERSION/" -e "s/@VERSION@/$VERSION/g" "$ROOT/packaging/rpm/$p.spec" > "$WORK/rpm/SPECS/$p.spec"
+done
+
+# deb:dpkg-deb --root-owner-group 让包内文件属 root:root
+docker run --rm --platform "$PLATFORM" -v "$WORK":/work -v "$OUT_ABS":/out "$DEBIAN_IMAGE" sh -c '
+set -eu
+dpkg-deb --root-owner-group --build /work/deb/rongos "/out/rongos_'"$VERSION"'_'"$DEB_ARCH"'.deb" >/dev/null
+dpkg-deb --root-owner-group --build /work/deb/rongos-factory "/out/rongos-factory_'"$VERSION"'_'"$DEB_ARCH"'.deb" >/dev/null
+'
+
+# rpm:staging 树挂成 SOURCES/rootfs-<包>,spec 的 %install 把它拷进 buildroot
+docker run --rm --platform "$PLATFORM" -v "$WORK":/work -v "$OUT_ABS":/out "$ROCKY_IMAGE" sh -c '
+set -eu
+dnf install -y rpm-build >/dev/null 2>&1
+for p in rongos rongos-factory; do
+  if ! rpmbuild -bb --target '"$RPM_TARGET"' \
+       --define "_topdir /work/rpm" --define "__os_install_post %{nil}" \
+       --buildroot "/work/rpm/out-$p" "/work/rpm/SPECS/$p.spec" >"/tmp/rpmbuild-$p.log" 2>&1; then
+    cat "/tmp/rpmbuild-$p.log"
+    exit 1
+  fi
+  cp "/work/rpm/RPMS/'"$RPM_TARGET"'/$p-'"$VERSION"'-1.'"$RPM_TARGET"'.rpm" "/out/$p-'"$VERSION"'-1.'"$RPM_TARGET"'.rpm"
+done
+'
+ls -l "$OUT_ABS"
+echo "PACKAGES-OK $VERSION $ARCH"

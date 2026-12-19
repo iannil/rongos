@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+case "$1" in remove|deconfigure) ;; *) exit 0 ;; esac
+systemctl disable --now rongos-factoryd.service rongos-toolsvc.service >/dev/null 2>&1 || true
+exit 0

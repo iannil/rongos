@@ -3,18 +3,52 @@
 # 支持从解压后的发布包根目录(./bin + ./agents)或源码仓库目录执行。
 set -euo pipefail
 
-if [ -n "${1:-}" ]; then
-  BIN_DIR="$1"
-elif [ -x "./bin/agentd" ]; then
-  BIN_DIR="./bin"
-else
-  BIN_DIR="target/x86_64-unknown-linux-musl/release"
-fi
 PREFIX="/usr/local/bin"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "error: 请使用 root/sudo 运行 install-host.sh" >&2
   exit 1
+fi
+
+# 安装前检查(与 deb/rpm 的 preinst/%pre 同一套):不满足即中止,不留半截安装。
+if [ "$(cat /proc/1/comm 2>/dev/null || true)" != systemd ]; then
+  echo "error: PID 1 不是 systemd(rongos 依赖 systemd)" >&2; exit 1
+fi
+if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
+  echo "error: 未挂载 cgroup v2(/sys/fs/cgroup/cgroup.controllers 不存在)" >&2; exit 1
+fi
+
+if [ "${1:-}" = "--uninstall" ]; then
+  systemctl disable --now rongos-agentd.service rongos-gateway.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/rongos-agentd.service /etc/systemd/system/rongos-gateway.service
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  rm -f "$PREFIX/rongos-agentd" "$PREFIX/rongos-gateway" "$PREFIX/agsh" "$PREFIX/rongos-mock-upstream"
+  rm -rf /opt/rongos/agents
+  echo "rongos 已卸载。/etc/rongos(密钥与配置)与 /var/lib/rongos(数据)保留,需要时请手工删除。"
+  exit 0
+fi
+
+if [ -n "${1:-}" ]; then
+  BIN_DIR="$1"
+elif [ -x "./bin/agentd" ]; then
+  BIN_DIR="./bin"
+else
+  BIN_DIR="target/$(uname -m)-unknown-linux-musl/release"
+fi
+
+# 安装前检查第三项(与 deb/rpm 的 preinst/%pre 同一套):CPU 架构匹配。
+# e_machine 在 ELF 头偏移 18,小端两字节:x86_64 = 0x3e,aarch64 = 0xb7。
+case "$(uname -m)" in
+  x86_64)  WANT_MACHINE=3e00 ;;
+  aarch64) WANT_MACHINE=b700 ;;
+  *) echo "error: 不支持的 CPU 架构: $(uname -m)" >&2; exit 1 ;;
+esac
+if [ ! -f "$BIN_DIR/agentd" ]; then
+  echo "error: 在 $BIN_DIR 下找不到 agentd" >&2; exit 1
+fi
+GOT_MACHINE=$(od -An -tx1 -j18 -N2 "$BIN_DIR/agentd" 2>/dev/null | tr -d ' \n' || true)
+if [ "$GOT_MACHINE" != "$WANT_MACHINE" ]; then
+  echo "error: CPU 架构与包不匹配(本机 $(uname -m),$BIN_DIR/agentd 的 e_machine=${GOT_MACHINE:-读不出})" >&2; exit 1
 fi
 
 install -Dm755 "$BIN_DIR/agentd"  "$PREFIX/rongos-agentd"

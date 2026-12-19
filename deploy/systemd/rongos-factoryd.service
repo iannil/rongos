@@ -1,0 +1,26 @@
+[Unit]
+Description=rongos software factory control plane (factoryd)
+Documentation=https://github.com/zhurong/rongos
+After=network-online.target rongos-agentd.service rongos-gateway.service rongos-toolsvc.service
+Wants=network-online.target
+Requires=rongos-agentd.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/rongos/factoryd.env
+ExecStart=/usr/local/bin/factoryd
+Restart=on-failure
+RestartSec=2
+User=root
+Group=root
+RuntimeDirectory=rongos
+RuntimeDirectoryPreserve=yes
+StateDirectory=rongos/factory
+LogsDirectory=rongos
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/rongos /var/lib/rongos /var/log/rongos
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

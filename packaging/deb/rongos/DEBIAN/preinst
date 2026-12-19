@@ -1,0 +1,10 @@
+#!/bin/sh
+# 解包前检查:任何一项不满足即中止,不留半截安装。
+set -e
+fail() { echo "rongos: 安装前检查失败: $*" >&2; exit 1; }
+[ "$(cat /proc/1/comm 2>/dev/null || true)" = systemd ] || fail "PID 1 不是 systemd(rongos 依赖 systemd)"
+[ -f /sys/fs/cgroup/cgroup.controllers ] || fail "未挂载 cgroup v2(/sys/fs/cgroup/cgroup.controllers 不存在)"
+# DPKG_MAINTSCRIPT_ARCH 是正在安装的这个包的架构。不能查 dpkg-query:它返回的是库里已登记的同名包的架构,
+# 本机架构的 rongos 已装时,错架构的包会借它恒通过,被解包覆盖。
+[ "$(dpkg --print-architecture)" = "${DPKG_MAINTSCRIPT_ARCH:-}" ] || fail "CPU 架构与包不匹配"
+exit 0

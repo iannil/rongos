@@ -59,8 +59,6 @@ package_runtime() {
 
   cp deploy/install-host.sh "$stage/deploy/install-host.sh"
   chmod 755 "$stage/deploy/install-host.sh"
-  cp deploy/install-toolsvc.sh "$stage/deploy/install-toolsvc.sh"
-  chmod 755 "$stage/deploy/install-toolsvc.sh"
   cp deploy/tools.d/*.toml "$stage/deploy/tools.d/"
   cp deploy/systemd/*.service "$stage/deploy/systemd/"
   cp deploy/config/*.env.example "$stage/deploy/config/"

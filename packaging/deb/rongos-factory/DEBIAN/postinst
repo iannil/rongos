@@ -1,0 +1,26 @@
+#!/bin/sh
+set -e
+case "$1" in configure) ;; *) exit 0 ;; esac
+
+install -d -m 0750 -o root -g root /etc/rongos
+install -d -m 0700 -o root -g root /etc/rongos/tools.d /var/lib/rongos/shared/kb /var/lib/rongos/toolsvc
+install -d -m 0755 -o root -g root /var/lib/rongos/factory /var/lib/rongos/spaces
+
+TOKEN=/etc/rongos/toolsvc.token
+if [ ! -s "$TOKEN" ]; then
+  TMP="$TOKEN.tmp.$$"
+  ( umask 077; od -An -tx1 -N 32 /dev/urandom | tr -d ' \n' > "$TMP" )
+  if ! grep -Eq '^[0-9a-f]{64}$' "$TMP"; then
+    rm -f "$TMP"
+    echo "rongos-factory: 生成令牌失败" >&2
+    exit 1
+  fi
+  mv -f "$TMP" "$TOKEN"
+fi
+chown root:root "$TOKEN"
+chmod 0600 "$TOKEN"
+
+systemctl daemon-reload
+echo "rongos-factory 已安装(未启动)。下一步:"
+echo "  systemctl enable --now rongos-toolsvc rongos-factoryd"
+exit 0

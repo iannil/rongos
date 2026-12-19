@@ -1,5 +1,5 @@
 # 总厂五态 MCP 工具链清单：知识库全文检索（项目管理态）。
-# 后端是独立运行的 rongos-toolsvc（HTTP MCP 服务），由 deploy/install-toolsvc.sh 安装；
+# 后端是独立运行的 rongos-toolsvc（HTTP MCP 服务），由 deploy/install-factory.sh 安装；
 # factoryd 只经 HTTP 调用它，不在宿主上拉起任何工具进程。部署后放置于 /etc/rongos/tools.d/，
 # 支持 factoryctl tool reload 热重载。令牌只从 root:root 0600 密钥文件读取。
 

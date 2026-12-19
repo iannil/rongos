@@ -1,0 +1,11 @@
+Package: rongos
+Version: @VERSION@
+Section: admin
+Priority: optional
+Architecture: @ARCH@
+Depends: systemd, adduser
+Maintainer: rongos maintainers <noreply@rongos.invalid>
+Homepage: https://github.com/zhurong/rongos
+Description: rongos agent runtime (agentd, gateway, agsh)
+ Minimal agent runtime of the rongos AI-native operating system: the agent
+ lifecycle supervisor, the LLM inference gateway and the agent shell.

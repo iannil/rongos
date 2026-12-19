@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# packaging/make-tarballs.sh — 构建 rongos 与 rongos-factory 的用户态 tarball。
+# 用法: make-tarballs.sh <version> <arch:x86_64|aarch64> <outdir>
+# 底座:   bin/{agentd,gateway,agsh} agents/<name>/{agent,manifest.toml} deploy/{install-host.sh,systemd,config} 文档 VERSION
+# 应用层: bin/{factoryd,factoryctl,rongos-toolsvc} factory/web/index.html
+#         deploy/{install-factory.sh,systemd,config,tools.d} 文档 VERSION
+# mock-upstream 不进任何 tarball(全局约束)。安装脚本按当前目录找 agents/ 与 deploy/,解压后 cd 进去再执行。
+set -euo pipefail
+VERSION="${1:?version}"; ARCH="${2:?arch}"; OUT="${3:?outdir}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+case "$ARCH" in x86_64|aarch64) ;; *) echo "error: arch 只能是 x86_64 或 aarch64" >&2; exit 2 ;; esac
+REL="$ROOT/target/${ARCH}-unknown-linux-musl/release"
+AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker"
+DOCS="README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md"
+
+assert_no_secrets() {
+  local dir="$1"
+  if find "$dir" -name '.anthropic_key' -o -name '*.key' | grep -q .; then
+    echo "FAIL: 发现残留密钥文件于 $dir" >&2; exit 1
+  fi
+  if grep -rn "sk-ant-" "$dir" 2>/dev/null | grep -v "sk-ant-\.\.\." | grep -q .; then
+    echo "FAIL: 发现疑似明文 API Key 于 $dir" >&2; exit 1
+  fi
+}
+make_tar() {
+  local out="$1" src_dir="$2" pkg="$3"
+  if tar --no-xattrs -cf /dev/null /dev/null 2>/dev/null; then
+    COPYFILE_DISABLE=1 tar --no-xattrs -czf "$out" -C "$src_dir" "$pkg"
+  else
+    COPYFILE_DISABLE=1 tar -czf "$out" -C "$src_dir" "$pkg"
+  fi
+}
+
+for b in agentd gateway agsh factoryd factoryctl rongos-toolsvc; do
+  [ -f "$REL/$b" ] || { echo "error: 缺少 $REL/$b,请先 cargo build --release --target ${ARCH}-unknown-linux-musl" >&2; exit 1; }
+done
+for d in $DOCS; do [ -f "$ROOT/$d" ] || { echo "error: 缺少 $d" >&2; exit 1; }; done
+
+mkdir -p "$OUT"; OUT_ABS="$(cd "$OUT" && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/rongos-tar.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+# 底座
+base="rongos-${VERSION}-linux-${ARCH}"
+stage="$WORK/$base"
+mkdir -p "$stage/bin" "$stage/deploy/systemd" "$stage/deploy/config"
+install -m755 "$REL/agentd" "$stage/bin/agentd"
+install -m755 "$REL/gateway" "$stage/bin/gateway"
+install -m755 "$REL/agsh" "$stage/bin/agsh"
+for a in $AGENTS; do
+  install -d "$stage/agents/$a"
+  install -m755 "$REL/$a" "$stage/agents/$a/agent"
+  install -m644 "$ROOT/agents/$a/manifest.toml" "$stage/agents/$a/manifest.toml"
+done
+install -m755 "$ROOT/deploy/install-host.sh" "$stage/deploy/install-host.sh"
+install -m644 "$ROOT/deploy/systemd/rongos-agentd.service" "$ROOT/deploy/systemd/rongos-gateway.service" "$stage/deploy/systemd/"
+install -m644 "$ROOT/deploy/config/agentd.env.example" "$ROOT/deploy/config/gateway.env.example" "$stage/deploy/config/"
+for d in $DOCS; do install -m644 "$ROOT/$d" "$stage/"; done
+printf '%s\n' "$VERSION" > "$stage/VERSION"
+assert_no_secrets "$stage"
+make_tar "$OUT_ABS/$base.tar.gz" "$WORK" "$base"
+
+# 应用层
+fac="rongos-factory-${VERSION}-linux-${ARCH}"
+stage="$WORK/$fac"
+mkdir -p "$stage/bin" "$stage/factory/web" "$stage/deploy/systemd" "$stage/deploy/config" "$stage/deploy/tools.d"
+install -m755 "$REL/factoryd" "$stage/bin/factoryd"
+install -m755 "$REL/factoryctl" "$stage/bin/factoryctl"
+install -m755 "$REL/rongos-toolsvc" "$stage/bin/rongos-toolsvc"
+install -m644 "$ROOT/factory/web/index.html" "$stage/factory/web/index.html"
+install -m755 "$ROOT/deploy/install-factory.sh" "$stage/deploy/install-factory.sh"
+install -m644 "$ROOT/deploy/systemd/rongos-factoryd.service" "$ROOT/deploy/systemd/rongos-toolsvc.service" "$stage/deploy/systemd/"
+install -m644 "$ROOT/deploy/config/factoryd.env.example" "$stage/deploy/config/"
+install -m644 "$ROOT"/deploy/tools.d/*.toml "$stage/deploy/tools.d/"
+for d in $DOCS; do install -m644 "$ROOT/$d" "$stage/"; done
+printf '%s\n' "$VERSION" > "$stage/VERSION"
+assert_no_secrets "$stage"
+make_tar "$OUT_ABS/$fac.tar.gz" "$WORK" "$fac"
+
+ls -l "$OUT_ABS/$base.tar.gz" "$OUT_ABS/$fac.tar.gz"
+echo "TARBALLS-OK $VERSION $ARCH"
