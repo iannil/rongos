@@ -18,7 +18,3 @@ serde = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
 ureq = { workspace = true }
-
-[lints.cargo]
-# ureq 由后续的下载命令使用;本任务只有只读命令。
-unused_dependencies = "allow"

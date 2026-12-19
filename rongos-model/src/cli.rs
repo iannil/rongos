@@ -2,10 +2,13 @@
 
 use crate::gatewayenv::{self, EnvFile};
 use crate::hardware;
-use crate::manifest::Manifest;
+use crate::oplog;
+use crate::manifest::{Manifest, Model};
 use crate::paths::{Paths, SYSTEM_PORT, TASK_PORT};
-use crate::store;
+use crate::download::{Downloader, StdoutSink};
+use crate::store::{self, FinishError};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
@@ -130,6 +133,10 @@ pub fn run_with(paths: Paths, args: &[String], no_signal: bool, out: &mut dyn Wr
             expect_no_extra(&args[1..])?;
             ctx.status()
         }
+        Some("install") => ctx.install(&args[1..]),
+        Some("use") => ctx.use_model(&args[1..]),
+        Some("route") => ctx.route(&args[1..]),
+        Some("upstream") => ctx.upstream(&args[1..]),
         Some(other) => Err(CliError::Usage(format!("未知命令: {other}"))),
         None => Err(CliError::Usage("缺少命令".into())),
     }
@@ -162,7 +169,6 @@ struct Ctx<'a> {
     paths: Paths,
     manifest: Manifest,
     /// 写命令(install / use / route)才读它;只读命令不碰。
-    #[allow(dead_code)]
     no_signal: bool,
     out: &'a mut dyn Write,
 }
@@ -252,6 +258,342 @@ impl Ctx<'_> {
             ),
         );
         Ok(())
+    }
+}
+
+const ROUTES: [&str; 4] = ["remote-first", "remote-only", "local-first", "local-only"];
+
+fn value<'a>(args: &'a [String], i: usize) -> Result<&'a str, CliError> {
+    args.get(i + 1).map(|s| s.as_str()).ok_or_else(|| CliError::Usage(format!("{} 后面缺值", args[i])))
+}
+
+fn load_env(path: &Path) -> Result<EnvFile, CliError> {
+    EnvFile::load(path).map_err(|e| CliError::Runtime(format!("读 {} 失败: {e}", path.display())))
+}
+
+fn save_env(env: &EnvFile, path: &Path) -> Result<(), CliError> {
+    env.write_atomic(path).map_err(|e| CliError::Runtime(format!("写 {} 失败: {e}", path.display())))
+}
+
+fn mirror_base(u: &str) -> Result<String, CliError> {
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err(CliError::Usage(format!("镜像站要以 http:// 或 https:// 开头: {u}")));
+    }
+    Ok(u.trim_end_matches('/').to_string())
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("设 {} 的权限 {mode:o} 失败: {e}", path.display()))
+}
+
+/// 全局约束:模型文件 0644、档位目录 0755 —— 显式设,不靠调用者的 umask
+/// (用户态 `sudo rongos-model install` 可能是收紧的 umask,降权跑的 llama-server 要读得到)。
+/// 模型根目录是这次调用建出来的时,同样设成 0755。
+fn pin_install_modes(p: &Paths, m: &Model, root_created: bool) -> Result<(), String> {
+    let file = p.model_file(&m.slot, &m.id);
+    if let Some(dir) = file.parent() {
+        set_mode(dir, 0o755)?;
+    }
+    if root_created {
+        set_mode(&p.root, 0o755)?;
+    }
+    set_mode(&file, 0o644)
+}
+
+impl Ctx<'_> {
+    fn find(&self, id: &str) -> Result<&Model, CliError> {
+        self.manifest.find(id).ok_or_else(|| {
+            let ids: Vec<&str> = self.manifest.model.iter().map(|m| m.id.as_str()).collect();
+            CliError::Usage(format!("清单里没有档位 {id};可用: {}", ids.join(" ")))
+        })
+    }
+
+    /// `--mirror` > 环境变量 `RONGOS_MODEL_MIRROR` > 清单里的镜像站。
+    fn mirror_urls(&self, m: &Model, mirror: Option<&str>) -> Result<Vec<String>, CliError> {
+        let bases: Vec<String> = match mirror {
+            Some(u) => vec![mirror_base(u)?],
+            None => match std::env::var("RONGOS_MODEL_MIRROR").ok().filter(|s| !s.is_empty()) {
+                Some(u) => vec![mirror_base(&u)?],
+                None => self.manifest.mirrors.iter().map(|u| mirror_base(u)).collect::<Result<_, _>>()?,
+            },
+        };
+        if bases.is_empty() {
+            return Err(CliError::Runtime("清单里没有镜像站".into()));
+        }
+        Ok(bases.iter().map(|b| format!("{b}/{}", m.path)).collect())
+    }
+
+    /// 配置写完后通知网关重载;`--no-signal` 时什么都不做。
+    fn signal(&mut self) -> Result<(), CliError> {
+        if self.no_signal {
+            return Ok(());
+        }
+        gatewayenv::signal_gateway(&self.paths.gateway_pid_file).map_err(CliError::NoGateway)
+    }
+
+    fn install(&mut self, args: &[String]) -> Result<(), CliError> {
+        let mut id: Option<String> = None;
+        let mut from_file: Option<PathBuf> = None;
+        let mut mirror: Option<String> = None;
+        let mut force = false;
+        let mut no_activate = false;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--from-file" => {
+                    from_file = Some(PathBuf::from(value(args, i)?));
+                    i += 2;
+                }
+                "--mirror" => {
+                    mirror = Some(value(args, i)?.to_string());
+                    i += 2;
+                }
+                "--force" => {
+                    force = true;
+                    i += 1;
+                }
+                "--no-activate" => {
+                    no_activate = true;
+                    i += 1;
+                }
+                other if other.starts_with('-') => return Err(CliError::Usage(format!("install 不认选项 {other}"))),
+                other => {
+                    if id.is_some() {
+                        return Err(CliError::Usage("install 只收一个档位".into()));
+                    }
+                    id = Some(other.to_string());
+                    i += 1;
+                }
+            }
+        }
+        let id = id.ok_or_else(|| CliError::Usage("install 缺档位".into()))?;
+        let model = self.find(&id)?.clone();
+        let p = self.paths.clone();
+        let log = p.model_log();
+
+        // 1. 门槛:不过就退出码 3,什么都不动。
+        let mem = hardware::mem_total_mib();
+        let disk = hardware::disk_free_mib(&p.root);
+        if let Some(reason) = hardware::threshold_reason(model.min_ram_gib, model.min_disk_gib, mem, disk) {
+            if !force {
+                oplog::append(&log, "install", &id, false, &reason);
+                return Err(CliError::Threshold(reason));
+            }
+            say(&mut *self.out, &format!("rongos-model: --force 跳过门槛检查({reason})"));
+        }
+
+        // 2. 已装(大小与 sidecar 都对)且没 --force:不重下,直接走到激活。
+        if store::installed(&p, &model) && !force {
+            say(&mut *self.out, &format!("rongos-model: already installed {id} sha256={}", model.sha256));
+            oplog::append(&log, "install", &id, true, "already installed");
+            if model.slot == "task" && !no_activate {
+                self.activate(Some(&id), force)?;
+            }
+            return Ok(());
+        }
+
+        // 3. 取件:拷入或下载,都先落到 .part。
+        let part = p.part_file(&model.slot, &id);
+        let root_created = !p.root.exists();
+        if let Some(dir) = part.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| CliError::Runtime(format!("建 {} 失败: {e}", dir.display())))?;
+        }
+        match from_file {
+            Some(src) => {
+                say(&mut *self.out, &format!("rongos-model: copy {} -> {}", src.display(), part.display()));
+                if let Err(e) = store::copy_from_file(&src, &part) {
+                    let reason = format!("拷入失败: {e}");
+                    oplog::append(&log, "install", &id, false, &reason);
+                    return Err(CliError::Runtime(format!("拷 {} 失败: {e}", src.display())));
+                }
+            }
+            None => {
+                let urls = self.mirror_urls(&model, mirror.as_deref())?;
+                let mut sink = StdoutSink;
+                if let Err(reasons) = Downloader::new().fetch(&urls, &part, &id, model.size, &mut sink) {
+                    let reason = reasons.join("; ");
+                    oplog::append(&log, "install", &id, false, &format!("下载失败: {reason}"));
+                    return Err(CliError::Runtime(format!("下载失败: {reason}")));
+                }
+            }
+        }
+
+        // 4. 校验转正:SHA-256 不符时 .part 已被 store 删掉。
+        match store::verify_and_finish(&p, &model, &part) {
+            Ok(()) => {
+                if let Err(reason) = pin_install_modes(&p, &model, root_created) {
+                    oplog::append(&log, "install", &id, false, &reason);
+                    return Err(CliError::Runtime(reason));
+                }
+            }
+            Err(FinishError::Sha { got, want }) => {
+                let reason = format!("sha256 不符: 实际 {got} 清单 {want}");
+                oplog::append(&log, "install", &id, false, &reason);
+                return Err(CliError::Sha(format!("{id}: {reason}(.part 已删除)")));
+            }
+            Err(FinishError::Io(m)) => {
+                oplog::append(&log, "install", &id, false, &m);
+                return Err(CliError::Runtime(m));
+            }
+        }
+        say(&mut *self.out, &format!("rongos-model: installed {id} sha256={}", model.sha256));
+        oplog::append(&log, "install", &id, true, "ok");
+
+        // 5. 激活:只有任务档有 active-task;系统档常驻系统槽。
+        if model.slot == "task" && !no_activate {
+            self.activate(Some(&id), force)?;
+        }
+        Ok(())
+    }
+
+    /// 写 active-task、同步两个本地键、写日志、发 SIGHUP。
+    fn activate(&mut self, id: Option<&str>, force: bool) -> Result<(), CliError> {
+        let p = self.paths.clone();
+        if let Some(id) = id {
+            let m = self.find(id)?;
+            if m.slot != "task" {
+                return Err(CliError::Usage(format!("{id} 是系统档,常驻系统槽,不能激活成任务档")));
+            }
+            if !force && !store::installed(&p, m) {
+                return Err(CliError::Runtime(format!("{id} 还没装好;先 install")));
+            }
+        }
+        store::set_active(&p, id)
+            .map_err(|e| CliError::Runtime(format!("写 {} 失败: {e}", p.active_task().display())))?;
+        let mut env = load_env(&p.gateway_env)?;
+        gatewayenv::sync_task_keys(&mut env, id);
+        save_env(&env, &p.gateway_env)?;
+        oplog::append(&p.model_log(), "use", id.unwrap_or("none"), true, "ok");
+        say(&mut *self.out, &format!("rongos-model: active task model={}", id.unwrap_or("none")));
+        self.signal()
+    }
+
+    fn use_model(&mut self, args: &[String]) -> Result<(), CliError> {
+        let mut target: Option<Option<String>> = None;
+        let mut force = false;
+        for a in args {
+            match a.as_str() {
+                "--none" => {
+                    if target.is_some() {
+                        return Err(CliError::Usage("use 只收一个目标".into()));
+                    }
+                    target = Some(None);
+                }
+                "--force" => force = true,
+                other if other.starts_with('-') => return Err(CliError::Usage(format!("use 不认选项 {other}"))),
+                other => {
+                    if target.is_some() {
+                        return Err(CliError::Usage("use 只收一个目标".into()));
+                    }
+                    target = Some(Some(other.to_string()));
+                }
+            }
+        }
+        match target.ok_or_else(|| CliError::Usage("use 缺 <id> 或 --none".into()))? {
+            Some(id) => self.activate(Some(&id), force),
+            None => self.activate(None, force),
+        }
+    }
+
+    fn route(&mut self, args: &[String]) -> Result<(), CliError> {
+        let r = match args {
+            [r] => r.as_str(),
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "route 收且只收一个值: {}",
+                    ROUTES.join(" | ")
+                )))
+            }
+        };
+        if !ROUTES.contains(&r) {
+            return Err(CliError::Usage(format!("不认识的路由 {r};可用: {}", ROUTES.join(" "))));
+        }
+        let p = self.paths.clone();
+        let mut env = load_env(&p.gateway_env)?;
+        env.set(gatewayenv::K_ROUTE, Some(r));
+        save_env(&env, &p.gateway_env)?;
+        oplog::append(&p.model_log(), "route", r, true, "ok");
+        say(&mut *self.out, &format!("rongos-model: route={r}"));
+        self.signal()
+    }
+
+    fn upstream(&mut self, args: &[String]) -> Result<(), CliError> {
+        let p = self.paths.clone();
+        let mut env = load_env(&p.gateway_env)?;
+        match args.first().map(|s| s.as_str()) {
+            Some("show") => {
+                expect_no_extra(&args[1..])?;
+                for k in [
+                    gatewayenv::K_PROVIDER,
+                    gatewayenv::K_UPSTREAM,
+                    gatewayenv::K_MODEL,
+                    gatewayenv::K_KEY_FILE,
+                    gatewayenv::K_ROUTE,
+                    gatewayenv::K_LOCAL_UPSTREAM,
+                    gatewayenv::K_LOCAL_MODEL,
+                ] {
+                    say(&mut *self.out, &format!("rongos-model: {k}={}", env.get(k).unwrap_or_else(|| "none".into())));
+                }
+                Ok(())
+            }
+            Some("set") => {
+                let mut provider = None;
+                let mut url = None;
+                let mut model = None;
+                let mut key_file = None;
+                let mut i = 1;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--provider" => provider = Some(value(args, i)?.to_string()),
+                        "--url" => url = Some(value(args, i)?.to_string()),
+                        "--model" => model = Some(value(args, i)?.to_string()),
+                        "--key-file" => key_file = Some(value(args, i)?.to_string()),
+                        other => return Err(CliError::Usage(format!("upstream set 不认参数 {other}"))),
+                    }
+                    i += 2;
+                }
+                let provider = provider.ok_or_else(|| CliError::Usage("upstream set 缺 --provider".into()))?;
+                if provider != "openai" && provider != "anthropic" {
+                    return Err(CliError::Usage(format!("--provider 只收 openai 或 anthropic,收到 {provider}")));
+                }
+                let url = url.ok_or_else(|| CliError::Usage("upstream set 缺 --url".into()))?;
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(CliError::Usage(format!("--url 要以 http:// 或 https:// 开头: {url}")));
+                }
+                let model = model.ok_or_else(|| CliError::Usage("upstream set 缺 --model".into()))?;
+                env.set(gatewayenv::K_PROVIDER, Some(&provider));
+                env.set(gatewayenv::K_UPSTREAM, Some(&url));
+                env.set(gatewayenv::K_MODEL, Some(&model));
+                if let Some(kf) = key_file.as_deref() {
+                    env.set(gatewayenv::K_KEY_FILE, Some(kf));
+                }
+                save_env(&env, &p.gateway_env)?;
+                oplog::append(&p.model_log(), "upstream", "set", true, &format!("provider={provider}"));
+                say(
+                    &mut *self.out,
+                    &format!("rongos-model: upstream set provider={provider} url={url} model={model}"),
+                );
+                self.signal()
+            }
+            Some("clear") => {
+                expect_no_extra(&args[1..])?;
+                for k in [
+                    gatewayenv::K_PROVIDER,
+                    gatewayenv::K_UPSTREAM,
+                    gatewayenv::K_MODEL,
+                    gatewayenv::K_KEY_FILE,
+                ] {
+                    env.set(k, None);
+                }
+                save_env(&env, &p.gateway_env)?;
+                oplog::append(&p.model_log(), "upstream", "clear", true, "ok");
+                say(&mut *self.out, "rongos-model: upstream cleared");
+                self.signal()
+            }
+            Some(other) => Err(CliError::Usage(format!("upstream 只收 show / set / clear,收到 {other}"))),
+            None => Err(CliError::Usage("upstream 缺 show / set / clear".into())),
+        }
     }
 }
 
@@ -362,5 +704,268 @@ mod tests {
         assert!(matches!(run_with(paths(&d), &[], true, &mut out), Err(CliError::Usage(_))));
         assert!(matches!(run_with(paths(&d), &args(&["list", "x"]), true, &mut out), Err(CliError::Usage(_))));
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn model(id: &str, slot: &str, size: u64, sha: &str, ram: u64, disk: u64) -> Model {
+        Model {
+            id: id.into(),
+            slot: slot.into(),
+            path: "x/model.gguf".into(),
+            size: Some(size),
+            sha256: sha.into(),
+            min_ram_gib: ram,
+            min_disk_gib: disk,
+            source: String::new(),
+        }
+    }
+
+    fn manifest(models: Vec<Model>) -> Manifest {
+        Manifest { mirrors: vec!["http://127.0.0.1:1".into()], model: models }
+    }
+
+    fn ctx<'a>(root: &Path, manifest: Manifest, out: &'a mut Vec<u8>) -> Ctx<'a> {
+        Ctx { paths: paths(root), manifest, no_signal: true, out }
+    }
+
+    fn sha(data: &[u8]) -> String {
+        crate::sha256::sha256_bytes(data)
+    }
+
+    fn install_from_file(root: &Path, m: Manifest, id: &str, data: &[u8], extra: &[&str]) {
+        let src = root.join(format!("{id}.gguf"));
+        std::fs::write(&src, data).unwrap();
+        let mut out = Vec::new();
+        let mut c = ctx(root, m, &mut out);
+        let mut a = vec![id, "--from-file", src.to_str().unwrap()];
+        a.extend_from_slice(extra);
+        c.install(&args(&a)).unwrap();
+    }
+
+    #[test]
+    fn install_from_file_verifies_promotes_and_activates() {
+        let d = tmp("install");
+        let src = d.join("src.gguf");
+        std::fs::write(&src, b"hello").unwrap();
+        let want = sha(b"hello");
+        let m = manifest(vec![model("t", "task", 5, &want, 0, 0)]);
+        std::fs::write(d.join("gateway.env"), "RONGOS_LLM_ROUTE=remote-first\n# keep\n").unwrap();
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m, &mut out);
+        c.install(&args(&["t", "--from-file", src.to_str().unwrap()])).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("rongos-model: installed t sha256={want}")), "{text}");
+        assert!(text.contains("rongos-model: active task model=t"), "{text}");
+        assert_eq!(std::fs::read(d.join("models/t/model.gguf")).unwrap(), b"hello");
+        assert_eq!(std::fs::read_to_string(d.join("models/t/model.sha256")).unwrap(), format!("{want} 5\n"));
+        assert!(!d.join("models/t/model.gguf.part").exists());
+        assert_eq!(std::fs::read_to_string(d.join("models/active-task")).unwrap(), "t\n");
+        let env = std::fs::read_to_string(d.join("gateway.env")).unwrap();
+        assert!(env.contains("RONGOS_LLM_ROUTE=remote-first\n") && env.contains("# keep\n"), "{env}");
+        assert!(env.contains("RONGOS_LLM_LOCAL_UPSTREAM=http://127.0.0.1:8902/v1/chat/completions\n"), "{env}");
+        assert!(env.contains("RONGOS_LLM_LOCAL_MODEL=t\n"), "{env}");
+        let log = std::fs::read_to_string(d.join("log/model.log")).unwrap();
+        assert!(log.contains(" install t ok ok\n") && log.contains(" use t ok ok\n"), "{log}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn install_with_wrong_bytes_is_exit_4_and_removes_part() {
+        let d = tmp("badsha");
+        let src = d.join("src.gguf");
+        std::fs::write(&src, b"hello").unwrap();
+        let m = manifest(vec![model("t", "task", 5, &"0".repeat(64), 0, 0)]);
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m, &mut out);
+        let err = c.install(&args(&["t", "--from-file", src.to_str().unwrap()])).unwrap_err();
+        assert!(matches!(err, CliError::Sha(_)));
+        assert_eq!(err.exit_code(), 4);
+        assert!(!d.join("models/t/model.gguf.part").exists());
+        assert!(!d.join("models/t/model.gguf").exists());
+        assert!(!d.join("models/active-task").exists());
+        assert!(!d.join("gateway.env").exists(), "校验失败不该碰网关配置");
+        assert!(std::fs::read_to_string(d.join("log/model.log")).unwrap().contains(" install t fail sha256 不符"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn install_threshold_is_exit_3_unless_forced() {
+        let d = tmp("threshold");
+        let src = d.join("src.gguf");
+        std::fs::write(&src, b"hello").unwrap();
+        let m = manifest(vec![model("t", "task", 5, &sha(b"hello"), 1_000_000, 0)]);
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m, &mut out);
+        let err = c.install(&args(&["t", "--from-file", src.to_str().unwrap()])).unwrap_err();
+        assert!(matches!(err, CliError::Threshold(_)));
+        assert_eq!(err.exit_code(), 3);
+        assert!(!d.join("models/t/model.gguf.part").exists(), "门槛不过不许先拷再校验");
+        c.install(&args(&["t", "--from-file", src.to_str().unwrap(), "--force", "--no-activate"])).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("--force 跳过门槛检查"), "{text}");
+        assert!(d.join("models/t/model.gguf").exists());
+        assert!(!d.join("models/active-task").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn install_shortcuts_when_already_installed() {
+        let d = tmp("already");
+        let want = sha(b"hello");
+        let m = manifest(vec![model("t", "task", 5, &want, 0, 0)]);
+        install_from_file(&d, m.clone(), "t", b"hello", &["--no-activate"]);
+        let src = d.join("t.gguf");
+        std::fs::write(&src, b"world").unwrap();
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m, &mut out);
+        c.install(&args(&["t", "--from-file", src.to_str().unwrap()])).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with(&format!("rongos-model: already installed t sha256={want}\n")), "{text}");
+        assert!(text.contains("rongos-model: active task model=t"), "已装也要走到激活");
+        assert_eq!(std::fs::read(d.join("models/t/model.gguf")).unwrap(), b"hello", "不能再拷一遍");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn use_route_and_upstream_edit_only_their_keys() {
+        let d = tmp("config");
+        let (st, su) = (sha(b"ttttt"), sha(b"uuuuu"));
+        let m = manifest(vec![
+            model("t", "task", 5, &st, 0, 0),
+            model("u", "task", 5, &su, 0, 0),
+            model("w", "task", 5, &st, 0, 0),
+            model("s", "system", 5, &st, 0, 0),
+        ]);
+        std::fs::write(d.join("gateway.env"), "# top\nRONGOS_GATEWAY_SOCK=/run/x.sock\n").unwrap();
+        install_from_file(&d, m.clone(), "t", b"ttttt", &["--no-activate"]);
+        install_from_file(&d, m.clone(), "u", b"uuuuu", &["--no-activate"]);
+
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m.clone(), &mut out);
+        c.use_model(&args(&["u"])).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("rongos-model: active task model=u"));
+        assert_eq!(std::fs::read_to_string(d.join("models/active-task")).unwrap(), "u\n");
+
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m.clone(), &mut out);
+        c.use_model(&args(&["--none"])).unwrap();
+        assert!(!d.join("models/active-task").exists());
+        let env = std::fs::read_to_string(d.join("gateway.env")).unwrap();
+        assert!(!env.contains("RONGOS_LLM_LOCAL_"), "{env}");
+        assert!(env.contains("# top\n") && env.contains("RONGOS_GATEWAY_SOCK=/run/x.sock\n"), "{env}");
+
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m.clone(), &mut out);
+        c.route(&args(&["local-only"])).unwrap();
+        assert!(std::fs::read_to_string(d.join("gateway.env")).unwrap().contains("RONGOS_LLM_ROUTE=local-only\n"));
+        assert!(matches!(c.route(&args(&["sideways"])), Err(CliError::Usage(_))));
+        assert!(matches!(c.route(&args(&["local-only", "extra"])), Err(CliError::Usage(_))));
+        drop(c);
+        assert!(String::from_utf8(out).unwrap().contains("rongos-model: route=local-only"));
+
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m.clone(), &mut out);
+        c.upstream(&args(&[
+            "set", "--provider", "openai", "--url", "https://x/v1/chat/completions", "--model", "m", "--key-file", "/k",
+        ]))
+        .unwrap();
+        assert!(String::from_utf8(out).unwrap().contains(
+            "rongos-model: upstream set provider=openai url=https://x/v1/chat/completions model=m"
+        ));
+        let env = std::fs::read_to_string(d.join("gateway.env")).unwrap();
+        for line in [
+            "RONGOS_LLM_PROVIDER=openai\n",
+            "RONGOS_LLM_UPSTREAM=https://x/v1/chat/completions\n",
+            "RONGOS_LLM_MODEL=m\n",
+            "RONGOS_LLM_KEY_FILE=/k\n",
+            "RONGOS_LLM_ROUTE=local-only\n",
+        ] {
+            assert!(env.contains(line), "{env}");
+        }
+
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m.clone(), &mut out);
+        c.upstream(&args(&["show"])).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 7);
+        assert!(text.contains("rongos-model: RONGOS_LLM_PROVIDER=openai\n"));
+        assert!(text.contains("rongos-model: RONGOS_LLM_LOCAL_MODEL=none\n"));
+
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m.clone(), &mut out);
+        c.upstream(&args(&["clear"])).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("rongos-model: upstream cleared"));
+        let env = std::fs::read_to_string(d.join("gateway.env")).unwrap();
+        for k in ["PROVIDER", "UPSTREAM=", "MODEL", "KEY_FILE"] {
+            assert!(!env.contains(k), "{env}");
+        }
+        assert!(env.contains("RONGOS_LLM_ROUTE=local-only\n") && env.contains("# top\n"), "{env}");
+
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m, &mut out);
+        assert!(matches!(c.use_model(&args(&["s"])), Err(CliError::Usage(_))), "系统档不能 use");
+        assert!(matches!(c.use_model(&args(&["w"])), Err(CliError::Runtime(_))), "没装不能 use");
+        assert!(matches!(
+            c.upstream(&args(&["set", "--provider", "gemini", "--url", "https://x", "--model", "m"])),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            c.upstream(&args(&["set", "--provider", "openai", "--model", "m"])),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(c.install(&args(&["t", "--bogus"])), Err(CliError::Usage(_))));
+        assert!(matches!(c.install(&args(&[])), Err(CliError::Usage(_))));
+        assert!(matches!(c.install(&args(&["nope"])), Err(CliError::Usage(_))));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn missing_gateway_pid_is_exit_5_after_the_config_is_written() {
+        let d = tmp("signal");
+        let mut out = Vec::new();
+        let mut c = Ctx { paths: paths(&d), manifest: manifest(vec![]), no_signal: false, out: &mut out };
+        let err = c.route(&args(&["local-only"])).unwrap_err();
+        assert!(matches!(err, CliError::NoGateway(_)));
+        assert_eq!(err.exit_code(), 5);
+        assert!(std::fs::read_to_string(d.join("gateway.env")).unwrap().contains("RONGOS_LLM_ROUTE=local-only"));
+        let mut c = Ctx { paths: paths(&d), manifest: manifest(vec![]), no_signal: true, out: &mut out };
+        c.route(&args(&["local-only"])).unwrap();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn install_pins_model_file_0644_and_directories_0755() {
+        // 模型根是这次 install 建出来的:根与档位目录都要 0755,模型文件 0644。
+        let d = tmp("modes");
+        let src = d.join("src.gguf");
+        std::fs::write(&src, b"hello").unwrap();
+        let m = manifest(vec![model("t", "task", 5, &sha(b"hello"), 0, 0)]);
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m, &mut out);
+        c.install(&args(&["t", "--from-file", src.to_str().unwrap(), "--no-activate"])).unwrap();
+        assert_eq!(mode(&d.join("models")), 0o755, "模型根");
+        assert_eq!(mode(&d.join("models/t")), 0o755, "档位目录");
+        assert_eq!(mode(&d.join("models/t/model.gguf")), 0o644, "模型文件");
+
+        // 收紧的 .part 与档位目录(收紧的 umask 下跑出来的样子)也必须落到 0644 / 0755。
+        let e = tmp("modes-tight");
+        std::fs::create_dir_all(e.join("models/u")).unwrap();
+        std::fs::set_permissions(e.join("models/u"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(e.join("models/u/model.gguf.part"), b"partial").unwrap();
+        std::fs::set_permissions(e.join("models/u/model.gguf.part"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let src = e.join("src.gguf");
+        std::fs::write(&src, b"world").unwrap();
+        let m = manifest(vec![model("u", "task", 5, &sha(b"world"), 0, 0)]);
+        let mut out = Vec::new();
+        let mut c = ctx(&e, m, &mut out);
+        c.install(&args(&["u", "--from-file", src.to_str().unwrap(), "--no-activate"])).unwrap();
+        assert_eq!(mode(&e.join("models/u/model.gguf")), 0o644, "收紧的 .part 转正后必须 0644");
+        assert_eq!(mode(&e.join("models/u")), 0o755, "收紧的档位目录必须 0755");
+
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::remove_dir_all(&e).ok();
     }
 }
