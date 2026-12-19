@@ -109,7 +109,10 @@ wait_active || fail "服务未全部 active"
 stable || fail "服务不稳定(见上)"
 "$BIN/agsh" agent ls >/dev/null 2>&1 || fail "agsh agent ls 失败"
 "$BIN/factoryctl" space ls >/dev/null 2>&1 || fail "factoryctl space ls 失败"
-ok "四个服务 active,agsh agent ls 与 factoryctl space ls 有响应"
+# 签发令牌:factoryd 以 ProtectSystem=strict 运行,/etc/rongos/factory 必须在可写路径里(否则 EROFS)
+"$BIN/factoryctl" token add d1-3-probe admin >/dev/null 2>/tmp/token.log || fail "factoryctl token add 失败: $(cat /tmp/token.log)"
+[ -s /etc/rongos/factory/tokens.toml ] || fail "签发令牌后没有 /etc/rongos/factory/tokens.toml"
+ok "四个服务 active,agsh agent ls 与 factoryctl space ls 有响应,能签发令牌"
 
 # 3. 负例二:遮住 cgroup v2 挂载点后重装,安装前检查必须失败,已装状态不变
 if unshare -m sh -c 'mount -t tmpfs none /sys/fs/cgroup && exec sh /d1-3-inside.sh --reinstall "$@"' \

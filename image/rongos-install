@@ -4,10 +4,18 @@
 #   rongos-install status
 #   rongos-install install <目标盘> [--yes] [--force]
 # 整盘覆盖目标盘;只写目标盘。失败即停,不回滚;重跑会重新抹盘。
+# 例外:机器上有两块以上带 rongos 分区名(RONGOS_BOOT/RONGOS_DATA/BOOT/DATA)的盘时,重跑前要先清掉旧盘上的分区名,见下面。
 # --force 只在一处生效:持久盘没挂上、无法判定当前启动盘时,确认目标盘不是启动介质后放行。
 # 启动盘与有已挂载分区的盘一律拒绝,--force 也不放行(运行中重读不了它们的分区表)。
-# 已知限制:机器上有两块都带 rongos 分区的盘时,init.sh 挂名字排在前面的那块,本脚本也只认那一块;
-# 这时若把真正的启动介质当成目标盘,会在分区后因分区表重读失败而停下(写回的布局与 live 镜像相同)。
+# 已知限制:机器上有两块以上带 rongos 分区名(RONGOS_BOOT/RONGOS_DATA/BOOT/DATA)的盘时,init.sh 挂名字排在
+# 前面的那块,本脚本认不出哪块是启动介质,status 与 install 一律拒绝(--force 也不放行)。
+# 出路一(可靠):用别的 Linux 启动盘开机,对旧盘(不是你的启动介质)执行 sgdisk --zap-all,再回来装。
+# 出路二(本系统里直接清;sgdisk 在 /opt/rongos/tools/bin、库在 /opt/rongos/tools/lib,blockdev 是系统自带的;
+# 盘名以 status 的输出为准,zap 错盘会把它整块抹掉):
+#   旧盘被 init.sh 挂在 /var/lib/rongos 时,先 umount /var/lib/rongos,再 mount /dev/<启动介质的 DATA 分区> /var/lib/rongos;
+#   然后 sgdisk --zap-all /dev/<旧盘> && blockdev --rereadpt /dev/<旧盘>;status 显示 boot-disk 是启动介质后再重跑 install。
+# 旧盘上有进程占着时出路二会报 busy,回到出路一。不要杀 agentd:它一退出,init 会重启整台机器。
+# 完整步骤见 board/README.md「重装与失败后重跑」。
 set -eu
 
 TOOLS=/opt/rongos/tools
@@ -82,6 +90,19 @@ disk_in_use() {
   grep -Eq "^/dev/$1([0-9p]| )" /proc/mounts
 }
 
+# 带 rongos 分区名(RONGOS_BOOT/RONGOS_DATA/BOOT/DATA)的整盘,每块一行,排序去重。
+# 两块以上 = 机器上有多块 rongos 盘:init.sh 按名字顺序挂了第一块,本脚本认不出哪块是启动介质。
+rongos_disks() {
+  for uev in /sys/class/block/*/uevent; do
+    [ -f "$uev" ] || continue
+    pn=$(sed -n 's/^PARTNAME=//p' "$uev" | head -1)
+    case "$pn" in RONGOS_BOOT|RONGOS_DATA|BOOT|DATA) ;; *) continue ;; esac
+    dn=$(sed -n 's/^DEVNAME=//p' "$uev" | head -1)
+    [ -n "$dn" ] || continue
+    parent_disk "$dn"
+  done | sort -u
+}
+
 # 需要的容量(MiB):底数 400;live 镜像里带着模型时再加上模型与 llama-server 的体积(向上取整)。
 required_mb() {
   need=$MIN_DISK_MB
@@ -96,7 +117,12 @@ cmd_status() {
   bd=$(boot_disk || true)
   need=$(required_mb)
   # 设备名带 /dev/ 前缀(场景按 `^boot-disk: /dev/nvme0n1$` 判定);boot_disk 内部与 install 的比较仍用裸名。
-  if [ -n "$bd" ]; then echo "boot-disk: /dev/$bd"; else echo "boot-disk: unknown"; fi
+  rds=$(rongos_disks)
+  rd_count=$(printf '%s\n' "$rds" | grep -c '[a-z]' || true)
+  if [ "$rd_count" -gt 1 ]; then
+    src=$(awk '$2=="/var/lib/rongos"{print $1; exit}' /proc/mounts)
+    echo "boot-disk: unknown (多块 rongos 盘: $(printf '%s' "$rds" | sed 's|^|/dev/|' | tr '\n' ' '); /var/lib/rongos 当前挂在 ${src:-未挂载})"
+  elif [ -n "$bd" ]; then echo "boot-disk: /dev/$bd"; else echo "boot-disk: unknown"; fi
   printf '%-16s %10s %-5s %s\n' DEVICE SIZE_MB BOOT INSTALLABLE
   for d in /sys/class/block/*; do
     name=$(basename "$d")
@@ -116,6 +142,7 @@ cmd_status() {
     else
       why="yes"
     fi
+    if [ "$rd_count" -gt 1 ]; then why="no (多块 rongos 盘,无法判定启动盘)"; fi
     printf '%-16s %10s %-5s %s\n' "/dev/$name" "$sz" "$boot" "$why"
   done
 }
@@ -140,6 +167,14 @@ cmd_install() {
   # 1. 预检
   echo "[1/8] 预检"
   [ -d /sys/firmware/efi ] || die "当前不是 UEFI 启动,无法安装"
+  rds=$(rongos_disks)
+  rd_count=$(printf '%s\n' "$rds" | grep -c '[a-z]' || true)
+  if [ "$rd_count" -gt 1 ]; then
+    src=$(awk '$2=="/var/lib/rongos"{print $1; exit}' /proc/mounts)
+    die "机器上有 $rd_count 块盘带 rongos 分区($(printf '%s' "$rds" | sed 's|^|/dev/|' | tr '\n' ' ')),无法判定哪块是当前启动介质;为免覆盖启动介质,拒绝安装(--force 也不放行)。
+出路一(可靠):用别的 Linux 启动盘开机,对旧盘(不是你的启动介质)执行 sgdisk --zap-all,再回来装。
+出路二(本系统里直接清;/var/lib/rongos 当前挂在 ${src:-未挂载};盘名以 status 为准,zap 错盘会整块抹掉):旧盘挂在这里时先 umount /var/lib/rongos 并 mount /dev/<启动介质的 DATA 分区> /var/lib/rongos;然后 LD_LIBRARY_PATH=/opt/rongos/tools/lib /opt/rongos/tools/bin/sgdisk --zap-all /dev/<旧盘> && blockdev --rereadpt /dev/<旧盘>;status 显示 boot-disk 是启动介质后重跑 install。报 busy 就回到出路一。完整步骤见 board/README.md「重装与失败后重跑」。"
+  fi
   bd=$(boot_disk || true)
   if [ "$name" = "$bd" ]; then
     die "$dev 是当前启动盘,拒绝覆盖;请从别的介质启动后再装"
@@ -178,7 +213,9 @@ cmd_install() {
   while { [ ! -b "$p1" ] || [ ! -b "$p2" ]; } && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
   [ -b "$p1" ] && [ -b "$p2" ] || die "分区设备未出现: $p1 $p2"
   mkfs.vfat -F 32 -n RONGOS_BOOT "$p1" >/dev/null || die "格式化 $p1 失败"
-  mkfs.ext4 -q -O ^64bit,^metadata_csum -L RONGOS_DATA "$p2" || die "格式化 $p2 失败"
+  # -F:目标盘上已有 ext4(上次装到第 3 步之后失败,或重装)时不弹「Proceed anyway?」,直接重格;
+  # 整盘覆盖已在第 2 步确认过,目标盘有已挂载分区时在预检就拒了。
+  mkfs.ext4 -F -q -O ^64bit,^metadata_csum -L RONGOS_DATA "$p2" || die "格式化 $p2 失败"
 
   # 4. 写 BOOT 分区
   echo "[4/8] 写 BOOT 分区"

@@ -94,8 +94,23 @@ sudo dd if=build-pc/rongos-pc-x86_64-uefi.img of=/dev/sdX bs=4M status=progress 
 1. 用上面的镜像从 U 盘开机，进 `rongos>`。
 2. `rongos-install status`：列出所有块设备、容量、哪块是当前启动盘、是否可装。
 3. `rongos-install install /dev/nvme0n1`：整盘覆盖目标盘；按提示键入设备名确认（`--yes` 跳过确认）。八步走完会回读 `BOOTX64.EFI` 的 SHA-256 并检查两个文件系统。目标盘至少 400 MiB（从带模型的标准镜像安装时还要加模型体积，脚本会算出并提示）；启动盘与有已挂载分区的盘一律拒绝，`--force` 也不放行。
-4. 失败即停、不回滚；重跑会重新抹目标盘。除目标盘外不写任何盘。
+4. 失败即停、不回滚；重跑会重新抹目标盘。除目标盘外不写任何盘。例外：机器上已有另一块带 rongos 分区名的盘（上次装成，或上次装到一半）时，`status` 把启动盘显示为 `unknown`、`install` 一律拒绝，重跑前先按下面的「重装与失败后重跑」清掉旧盘上的分区名。
 5. 完成后关机、拔 U 盘，再从内置盘开机。密钥只落在内置盘的 `secrets/llm_key`（`0600`），U 盘 ESP 上不写明文。
+
+### 重装与失败后重跑（两块 rongos 盘）
+
+机器上有两块盘都带 rongos 分区名（`RONGOS_BOOT` / `RONGOS_DATA` / `BOOT` / `DATA`）时，`init.sh` 按设备名顺序挂第一块的 DATA 分区，`rongos-install` 认不出哪块是当前启动介质，于是 `status` 把启动盘显示为 `unknown`、`install` 一律拒绝（`--force` 也不放行）。这正是「上次装成后要重装」和「上次装到一半失败后要重跑」会撞上的情形。
+
+**出路一（可靠）：先从别的系统清掉旧盘。** 用任意带 `sgdisk` 或 `gdisk` 的 Linux 启动盘开机，对旧盘（不是你的启动介质）执行 `sgdisk --zap-all /dev/<旧盘>`，关机后再用 rongos U 盘开机。此时只有启动介质带 rongos 分区名，`status` 会把启动盘判成 U 盘，直接 `install` 即可。
+
+**出路二（在本系统里直接清，省一次重启；能不能成看有没有进程占着旧盘）。** 盘名以 `rongos-install status` 的输出为准。动手前先确认哪块是你自己插上去的启动介质：`sgdisk --zap-all` 会把那块盘整块抹掉。
+
+1. 旧盘被 `init.sh` 挂在 `/var/lib/rongos` 时（`status` 的 `boot-disk` 那行会打印挂的是哪个分区），先 `umount /var/lib/rongos`，再 `mount /dev/<启动介质的 DATA 分区> /var/lib/rongos`（把启动介质自己的 DATA 挂回来，模型与密钥才抄得到）。旧盘没挂在这里就跳过这一步。
+2. `LD_LIBRARY_PATH=/opt/rongos/tools/lib /opt/rongos/tools/bin/sgdisk --zap-all /dev/<旧盘>`
+3. `blockdev --rereadpt /dev/<旧盘>`
+4. `rongos-install status` 应显示 `boot-disk: /dev/<启动介质>`；是的话 `rongos-install install /dev/<旧盘> --yes`。
+
+第 2、3 步报 busy（还有进程占着旧盘）就回到出路一。不要为了放行去杀 `agentd`：它一退出，`init` 会重启整台机器。第 1 步做过 `umount` 的话，旧盘上已导入的密钥随旧盘一起没了：装完把一次性密钥文件 `llm_key` 放到新装 ESP 的 `rongos/` 目录下，下次开机自动导入。
 
 ---
 
@@ -108,6 +123,13 @@ sudo dd if=build-pc/rongos-pc-x86_64-uefi.img of=/dev/sdX bs=4M status=progress 
 | `rongos-1.0.0-vm-x86_64.ova` | x86_64 qcow2 → VMDK | **SATA（AHCI）/ Intel e1000e** | UEFI，Secure Boot 关 |
 
 OVA 必须钉 SATA 与 e1000e：内核没有 LSI Logic / PVSCSI 控制器与 vmxnet3 驱动，而它们是 VMware 与 VirtualBox 导入时的默认。
+
+aarch64 qcow2 的启动前提：目前只在 QEMU `-M virt,acpi=off` + AAVMF 下验证过。ACPI 开启时固件不把设备树交给 EFI stub，
+内核没有编 ACPI，于是没有控制台也没有 PCI。宿主不暴露这个开关时（Proxmox / KVM 默认开 ACPI），1.0 的 `dist/` 里没有可用的
+aarch64 交付物：只能自己从源码构建出 `build-arm64-uefi/Image`（initramfs 已嵌在内核里）配 `-kernel` 直接引导——这条路径没有
+门禁覆盖、也没有验收过；或者等 ACPI 支持。
+
+1.0 的镜像开机自启应用层（`factoryd`、`rongos-toolsvc`）；应用层是 alpha（P1–P6 未全过，见 `REQUIREMENTS.md` §8）。
 
 ### 构建与 QEMU 验收
 

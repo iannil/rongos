@@ -85,7 +85,7 @@ install -Dm755 "$BIN_DIR/rongos-toolsvc" "$PREFIX/rongos-toolsvc"
 for d in "$ETC" "$VAR" "$OPT/rongos"; do
   [ -d "$d" ] || install -dm755 "$d"
 done
-install -dm700 "$ETC/tools.d" "$VAR/shared/kb" "$VAR/toolsvc"
+install -dm700 "$ETC/tools.d" "$ETC/factory" "$VAR/shared/kb" "$VAR/toolsvc"
 install -dm755 "$VAR/factory" "$VAR/spaces"
 
 install -dm755 "$OPT/rongos/factory/web"

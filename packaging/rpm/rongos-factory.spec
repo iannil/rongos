@@ -27,7 +27,7 @@ exit 0
 %post
 set -e
 install -d -m 0750 -o root -g root /etc/rongos
-install -d -m 0700 -o root -g root /etc/rongos/tools.d /var/lib/rongos/shared/kb /var/lib/rongos/toolsvc
+install -d -m 0700 -o root -g root /etc/rongos/tools.d /etc/rongos/factory /var/lib/rongos/shared/kb /var/lib/rongos/toolsvc
 install -d -m 0755 -o root -g root /var/lib/rongos/factory /var/lib/rongos/spaces
 TOKEN=/etc/rongos/toolsvc.token
 if [ ! -s "$TOKEN" ]; then

@@ -141,6 +141,7 @@ stateDiagram-v2
 - **当前真实状态（诚实基线）**：L1 底座已合入 `labels` / `ro_mounts` / `gateway` 空间记账增量；L2 `factory/*` 当前仅为 **原型骨架（Alpha，全走 Mock 测试）**，**严禁作为生产版本发布**。
 - **生产级发版铁律**：必须按 [生产级演进规划与硬门禁（P1–P6）](docs/superpowers/plans/2026-12-17-rongos-app-production-roadmap.md) 逐阶段通过全真无 Mock 验收（P1 安全加固与真存储 → P2 全真 Agent+MCP 闭环 → P3 五态真工具链 → P4 量化定价与 Web 门户 → P5 双特色分厂真产线 → P6 24h 压测与红队攻防），全部门禁通过前绝不发布。
 - **完整架构蓝图**：[应用层架构设计文档（2026-12-17）](docs/superpowers/specs/2026-12-17-rongos-application-layer-design.md)。
+- **与 1.0 交付的关系**：线 1 按用户裁定把应用层打进镜像并打成 `rongos-factory` 包随 1.0 交付（见 §9）；这不改变本节的状态——应用层仍是 alpha，P1–P6 未全过，镜像默认自启它也不代表它已可生产使用。
 
 ---
 

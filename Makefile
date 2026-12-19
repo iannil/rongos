@@ -751,14 +751,20 @@ test-board-full: board-image
 	echo "PASS board_boot 标准镜像 (/models 绑定挂载 + llama 日志路径)"
 
 # ---- 线 1:1.0 发布汇总与校验 ----
-# 串行执行:两个 aarch64 内核配方共用 $(KERNEL_DIR),并行(-j)会互相踩内核配置。
 packages-1.0: bins-in-container bins-aarch64
 	./packaging/build-packages.sh 1.0.0 x86_64 build-pkgs
 	./packaging/build-packages.sh 1.0.0 aarch64 build-pkgs
 	./packaging/make-tarballs.sh 1.0.0 x86_64 build-pkgs
 	./packaging/make-tarballs.sh 1.0.0 aarch64 build-pkgs
 
-release-1.0: pc-image pc-image-min board-image board-image-min vm-image-x86_64 vm-image-aarch64 ova packages-1.0
+# 串行执行:三个内核配方(x86_64-pc / aarch64 / aarch64-uefi)共用 $(KERNEL_DIR),并行(-j)会互相踩内核配置。
+# 所以不用前提列表(外层 -j 会并行跑前提),而是在配方里按变体分四次调子 make,每次只碰一个变体:
+# x86_64-pc(PC 两档 + x86_64 qcow2 + OVA)→ aarch64(板卡两档)→ aarch64-uefi(aarch64 qcow2)→ 包。
+release-1.0:
+	$(MAKE) pc-image-min ova
+	$(MAKE) board-image board-image-min
+	$(MAKE) vm-image-aarch64
+	$(MAKE) packages-1.0
 	./deploy/package-release.sh 1.0.0 dist
 
 release-check:

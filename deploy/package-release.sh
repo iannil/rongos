@@ -192,6 +192,28 @@ $entries"
 }
 
 collect() {
+  # 宿主的 API Key 不得进任何镜像:fs_recipe 在宿主导出 ANTHROPIC_API_KEY 时会写 build*/fs/.anthropic_key,
+  # 随 initramfs 进内核与镜像(旧版脚本对 aarch64 initramfs 的那条硬拦在 1.0 的整文件重写里丢了)。
+  for k in build*/fs/.anthropic_key; do
+    [ -e "$k" ] || continue
+    echo "error: $k 存在(宿主 ANTHROPIC_API_KEY 被打进了镜像),拒绝汇总;请删掉它与 build*/initramfs.cpio.gz(以及依赖它们的内核/镜像产物),在不带 ANTHROPIC_API_KEY 的环境下重跑 make release-1.0" >&2
+    exit 1
+  done
+  for f in build*/initramfs.cpio.gz; do
+    [ -f "$f" ] || continue
+    list="$(mktemp "${TMPDIR:-/tmp}/rongos-initramfs.XXXXXX")"
+    if ! gzip -dc "$f" | cpio -t --quiet > "$list" 2>/dev/null; then
+      rm -f "$list"
+      echo "error: $f 读不出条目清单(需要 gzip 与 cpio),拒绝汇总" >&2
+      exit 1
+    fi
+    if grep -q '\.anthropic_key' "$list"; then
+      rm -f "$list"
+      echo "error: $f 内含 .anthropic_key,严禁打包发布" >&2
+      exit 1
+    fi
+    rm -f "$list"
+  done
   mkdir -p "$DIST"
   while IFS=: read -r src dst; do
     [ -n "$src" ] || continue

@@ -112,6 +112,15 @@ exit aid=1 code=0 signal=none reason=Normal
 | **ARM64 开发板（RPi5 / RK3588）** | 镜像可构建，仅 QEMU 冷启验收（`1.0.0`） | `make board-image` / `make board-image-min`；详见 [board/README.md](board/README.md) | GPT 四分区只读根文件系统 + 3 次失败自动回滚固件 |
 | **源码编译与双架构回归** | CI 全绿（`x86_64` & `aarch64`） | `make test` / `make test-aarch64` / `cargo test` | 二次开发或定制 ABI、沙箱与系统 Agent |
 
+> **应用层状态**：1.0 的镜像与 `rongos-factory` 包都带着应用层（`factoryd`、`factoryctl`、`rongos-toolsvc`、Web 门户），
+> 镜像开机即自启它。应用层是 **alpha**：P1–P6 生产门禁尚未全部通过（见 [REQUIREMENTS.md](REQUIREMENTS.md) §8）。
+> 底座（`agentd`、`gateway`、`agsh`、内置 Agent）不受影响。
+>
+> **aarch64 虚拟机镜像的启动前提**：`rongos-1.0.0-vm-aarch64.qcow2` 目前只在 QEMU `-M virt,acpi=off` + AAVMF 下验证过。
+> ACPI 开启时固件不把设备树交给 EFI stub，内核没有编 ACPI，于是没有控制台。宿主不能为客户机关掉 ACPI 时，
+> 1.0 的 `dist/` 里没有可用的 aarch64 交付物：只能自己从源码构建出 `build-arm64-uefi/Image` 用 `-kernel` 直接引导
+> （没有门禁覆盖、也没有验收过），或等 ACPI 支持。
+
 ---
 
 ## Claude Code / AI Agent 集成

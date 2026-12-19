@@ -19,7 +19,7 @@ StateDirectory=rongos/factory
 LogsDirectory=rongos
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/run/rongos /var/lib/rongos /var/log/rongos
+ReadWritePaths=/run/rongos /var/lib/rongos /var/log/rongos /etc/rongos/factory
 LimitNOFILE=65536
 
 [Install]

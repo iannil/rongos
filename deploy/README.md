@@ -7,6 +7,9 @@
 | `rongos` | 底座：`rongos-agentd`、`rongos-gateway`、`agsh`、11 个内置 Agent 与两个 systemd 单元 | `systemd`（deb 另需 `adduser`，rpm 另需 `shadow-utils`） |
 | `rongos-factory` | 应用层：`factoryd`、`factoryctl`、`rongos-toolsvc`、Web 门户、工具清单与两个 systemd 单元 | `rongos (= 1.0.0)` |
 
+> **应用层状态**：`rongos-factory` 随 1.0 交付是用户已批准的裁定，但它的 P1–P6 生产门禁尚未全部通过，状态仍是 alpha
+> （见 [REQUIREMENTS.md](../REQUIREMENTS.md) §8）。装上并启用它不等于它已可生产使用；镜像形态里应用层同样随开机自启。
+
 ## 安装前检查
 
 三种安装方式（deb、rpm、tarball 里的 `deploy/install-*.sh`）在动手之前都检查三件事，任何一项不满足就报错退出、不留半截安装：

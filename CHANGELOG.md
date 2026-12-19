@@ -9,7 +9,7 @@ All notable changes to `rongos` are documented in this file.
 ### Added
 - **PC 镜像两档**：`make pc-image`（2 GiB，含小模型与 `llama-server`）与 `make pc-image-min`（384 MiB）；BOOT 分区扩到 128 MiB，DATA 为 ext4。
 - **`rongos-install`**：`status` 与 `install <目标盘>`（预检、确认、分区、写 BOOT、初始化 DATA、导入密钥、校验、收尾八步；失败即停不回滚）。
-- **应用层进镜像**：`factoryd`、`factoryctl`、`rongos-toolsvc` 随镜像启动；镜像内工具服务令牌开机生成。
+- **应用层进镜像**：`factoryd`、`factoryctl`、`rongos-toolsvc` 随镜像启动；镜像内工具服务令牌开机生成。应用层本身仍是 alpha（P1–P6 生产门禁未全过，见 `REQUIREMENTS.md` §8）；随 1.0 交付是用户已批准的裁定。
 - **虚拟机镜像**：`make vm-image-x86_64`、`make vm-image-aarch64`（aarch64 UEFI 新路径，`board/configs/aarch64-virt.cfg`）、`make ova`（VMDK + OVF + `.mf`，钉 SATA + e1000e + UEFI）。
 - **板卡镜像**：`make board-image` / `make board-image-min` 填满四分区（squashfs gzip 根、空 ROOT_B、DATA）；`make test-board` QEMU 直接内核引导冷启验收。
 - **用户态包**：`rongos` 与 `rongos-factory` 的 deb / rpm / tarball 各两个架构；安装前检查 PID 1 是 systemd、cgroup v2、CPU 架构。

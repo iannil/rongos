@@ -16,6 +16,31 @@ if [ ! -f /var/lib/rongos/install-info ]; then
   fi
   grep -q "当前启动盘" /tmp/refuse.log || fail "拒绝原因不对: $(cat /tmp/refuse.log)"
   cat /tmp/refuse.log
+
+  # 两块都带 rongos 分区名的盘:认不出启动介质,status 与 install 必须都拒绝(只造分区名,不格式化)
+  PATH=/opt/rongos/tools/bin:$PATH; LD_LIBRARY_PATH=/opt/rongos/tools/lib; export PATH LD_LIBRARY_PATH
+  sgdisk --zap-all /dev/nvme1n1 >/dev/null 2>&1 || fail "造第二块 rongos 盘失败"
+  sgdisk --new=1:2048:+128M --change-name=1:RONGOS_BOOT --new=2:0:0 --change-name=2:RONGOS_DATA \
+         /dev/nvme1n1 >/dev/null 2>&1 || fail "造第二块 rongos 盘失败"
+  blockdev --rereadpt /dev/nvme1n1 >/dev/null 2>&1 || true
+  st2=$(/usr/bin/rongos-install status) || fail "两块 rongos 盘时 status 失败: $st2"
+  echo "$st2"
+  echo "$st2" | grep -q "^boot-disk: unknown (多块 rongos 盘: /dev/nvme0n1 /dev/nvme1n1" \
+    || fail "两块 rongos 盘时启动盘判定: $st2"
+  echo "$st2" | grep -q "/var/lib/rongos 当前挂在 /dev/nvme0n1p[0-9]*)" \
+    || fail "两块 rongos 盘时没打印 /var/lib/rongos 的挂载来源: $st2"
+  echo "$st2" | grep "^/dev/nvme1n1 " | grep -q "多块 rongos 盘,无法判定启动盘" \
+    || fail "两块 rongos 盘时目标盘应标为不可装: $st2"
+  if /usr/bin/rongos-install install /dev/nvme1n1 --yes --force >/tmp/ambig.log 2>&1; then
+    fail "两块 rongos 盘时 install 竟未被拒绝"
+  fi
+  grep -q "无法判定哪块是当前启动介质" /tmp/ambig.log || fail "两块 rongos 盘时拒绝原因不对: $(cat /tmp/ambig.log)"
+  cat /tmp/ambig.log
+  sgdisk --zap-all /dev/nvme1n1 >/dev/null 2>&1 || fail "清掉第二块 rongos 盘失败"
+  blockdev --rereadpt /dev/nvme1n1 >/dev/null 2>&1 || true
+  st3=$(/usr/bin/rongos-install status) || fail "清掉第二块 rongos 盘后 status 失败: $st3"
+  echo "$st3" | grep -q "^boot-disk: /dev/nvme0n1$" || fail "清掉第二块 rongos 盘后启动盘判定: $st3"
+
   /usr/bin/rongos-install install /dev/nvme1n1 --yes || fail "安装失败"
   mkdir -p /mnt
   mount -t vfat /dev/nvme0n1p1 /mnt || fail "live ESP 挂载失败"

@@ -112,6 +112,17 @@ Deep-dive docs: [Architecture Blueprint (`CONTEXT.md`)](CONTEXT.md) · [Original
 | **ARM64 Boards (RPi5 / RK3588)** | Image builds; cold boot verified in QEMU only (`1.0.0`) | `make board-image` / `make board-image-min`; see [board/README.md](board/README.md) | Flash GPT 4-partition RO rootfs with 3-strike A/B automatic rollback |
 | **Build & Test from Source** | Verified CI (`x86_64` & `aarch64`) | `make test` / `make test-aarch64` / `cargo test` | Contributing or customizing the ABI, sandbox, or built-in agents |
 
+> **Application layer status.** The 1.0 images and the `rongos-factory` package ship the application layer
+> (`factoryd`, `factoryctl`, `rongos-toolsvc`, web portal), and the images start it at boot. It is **alpha**:
+> its P1–P6 production gates are not all passed (see [REQUIREMENTS.md](REQUIREMENTS.md) §8). The base
+> (`agentd`, `gateway`, `agsh`, built-in agents) is unaffected.
+>
+> **aarch64 VM image prerequisite.** `rongos-1.0.0-vm-aarch64.qcow2` has only been verified under QEMU with
+> `-M virt,acpi=off` and AAVMF. With ACPI on, the firmware does not hand a device tree to the EFI stub and the
+> kernel (built without ACPI) has no console. A hypervisor that cannot turn ACPI off for the guest has **no
+> usable aarch64 artifact in the 1.0 `dist/`**: the only route is booting `build-arm64-uefi/Image` from a source
+> build directly (`-kernel`), which no gate covers and which has not been verified; otherwise wait for ACPI support.
+
 ---
 
 ## Claude Code / AI Agent Integration
