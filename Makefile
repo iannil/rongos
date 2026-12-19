@@ -33,7 +33,8 @@ KARCH_aarch64 := arm64
   pc-image run-pc-uefi test-pc-uefi test-vda-gpt test-vda-gpt-nolabel clean pc-image-min \
   test-pc-install \
   arm64-uefi-image arm64-uefi-image-full test-arm64-uefi \
-  vm-image-x86_64 vm-image-aarch64 ova test-vm-x86_64 test-vm-aarch64 test-ova-qemu board-image board-image-min test-board test-board-full
+  vm-image-x86_64 vm-image-aarch64 ova test-vm-x86_64 test-vm-aarch64 test-ova-qemu board-image board-image-min test-board test-board-full \
+  packages-1.0 release-1.0 release-check
 
 all: kernel-bzImage
 
@@ -748,6 +749,20 @@ test-board-full: board-image
 	grep -q "rongos: model-disk ready (dev=data-partition)" /tmp/rongos-board-full.log || (tail -80 /tmp/rongos-board-full.log; exit 1)
 	grep -q "rongos: llama-server ready" /tmp/rongos-board-full.log || (tail -80 /tmp/rongos-board-full.log; exit 1)
 	echo "PASS board_boot 标准镜像 (/models 绑定挂载 + llama 日志路径)"
+
+# ---- 线 1:1.0 发布汇总与校验 ----
+# 串行执行:两个 aarch64 内核配方共用 $(KERNEL_DIR),并行(-j)会互相踩内核配置。
+packages-1.0: bins-in-container bins-aarch64
+	./packaging/build-packages.sh 1.0.0 x86_64 build-pkgs
+	./packaging/build-packages.sh 1.0.0 aarch64 build-pkgs
+	./packaging/make-tarballs.sh 1.0.0 x86_64 build-pkgs
+	./packaging/make-tarballs.sh 1.0.0 aarch64 build-pkgs
+
+release-1.0: pc-image pc-image-min board-image board-image-min vm-image-x86_64 vm-image-aarch64 ova packages-1.0
+	./deploy/package-release.sh 1.0.0 dist
+
+release-check:
+	./deploy/package-release.sh 1.0.0 dist --check
 
 # M4:双架构产物目录一并清(x86 build/ 与 arm64 build-aarch64/ 同生命周期)
 # M5:model-disk 产物也在 build*/ 下,clean 天然覆盖;clean-model-disk 是"只清模型盘"的精准入口

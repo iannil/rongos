@@ -6,10 +6,10 @@
 
 | 分区 | 标签 | 文件系统 | 容量 | 职责 |
 |---|---|---|---|---|
-| `p1` | `BOOT` | FAT32 | 128 MiB | Linux `Image`、DTB、`extlinux/extlinux.conf`、`rongos/ab_state.env` |
-| `p2` | `ROOT_A` | SquashFS / ext4-ro | 256 MiB | 只读根文件系统槽 A（系统二进制 + BusyBox + init） |
-| `p3` | `ROOT_B` | SquashFS / ext4-ro | 256 MiB | 只读根文件系统槽 B（原子升级目标槽） |
-| `p4` | `DATA` | ext4 (rw) | 剩余空间 | `/var/lib/rongos`（checkpoint / `entry.toml` / `ledger.json`+`ledger.jsonl`）与 `/models`（`llama-server` + `model.gguf`），跨升级保留 |
+| `p1` | `BOOT` | FAT32 | 128 MiB | Linux `Image`、`extlinux/extlinux.conf`、空目录 `dtbs/`、`rongos/{gateway.env,README-SETUP.txt}`（1.0；`rongos/ab_state.env` 留给线 4） |
+| `p2` | `ROOT_A` | SquashFS（gzip，裸写在分区内） | 256 MiB | 只读根文件系统槽 A（系统二进制 + BusyBox + init）；内核按 `root=PARTLABEL=ROOT_A` 直接挂 |
+| `p3` | `ROOT_B` | ext4（空） | 256 MiB | 只读根文件系统槽 B（原子升级目标槽）；1.0 留空 |
+| `p4` | `DATA` | ext4 (rw) | 剩余空间 | `/var/lib/rongos`（checkpoint / `entry.toml` / `ledger.json`+`ledger.jsonl`）与 `models/`（`llama-server` + `model.gguf`），跨升级保留 |
 
 ## 2. 参考板卡 BSP
 
@@ -20,14 +20,19 @@
 ## 3. 镜像构建与刷机
 
 ```sh
-# 1. 构建 aarch64 内核与静态二进制
+# 1. 构建 aarch64 内核、静态二进制与只读 rootfs（零 sudo）
 make image-aarch64
+make build-aarch64/rootfs.squashfs
 
-# 2. 生成 GPT 四分区板卡镜像
-./board/scripts/mk-board-image.sh rpi5 build-aarch64/rongos-board-rpi5.img
+# 2. 生成填满四个分区的 GPT 板卡镜像（1.0：1680 MiB）
+make board-image        # 标准：build-aarch64/rongos-board-aarch64.img（DATA 含小模型）
+make board-image-min    # 最小：build-aarch64/rongos-board-aarch64-min.img（不含模型）
 
-# 3. 刷入 SD 卡 / NVMe
-sudo dd if=build-aarch64/rongos-board-rpi5.img of=/dev/<target> bs=4M status=progress conv=fsync
+# 3. 验收：QEMU 直接内核引导冷启（不验证板卡引导器）
+make test-board         # 应输出 PASS board_boot
+
+# 4. 刷入 SD 卡 / NVMe
+sudo dd if=build-aarch64/rongos-board-aarch64.img of=/dev/<target> bs=4M status=progress conv=fsync
 ```
 
 ## 4. A/B 原子升级与自动回滚
@@ -51,16 +56,16 @@ sudo dd if=build-aarch64/rongos-board-rpi5.img of=/dev/<target> bs=4M status=pro
 支持在 ThinkPad（如 T480 / T480s / X280 / T14 / X1 Carbon）及通用 x86_64 UEFI PC 上**免装 Ubuntu/Debian，直接由 U 盘或内置 NVMe/SATA 盘启动**独立 AI OS：
 
 - **内核配置**：在 `kernel/rongos.cfg` 之上叠加 [board/configs/x86_64-thinkpad.cfg](configs/x86_64-thinkpad.cfg)（UEFI Stub 单文件 `BOOTX64.EFI` 内嵌 `initramfs` + UEFI GOP `SimpleDRM` 160×50 亮屏 + PS/2 与 USB 键盘 + NVMe/AHCI SATA/USB 存储 + Intel `e1000e`/`igc`、Realtek `r8169` 与 USB-C 网卡 + CMOS RTC 时钟 + ACPI 电源）。
-- **GPT 双分区布局**（256 MiB 原始镜像，可直接写盘）：
-  - `p1` `RONGOS_BOOT`（64 MiB FAT32 ESP）：`\EFI\BOOT\BOOTX64.EFI`、`\rongos\gateway.env`、`\rongos\README-SETUP.txt`（macOS / Windows / Linux 均可直接插盘读写）。
-  - `p2` `RONGOS_DATA`（190 MiB ext4）：挂载至 `/var/lib/rongos`，持久化 `workspaces/`、`gateway/ledger.json`、`agents/` 检查点与 `secrets/llm_key`（`0600`）。
+- **GPT 双分区布局**（1.0：标准镜像 2 GiB 含小模型与 `llama-server`，最小镜像 384 MiB 不含模型）：
+  - `p1` `RONGOS_BOOT`（128 MiB FAT32 ESP）：`\EFI\BOOT\BOOTX64.EFI`、`\rongos\gateway.env`、`\rongos\README-SETUP.txt`、`\rongos\cmdline.extra`（可选）、`\rongos\llm_key`（可选的一次性种子）；`\rongos\boot\` 预留给线 4。macOS / Windows / Linux 均可直接插盘读写。
+  - `p2` `RONGOS_DATA`（剩余空间 ext4）：挂载至 `/var/lib/rongos`，持久化 `workspaces/`、`gateway/ledger.json`、`agents/` 检查点、`secrets/llm_key`（`0600`）与 `models/`。
 
 ### 构建、写盘与首启步骤
 
 ```sh
-# 1. 构建 x86_64 UEFI 内核与 256 MiB GPT 启动盘镜像（零 sudo）
-make pc-image
-# 产物: build-pc/rongos-pc-x86_64-uefi.img
+# 1. 构建 x86_64 UEFI 内核与 1.0 镜像（零 sudo）
+make pc-image        # 标准：build-pc/rongos-pc-x86_64-uefi.img（2 GiB，含小模型）
+make pc-image-min    # 最小：build-pc/rongos-pc-x86_64-uefi-min.img（384 MiB）
 
 # 2. 在真机前先用本机 QEMU OVMF（真实 UEFI + NVMe + Intel e1000e）验收
 make test-pc-uefi     # 自动化全链验收（应输出 PASS pc_uefi）
@@ -83,3 +88,37 @@ sudo dd if=build-pc/rongos-pc-x86_64-uefi.img of=/dev/sdX bs=4M status=progress 
    ```sh
    do tokens=15000 allow_exec=true -- 检查工作区并生成 hello.md
    ```
+
+### 装到内置盘（`rongos-install`）
+
+1. 用上面的镜像从 U 盘开机，进 `rongos>`。
+2. `rongos-install status`：列出所有块设备、容量、哪块是当前启动盘、是否可装。
+3. `rongos-install install /dev/nvme0n1`：整盘覆盖目标盘；按提示键入设备名确认（`--yes` 跳过确认）。八步走完会回读 `BOOTX64.EFI` 的 SHA-256 并检查两个文件系统。目标盘至少 400 MiB（从带模型的标准镜像安装时还要加模型体积，脚本会算出并提示）；启动盘与有已挂载分区的盘一律拒绝，`--force` 也不放行。
+4. 失败即停、不回滚；重跑会重新抹目标盘。除目标盘外不写任何盘。
+5. 完成后关机、拔 U 盘，再从内置盘开机。密钥只落在内置盘的 `secrets/llm_key`（`0600`），U 盘 ESP 上不写明文。
+
+---
+
+## 6. 虚拟机镜像（qcow2 / OVA，1.0）
+
+| 产物 | 来源 | 磁盘 / 网卡 | 固件 |
+|---|---|---|---|
+| `rongos-1.0.0-vm-x86_64.qcow2` | PC 标准镜像 | virtio-blk / virtio-net | UEFI（OVMF），Secure Boot 关 |
+| `rongos-1.0.0-vm-aarch64.qcow2` | aarch64 UEFI 标准镜像 | virtio-blk / virtio-net | UEFI（AAVMF），Secure Boot 关 |
+| `rongos-1.0.0-vm-x86_64.ova` | x86_64 qcow2 → VMDK | **SATA（AHCI）/ Intel e1000e** | UEFI，Secure Boot 关 |
+
+OVA 必须钉 SATA 与 e1000e：内核没有 LSI Logic / PVSCSI 控制器与 vmxnet3 驱动，而它们是 VMware 与 VirtualBox 导入时的默认。
+
+### 构建与 QEMU 验收
+
+```sh
+make vm-image-x86_64 && make vm-image-aarch64 && make ova
+make test-vm-x86_64 && make test-vm-aarch64 && make test-ova-qemu
+```
+
+### VirtualBox / VMware Workstation 导入（人工验收）
+
+1. VirtualBox：`文件 → 导入虚拟电脑`，选 `rongos-1.0.0-vm-x86_64.ova`。若版本不认 OVF 里的 `firmware=efi` 声明，导入后到 `设置 → 系统 → 主板` 勾选 **启用 EFI**。
+2. VMware Workstation / Fusion：`文件 → 打开`，选 `.ova`。若导入后固件是 BIOS，关闭虚拟机并编辑 `.vmx`，加一行 `firmware = "efi"`。
+3. 开机应到 `rongos ready`；按 `Enter` 进 `rongos>`。在 `rongos>` 里配置密钥见第 5 节。
+4. 验收记录（版本号、固件类型、磁盘控制器、网卡型号、启动日志）填进 `docs/superpowers/plans/2026-12-19-rongos-1.0-line1-manual-gates.md`。

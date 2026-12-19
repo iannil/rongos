@@ -2,6 +2,28 @@
 
 All notable changes to `rongos` are documented in this file.
 
+## [1.0.0] - 2026-12-19
+
+**生产级 1.0 交付与安装（线 1）**：四种交付形态、19 个发布产物、`rongos-install` 一条命令装到内置盘。
+
+### Added
+- **PC 镜像两档**：`make pc-image`（2 GiB，含小模型与 `llama-server`）与 `make pc-image-min`（384 MiB）；BOOT 分区扩到 128 MiB，DATA 为 ext4。
+- **`rongos-install`**：`status` 与 `install <目标盘>`（预检、确认、分区、写 BOOT、初始化 DATA、导入密钥、校验、收尾八步；失败即停不回滚）。
+- **应用层进镜像**：`factoryd`、`factoryctl`、`rongos-toolsvc` 随镜像启动；镜像内工具服务令牌开机生成。
+- **虚拟机镜像**：`make vm-image-x86_64`、`make vm-image-aarch64`（aarch64 UEFI 新路径，`board/configs/aarch64-virt.cfg`）、`make ova`（VMDK + OVF + `.mf`，钉 SATA + e1000e + UEFI）。
+- **板卡镜像**：`make board-image` / `make board-image-min` 填满四分区（squashfs gzip 根、空 ROOT_B、DATA）；`make test-board` QEMU 直接内核引导冷启验收。
+- **用户态包**：`rongos` 与 `rongos-factory` 的 deb / rpm / tarball 各两个架构；安装前检查 PID 1 是 systemd、cgroup v2、CPU 架构。
+- **`make release-1.0` / `make release-check`**：一次构建 19 个产物并校验 `SHA256SUMS`、分区布局、OVA 结构与依赖声明。
+
+### Changed
+- `deploy/package-release.sh` 改为 1.0 的产物汇总与校验入口（`package-release.sh <version> <dist_dir> [--check]`）；旧的 `v0.3.0` 四归档打包不再提供。
+- `deploy/install-host.sh` 增加安装前检查与 `--uninstall`；`deploy/install-toolsvc.sh` 并入新的 `deploy/install-factory.sh`。
+- `image/init.sh` 先按 GPT 分区名找持久盘（带 GPT 的 `/dev/vda` 不再被 `mkfs.minix` 抹掉），并支持只读 squashfs 根。
+- `board/scripts/mk-pc-uefi-image.sh` 变成参数化 `board/scripts/mk-uefi-image.sh` 的兼容入口；`board/scripts/mk-board-image.sh` 改为容器内格式化并填充分区。
+
+### Removed
+- `deploy/install-toolsvc.sh`（职责并入 `deploy/install-factory.sh`）。
+
 ## [0.3.0] - 2026-12-12
 
 **ThinkPad / x86_64 PC UEFI 裸机可启动 AI OS 发布（M13）**（在 `v0.2.1` 单机生产运行时之上，新增可直接写入 U 盘或 NVMe/SATA 盘裸机引导的 x86_64 UEFI 单文件启动镜像与自动化 OVMF 验收）。

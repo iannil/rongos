@@ -42,7 +42,7 @@ exit aid=2 code=0 signal=none reason=Normal
 **Prerequisites:** Linux (`x86_64` or `aarch64`) with `systemd` and `cgroup v2` (or an Ubuntu VM via OrbStack on macOS), plus an API key from DeepSeek, Qwen, OpenRouter, or Anthropic (or a local Ollama server).
 
 ```sh
-# 1. Build static musl release binaries (or unpack rongos-v0.3.0-linux-<arch>.tar.gz)
+# 1. Build static musl release binaries (or unpack rongos-1.0.0-linux-<arch>.tar.gz)
 git clone https://github.com/iannil/rongos.git && cd rongos
 make bins-aarch64                                     # or: make bins-in-container (x86_64)
 
@@ -104,11 +104,12 @@ Deep-dive docs: [Architecture Blueprint (`CONTEXT.md`)](CONTEXT.md) · [Original
 
 | Deployment Mode | Status | How to Run | When to Use |
 |---|---|---|---|
-| **Linux Server / Edge (`systemd`)** | Production-ready (`v0.3.0`) | [Quick Start](#quick-start) or `./deploy/package-release.sh v0.3.0 dist` | Run isolated, cost-capped agents on any Ubuntu/Debian/Linux host |
+| **Linux Server / Edge (`systemd`)** | Production-ready (`v0.3.0`) | [Quick Start](#quick-start) or the `1.0.0` deb / rpm / tarball from `make release-1.0` ([deploy/README.md](deploy/README.md)) | Run isolated, cost-capped agents on any Ubuntu/Debian/Linux host |
 | **macOS via OrbStack Ubuntu VM** | Verified (`v0.3.0`) | Install the `aarch64` tarball inside an OrbStack Ubuntu Noble VM | Full `systemd` + `cgroup v2` + namespace testing on Apple Silicon |
 | **Standalone AI OS (QEMU / `hvf`)** | Preview (`v0.3.0`) | `make run` (x86_64) or `make run-hvf` (Apple Silicon + local Qwen3-0.6B) | Boot minimal Linux kernel directly into `rongos>` shell with zero host OS |
-| **ThinkPad / x86_64 PC (UEFI USB)** | Verified in QEMU OVMF (`v0.3.0`) | `make pc-image` or unpack `rongos-v0.3.0-pc-x86_64-uefi.tar.gz` ([Guide](board/README.md)) | Boot bare-metal ThinkPad/PC directly into `rongos>` with zero host OS |
-| **ARM64 Boards (RPi5 / RK3588)** | Preview (BSP + A/B scripts) | See [board/README.md](board/README.md) | Flash GPT 4-partition RO rootfs with 3-strike A/B automatic rollback |
+| **ThinkPad / x86_64 PC (UEFI USB)** | Verified in QEMU OVMF (`v0.3.0`) | `make pc-image` / `make pc-image-min`, then `rongos-install install <disk>`; Secure Boot must be off ([Guide](board/README.md)) | Boot bare-metal ThinkPad/PC directly into `rongos>` with zero host OS |
+| **Virtual Machine (qcow2 / OVA)** | Verified in QEMU (`1.0.0`); OVA on VirtualBox / VMware pending manual run | `make vm-image-x86_64` / `make vm-image-aarch64` / `make ova` ([Guide](board/README.md)) | Run rongos as a guest OS on KVM / Proxmox / VirtualBox / VMware |
+| **ARM64 Boards (RPi5 / RK3588)** | Image builds; cold boot verified in QEMU only (`1.0.0`) | `make board-image` / `make board-image-min`; see [board/README.md](board/README.md) | Flash GPT 4-partition RO rootfs with 3-strike A/B automatic rollback |
 | **Build & Test from Source** | Verified CI (`x86_64` & `aarch64`) | `make test` / `make test-aarch64` / `cargo test` | Contributing or customizing the ABI, sandbox, or built-in agents |
 
 ---

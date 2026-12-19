@@ -42,7 +42,7 @@ exit aid=2 code=0 signal=none reason=Normal
 **前置要求：** 带 `systemd` 与 `cgroup v2` 的 Linux（`x86_64` 或 `aarch64`，macOS 可用 OrbStack Ubuntu VM），以及 DeepSeek / Qwen / OpenRouter / Anthropic API Key（或本地 Ollama）。
 
 ```sh
-# 1. 编译静态 musl 产物（或直接解压 rongos-v0.3.0-linux-<arch>.tar.gz）
+# 1. 编译静态 musl 产物（或直接解压 rongos-1.0.0-linux-<arch>.tar.gz）
 git clone https://github.com/iannil/rongos.git && cd rongos
 make bins-aarch64                                     # x86_64 使用: make bins-in-container
 
@@ -104,11 +104,12 @@ exit aid=1 code=0 signal=none reason=Normal
 
 | 部署方式 | 状态 | 启动入口 | 适用场景 |
 |---|---|---|---|
-| **标准 Linux 服务器 / 边缘节点（`systemd`）** | 生产就绪（`v0.3.0`） | 见上方[快速开始](#快速开始3-分钟跑通)或 `./deploy/package-release.sh v0.3.0 dist` | 任意 Ubuntu/Debian/Linux 宿主运行隔离限额 Agent |
+| **标准 Linux 服务器 / 边缘节点（`systemd`）** | 生产就绪（`v0.3.0`） | 见上方[快速开始](#快速开始3-分钟跑通)或 `make release-1.0` 产出的 `1.0.0` deb / rpm / tarball（见 [deploy/README.md](deploy/README.md)） | 任意 Ubuntu/Debian/Linux 宿主运行隔离限额 Agent |
 | **macOS OrbStack Ubuntu VM** | 已实网验收（`v0.3.0`） | 在 OrbStack Ubuntu Noble VM 内解压安装 `aarch64` 发布包 | Apple Silicon 本机体验完整 `systemd` + `cgroup v2` + 沙箱 |
 | **独立 AI OS（QEMU / `hvf` 本地智能）** | Preview（`v0.3.0`） | `make run`（x86_64）或 `make run-hvf`（Apple Silicon + `Qwen3-0.6B` 模型盘） | 极简 Linux 内核开机直进 `rongos>`，零宿主机依赖 |
-| **ThinkPad / x86_64 PC（UEFI U 盘直启）** | QEMU OVMF 已验（`v0.3.0`） | `make pc-image` 或解压 `rongos-v0.3.0-pc-x86_64-uefi.tar.gz`（见 [board/README.md](board/README.md)） | ThinkPad/PC 免装系统 U 盘裸机直进 `rongos>` |
-| **ARM64 开发板（RPi5 / RK3588）** | Preview（BSP + A/B 脚本） | 详见 [board/README.md](board/README.md) | GPT 四分区只读根文件系统 + 3 次失败自动回滚固件 |
+| **ThinkPad / x86_64 PC（UEFI U 盘直启）** | QEMU OVMF 已验（`v0.3.0`） | `make pc-image` / `make pc-image-min`，再用 `rongos-install install <目标盘>` 装到内置盘；Secure Boot 必须关闭（见 [board/README.md](board/README.md)） | ThinkPad/PC 免装系统 U 盘裸机直进 `rongos>` |
+| **虚拟机（qcow2 / OVA）** | QEMU 已验（`1.0.0`）；OVA 在 VirtualBox / VMware 上待人工验收 | `make vm-image-x86_64` / `make vm-image-aarch64` / `make ova`（见 [board/README.md](board/README.md)） | 在 KVM / Proxmox / VirtualBox / VMware 上把 rongos 当客户机 OS 运行 |
+| **ARM64 开发板（RPi5 / RK3588）** | 镜像可构建，仅 QEMU 冷启验收（`1.0.0`） | `make board-image` / `make board-image-min`；详见 [board/README.md](board/README.md) | GPT 四分区只读根文件系统 + 3 次失败自动回滚固件 |
 | **源码编译与双架构回归** | CI 全绿（`x86_64` & `aarch64`） | `make test` / `make test-aarch64` / `cargo test` | 二次开发或定制 ABI、沙箱与系统 Agent |
 
 ---

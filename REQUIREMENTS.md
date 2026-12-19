@@ -141,3 +141,18 @@ stateDiagram-v2
 - **当前真实状态（诚实基线）**：L1 底座已合入 `labels` / `ro_mounts` / `gateway` 空间记账增量；L2 `factory/*` 当前仅为 **原型骨架（Alpha，全走 Mock 测试）**，**严禁作为生产版本发布**。
 - **生产级发版铁律**：必须按 [生产级演进规划与硬门禁（P1–P6）](docs/superpowers/plans/2026-12-17-rongos-app-production-roadmap.md) 逐阶段通过全真无 Mock 验收（P1 安全加固与真存储 → P2 全真 Agent+MCP 闭环 → P3 五态真工具链 → P4 量化定价与 Web 门户 → P5 双特色分厂真产线 → P6 24h 压测与红队攻防），全部门禁通过前绝不发布。
 - **完整架构蓝图**：[应用层架构设计文档（2026-12-17）](docs/superpowers/specs/2026-12-17-rongos-application-layer-design.md)。
+
+---
+
+## 9. 1.0 交付形态与验收标准 `[1.0]`
+
+1.0 的交付形态与门禁以 [线 1 规格：交付与安装](docs/superpowers/specs/2026-12-19-rongos-1.0-line1-delivery-install-design.md) 为准，摘要如下：
+
+| 形态 | 产物 | 安装方式 |
+|---|---|---|
+| 物理机独立 OS（x86_64 PC） | 2 GiB 标准镜像、384 MiB 最小镜像 | U 盘冷启后 `rongos-install install <目标盘>` 装到内置盘 |
+| 板卡独立 OS（aarch64） | 1680 MiB 四分区镜像（标准 / 最小） | 整盘 `dd` 直刷 |
+| 虚拟机里的 OS | x86_64 qcow2、aarch64 qcow2、x86_64 OVA | 导入即用；OVA 钉 SATA + e1000e + UEFI |
+| 已有 Linux 里的用户态 | `rongos` 与 `rongos-factory` 各 4 个包（deb ×2、rpm ×2、tarball ×2） | `dpkg -i` / `dnf install` / `deploy/install-*.sh` |
+
+门禁 D1-1（x86_64 实机）、D1-2（虚拟机）、D1-3（用户态包）、D1-4（板卡镜像 QEMU 冷启）、D1-5（19 个产物与 `SHA256SUMS`）的定义与判据见线 1 规格第 8 节。
