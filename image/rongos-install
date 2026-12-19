@@ -1,4 +1,244 @@
 #!/bin/sh
-# 占位:Task 3 替换为完整实现。
-echo "用法: rongos-install status | rongos-install install <目标盘> [--yes] [--force]" >&2
-exit 2
+# rongos-install — 把当前 live 镜像里的 rongos 装到内置盘(PC x86_64 UEFI)。
+# 用法:
+#   rongos-install status
+#   rongos-install install <目标盘> [--yes] [--force]
+# 整盘覆盖目标盘;只写目标盘。失败即停,不回滚;重跑会重新抹盘。
+# --force 只在一处生效:持久盘没挂上、无法判定当前启动盘时,确认目标盘不是启动介质后放行。
+# 启动盘与有已挂载分区的盘一律拒绝,--force 也不放行(运行中重读不了它们的分区表)。
+# 已知限制:机器上有两块都带 rongos 分区的盘时,init.sh 挂名字排在前面的那块,本脚本也只认那一块;
+# 这时若把真正的启动介质当成目标盘,会在分区后因分区表重读失败而停下(写回的布局与 live 镜像相同)。
+set -eu
+
+TOOLS=/opt/rongos/tools
+LD_LIBRARY_PATH="$TOOLS/lib"
+PATH="$TOOLS/bin:$PATH"
+export LD_LIBRARY_PATH PATH
+
+BOOT_MB=128
+MIN_DISK_MB=400
+ESP_TYPE=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+LINUX_TYPE=0FC63DAF-8483-4772-8E79-3D69D8477DE4
+SRC_BOOT_MNT=/boot
+TGT_BOOT_MNT=/mnt/rongos-boot
+TGT_DATA_MNT=/mnt/rongos-data
+VERSION=1.0.0
+
+cleanup() {
+  umount "$TGT_BOOT_MNT" 2>/dev/null || true
+  umount "$TGT_DATA_MNT" 2>/dev/null || true
+  umount "$SRC_BOOT_MNT" 2>/dev/null || true
+}
+trap cleanup EXIT
+die() { echo "rongos-install: $*" >&2; exit 1; }
+
+# nvme0n1p2→nvme0n1  mmcblk0p2→mmcblk0  sda2→sda  vda1→vda
+parent_disk() {
+  case "$1" in
+    *[0-9]p[0-9]*) printf '%s\n' "${1%%p[0-9]*}" ;;
+    *) printf '%s\n' "$(printf '%s' "$1" | sed 's/[0-9]*$//')" ;;
+  esac
+}
+
+# 按 GPT 分区名找分区。$1 是要排除的整盘名(传空串表示不排除),其余是要匹配的名字。
+find_part_by_label() {
+  skip="$1"; shift
+  for uev in /sys/class/block/*/uevent; do
+    [ -f "$uev" ] || continue
+    pn=$(sed -n 's/^PARTNAME=//p' "$uev" | head -1)
+    for want in "$@"; do
+      if [ "$pn" = "$want" ]; then
+        dn=$(sed -n 's/^DEVNAME=//p' "$uev" | head -1)
+        [ -n "$dn" ] || continue
+        [ -b "/dev/$dn" ] || continue
+        [ "$(parent_disk "$dn")" != "$skip" ] || continue
+        echo "/dev/$dn"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+part_dev() {
+  case "$1" in
+    *[0-9]) printf '%sp%s\n' "$1" "$2" ;;
+    *) printf '%s%s\n' "$1" "$2" ;;
+  esac
+}
+
+# 当前启动盘:运行中系统实际挂在 /var/lib/rongos 的那个分区所在的整盘(规格 4.2 的回退判定)。
+# 规格让先读 EFI 变量 LoaderDevicePartUUID:实测 6.12.8 自带的 EFI stub 不写这个变量、init.sh 也没挂 efivarfs,
+# 镜像里读不到,所以只留回退这一条。持久盘没挂在分区上时返回失败,调用方按「无法判定」处理。
+boot_disk() {
+  src=$(awk '$2=="/var/lib/rongos"{print $1; exit}' /proc/mounts)
+  name=${src#/dev/}
+  [ -n "$name" ] && [ -f "/sys/class/block/$name/partition" ] || return 1
+  parent_disk "$name"
+}
+
+# 盘上是否有已挂载的分区(或整盘)
+disk_in_use() {
+  grep -Eq "^/dev/$1([0-9p]| )" /proc/mounts
+}
+
+# 需要的容量(MiB):底数 400;live 镜像里带着模型时再加上模型与 llama-server 的体积(向上取整)。
+required_mb() {
+  need=$MIN_DISK_MB
+  if [ -f /var/lib/rongos/models/model.gguf ] && [ -x /var/lib/rongos/models/bin/llama-server ]; then
+    m=$(( ($(stat -c %s /var/lib/rongos/models/model.gguf) + $(stat -c %s /var/lib/rongos/models/bin/llama-server) + 1048575) / 1048576 ))
+    need=$(( need + m ))
+  fi
+  printf '%s\n' "$need"
+}
+
+cmd_status() {
+  bd=$(boot_disk || true)
+  need=$(required_mb)
+  # 设备名带 /dev/ 前缀(场景按 `^boot-disk: /dev/nvme0n1$` 判定);boot_disk 内部与 install 的比较仍用裸名。
+  if [ -n "$bd" ]; then echo "boot-disk: /dev/$bd"; else echo "boot-disk: unknown"; fi
+  printf '%-16s %10s %-5s %s\n' DEVICE SIZE_MB BOOT INSTALLABLE
+  for d in /sys/class/block/*; do
+    name=$(basename "$d")
+    case "$name" in loop*|ram*|dm-*|sr*|fd*|zram*) continue ;; esac
+    [ -f "$d/uevent" ] || continue
+    [ -f "$d/size" ] || continue
+    [ -f "$d/partition" ] && continue
+    [ -b "/dev/$name" ] || continue
+    sz=$(( $(cat "$d/size") / 2048 ))
+    if [ "$name" = "$bd" ]; then boot=yes; else boot=no; fi
+    if [ "$boot" = yes ]; then
+      why="no (boot disk)"
+    elif disk_in_use "$name"; then
+      why="no (in use)"
+    elif [ "$sz" -lt "$need" ]; then
+      why="no (too small)"
+    else
+      why="yes"
+    fi
+    printf '%-16s %10s %-5s %s\n' "/dev/$name" "$sz" "$boot" "$why"
+  done
+}
+
+cmd_install() {
+  target=""; yes=0; force=0
+  for a in "$@"; do
+    case "$a" in
+      --yes) yes=1 ;;
+      --force) force=1 ;;
+      -*) die "未知选项: $a" ;;
+      *) [ -z "$target" ] || die "只能指定一个目标盘"; target="$a" ;;
+    esac
+  done
+  [ -n "$target" ] || die "缺少目标盘;用法: rongos-install install <目标盘> [--yes] [--force]"
+  case "$target" in /dev/*) dev="$target" ;; *) dev="/dev/$target" ;; esac
+  name="${dev#/dev/}"
+  [ -b "$dev" ] || die "不是块设备: $dev"
+  [ ! -f "/sys/class/block/$name/partition" ] || die "$dev 是分区,目标是整盘"
+  [ -f "/sys/class/block/$name/size" ] || die "读不到 $dev 的容量(请按 /dev/<整盘名> 指定)"
+
+  # 1. 预检
+  echo "[1/8] 预检"
+  [ -d /sys/firmware/efi ] || die "当前不是 UEFI 启动,无法安装"
+  bd=$(boot_disk || true)
+  if [ "$name" = "$bd" ]; then
+    die "$dev 是当前启动盘,拒绝覆盖;请从别的介质启动后再装"
+  fi
+  if [ -z "$bd" ] && [ "$force" -ne 1 ]; then
+    die "无法判定当前启动盘(持久盘没有挂在分区上);确认 $dev 不是启动介质后加 --force"
+  fi
+  if disk_in_use "$name"; then
+    die "$dev 有已挂载的分区,拒绝覆盖(--force 也不放行);请先卸载或从别的介质启动"
+  fi
+  # live 的 BOOT 分区要在动目标盘之前找到:第 3 步会给目标盘 p1 起名 RONGOS_BOOT,之后再按名字找会找到目标盘自己。
+  src_boot=$(find_part_by_label "$name" RONGOS_BOOT BOOT 2>/dev/null || true)
+  [ -n "$src_boot" ] || die "找不到 live 镜像的 BOOT 分区"
+  need=$(required_mb)
+  sz=$(( $(cat "/sys/class/block/$name/size") / 2048 ))
+  [ "$sz" -ge "$need" ] || die "$dev 只有 ${sz} MiB,至少需要 ${need} MiB"
+
+  # 2. 确认
+  echo "[2/8] 确认"
+  echo "目标盘: $dev (${sz} MiB) — 整盘覆盖,盘上所有数据将丢失"
+  if [ "$yes" -ne 1 ]; then
+    printf '确认请键入设备名 %s: ' "$name"
+    read -r ans || ans=""
+    [ "$ans" = "$name" ] || die "未确认,已取消"
+  fi
+
+  # 3. 分区与格式化
+  echo "[3/8] 分区与格式化"
+  sgdisk --zap-all "$dev" >/dev/null || die "清除 $dev 的分区表失败"
+  sgdisk --new=1:2048:+${BOOT_MB}M --typecode=1:$ESP_TYPE --change-name=1:RONGOS_BOOT \
+         --new=2:0:0 --typecode=2:$LINUX_TYPE --change-name=2:RONGOS_DATA "$dev" >/dev/null \
+    || die "给 $dev 分区失败"
+  blockdev --rereadpt "$dev" || die "分区表重读失败($dev 可能正在使用);请从别的介质启动后再装"
+  p1=$(part_dev "$dev" 1); p2=$(part_dev "$dev" 2)
+  i=0
+  while { [ ! -b "$p1" ] || [ ! -b "$p2" ]; } && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+  [ -b "$p1" ] && [ -b "$p2" ] || die "分区设备未出现: $p1 $p2"
+  mkfs.vfat -F 32 -n RONGOS_BOOT "$p1" >/dev/null || die "格式化 $p1 失败"
+  mkfs.ext4 -q -O ^64bit,^metadata_csum -L RONGOS_DATA "$p2" || die "格式化 $p2 失败"
+
+  # 4. 写 BOOT 分区
+  echo "[4/8] 写 BOOT 分区"
+  mkdir -p "$SRC_BOOT_MNT" "$TGT_BOOT_MNT" "$TGT_DATA_MNT" || die "建挂载点失败"
+  mount -t vfat "$src_boot" "$SRC_BOOT_MNT" || die "挂载 live BOOT 分区失败"
+  src_efi="$SRC_BOOT_MNT/EFI/BOOT/BOOTX64.EFI"
+  [ -f "$src_efi" ] || die "live BOOT 分区里没有 $src_efi"
+  mount -t vfat "$p1" "$TGT_BOOT_MNT" || die "挂载目标 BOOT 分区失败"
+  mkdir -p "$TGT_BOOT_MNT/EFI/BOOT" "$TGT_BOOT_MNT/rongos/boot" || die "建目标 ESP 目录失败"
+  cp "$src_efi" "$TGT_BOOT_MNT/EFI/BOOT/BOOTX64.EFI" || die "写 BOOTX64.EFI 失败"
+  for f in gateway.env cmdline.extra README-SETUP.txt; do
+    if [ -f "$SRC_BOOT_MNT/rongos/$f" ]; then
+      cp "$SRC_BOOT_MNT/rongos/$f" "$TGT_BOOT_MNT/rongos/$f" || die "复制 $f 失败"
+    fi
+  done
+
+  # 5. 初始化 DATA 分区
+  echo "[5/8] 初始化 DATA 分区"
+  mount -t ext4 "$p2" "$TGT_DATA_MNT" || die "挂载目标 DATA 分区失败"
+  mkdir -p "$TGT_DATA_MNT/agents" "$TGT_DATA_MNT/gateway" "$TGT_DATA_MNT/workspaces" \
+           "$TGT_DATA_MNT/secrets" "$TGT_DATA_MNT/models" || die "建 DATA 目录失败"
+  chmod 700 "$TGT_DATA_MNT/secrets" || die "设 secrets 目录权限失败"
+  if [ -f /var/lib/rongos/models/model.gguf ] && [ -x /var/lib/rongos/models/bin/llama-server ]; then
+    mkdir -p "$TGT_DATA_MNT/models/bin" || die "建 models/bin 失败"
+    cp /var/lib/rongos/models/model.gguf "$TGT_DATA_MNT/models/model.gguf" || die "复制模型失败"
+    cp /var/lib/rongos/models/bin/llama-server "$TGT_DATA_MNT/models/bin/llama-server" || die "复制 llama-server 失败"
+  fi
+
+  # 6. 导入密钥(只落 DATA,ESP 上不写明文)
+  echo "[6/8] 导入密钥"
+  if [ -f /var/lib/rongos/secrets/llm_key ]; then
+    cp /var/lib/rongos/secrets/llm_key "$TGT_DATA_MNT/secrets/llm_key" || die "导入密钥失败"
+    chmod 600 "$TGT_DATA_MNT/secrets/llm_key" || die "设密钥权限失败"
+  fi
+  printf 'RONGOS_INSTALLED=1\nRONGOS_VERSION=%s\nRONGOS_INSTALL_DEV=%s\nRONGOS_INSTALL_TIME=%s\n' \
+    "$VERSION" "$dev" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$TGT_DATA_MNT/install-info" \
+    || die "写 install-info 失败"
+
+  # 7. 校验
+  echo "[7/8] 校验"
+  a=$(sha256sum "$src_efi") || die "读 live BOOTX64.EFI 的校验和失败"
+  b=$(sha256sum "$TGT_BOOT_MNT/EFI/BOOT/BOOTX64.EFI") || die "读目标 BOOTX64.EFI 的校验和失败"
+  a=${a%% *}; b=${b%% *}
+  [ -n "$a" ] && [ "$a" = "$b" ] || die "BOOTX64.EFI 校验和不一致"
+  [ "$(stat -c %a "$TGT_DATA_MNT/secrets")" = 700 ] || die "secrets 目录权限不是 0700"
+  if [ -f "$TGT_DATA_MNT/secrets/llm_key" ]; then
+    [ "$(stat -c %a "$TGT_DATA_MNT/secrets/llm_key")" = 600 ] || die "密钥权限不是 0600"
+  fi
+  umount "$TGT_BOOT_MNT" || die "卸载目标 BOOT 分区失败"
+  umount "$TGT_DATA_MNT" || die "卸载目标 DATA 分区失败"
+  e2fsck -fn "$p2" >/dev/null 2>&1 || die "目标 DATA 分区文件系统检查失败"
+
+  # 8. 收尾(不自动重启)
+  echo "[8/8] 完成"
+  sync || die "sync 失败"
+  echo "rongos 已装到 $dev。关机、拔掉启动介质,再从 $dev 开机。"
+}
+
+case "${1:-}" in
+  status) shift; cmd_status "$@" ;;
+  install) shift; cmd_install "$@" ;;
+  *) echo "用法: rongos-install status | rongos-install install <目标盘> [--yes] [--force]" >&2; exit 2 ;;
+esac

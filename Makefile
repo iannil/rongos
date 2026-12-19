@@ -30,7 +30,8 @@ KARCH_aarch64 := arm64
 .PHONY: all build-image build-image-aarch64 kernel-bzImage image image-aarch64 \
   bins-in-container bins-aarch64 run run-aarch64 test test-aarch64 demo \
   run-hvf run-hvf-x86 test-hvf test-cargo test-cargo-aarch64 \
-  pc-image run-pc-uefi test-pc-uefi test-vda-gpt test-vda-gpt-nolabel clean pc-image-min
+  pc-image run-pc-uefi test-pc-uefi test-vda-gpt test-vda-gpt-nolabel clean pc-image-min \
+  test-pc-install
 
 all: kernel-bzImage
 
@@ -472,6 +473,34 @@ test-vda-gpt-nolabel: image
 	grep -q "TEST-RESULT pass vda_gpt_nolabel" /tmp/rongos-vda-gpt-nolabel.log || (cat /tmp/rongos-vda-gpt-nolabel.log; exit 1)
 	docker run --rm --platform linux/amd64 -v "$(CURDIR)/build":/img:ro alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc sh -c 'apk add --no-cache sfdisk e2fsprogs e2fsprogs-extra >/dev/null 2>&1 && sfdisk -l -o NAME /img/vda-gpt-nolabel.img | grep -qx RONGOS_OTHER && dd if=/img/vda-gpt-nolabel.img of=/tmp/p.img bs=512 skip=2048 count=126976 status=none && e2fsck -fn /tmp/p.img >/dev/null && debugfs -R "cat /marker" /tmp/p.img 2>/dev/null | grep -qx keep-me'
 	echo "PASS vda_gpt_nolabel (无 DATA 分区的 GPT vda 未被格式化,应用层未启动)"
+
+# 线 1:live 镜像装到第二块盘,再从目标盘冷启(两段)
+test-pc-install: build-pc/bzImage
+	chmod +x board/scripts/mk-uefi-image.sh board/scripts/mk-pc-uefi-image.sh
+	printf '%s' "rongos-test-key-not-a-secret" > build-pc/test-seed-key
+	PC_UEFI_EXTRA_CMDLINE="rongos_test=pc_install rongos_llm=mock" \
+	  PC_UEFI_SEED_KEY_FILE=$(CURDIR)/build-pc/test-seed-key \
+	  ./board/scripts/mk-pc-uefi-image.sh build-pc/bzImage build-pc/pc-install-live.img
+	rm -f build-pc/pc-install-target.img
+	truncate -s 512M build-pc/pc-install-target.img
+	rm -f /tmp/rongos-pc-install-1.log /tmp/rongos-pc-install-2.log
+	qemu-system-x86_64 -M q35 -m 1024M -smp 2 \
+	  -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	  -drive id=nvm0,file=build-pc/pc-install-live.img,format=raw,if=none \
+	  -device nvme,serial=$(PC_NVME_SERIAL),drive=nvm0 \
+	  -drive id=nvm1,file=build-pc/pc-install-target.img,format=raw,if=none \
+	  -device nvme,serial=$(PC_NVME_SERIAL)-2,drive=nvm1 \
+	  -netdev user,id=net0 -device e1000e,netdev=net0 \
+	  -nographic -no-reboot > /tmp/rongos-pc-install-1.log 2>&1 || true
+	grep -q "INSTALL-PHASE-OK" /tmp/rongos-pc-install-1.log || (cat /tmp/rongos-pc-install-1.log; exit 1)
+	qemu-system-x86_64 -M q35 -m 1024M -smp 2 \
+	  -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	  -drive id=nvm0,file=build-pc/pc-install-target.img,format=raw,if=none \
+	  -device nvme,serial=$(PC_NVME_SERIAL),drive=nvm0 \
+	  -netdev user,id=net0 -device e1000e,netdev=net0 \
+	  -nographic -no-reboot > /tmp/rongos-pc-install-2.log 2>&1 || true
+	grep -q "TEST-RESULT pass pc_install" /tmp/rongos-pc-install-2.log || (cat /tmp/rongos-pc-install-2.log; exit 1)
+	echo "PASS pc_install (live → install → 目标盘冷启)"
 
 # M4:双架构产物目录一并清(x86 build/ 与 arm64 build-aarch64/ 同生命周期)
 # M5:model-disk 产物也在 build*/ 下,clean 天然覆盖;clean-model-disk 是"只清模型盘"的精准入口
