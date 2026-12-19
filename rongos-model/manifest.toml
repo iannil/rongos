@@ -1,0 +1,49 @@
+# rongos 内置模型清单(include_str! 进 rongos-model;可用 /etc/rongos/models.toml 覆盖)。
+# 信任根是这里的 sha256;仓库地址只是取件处。
+# 字段: id / slot(system|task) / path(相对镜像站根) / size(字节) / sha256 /
+#       min_ram_gib / min_disk_gib(门槛,0 = 无) / source(出处说明)。
+
+mirrors = [
+    "https://huggingface.co",
+    "https://hf-mirror.com",
+]
+
+[[model]]
+id = "small"
+slot = "system"
+path = "Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf"
+size = 639_446_688
+sha256 = "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"
+min_ram_gib = 0
+min_disk_gib = 0
+source = "official:Qwen"
+
+[[model]]
+id = "8b"
+slot = "task"
+path = "Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf"
+size = 5_027_783_488
+sha256 = "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"
+min_ram_gib = 16
+min_disk_gib = 8
+source = "official:Qwen"
+
+[[model]]
+id = "30b"
+slot = "task"
+path = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+size = 18_556_689_568
+sha256 = "fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad"
+min_ram_gib = 32
+min_disk_gib = 20
+source = "third-party:unsloth(官方不发布 GGUF;型号可替换)"
+
+[[model]]
+id = "test"
+slot = "task"
+path = "ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf"
+size = 19_077_344
+sha256 = "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739"
+min_ram_gib = 0
+min_disk_gib = 0
+source = "official:ggml-org(自动门禁用的 stories 模型,不是对话模型)"
