@@ -69,7 +69,8 @@ fn nl_route(line: &str, mode: &str) -> NlOutcome {
 }
 
 /// on 档真实解析:ureq 直连 llama-server /v1/chat/completions(OpenAI 兼容)。
-/// 依赖 /models/.ready 文件协议(Task 2)——文件不存在时直接 Err(不发起 TCP)。
+/// 依赖就绪文件协议——文件不存在时直接 Err(不发起 TCP)。线 2(L2-16):路径取环境变量
+/// RONGOS_MODEL_SYSTEM_READY,缺省 /run/rongos/models/system.ready。
 /// 单轮 system prompt 要求"只输出一条 agent 命令";模型输出非命令内容(为空或
 /// 含换行截断后的空体)→ Err(调用方降级提示,不执行)。
 /// [on 冒烟实测修正] Qwen3 是 thinking 模型:缺省 think 会把 64 token 吃在推理里
@@ -93,8 +94,17 @@ agent spawn /agents/counter | agent spawn /agents/echo | agent ls。\
     })
 }
 
+/// 线 2(L2-16):就绪文件路径来自环境变量 RONGOS_MODEL_SYSTEM_READY,缺省 /run/rongos/models/system.ready。
+fn nl_ready_path_from(env: Option<&str>) -> String {
+    match env {
+        Some(p) if !p.is_empty() => p.to_string(),
+        _ => "/run/rongos/models/system.ready".to_string(),
+    }
+}
+
 fn nl_local_infer(line: &str) -> Result<String, String> {
-    if !std::path::Path::new("/models/.ready").exists() {
+    let ready = nl_ready_path_from(std::env::var("RONGOS_MODEL_SYSTEM_READY").ok().as_deref());
+    if !std::path::Path::new(&ready).exists() {
         return Err("llama-server 未就绪".into());
     }
     let body = nl_request_body(line).to_string();
@@ -781,5 +791,13 @@ mod tests {
         assert_eq!(opts_semi.task_words, vec!["run", "a;", "then", "b"]);
         // 无可用 agentd 时 run_line("do a; bogus_cmd", true) 应作为整条 do 失败(不会报未知命令 bogus_cmd)
         assert!(matches!(run_line("do tokens=100", true), Flow::Failed));
+    }
+
+    // 线 2(L2-16):就绪路径取环境变量;未设与空串都回缺省。
+    #[test]
+    fn nl_ready_path_prefers_the_env_value() {
+        assert_eq!(nl_ready_path_from(None), "/run/rongos/models/system.ready");
+        assert_eq!(nl_ready_path_from(Some("")), "/run/rongos/models/system.ready");
+        assert_eq!(nl_ready_path_from(Some("/tmp/x/system.ready")), "/tmp/x/system.ready");
     }
 }

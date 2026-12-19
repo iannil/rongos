@@ -9,10 +9,12 @@
 # 用法:
 #   mk-uefi-image.sh --efi <内核文件> --out <镜像> [--efi-name BOOTX64.EFI] [--arch x86_64|aarch64]
 #                    [--disk-mb 384] [--boot-mb 128] [--model-gguf <文件> --llama-server <文件>]
+#                    [--gateway-env <文件>]   # 线 2:用给定文件覆盖 ESP 上的 rongos/gateway.env 种子
 # 环境变量(沿用旧名):PC_UEFI_EXTRA_CMDLINE / PC_UEFI_SEED_KEY_FILE
 set -euo pipefail
 
 EFI=""; EFI_NAME="BOOTX64.EFI"; OUT_IMG=""; ARCH="x86_64"; DISK_MB=384; BOOT_MB=128
+GATEWAY_ENV=""
 MODEL_GGUF=""; LLAMA_SERVER=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -24,6 +26,7 @@ while [ $# -gt 0 ]; do
     --boot-mb) BOOT_MB="$2"; shift 2 ;;
     --model-gguf) MODEL_GGUF="$2"; shift 2 ;;
     --llama-server) LLAMA_SERVER="$2"; shift 2 ;;
+    --gateway-env) GATEWAY_ENV="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -75,6 +78,11 @@ RONGOS_LLM_UPSTREAM=https://api.deepseek.com/v1/chat/completions
 RONGOS_LLM_MODEL=deepseek-chat
 RONGOS_LLM_KEY_FILE=/var/lib/rongos/secrets/llm_key
 ENV
+# 线 2 门禁:用给定的 gateway.env 覆盖缺省种子。
+if [ -n "$GATEWAY_ENV" ]; then
+  [ -f "$GATEWAY_ENV" ] || { echo "error: --gateway-env 指向的文件不存在: $GATEWAY_ENV" >&2; exit 1; }
+  cp "$GATEWAY_ENV" "$STAGE/gateway.env"
+fi
 
 cat > "$STAGE/README-SETUP.txt" <<'TXT'
 rongos 1.0 UEFI 启动盘(x86_64 PC / aarch64 虚拟机)
@@ -113,10 +121,10 @@ docker run --rm --platform "$PLATFORM" \
   -e EFI_NAME -e DISK_SECTORS -e P1_START -e P1_SIZE -e P2_START -e P2_SIZE \
   "$ALPINE" sh -c '
 set -eu
-apk add --no-cache sfdisk dosfstools mtools e2fsprogs >/dev/null 2>&1
+apk add --no-cache sfdisk dosfstools mtools e2fsprogs coreutils >/dev/null 2>&1
 
 # 1. FAT32 ESP
-dd if=/dev/zero of=/tmp/esp.img bs=1M count=$((P1_SIZE / 2048)) status=none
+truncate -s $((P1_SIZE / 2048))M /tmp/esp.img
 mkfs.vfat -F 32 -n RONGOS_BOOT /tmp/esp.img >/dev/null
 mmd -i /tmp/esp.img ::/EFI ::/EFI/BOOT ::/rongos ::/rongos/boot
 mcopy -i /tmp/esp.img "/stage/$EFI_NAME" "::/EFI/BOOT/$EFI_NAME"
@@ -134,12 +142,13 @@ if [ -f /stage/model.gguf ]; then
   cp /stage/model.gguf /tmp/data-fs/models/model.gguf
   cp /stage/llama-server /tmp/data-fs/models/bin/llama-server
 fi
-dd if=/dev/zero of=/tmp/data.img bs=1M count=$((P2_SIZE / 2048)) status=none
+truncate -s $((P2_SIZE / 2048))M /tmp/data.img
 mke2fs -q -t ext4 -O ^64bit,^metadata_csum -d /tmp/data-fs -L RONGOS_DATA /tmp/data.img
 
-# 3. 组装 GPT 磁盘
-dd if=/dev/zero of=/tmp/disk.img bs=1M count=$((DISK_SECTORS / 2048)) status=none
-sfdisk --quiet /tmp/disk.img <<EOF
+# 3. 组装 GPT 磁盘:直接落在 /out,保持稀疏(线 2 L2-2)。零块由 GNU dd 的 conv=sparse 跳过。
+rm -f "/out/'"$OUT_BASE"'"
+truncate -s $((DISK_SECTORS / 2048))M "/out/'"$OUT_BASE"'"
+sfdisk --quiet "/out/'"$OUT_BASE"'" <<EOF
 label: gpt
 unit: sectors
 first-lba: 2048
@@ -147,9 +156,8 @@ first-lba: 2048
 start=$P1_START, size=$P1_SIZE, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="RONGOS_BOOT"
 start=$P2_START, size=$P2_SIZE, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="RONGOS_DATA"
 EOF
-dd if=/tmp/esp.img  of=/tmp/disk.img bs=512 seek=$P1_START conv=notrunc status=none
-dd if=/tmp/data.img of=/tmp/disk.img bs=512 seek=$P2_START conv=notrunc status=none
-cp /tmp/disk.img "/out/'"$OUT_BASE"'"
+dd if=/tmp/esp.img  of="/out/'"$OUT_BASE"'" bs=512 seek=$P1_START conv=notrunc,sparse status=none
+dd if=/tmp/data.img of="/out/'"$OUT_BASE"'" bs=512 seek=$P2_START conv=notrunc,sparse status=none
 sfdisk -l "/out/'"$OUT_BASE"'"
 '
 echo "UEFI-IMAGE-OK: $OUT_IMG (${DISK_MB} MiB, boot ${BOOT_MB} MiB, efi $EFI_NAME)"

@@ -34,6 +34,7 @@ KARCH_aarch64 := arm64
   test-pc-install \
   arm64-uefi-image arm64-uefi-image-full test-arm64-uefi \
   vm-image-x86_64 vm-image-aarch64 ova test-vm-x86_64 test-vm-aarch64 test-ova-qemu board-image board-image-min test-board test-board-full \
+  test-nl-hvf test-x86-ready test-model-supply test-routes check-manifest \
   packages-1.0 release-1.0 release-check
 
 all: kernel-bzImage
@@ -106,6 +107,8 @@ define fs_recipe
 	cp $(RELEASE_$(1))/agentd $(RELEASE_$(1))/agsh $(RELEASE_$(1))/gateway \
 	  $(RELEASE_$(1))/mock-upstream $(2)/fs/
 	cp $(RELEASE_$(1))/factoryd $(RELEASE_$(1))/factoryctl $(RELEASE_$(1))/rongos-toolsvc $(2)/fs/
+	# 线 2:模型供给的静态二进制进所有镜像(含 aarch64);rongos-install 仍只进 x86_64。
+	cp $(RELEASE_$(1))/rongos-model $(2)/fs/usr/bin/rongos-model
 	ln -sf /agsh $(2)/fs/bin/agsh
 	ln -sf /factoryctl $(2)/fs/bin/factoryctl
 	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker; do \
@@ -564,11 +567,21 @@ test-arm64-uefi: arm64-uefi-image
 	grep -q "TEST-RESULT pass arm64_uefi" /tmp/rongos-arm64-uefi.log || (cat /tmp/rongos-arm64-uefi.log; exit 1)
 	echo "PASS arm64_uefi (AAVMF + virtio-blk + BOOTAA64.EFI)"
 
-vm-image-x86_64: pc-image
-	qemu-img convert -f raw -O qcow2 build-pc/rongos-pc-x86_64-uefi.img build-pc/rongos-vm-x86_64.qcow2
+# 线 2(L2-2):虚拟机标准镜像的虚拟盘扩到 32 GiB,自己建原始盘(稀疏)再转 qcow2,
+# 不再由 2 GiB 的 PC / 板卡镜像转换;ova 仍依赖 vm-image-x86_64,产物个数不变(19 个)。
+vm-image-x86_64: build-pc/bzImage build/model.gguf build/llama-server-amd64
+	chmod +x board/scripts/mk-uefi-image.sh board/scripts/mk-pc-uefi-image.sh
+	./board/scripts/mk-uefi-image.sh --efi build-pc/bzImage --efi-name BOOTX64.EFI --arch x86_64 \
+	  --disk-mb 32768 --model-gguf build/model.gguf --llama-server build/llama-server-amd64 \
+	  --out build-pc/rongos-vm-x86_64-raw.img
+	qemu-img convert -f raw -O qcow2 build-pc/rongos-vm-x86_64-raw.img build-pc/rongos-vm-x86_64.qcow2
 
-vm-image-aarch64: arm64-uefi-image-full
-	qemu-img convert -f raw -O qcow2 build-arm64-uefi/rongos-arm64-uefi.img build-arm64-uefi/rongos-vm-aarch64.qcow2
+vm-image-aarch64: build-arm64-uefi/Image build/model.gguf build/llama-server-aarch64
+	chmod +x board/scripts/mk-uefi-image.sh
+	./board/scripts/mk-uefi-image.sh --efi build-arm64-uefi/Image --efi-name BOOTAA64.EFI --arch aarch64 \
+	  --disk-mb 32768 --model-gguf build/model.gguf --llama-server build/llama-server-aarch64 \
+	  --out build-arm64-uefi/rongos-vm-aarch64-raw.img
+	qemu-img convert -f raw -O qcow2 build-arm64-uefi/rongos-vm-aarch64-raw.img build-arm64-uefi/rongos-vm-aarch64.qcow2
 
 ova: vm-image-x86_64
 	chmod +x board/scripts/mk-ova.sh
@@ -654,7 +667,7 @@ test-vm-aarch64: vm-image-aarch64
 
 # OVA 的自动代理:用 OVA 里的 VMDK 按 OVF 声明的外设(SATA AHCI + e1000e)冷启。
 # VirtualBox 与 VMware Workstation 上的两格是人工门禁,见 Task 7 的人工清单。
-test-ova-qemu: vm-image-x86_64
+test-ova-qemu: pc-image
 	PC_UEFI_EXTRA_CMDLINE="rongos_test=vm_boot rongos_llm=mock" \
 	  ./board/scripts/mk-uefi-image.sh --efi build-pc/bzImage --efi-name BOOTX64.EFI --arch x86_64 \
 	  --disk-mb 2048 --model-gguf build/model.gguf --llama-server build/llama-server-amd64 \
@@ -750,6 +763,62 @@ test-board-full: board-image
 	grep -q "rongos: llama-server ready" /tmp/rongos-board-full.log || (tail -80 /tmp/rongos-board-full.log; exit 1)
 	echo "PASS board_boot 标准镜像 (/models 绑定挂载 + llama 日志路径)"
 
+# ---- 线 2:模型供给的镜像门禁(D2-1a / D2-1a′ / D2-1b / D2-2a)与 D2-3 的自动部分 ----
+# D2-3 的自动部分:不下载文件体,只发 HEAD 核对清单每档在两个镜像站的可达性、大小与 etag。
+check-manifest:
+	python3 -I tests/host/check-manifest.py rongos-model/manifest.toml
+
+# D2-1a′ 离线就绪:x86_64 标准镜像,TCG,不挂网卡;只判 llama-server ready(TCG 下不做推理)。
+# snapshot=on:门禁不改发布产物本身。等待上限 900 秒,QEMU 挂死时 make 不会无限期挂住。
+test-x86-ready: pc-image
+	rm -f /tmp/rongos-x86-ready.log
+	qemu-system-x86_64 -M q35 -cpu max -m 2048M -smp 2 \
+	  -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	  -drive file=build-pc/rongos-pc-x86_64-uefi.img,format=raw,if=virtio,snapshot=on \
+	  -nographic -no-reboot < /dev/null > /tmp/rongos-x86-ready.log 2>&1 & \
+	QPID=$$!; i=0; \
+	while [ $$i -lt 900 ]; do \
+	  grep -q "rongos: llama-server ready" /tmp/rongos-x86-ready.log && break; \
+	  kill -0 $$QPID 2>/dev/null || break; \
+	  sleep 1; i=$$((i+1)); \
+	done; \
+	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true
+	grep -q "rongos: llama-server ready" /tmp/rongos-x86-ready.log || (tail -80 /tmp/rongos-x86-ready.log; exit 1)
+	echo "PASS x86 就绪 (TCG 标准镜像冷启到 llama-server ready,不挂网卡)"
+
+# D2-1a 离线冷启:aarch64 标准镜像,hvf,4 vCPU,2 GiB,不挂网卡;场景 nl_hvf 走 RONGOS_NL=on 真翻译。
+# 判据(裁定 P-7):场景里断言 agentd 与 gateway 的 socket;这里再核 llama-server ready 与 TEST-RESULT。
+# UEFI(pflash)下 QEMU 默认 acpi=on,固件不把 FDT 交给 EFI stub,内核没编 ACPI,所以 acpi=off。
+test-nl-hvf: build-arm64-uefi/Image build/model.gguf build/llama-server-aarch64
+	chmod +x board/scripts/mk-uefi-image.sh
+	PC_UEFI_EXTRA_CMDLINE="rongos_test=nl_hvf" \
+	  ./board/scripts/mk-uefi-image.sh --efi build-arm64-uefi/Image --efi-name BOOTAA64.EFI --arch aarch64 \
+	  --disk-mb 2048 --model-gguf build/model.gguf --llama-server build/llama-server-aarch64 \
+	  --out build-arm64-uefi/rongos-nl-hvf-test.img
+	rm -f /tmp/rongos-nl-hvf.log
+	qemu-system-aarch64 -M virt,acpi=off -accel hvf -cpu host -smp 4 -m 2048M \
+	  -drive if=pflash,format=raw,readonly=on,file=$(AAVMF_CODE) \
+	  -drive file=build-arm64-uefi/rongos-nl-hvf-test.img,format=raw,if=virtio \
+	  -nographic -no-reboot < /dev/null > /tmp/rongos-nl-hvf.log 2>&1 & \
+	QPID=$$!; i=0; \
+	while [ $$i -lt 900 ]; do \
+	  grep -q "TEST-RESULT" /tmp/rongos-nl-hvf.log && break; \
+	  kill -0 $$QPID 2>/dev/null || break; \
+	  sleep 1; i=$$((i+1)); \
+	done; \
+	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true
+	grep -q "rongos: llama-server ready" /tmp/rongos-nl-hvf.log || (tail -80 /tmp/rongos-nl-hvf.log; exit 1)
+	grep -q "TEST-RESULT pass nl_hvf" /tmp/rongos-nl-hvf.log || (tail -80 /tmp/rongos-nl-hvf.log; exit 1)
+	echo "PASS nl_hvf (aarch64 hvf 离线冷启:RONGOS_NL=on 真翻译 + agent ls)"
+
+# D2-1b 下载链路:x86_64 镜像,TCG,挂用户网(装 test 档要下 19 MB);宿主驱动自己建镜像、起 QEMU、核对串口。
+test-model-supply: build-pc/bzImage build/model.gguf build/llama-server-amd64
+	sh tests/host/d2-model-supply.sh
+
+# D2-2a 路由:x86_64 镜像,TCG,挂用户网;宿主驱动起 mock-openai-upstream,核对网关日志序列与 mock 计数。
+test-routes: build-pc/bzImage build/model.gguf build/llama-server-amd64
+	sh tests/host/d2-routes.sh
+
 # ---- 线 1:1.0 发布汇总与校验 ----
 packages-1.0: bins-in-container bins-aarch64
 	./packaging/build-packages.sh 1.0.0 x86_64 build-pkgs
@@ -760,8 +829,9 @@ packages-1.0: bins-in-container bins-aarch64
 # 串行执行:三个内核配方(x86_64-pc / aarch64 / aarch64-uefi)共用 $(KERNEL_DIR),并行(-j)会互相踩内核配置。
 # 所以不用前提列表(外层 -j 会并行跑前提),而是在配方里按变体分四次调子 make,每次只碰一个变体:
 # x86_64-pc(PC 两档 + x86_64 qcow2 + OVA)→ aarch64(板卡两档)→ aarch64-uefi(aarch64 qcow2)→ 包。
+# 线 2:vm-image-x86_64 不再依赖 pc-image(自建 32 GiB 原始盘),标准 PC 镜像仍是 19 个产物之一,这里显式建。
 release-1.0:
-	$(MAKE) pc-image-min ova
+	$(MAKE) pc-image pc-image-min ova
 	$(MAKE) board-image board-image-min
 	$(MAKE) vm-image-aarch64
 	$(MAKE) packages-1.0

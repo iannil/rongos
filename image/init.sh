@@ -159,36 +159,13 @@ fi
 if [ -n "$MODEL_DEVID" ] && [ -f /models/model.gguf ]; then
   echo "rongos: model-disk ready (dev=$MODEL_DEVID)"
   ifconfig lo up
-  (RESTARTED=0
-   while :; do
-     /models/bin/llama-server -m /models/model.gguf --host 127.0.0.1 --port 8901 -t 4 \
-       >/var/log/rongos/llama.log 2>&1 &
-     LLPID=$!
-     j=0
-     while [ $j -lt 240 ]; do
-       wget -q -O- http://127.0.0.1:8901/health >/dev/null 2>&1 && {
-         echo ready > /models/.ready
-         [ "$RESTARTED" = 1 ] && echo "rongos: llama-server ready(重启重建)"
-         break
-       }
-       kill -0 "$LLPID" 2>/dev/null || break
-       j=$((j+1)); sleep 1
-     done
-     [ "$j" -lt 240 ] || { [ "$RESTARTED" = 1 ] \
-       && echo "rongos: llama-server 重启后未就绪(继续降级,watch 续命)"; }
-     RESTARTED=1
-     wait "$LLPID"
-     rm -f /models/.ready
-     echo "rongos: llama-server died — restarting"
-     sleep 1
-   done) &
+  # 线 2:两个推理槽位交给 rongos-model serve 托管(规格 §4.5);就绪文件在 /run/rongos/models/。
+  mkdir -p /run/rongos/models /var/log/rongos
+  export RONGOS_MODEL_ROOT=/models
+  RONGOS_MODEL_ROOT=/models /usr/bin/rongos-model serve &
   i=0
   while [ $i -lt 240 ]; do
-    if wget -q -O- http://127.0.0.1:8901/health >/dev/null 2>&1; then
-      echo ready > /models/.ready
-      echo "rongos: llama-server ready"
-      break
-    fi
+    [ -f /run/rongos/models/system.ready ] && break
     i=$((i+1)); sleep 1
   done
   [ $i -lt 240 ] || echo "rongos: llama-server 未就绪(本地智能降级,系统其余照常)"
@@ -295,14 +272,11 @@ else
   fi
 fi
 grep -q rongos_llm_probe=1 /proc/cmdline && GW_ENV="$GW_ENV RONGOS_LLM_PROBE=1"
-grep -q rongos_fallback_local=1 /proc/cmdline && GW_ENV="$GW_ENV RONGOS_LLM_LOCAL_UPSTREAM=http://127.0.0.1:8901/v1/chat/completions RONGOS_LLM_FALLBACK_LOCAL=1"
+# 线 2:rongos_fallback_local=1 与 RONGOS_LLM_FALLBACK_LOCAL 不再读(规格 §6.7);本地回落由 rongos-model 写进 gateway.env 的路由三键决定。
 (while :; do
   (
-    if [ "$LLM_MODE" != mock ] && [ -f /var/lib/rongos/gateway.env ]; then
-      set -a
-      . /var/lib/rongos/gateway.env
-      set +a
-    fi
+    # 线 2:不要把 /var/lib/rongos/gateway.env 导进网关的进程环境——网关自己读这个文件(规格 §6.1);
+    # 导进环境会让外网四键永远停在开机值,rongos-model upstream set / clear 改不动(规格 §4.2、L2-10)。
     exec env $GW_ENV /gateway
   ) || echo "rongos: gateway died — restarting"
   sleep 1
@@ -312,6 +286,10 @@ i=0; while [ ! -S /run/rongos/gateway.sock ] && [ "$i" -lt 100 ]; do sleep 0.1; 
 
 TEST=$(sed -n 's/.*rongos_test=\([a-z0-9_]*\).*/\1/p' /proc/cmdline)
 [ -z "$TEST" ] && TEST="$BOOT_TEST_NAME"
+# 线 2(L2-13):独立 OS 交互模式下系统槽就绪就缺省开命令翻译;有 rongos_test 时仍缺省 mock。
+if [ -z "$NL_VAL" ] && [ -z "$TEST" ] && [ -f /run/rongos/models/system.ready ]; then
+  export RONGOS_NL=on
+fi
 
 # 独立 OS 交互模式与 pc_uefi 场景开启按 aid 日志采集与默认工作区,使 agsh do / agent logs -f 开箱可用;
 # 原有串口判据型测试(lifecycle/suspend_resume 等)保持 stdout 直出串口,零回归。
