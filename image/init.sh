@@ -3,10 +3,34 @@
 # /proc 先挂:busybox --install 依赖 /proc/self/exe 解析自身路径(消除 argv[0] 回退)。
 # 此刻 mount 尚未安装为独立链接(只挂这一个,随后 --install 补齐),须经 busybox 显式调用
 /bin/busybox mount -t proc none /proc
-/bin/busybox --install -s /bin
+# 只读根(squashfs 板卡镜像)上 /bin 的符号链接已随镜像预装,重装只会刷一屏 EROFS
+[ -w /bin ] && /bin/busybox --install -s /bin
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev
 mount -t tmpfs none /run
+# 线 1 板卡镜像:squashfs 只读根。根不可写时把运行期要写的目录换成 tmpfs。
+# initramfs 根(PC / 虚拟机 / make test)可写,整段跳过,零回归。
+# /etc 整个换成 tmpfs:init 会写 /etc/resolv.conf,应用层会写 /etc/rongos/toolsvc.token。
+# /models 不在这里处理:它是镜像里的真实目录,模型在 DATA 上时由下面的绑定挂载接管。
+ROOT_RW=1
+if ! ( : >> /.rongos-rw-probe ) 2>/dev/null; then
+  ROOT_RW=0
+  mkdir -p /run/rongos/etc
+  cp -a /etc/. /run/rongos/etc/ 2>/dev/null || true
+  RW_TMPFS_OK=1
+  mount -t tmpfs none /etc 2>/dev/null || { echo "rongos: /etc 换 tmpfs 失败(只读根)"; RW_TMPFS_OK=0; }
+  cp -a /run/rongos/etc/. /etc/ 2>/dev/null || true
+  for d in /var/log /tmp; do
+    mount -t tmpfs none "$d" 2>/dev/null || { echo "rongos: $d 换 tmpfs 失败(只读根)"; RW_TMPFS_OK=0; }
+  done
+  if [ "$RW_TMPFS_OK" = 1 ]; then
+    echo "rongos: 只读根 — /etc /var/log /tmp 已换成 tmpfs"
+  else
+    echo "rongos: 只读根 — tmpfs 挂载失败,无法继续"
+    exit 1
+  fi
+fi
+rm -f /.rongos-rw-probe 2>/dev/null || true
 mkdir -p /sys/fs/cgroup /run/rongos /var/lib/rongos/agents /var/lib/rongos/workspaces /var/log/rongos/agents /boot
 
 # 按 GPT PARTLABEL 扫描块设备路径(供真机/UEFI NVMe/SATA/USB 启动盘定位 RONGOS_DATA / RONGOS_BOOT)
@@ -123,8 +147,13 @@ for D in vdb vda; do
   fi
 done
 if [ -z "$MODEL_DEVID" ] && [ -f /var/lib/rongos/models/model.gguf ] && [ -x /var/lib/rongos/models/bin/llama-server ]; then
-  rm -rf /models
-  ln -s /var/lib/rongos/models /models
+  if [ "$ROOT_RW" = 1 ]; then
+    rm -rf /models
+    ln -s /var/lib/rongos/models /models
+  else
+    # 只读根:/models 是镜像里的真实目录,删不掉也换不成符号链接,改为绑定挂载
+    mount --bind /var/lib/rongos/models /models
+  fi
   MODEL_DEVID="data-partition"
 fi
 if [ -n "$MODEL_DEVID" ] && [ -f /models/model.gguf ]; then
@@ -133,7 +162,7 @@ if [ -n "$MODEL_DEVID" ] && [ -f /models/model.gguf ]; then
   (RESTARTED=0
    while :; do
      /models/bin/llama-server -m /models/model.gguf --host 127.0.0.1 --port 8901 -t 4 \
-       >/llama.log 2>&1 &
+       >/var/log/rongos/llama.log 2>&1 &
      LLPID=$!
      j=0
      while [ $j -lt 240 ]; do

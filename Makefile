@@ -33,7 +33,7 @@ KARCH_aarch64 := arm64
   pc-image run-pc-uefi test-pc-uefi test-vda-gpt test-vda-gpt-nolabel clean pc-image-min \
   test-pc-install \
   arm64-uefi-image arm64-uefi-image-full test-arm64-uefi \
-  vm-image-x86_64 vm-image-aarch64 ova test-vm-x86_64 test-vm-aarch64 test-ova-qemu
+  vm-image-x86_64 vm-image-aarch64 ova test-vm-x86_64 test-vm-aarch64 test-ova-qemu board-image board-image-min test-board test-board-full
 
 all: kernel-bzImage
 
@@ -682,6 +682,72 @@ test-ova-qemu: vm-image-x86_64
 	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true
 	grep -q "TEST-RESULT pass vm_boot" /tmp/rongos-ova.log || (cat /tmp/rongos-ova.log; exit 1)
 	echo "PASS vm_boot ova (OVA 内 VMDK + AHCI + e1000e)"
+
+# ---- 线 1:板卡镜像 ----
+# rootfs 与 initramfs 同一棵文件树,gzip 压缩(通用 arm64 配置没有 squashfs XZ)。
+# 只读根运行所需的几样在容器里补齐:/sbin/init 入口、BusyBox applet 链接、console/null 设备节点、运行期目录。
+build-aarch64/rootfs.squashfs: build-aarch64/initramfs.cpio.gz
+	docker run --rm --platform linux/arm64 -v $(CURDIR)/build-aarch64:/out $(ALPINE) sh -c \
+	  'apk add --no-cache squashfs-tools >/dev/null 2>&1 \
+	   && rm -rf /tmp/fs && cp -a /out/fs /tmp/fs \
+	   && mkdir -p /tmp/fs/boot /tmp/fs/models /tmp/fs/tmp /tmp/fs/var/log/rongos/agents /tmp/fs/sbin \
+	   && ln -sf /init /tmp/fs/sbin/init \
+	   && chroot /tmp/fs /bin/busybox --install -s /bin \
+	   && mknod /tmp/fs/dev/console c 5 1 && mknod /tmp/fs/dev/null c 1 3 \
+	   && mksquashfs /tmp/fs /out/rootfs.squashfs -noappend -comp gzip -all-root -no-progress >/dev/null \
+	   && echo ROOTFS-SQUASHFS-OK'
+
+board-image: build-aarch64/Image build-aarch64/rootfs.squashfs build/model.gguf build/llama-server-aarch64
+	chmod +x board/scripts/mk-board-image.sh
+	./board/scripts/mk-board-image.sh --kernel build-aarch64/Image --rootfs build-aarch64/rootfs.squashfs \
+	  --model-gguf build/model.gguf --llama-server build/llama-server-aarch64 \
+	  --out build-aarch64/rongos-board-aarch64.img
+
+board-image-min: build-aarch64/Image build-aarch64/rootfs.squashfs
+	chmod +x board/scripts/mk-board-image.sh
+	./board/scripts/mk-board-image.sh --kernel build-aarch64/Image --rootfs build-aarch64/rootfs.squashfs \
+	  --out build-aarch64/rongos-board-aarch64-min.img
+
+# 规格 6.4:直接内核引导绕开板卡引导器;root=PARTLABEL=ROOT_A 让内核挂 squashfs 根。
+test-board: board-image-min
+	# 冷启有等待上限(600 秒):QEMU 挂死时 make 不再无限期挂住。
+	rm -f /tmp/rongos-board.log
+	qemu-system-aarch64 $(A_aarch64_MACHINE) -m 1024M \
+	  -kernel build-aarch64/Image \
+	  -drive file=build-aarch64/rongos-board-aarch64-min.img,format=raw,if=virtio \
+	  -append "root=PARTLABEL=ROOT_A ro rootwait console=ttyAMA0,115200 rongos_test=board_boot rongos_llm=mock panic=-1" \
+	  -nographic -no-reboot > /tmp/rongos-board.log 2>&1 & \
+	QPID=$$!; i=0; \
+	while [ $$i -lt 600 ]; do \
+	  grep -q "TEST-RESULT" /tmp/rongos-board.log && break; \
+	  kill -0 $$QPID 2>/dev/null || break; \
+	  sleep 1; i=$$((i+1)); \
+	done; \
+	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true
+	grep -q "TEST-RESULT pass board_boot" /tmp/rongos-board.log || (cat /tmp/rongos-board.log; exit 1)
+	echo "PASS board_boot (squashfs 根 + DATA 挂载 + 应用层)"
+
+# 标准镜像(带模型)冷启:只读根上 /models 必须走绑定挂载,llama 日志必须落在 /var/log/rongos。
+# 最小镜像没有模型,跑不到这两条路径,所以单列一个目标。
+test-board-full: board-image
+	# 冷启有等待上限(900 秒):QEMU 挂死时 make 不再无限期挂住。
+	rm -f /tmp/rongos-board-full.log
+	qemu-system-aarch64 $(A_aarch64_MACHINE) -m 2048M \
+	  -kernel build-aarch64/Image \
+	  -drive file=build-aarch64/rongos-board-aarch64.img,format=raw,if=virtio \
+	  -append "root=PARTLABEL=ROOT_A ro rootwait console=ttyAMA0,115200 rongos_test=board_boot rongos_llm=mock panic=-1" \
+	  -nographic -no-reboot > /tmp/rongos-board-full.log 2>&1 & \
+	QPID=$$!; i=0; \
+	while [ $$i -lt 900 ]; do \
+	  grep -q "TEST-RESULT" /tmp/rongos-board-full.log && break; \
+	  kill -0 $$QPID 2>/dev/null || break; \
+	  sleep 1; i=$$((i+1)); \
+	done; \
+	kill $$QPID 2>/dev/null || true; wait $$QPID 2>/dev/null || true
+	grep -q "TEST-RESULT pass board_boot" /tmp/rongos-board-full.log || (tail -80 /tmp/rongos-board-full.log; exit 1)
+	grep -q "rongos: model-disk ready (dev=data-partition)" /tmp/rongos-board-full.log || (tail -80 /tmp/rongos-board-full.log; exit 1)
+	grep -q "rongos: llama-server ready" /tmp/rongos-board-full.log || (tail -80 /tmp/rongos-board-full.log; exit 1)
+	echo "PASS board_boot 标准镜像 (/models 绑定挂载 + llama 日志路径)"
 
 # M4:双架构产物目录一并清(x86 build/ 与 arm64 build-aarch64/ 同生命周期)
 # M5:model-disk 产物也在 build*/ 下,clean 天然覆盖;clean-model-disk 是"只清模型盘"的精准入口
