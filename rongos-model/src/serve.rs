@@ -790,7 +790,14 @@ mod tests {
         std::fs::write(p.task_ready(), "8b\n").unwrap();
 
         let _sup = Supervisor::new(p.clone(), FakeSpawner::default(), FakeHealth::default());
-        let live_status = live.try_wait().unwrap().expect("活着的 llama-server 必须先被终止");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let live_status = loop {
+            if let Some(status) = live.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "活着的 llama-server 必须先被终止");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(live_status.code().is_none(), "活着的 llama-server 应被信号终止,实际退出状态: {live_status}");
         assert!(other.try_wait().unwrap().is_none(), "进程名不是 llama-server 的一个信号都不该收到");
         for f in [p.system_ready(), p.task_ready(), p.system_pid(), p.task_pid()] {
