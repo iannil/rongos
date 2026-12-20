@@ -57,8 +57,16 @@ fn full_m1_lifecycle() {
     // Task 8 裁定语义:对 Zombie 状态 agent kill 返回 Ok(无操作),而非 ESRCH/EINVAL
     librongos::kill(aid).unwrap();
     assert_eq!(librongos::info(aid).unwrap().state, abi::AgentState::Zombie, "kill 不得改变 Zombie 状态");
-    // proc 导出:Zombie 期间文件存在且内容正确
-    let ptext = std::fs::read_to_string(tmp.join("agents").join(aid.to_string())).unwrap();
+    // proc 导出:Zombie 期间文件存在且内容正确(后台导出线程异步刷盘,有界轮询)
+    let ppath = tmp.join("agents").join(aid.to_string());
+    let mut ptext = String::new();
+    for _ in 0..100 {
+        ptext = std::fs::read_to_string(&ppath).unwrap_or_default();
+        if ptext.contains("state=Zombie") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(ptext.contains("state=Zombie"), "proc 导出内容: {ptext}");
     assert!(ptext.contains("name=sleeper"));
 
