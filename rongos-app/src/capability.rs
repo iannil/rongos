@@ -63,9 +63,6 @@ impl CapabilityAuthorization {
             "sandbox_only" => Ok(Self::SandboxOnly),
             "gateway_only" => Ok(Self::GatewayOnly),
             "read_only" => Ok(Self::ReadOnly),
-            "required" => Ok(Self::Required),
-            "optional" => Ok(Self::Optional),
-            "prompt" => Ok(Self::Prompt),
             other => Err(AppError::UnknownCapabilityAuthorization {
                 level: other.to_string(),
             }),

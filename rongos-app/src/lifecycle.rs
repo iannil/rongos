@@ -1,5 +1,7 @@
 use crate::bundle::{Bundle, VerifiedBundle};
-use crate::capability::{ApprovalContext, CapabilityPolicy};
+use crate::capability::{
+    ApprovalContext, CapabilityAuthorization, CapabilityName, CapabilityPolicy,
+};
 use crate::error::AppError;
 use crate::paths::AppPaths;
 use crate::registry::{AppRecord, AppRegistry};
@@ -9,7 +11,10 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_JOURNAL_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpgradeResult {
@@ -255,7 +260,7 @@ impl Lifecycle {
         }
         let _ =
             verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
-        authorize_capabilities(&verified.manifest)?;
+        authorize_enabled_capabilities(&record, &verified.manifest)?;
         self.update_state(app_id, true, "enabled")
     }
 
@@ -564,6 +569,15 @@ impl Lifecycle {
             previous_verified.manifest.signature.as_ref(),
             &previous_verified.executable,
         )?;
+        let paths = paths_for_record(&current);
+        validate_mutable_paths(&self.root, &paths)?;
+        let service_units = authorized_services(&previous_verified, &paths)?;
+        let staged_config = stage_service_config(&paths.config, app_id, &service_units)?;
+        let config_backup = paths
+            .config
+            .with_file_name(format!(".{app_id}.config.previous"));
+        remove_path(&config_backup)?;
+        let had_config = paths.config.exists();
         let current_archive = versions.join(format!("{}.app", current.version));
         let journal_path = self.version_journal_path(app_id);
         if let Some(parent) = journal_path.parent() {
@@ -573,9 +587,9 @@ impl Lifecycle {
             record: current.clone(),
             current_bundle: current.bundle_path.clone(),
             old_archive: current_archive.clone(),
-            config_path: current.config_path.clone(),
-            config_backup: PathBuf::new(),
-            config_had_previous: true,
+            config_path: paths.config.clone(),
+            config_backup: config_backup.clone(),
+            config_had_previous: had_config,
         };
         let journal_bytes =
             serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
@@ -583,6 +597,17 @@ impl Lifecycle {
                 source,
             })?;
         write_durable(&journal_path, &journal_bytes)?;
+        if had_config {
+            fs::rename(&paths.config, &config_backup)
+                .map_err(|source| AppError::io(&paths.config, source))?;
+        }
+        if let Err(error) = fs::rename(&staged_config, &paths.config)
+            .map_err(|source| AppError::io(&paths.config, source))
+        {
+            restore_config(&paths.config, &config_backup, had_config);
+            remove_path(&journal_path)?;
+            return Err(error);
+        }
         remove_path(&current_archive)?;
         fs::rename(&current.bundle_path, &current_archive)
             .map_err(|source| AppError::io(&current.bundle_path, source))?;
@@ -592,6 +617,8 @@ impl Lifecycle {
         remove_path(&staged)?;
         if let Err(error) = copy_tree(&previous.1, &staged) {
             let _ = fs::rename(&current_archive, &current.bundle_path);
+            remove_path(&paths.config)?;
+            restore_config(&paths.config, &config_backup, had_config);
             return Err(error);
         }
         if let Err(error) = fs::rename(&staged, &current.bundle_path)
@@ -599,6 +626,8 @@ impl Lifecycle {
         {
             remove_path(&staged)?;
             let _ = fs::rename(&current_archive, &current.bundle_path);
+            remove_path(&paths.config)?;
+            restore_config(&paths.config, &config_backup, had_config);
             return Err(error);
         }
         let mut registry = match AppRegistry::load(&self.registry_path()) {
@@ -626,8 +655,11 @@ impl Lifecycle {
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
             remove_path(&current.bundle_path)?;
             let _ = fs::rename(&current_archive, &current.bundle_path);
+            remove_path(&paths.config)?;
+            restore_config(&paths.config, &config_backup, had_config);
             return Err(error);
         }
+        remove_path(&config_backup)?;
         remove_path(&journal_path)?;
         Ok(RollbackResult {
             app_id: app_id.to_string(),
@@ -853,19 +885,75 @@ fn ensure_installed(record: &AppRecord) -> Result<(), AppError> {
     Ok(())
 }
 
-fn authorize_capabilities(manifest: &crate::manifest::AppManifest) -> Result<(), AppError> {
-    let policy = CapabilityPolicy::from_manifest(manifest)?;
+fn validate_declared_capabilities(manifest: &crate::manifest::AppManifest) -> Result<(), AppError> {
     for grant in &manifest.capabilities {
-        policy.authorize(grant.name.as_str(), ApprovalContext::trusted_installation())?;
+        CapabilityName::parse(grant.name.as_str())?;
     }
     Ok(())
+}
+
+fn authorize_enabled_capabilities(
+    record: &AppRecord,
+    manifest: &crate::manifest::AppManifest,
+) -> Result<(), AppError> {
+    let policy = CapabilityPolicy::from_manifest(manifest)?;
+    let approvals = load_approvals(record)?;
+    for grant in &manifest.capabilities {
+        let context = match grant.authorization {
+            CapabilityAuthorization::Automatic => ApprovalContext::automatic_approved(),
+            CapabilityAuthorization::AdminApproval => {
+                if !approvals.contains(grant.name.as_str()) {
+                    return Err(AppError::CapabilityApprovalRequired {
+                        capability: grant.name.to_string(),
+                        level: "admin_approval".to_string(),
+                    });
+                }
+                ApprovalContext::admin_approved()
+            }
+            CapabilityAuthorization::GatewayOnly => {
+                if !approvals.contains(grant.name.as_str()) {
+                    return Err(AppError::CapabilityApprovalRequired {
+                        capability: grant.name.to_string(),
+                        level: "gateway_only".to_string(),
+                    });
+                }
+                ApprovalContext::via_gateway()
+            }
+            CapabilityAuthorization::ReadOnly => ApprovalContext::default(),
+            CapabilityAuthorization::UserConfirmation | CapabilityAuthorization::SandboxOnly => {
+                return Err(AppError::CapabilityApprovalRequired {
+                    capability: grant.name.to_string(),
+                    level: format!("{:?}", grant.authorization).to_ascii_lowercase(),
+                });
+            }
+            CapabilityAuthorization::Required
+            | CapabilityAuthorization::Optional
+            | CapabilityAuthorization::Prompt => {
+                return Err(AppError::UnknownCapabilityAuthorization {
+                    level: format!("{:?}", grant.authorization),
+                });
+            }
+        };
+        policy.authorize(grant.name.as_str(), context)?;
+    }
+    Ok(())
+}
+
+fn load_approvals(record: &AppRecord) -> Result<std::collections::BTreeSet<String>, AppError> {
+    let path = record.config_path.join("approvals.json");
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|source| AppError::RegistryParse { path, source }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(error) => Err(AppError::io(&path, error)),
+    }
 }
 
 fn authorized_services(
     bundle: &VerifiedBundle,
     paths: &AppPaths,
 ) -> Result<Vec<(String, String)>, AppError> {
-    authorize_capabilities(&bundle.manifest)?;
+    validate_declared_capabilities(&bundle.manifest)?;
     bundle
         .manifest
         .services
@@ -951,15 +1039,31 @@ fn write_health_diagnostics(
 }
 
 fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)
-        .map_err(|source| AppError::io(path, source))?;
-    file.write_all(bytes)
-        .map_err(|source| AppError::io(path, source))?;
-    file.sync_all().map_err(|source| AppError::io(path, source))
+    let sequence = NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(
+        ".{}.tmp-{}-{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("journal"),
+        std::process::id(),
+        sequence
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .map_err(|source| AppError::io(&temp, source))?;
+        file.write_all(bytes)
+            .map_err(|source| AppError::io(&temp, source))?;
+        file.sync_all()
+            .map_err(|source| AppError::io(&temp, source))?;
+        fs::rename(&temp, path).map_err(|source| AppError::io(path, source))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn write_marker(bundle: &Path) -> Result<(), AppError> {

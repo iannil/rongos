@@ -6,7 +6,6 @@ use std::fs;
 use std::path::Path;
 
 const GATEWAY_SOCKET_SOURCE: &str = "/run/rongos/gateway.sock";
-const GATEWAY_SOCKET_DESTINATION: &str = "/run/rongos-app/gateway.sock";
 
 #[derive(Debug, Default)]
 pub struct ServiceUnit;
@@ -55,7 +54,10 @@ impl ServiceUnit {
                 reason: "shell interpreters are not allowed".to_string(),
             });
         }
-        let executable_path = paths.bundle.join(executable.as_path());
+        let executable_path = Bundle::declared_executable_path(
+            &paths.bundle,
+            &executable.as_path().to_string_lossy(),
+        )?;
 
         let arguments = property_arguments(service)?;
         for argument in &arguments {
@@ -131,8 +133,11 @@ impl ServiceUnit {
         ));
 
         if gateway_only {
+            let gateway_destination = paths.runtime.join("gateway.sock");
             unit.push_str(&format!(
-                "RuntimeDirectory=rongos-app\nEnvironment=RONGOS_GATEWAY_SOCKET={GATEWAY_SOCKET_DESTINATION}\nRestrictAddressFamilies=AF_UNIX\nInaccessiblePaths=/run/rongos\nBindReadOnlyPaths={GATEWAY_SOCKET_SOURCE}:{GATEWAY_SOCKET_DESTINATION}\n"
+                "Environment=RONGOS_GATEWAY_SOCKET={}\nRestrictAddressFamilies=AF_UNIX\nInaccessiblePaths=/run/rongos\nBindReadOnlyPaths={GATEWAY_SOCKET_SOURCE}:{}\n",
+                gateway_destination.display(),
+                gateway_destination.display()
             ));
         } else {
             unit.push_str("RestrictAddressFamilies=AF_UNIX\n");

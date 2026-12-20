@@ -48,18 +48,22 @@ impl Bundle {
         Self::resolve_executable_path(&self.root, &self.manifest.main_executable)
     }
 
-    pub fn resolve_executable_path(root: &Path, declared: &str) -> Result<PathBuf, AppError> {
+    pub fn declared_executable_path(root: &Path, declared: &str) -> Result<PathBuf, AppError> {
         let declared = RelativePath::parse("RongOSMainExecutable", declared)?;
         let relative = if declared.as_path().starts_with("Contents") {
             declared.as_path().to_path_buf()
         } else {
             Path::new("Contents/MacOS").join(declared.as_path())
         };
-        let root = fs::canonicalize(root).map_err(|source| AppError::io(root, source))?;
-        let path = ensure_inside(
-            &root,
+        Ok(ensure_inside(
+            root,
             &RelativePath::parse("executable", &relative.to_string_lossy())?,
-        );
+        ))
+    }
+
+    pub fn resolve_executable_path(root: &Path, declared: &str) -> Result<PathBuf, AppError> {
+        let root = fs::canonicalize(root).map_err(|source| AppError::io(root, source))?;
+        let path = Self::declared_executable_path(&root, declared)?;
         if !path.is_file() {
             return Err(AppError::MissingExecutable { path });
         }
@@ -67,7 +71,7 @@ impl Bundle {
         if !resolved.starts_with(&root) {
             return Err(AppError::UnsafePath {
                 field: "RongOSMainExecutable".to_string(),
-                path: declared.as_path().to_string_lossy().into_owned(),
+                path: declared.to_string(),
             });
         }
         Ok(resolved)

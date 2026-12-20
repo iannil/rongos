@@ -72,6 +72,7 @@ impl AppManifest {
                 field: "CFBundleVersion".to_string(),
             })?
             .to_string();
+        validate_version(&version)?;
         let package_type = required_string(dictionary, "CFBundlePackageType")?;
         if package_type != "APPL" && package_type != "RAPP" {
             return Err(AppError::UnsupportedPackageType {
@@ -112,6 +113,22 @@ impl AppManifest {
             signature: optional_string(dictionary, "RongOSSignature")?,
         })
     }
+}
+
+fn validate_version(version: &str) -> Result<(), AppError> {
+    if version.is_empty()
+        || version == "."
+        || version == ".."
+        || version
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+    {
+        return Err(AppError::InvalidField {
+            field: "CFBundleVersion".to_string(),
+            reason: "version must be a safe single path component".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn required_string(dictionary: &Dictionary, field: &str) -> Result<String, AppError> {

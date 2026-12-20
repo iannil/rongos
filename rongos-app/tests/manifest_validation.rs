@@ -56,7 +56,7 @@ fn opens_and_verifies_a_valid_application_bundle() {
     let root = temp_bundle(
         "valid.app",
         &valid_plist(
-            r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>filesystem.read</string><key>authorization</key><string>required</string></dict></array>
+            r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>filesystem.read</string><key>authorization</key><string>read_only</string></dict></array>
 <key>RongOSContentDigest</key><dict><key>Contents/MacOS/app</key><string>3514cf816e5407a39cb7a1c1e1243f176dda121e06398a8934edb1dc426b0b34</string></dict>"#,
         ),
         b"ignored",
@@ -112,6 +112,21 @@ fn requires_cfbundleversion_even_when_short_version_exists() {
     );
     let error = Bundle::open(&root).unwrap_err();
     assert!(matches!(error, AppError::MissingField { field } if field == "CFBundleVersion"));
+    remove(&root);
+}
+
+#[test]
+fn rejects_path_traversal_in_cfbundleversion() {
+    let root = temp_bundle(
+        "unsafe-version.app",
+        &valid_plist("").replace(
+            "<key>CFBundleVersion</key><string>1.2.3</string>",
+            "<key>CFBundleVersion</key><string>../escape</string>",
+        ),
+        b"app",
+    );
+    let error = Bundle::open(&root).unwrap_err();
+    assert!(matches!(error, AppError::InvalidField { field, .. } if field == "CFBundleVersion"));
     remove(&root);
 }
 
@@ -174,8 +189,8 @@ fn rejects_duplicate_capabilities() {
         "duplicate-capability.app",
         &valid_plist(
             r#"<key>RongOSCapabilities</key><array>
-<dict><key>name</key><string>network.client</string><key>authorization</key><string>optional</string></dict>
-<dict><key>name</key><string>network.client</string><key>authorization</key><string>required</string></dict>
+<dict><key>name</key><string>network.client</string><key>authorization</key><string>read_only</string></dict>
+<dict><key>name</key><string>network.client</string><key>authorization</key><string>read_only</string></dict>
 </array>"#,
         ),
         b"app",

@@ -106,6 +106,24 @@ fn enable_reverifies_the_bundle_before_changing_state() {
 }
 
 #[test]
+fn enable_requires_persisted_admin_approval() {
+    let root = root("admin-approval");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    add_manifest_fields(
+        &bundle_path,
+        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>network.external</string><key>authorization</key><string>admin_approval</string></dict></array>"#,
+    );
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    assert!(matches!(
+        lifecycle.enable(&record.app_id),
+        Err(rongos_app::AppError::CapabilityApprovalRequired { .. })
+    ));
+    cleanup(&root);
+}
+
+#[test]
 fn trusted_installation_context_allows_declared_automatic_capability() {
     let root = root("trusted-capability");
     let bundle_path = bundle(&root, "1.0.0", None);

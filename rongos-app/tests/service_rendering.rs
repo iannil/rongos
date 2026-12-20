@@ -114,14 +114,18 @@ fn gateway_capability_exposes_only_the_gateway_socket() {
     assert!(unit.contains("After=local-fs.target rongos-gateway.service"));
     assert!(unit.contains("Requires=rongos-gateway.service"));
     assert!(!unit.contains("ConditionPathExists=/run/rongos/gateway.sock"));
-    assert!(unit.contains("RuntimeDirectory=rongos-app"));
-    assert!(unit.contains("Environment=RONGOS_GATEWAY_SOCKET=/run/rongos-app/gateway.sock"));
+    assert!(unit.contains(&format!(
+        "Environment=RONGOS_GATEWAY_SOCKET={}/gateway.sock",
+        paths.runtime.display()
+    )));
     assert!(unit.contains("RestrictAddressFamilies=AF_UNIX"));
     assert!(unit.contains("InaccessiblePaths=/run/rongos"));
-    assert!(
-        unit.contains("BindReadOnlyPaths=/run/rongos/gateway.sock:/run/rongos-app/gateway.sock")
-    );
+    assert!(unit.contains(&format!(
+        "BindReadOnlyPaths=/run/rongos/gateway.sock:{}/gateway.sock",
+        paths.runtime.display()
+    )));
     assert!(!unit.contains("BindReadOnlyPaths=/run/rongos/gateway.sock\n"));
+    assert!(!unit.contains("/run/rongos-app/gateway.sock"));
     assert!(!unit.contains("BindPaths="));
     let writable_paths = unit
         .lines()
