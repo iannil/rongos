@@ -837,11 +837,26 @@ mod tests {
             remote_configured: true,
         }
     }
+    /// 每次调用一个独立的临时目录:同名目录会被后面的调用 remove_dir_all 掉,
+    /// 两个测试并行时表现为随机红(F-4 那类竞态)。
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("gw-{tag}-{}", std::process::id()));
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("gw-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn tmp_dir_is_unique_per_call() {
+        let a = tmp_dir("x");
+        let b = tmp_dir("x");
+        assert_ne!(a, b, "同一 tag 连续两次调用应得到不同目录");
+        assert!(a.is_dir() && b.is_dir(), "两个目录都应存在:{} / {}", a.display(), b.display());
+        std::fs::remove_dir_all(&a).ok();
+        std::fs::remove_dir_all(&b).ok();
     }
 
     #[test]
@@ -1160,10 +1175,9 @@ mod tests {
 
     /// 跑一笔 aid=1 的 LlmCall(余额 1000),返回 (响应, meta, 账本里记下的上游)。
     fn run_route(cfg: &Config, remote: &ExtFn, local: &ExtFn) -> (GatewayResponse, CallMeta, Option<String>) {
-        // 每次调用一个独立的临时目录:两个测试并行时共用 /tmp/gw-route-<pid> 会互相删掉对方的 agents/1,
-        // 身份反查失败返回 EPERM,表现为随机红。
-        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let d = tmp_dir(&format!("route-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        // 每次调用一个独立的临时目录(tmp_dir 自带每调用序号):两个测试并行时共用同一个目录会互相
+        // 删掉对方的 agents/1,身份反查失败返回 EPERM,表现为随机红。
+        let d = tmp_dir("route");
         let agents = d.join("agents");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(agents.join("1"), "aid=1\nparent=0\nname=x\nstate=Running\npid=3001\n").unwrap();

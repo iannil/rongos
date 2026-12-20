@@ -109,8 +109,8 @@ fn install_sighup() -> Option<i32> {
     Some(fds[0])
 }
 
-/// 重载线程:每次被 SIGHUP 唤醒就重读 env 文件、装配新配置、原子替换。
-fn spawn_reloader(slot: Arc<ConfigSlot>, read_fd: i32) {
+/// 重载线程:每次被 SIGHUP 唤醒就重读 env 文件、装配新配置、原子替换并复位熔断器。
+fn spawn_reloader(slot: Arc<ConfigSlot>, read_fd: i32, breaker: Arc<upstream::CircuitBreaker>) {
     std::thread::spawn(move || loop {
         let mut buf = [0u8; 64];
         let n = unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
@@ -124,9 +124,24 @@ fn spawn_reloader(slot: Arc<ConfigSlot>, read_fd: i32) {
             return;
         }
         let cfg = config::load_config();
+        warn_if_no_key(&cfg);
         eprintln!("{}", route_line(&cfg));
-        slot.store(cfg);
+        apply_reload(&slot, &breaker, cfg);
     });
+}
+
+/// 换配置 + 复位熔断器这一对动作(重载线程与单测共用):
+/// 换上的上游地址 / 密钥可能已变,旧失败不再算数。
+fn apply_reload(slot: &ConfigSlot, breaker: &upstream::CircuitBreaker, cfg: Config) {
+    slot.store(cfg);
+    breaker.reset();
+}
+
+/// 启动与每次重载后:上游是 https 却没有 key,外网调用不可用。
+fn warn_if_no_key(cfg: &Config) {
+    if cfg.upstream_url.starts_with("https://") && cfg.api_key.is_none() {
+        eprintln!("gateway: 未配置上游 API Key(RONGOS_LLM_KEY_FILE/RONGOS_ANTHROPIC_KEY_FILE),外网 LLM 调用不可用");
+    }
 }
 
 /// 把自己的 pid 写到 RONGOS_LLM_PID_FILE(缺省 /run/rongos/gateway.pid);rongos-model 靠它发 SIGHUP。
@@ -201,8 +216,10 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
     }
     // 线 2:先装 SIGHUP 与重载线程、写 pid 文件,再 bind
     let slot = Arc::new(ConfigSlot::new(cfg));
+    // 熔断器先于重载线程建好:重载线程换完配置要把它复位
+    let breaker = Arc::new(upstream::CircuitBreaker::default_production());
     if let Some(read_fd) = install_sighup() {
-        spawn_reloader(slot.clone(), read_fd);
+        spawn_reloader(slot.clone(), read_fd, breaker.clone());
     }
     write_pid_file();
     let c = slot.load();
@@ -216,9 +233,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
     }
-    if c.upstream_url.starts_with("https://") && c.api_key.is_none() {
-        eprintln!("gateway: 未配置上游 API Key(RONGOS_LLM_KEY_FILE/RONGOS_ANTHROPIC_KEY_FILE),外网 LLM 调用不可用");
-    }
+    warn_if_no_key(&c);
     println!(
         "gateway ready (provider={:?}, upstream={}, model={}, max_conns={MAX_CONCURRENT_CONNS})",
         c.provider, c.upstream_url, c.model
@@ -227,7 +242,6 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
 
     let ledger = Arc::new(Mutex::new(ledger::load(ledger_path)));
     let streams = Arc::new(ledger::StreamRegistry::default());
-    let breaker = Arc::new(upstream::CircuitBreaker::default_production());
     let metrics = Arc::new(telemetry::GatewayMetrics::default());
     let audit = Arc::new(telemetry::AuditLogger::from_env());
     if let Ok(addr) = std::env::var("RONGOS_GATEWAY_METRICS_ADDR") {
@@ -415,4 +429,29 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::Route;
+    use std::time::Duration;
+
+    #[test]
+    fn apply_reload_swaps_the_config_and_resets_the_breaker() {
+        let env = |_k: &str| -> Option<String> { None };
+        let cfg_a = config::load_from(&config::FileConfig::default(), &env);
+        let cfg_b = config::load_from(&config::FileConfig::parse("RONGOS_LLM_ROUTE=local-only\n"), &env);
+        assert_eq!(cfg_a.route, Route::RemoteOnly);
+        assert_eq!(cfg_b.route, Route::LocalOnly);
+
+        let slot = ConfigSlot::new(cfg_a);
+        let breaker = upstream::CircuitBreaker::new(1, Duration::from_secs(30));
+        breaker.record_failure();
+        assert!(!breaker.allow(), "阈值 1:一次失败即熔断");
+
+        apply_reload(&slot, &breaker, cfg_b);
+        assert_eq!(slot.load().route, Route::LocalOnly, "重载后生效的应是新配置");
+        assert!(breaker.allow(), "重载后熔断器应复位");
+    }
 }

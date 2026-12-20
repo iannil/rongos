@@ -93,6 +93,12 @@ impl CircuitBreaker {
             BreakerPhase::Open { .. } => {}
         }
     }
+
+    /// 配置热重载后调用:回到 Closed、失败计数清零。
+    /// 重载意味着上游地址 / 密钥可能已变,旧失败不再算数。
+    pub fn reset(&self) {
+        *self.phase.lock().unwrap() = BreakerPhase::Closed { failures: 0 };
+    }
 }
 
 /// 判定上游错误是否属于可重试的瞬态错误(429/5xx/网络超时);
@@ -1152,6 +1158,31 @@ mod tests {
         assert!(!cb.allow(), "HalfOpen 期间拒绝并发探测");
         cb.record_success();
         assert!(cb.allow(), "探测成功恢复 Closed");
+    }
+
+    #[test]
+    fn reset_closes_an_open_or_half_open_breaker() {
+        // Open:重载后回到 Closed
+        let cb = CircuitBreaker::new(2, Duration::from_secs(30));
+        cb.record_failure();
+        cb.record_failure();
+        assert!(!cb.allow(), "2 次失败应熔断");
+        cb.reset();
+        assert!(cb.allow(), "重载后应回到 Closed");
+        cb.record_failure();
+        assert!(cb.allow(), "失败计数应清零,1 次失败未达阈值");
+
+        // HalfOpen:重载后同样回到 Closed
+        let ho = CircuitBreaker::new(2, Duration::from_millis(10));
+        ho.record_failure();
+        ho.record_failure();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(ho.allow(), "冷却后进入 HalfOpen 放行单次探测");
+        assert!(!ho.allow(), "HalfOpen 期间拒绝并发探测");
+        ho.reset();
+        assert!(ho.allow(), "重载后应回到 Closed");
+        ho.record_failure();
+        assert!(ho.allow(), "失败计数应清零,1 次失败未达阈值");
     }
 
     #[test]
