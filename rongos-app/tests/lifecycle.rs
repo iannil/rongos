@@ -146,6 +146,70 @@ fn failed_reinstall_preserves_existing_mutable_directories() {
 }
 
 #[test]
+fn failed_directory_creation_does_not_remove_preexisting_siblings() {
+    let root = root("reinstall-partial");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    let paths = rongos_app::AppPaths::for_id(&root, &record.app_id).unwrap();
+    fs::create_dir_all(&paths.data).unwrap();
+    fs::write(paths.data.join("sentinel"), b"keep").unwrap();
+    fs::create_dir_all(&paths.config).unwrap();
+    fs::create_dir_all(paths.cache.parent().unwrap()).unwrap();
+    fs::write(&paths.cache, b"blocking-file").unwrap();
+
+    assert!(lifecycle.install(&record.app_id).is_err());
+    assert!(paths.data.is_dir());
+    assert_eq!(fs::read(paths.data.join("sentinel")).unwrap(), b"keep");
+    assert!(paths.config.is_dir());
+    assert!(paths.cache.is_file());
+    cleanup(&root);
+}
+
+#[test]
+fn existing_mutable_files_are_rejected_without_mutating_them() {
+    let root = root("file-path");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    let paths = rongos_app::AppPaths::for_id(&root, &record.app_id).unwrap();
+    fs::create_dir_all(paths.data.parent().unwrap()).unwrap();
+    fs::write(&paths.data, b"data-file").unwrap();
+
+    let error = lifecycle.install(&record.app_id).unwrap_err();
+    assert!(
+        matches!(error, rongos_app::AppError::InvalidField { field, .. } if field == "data_path")
+    );
+    assert_eq!(fs::read(paths.data).unwrap(), b"data-file");
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_mutable_symlinks_are_rejected() {
+    use std::os::unix::fs::symlink;
+    let root = root("symlink-path");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    let paths = rongos_app::AppPaths::for_id(&root, &record.app_id).unwrap();
+    let target = root.join("outside-data");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(paths.data.parent().unwrap()).unwrap();
+    symlink(&target, &paths.data).unwrap();
+
+    let error = lifecycle.install(&record.app_id).unwrap_err();
+    assert!(
+        matches!(error, rongos_app::AppError::InvalidField { field, .. } if field == "data_path")
+    );
+    assert!(fs::symlink_metadata(&paths.data)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    cleanup(&root);
+}
+
+#[test]
 fn remove_restores_the_bundle_when_registry_commit_cannot_load() {
     let root = root("remove-recovery");
     let bundle_path = bundle(&root, "1.0.0", None);

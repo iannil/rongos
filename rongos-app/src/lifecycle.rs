@@ -135,19 +135,14 @@ impl Lifecycle {
             });
         }
         let paths = paths_for_record(&record);
+        validate_mutable_paths(&paths)?;
         let mutable_paths = [
             paths.data.clone(),
             paths.cache.clone(),
             paths.log.clone(),
             paths.runtime.clone(),
         ];
-        let created = match create_directories(&mutable_paths) {
-            Ok(created) => created,
-            Err(error) => {
-                cleanup_new_directories(&mutable_paths);
-                return Err(error);
-            }
-        };
+        let created = create_directories(&mutable_paths)?;
         let service_units = match authorized_services(&verified, &paths) {
             Ok(units) => units,
             Err(error) => {
@@ -254,12 +249,20 @@ impl Lifecycle {
     pub fn remove(&self, app_id: &str) -> Result<(), AppError> {
         let record = self.record(app_id)?;
         let paths = paths_for_record(&record);
+        validate_mutable_paths(&paths)?;
         let transaction = self
             .root
             .join("Applications")
             .join(format!(".{app_id}.removing"));
         remove_path(&transaction)?;
         fs::create_dir_all(&transaction).map_err(|source| AppError::io(&transaction, source))?;
+        let journal = transaction.join("record.json");
+        let record_bytes =
+            serde_json::to_vec(&record).map_err(|source| AppError::RegistrySerialize {
+                path: journal.clone(),
+                source,
+            })?;
+        fs::write(&journal, record_bytes).map_err(|source| AppError::io(&journal, source))?;
         let movable = [
             ("bundle", paths.bundle.as_path()),
             ("config", paths.config.as_path()),
@@ -295,7 +298,15 @@ impl Lifecycle {
             let _ = remove_path(&transaction);
             return Err(error);
         }
-        remove_path(&transaction)
+        if let Err(cleanup_error) = remove_path(&transaction) {
+            let mut recovery = self.load_registry()?;
+            if !recovery.apps.contains_key(app_id) {
+                recovery.register(record.clone())?;
+                recovery.save_atomic(&self.registry_path())?;
+            }
+            return Err(cleanup_error);
+        }
+        Ok(())
     }
 
     pub fn upgrade(&self, bundle_path: &Path) -> Result<UpgradeResult, AppError> {
@@ -305,6 +316,7 @@ impl Lifecycle {
         let old = self.record(&app_id)?;
         ensure_installed(&old)?;
         let paths = paths_for_record(&old);
+        validate_mutable_paths(&paths)?;
         let incoming_digest = executable_digest(&verified.executable)?;
         let service_units = authorized_services(&verified, &paths)?;
         let _ = create_directories(std::slice::from_ref(&paths.log))?;
@@ -674,11 +686,40 @@ fn write_marker(bundle: &Path) -> Result<(), AppError> {
     fs::write(&marker, b"failed health check").map_err(|source| AppError::io(marker, source))
 }
 
+fn validate_mutable_paths(paths: &AppPaths) -> Result<(), AppError> {
+    for (field, path) in [
+        ("data_path", &paths.data),
+        ("config_path", &paths.config),
+        ("cache_path", &paths.cache),
+        ("log_path", &paths.log),
+        ("runtime_path", &paths.runtime),
+    ] {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(AppError::InvalidField {
+                        field: field.to_string(),
+                        reason: "mutable application path must be a directory".to_string(),
+                    });
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(AppError::io(path, error)),
+        }
+    }
+    Ok(())
+}
+
 fn create_directories(paths: &[PathBuf]) -> Result<Vec<PathBuf>, AppError> {
     let mut created = Vec::new();
     for path in paths {
         if !path.exists() {
-            fs::create_dir_all(path).map_err(|source| AppError::io(path, source))?;
+            if let Err(error) =
+                fs::create_dir_all(path).map_err(|source| AppError::io(path, source))
+            {
+                cleanup_new_directories(&created);
+                return Err(error);
+            }
             created.push(path.clone());
         }
     }
