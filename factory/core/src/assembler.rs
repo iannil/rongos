@@ -206,18 +206,48 @@ pub fn assemble(
                     src.id
                 )));
             }
-            let hook = dst.join("hook.sh");
-            if hook.is_file() {
+            // 若构件携带 component-dsl.toml,强制做 DSL 契约校验并以声明的 entrypoint 为入口(兼容无 DSL 的旧构件)
+            let entry_rel = {
+                let dsl_path = dst.join("component-dsl.toml");
+                if dsl_path.is_file() {
+                    let raw = std::fs::read_to_string(&dsl_path).map_err(|e| {
+                        AssemblyError::Invalid(format!("读取 component-dsl.toml 失败 ({}): {e}", src.id))
+                    })?;
+                    let dsl = crate::dsl::ComponentDsl::parse_toml(&raw).map_err(|e| {
+                        AssemblyError::Invalid(format!("构件 {} DSL 校验失败: {e}", src.id))
+                    })?;
+                    if dsl.metadata.id != src.id {
+                        return Err(AssemblyError::Invalid(format!(
+                            "构件 {} 的 component-dsl.toml metadata.id={} 与资产 ID 不一致",
+                            src.id, dsl.metadata.id
+                        )));
+                    }
+                    let ep = dst.join(&dsl.behaviors.entrypoint);
+                    if !ep.is_file() {
+                        return Err(AssemblyError::Invalid(format!(
+                            "构件 {} 的 DSL entrypoint 不存在: {}",
+                            src.id, dsl.behaviors.entrypoint
+                        )));
+                    }
+                    Some(dsl.behaviors.entrypoint)
+                } else if dst.join("hook.sh").is_file() {
+                    Some("hook.sh".to_string())
+                } else {
+                    None
+                }
+            };
+            if let Some(rel) = entry_rel {
+                let hook = dst.join(&rel);
                 std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).map_err(
                     |e| {
                         AssemblyError::Invalid(format!(
-                            "设置 hook.sh 可执行权限失败 ({}): {e}",
+                            "设置 {rel} 可执行权限失败 ({}): {e}",
                             hook.display()
                         ))
                     },
                 )?;
                 run_script.push_str(&format!(
-                    "sh \"$DIR/components/{}/hook.sh\" \"$MODE\"\n",
+                    "sh \"$DIR/components/{}/{rel}\" \"$MODE\"\n",
                     src.id
                 ));
             } else {

@@ -319,3 +319,108 @@ fn dist_root_symlink_is_rejected_and_nothing_is_written_through_it() {
     assert_eq!(entries, vec!["victim".to_string()], "不得经符号链接写出任何条目");
     let _ = std::fs::remove_dir_all(&e.dir);
 }
+
+#[test]
+fn component_dsl_valid_custom_entrypoint_is_wired_into_run_sh() {
+    let mut e = new_env("dsl-ok");
+    let dir = e.shared.join("components").join("biz-sensor");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("entry.sh"), "#!/bin/sh\necho dsl_ok\n").unwrap();
+    std::fs::write(
+        dir.join("component-dsl.toml"),
+        r#"
+[metadata]
+id = "biz-sensor"
+name = "传感器构件"
+version = "1.0.0"
+
+[behaviors]
+entrypoint = "entry.sh"
+"#,
+    )
+    .unwrap();
+    promote(&mut e, "biz-sensor");
+
+    let res = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap();
+    let run = std::fs::read_to_string(PathBuf::from(&res.output_dir).join("run.sh")).unwrap();
+    assert!(
+        run.contains("sh \"$DIR/components/biz-sensor/entry.sh\" \"$MODE\""),
+        "{run}"
+    );
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn component_dsl_mismatch_traversal_and_missing_entrypoint_are_rejected() {
+    // metadata.id 与资产 ID 不一致
+    let mut e = new_env("dsl-mismatch");
+    let dir = e.shared.join("components").join("biz-sensor");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hook.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        dir.join("component-dsl.toml"),
+        r#"
+[metadata]
+id = "other-id"
+name = "传感器构件"
+version = "1.0.0"
+
+[behaviors]
+entrypoint = "hook.sh"
+"#,
+    )
+    .unwrap();
+    promote(&mut e, "biz-sensor");
+    let err = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap_err();
+    assert!(is_invalid(err), "metadata.id 不一致必须被拒");
+    assert!(!e.dist.join("edge-iot-hub").exists());
+    let _ = std::fs::remove_dir_all(&e.dir);
+
+    // entrypoint 路径穿越
+    let mut e = new_env("dsl-traversal");
+    let dir = e.shared.join("components").join("biz-sensor");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hook.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        dir.join("component-dsl.toml"),
+        r#"
+[metadata]
+id = "biz-sensor"
+name = "传感器构件"
+version = "1.0.0"
+
+[behaviors]
+entrypoint = "../evil.sh"
+"#,
+    )
+    .unwrap();
+    promote(&mut e, "biz-sensor");
+    let err = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap_err();
+    assert!(is_invalid(err), "entrypoint 路径穿越必须被拒");
+    assert!(!e.dist.join("edge-iot-hub").exists());
+    let _ = std::fs::remove_dir_all(&e.dir);
+
+    // entrypoint 声明的文件不存在
+    let mut e = new_env("dsl-missing");
+    let dir = e.shared.join("components").join("biz-sensor");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hook.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        dir.join("component-dsl.toml"),
+        r#"
+[metadata]
+id = "biz-sensor"
+name = "传感器构件"
+version = "1.0.0"
+
+[behaviors]
+entrypoint = "absent.sh"
+"#,
+    )
+    .unwrap();
+    promote(&mut e, "biz-sensor");
+    let err = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap_err();
+    assert!(is_invalid(err), "entrypoint 文件缺失必须被拒");
+    assert!(!e.dist.join("edge-iot-hub").exists());
+    let _ = std::fs::remove_dir_all(&e.dir);
+}

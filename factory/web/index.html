@@ -110,7 +110,20 @@
           <option value="local-only">local-only（仅本地）</option>
         </select>
         <button onclick="setModelRoute()">切换路由</button>
+        <select id="md-use">
+          <option value="8b">8b（任务档）</option>
+          <option value="30b">30b（任务档）</option>
+          <option value="test">test（测试档）</option>
+          <option value="none">停用任务槽</option>
+        </select>
+        <button class="secondary" onclick="useModelTier()">换档</button>
         <button class="secondary" onclick="refreshModels()">刷新状态</button>
+      </div>
+      <div class="form-row">
+        <select id="up-provider"><option value="openai">openai</option><option value="anthropic">anthropic</option></select>
+        <input id="up-url" placeholder="https://api.deepseek.com/v1/chat/completions" style="flex:1" />
+        <input id="up-model" placeholder="deepseek-chat" style="width:140px" />
+        <button class="secondary" onclick="setModelUpstream()">保存上游</button>
       </div>
       <pre id="md-out">点击“刷新大盘”查看本地槽位、路由、外网状态与硬件余量（不回显密钥）。</pre>
     </div>
@@ -209,6 +222,22 @@ async function setModelRoute() {
   const res = await api('/api/v1/models/route', 'POST', { route });
   if (res.Err) alert('失败: ' + res.Err.message);
   else alert('已请求切换路由为 ' + route + ' (exit=' + res.exit_code + ')');
+  await refreshModels();
+}
+async function useModelTier() {
+  const id = document.getElementById('md-use').value;
+  const res = await api('/api/v1/models/use', 'POST', { id });
+  if (res.Err) alert('失败: ' + res.Err.message);
+  else alert('已请求切换任务档为 ' + id + ' (exit=' + res.exit_code + ')');
+  await refreshModels();
+}
+async function setModelUpstream() {
+  const provider = document.getElementById('up-provider').value;
+  const url = document.getElementById('up-url').value.trim();
+  const model = document.getElementById('up-model').value.trim();
+  const res = await api('/api/v1/models/upstream', 'POST', { provider, url, model });
+  if (res.Err) alert('失败: ' + res.Err.message);
+  else alert('已更新上游配置 (exit=' + res.exit_code + '，密钥文件未改动)');
   await refreshModels();
 }
 async function createSpace() {

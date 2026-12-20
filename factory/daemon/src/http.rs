@@ -19,6 +19,38 @@ use std::time::Duration;
 
 const PORTAL_HTML: &str = include_str!("../../web/index.html");
 const VALID_MODEL_ROUTES: &[&str] = &["remote-first", "remote-only", "local-first", "local-only"];
+const VALID_TASK_MODELS: &[&str] = &["8b", "30b", "test", "none"];
+
+fn parse_model_use(body: &str) -> Result<&'static str, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("模型切换 JSON 非法: {e}"))?;
+    let id = v["id"]
+        .as_str()
+        .ok_or_else(|| "缺少字符串字段 id".to_string())?;
+    VALID_TASK_MODELS
+        .iter()
+        .copied()
+        .find(|m| *m == id)
+        .ok_or_else(|| format!("非法模型档位 {id:?}（仅允许 8b/30b/test/none）"))
+}
+
+fn parse_model_upstream(body: &str) -> Result<(String, String, String), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("上游配置 JSON 非法: {e}"))?;
+    let provider = v["provider"].as_str().unwrap_or("").trim();
+    if provider != "openai" && provider != "anthropic" {
+        return Err(format!("非法 provider {provider:?}（仅允许 openai/anthropic）"));
+    }
+    let url = v["url"].as_str().unwrap_or("").trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains(char::is_whitespace) {
+        return Err(format!("非法上游地址 {url:?}"));
+    }
+    let model = v["model"].as_str().unwrap_or("").trim();
+    if model.is_empty() || model.len() > 128 || model.contains(char::is_whitespace) {
+        return Err(format!("非法模型名 {model:?}"));
+    }
+    Ok((provider.to_string(), url.to_string(), model.to_string()))
+}
 
 /// 解析并白名单校验模型路由设置请求体（绝不透传任意命令行参数）。
 fn parse_model_route(body: &str) -> Result<&'static str, String> {
@@ -454,6 +486,122 @@ where
                         write_http(&mut s, "200 OK", "application/json", &payload);
                         return;
                     }
+                    ("POST", "/api/v1/models/use") => {
+                        let role = match svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                            Ok((_actor, role)) => role,
+                            Err(msg) => {
+                                let halted = svc.lock().unwrap().is_halted();
+                                let err_body = serde_json::json!({ "error": msg }).to_string();
+                                write_http(
+                                    &mut s,
+                                    if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
+                                    "application/json",
+                                    &err_body,
+                                );
+                                exit_if_halted(&svc);
+                                return;
+                            }
+                        };
+                        if role != factory_core::governance::ActorRole::Admin {
+                            write_http(
+                                &mut s,
+                                "403 Forbidden",
+                                "application/json",
+                                "{\"Err\":{\"code\":1,\"message\":\"仅 Admin 可切换任务模型\"}}",
+                            );
+                            return;
+                        }
+                        let id = match parse_model_use(&body) {
+                            Ok(i) => i,
+                            Err(msg) => {
+                                let err_body = serde_json::json!({ "Err": { "code": abi::EINVAL, "message": msg } }).to_string();
+                                write_http(&mut s, "400 Bad Request", "application/json", &err_body);
+                                return;
+                            }
+                        };
+                        let bin = rongos_model_bin();
+                        let arg = if id == "none" { "--none" } else { id };
+                        match std::process::Command::new(&bin).args(["use", arg]).output() {
+                            Ok(o) => {
+                                let code = o.status.code().unwrap_or(-1);
+                                let ok = o.status.success() || code == 5;
+                                let payload = serde_json::json!({
+                                    "ok": ok,
+                                    "id": id,
+                                    "exit_code": code,
+                                    "stdout": String::from_utf8_lossy(&o.stdout).trim(),
+                                    "stderr": String::from_utf8_lossy(&o.stderr).trim(),
+                                })
+                                .to_string();
+                                write_http(&mut s, if ok { "200 OK" } else { "500 Internal Server Error" }, "application/json", &payload);
+                            }
+                            Err(e) => {
+                                let err_body = serde_json::json!({ "Err": { "code": abi::EIO, "message": format!("无法调用 {bin}: {e}") } }).to_string();
+                                write_http(&mut s, "503 Service Unavailable", "application/json", &err_body);
+                            }
+                        }
+                        return;
+                    }
+                    ("POST", "/api/v1/models/upstream") => {
+                        let role = match svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                            Ok((_actor, role)) => role,
+                            Err(msg) => {
+                                let halted = svc.lock().unwrap().is_halted();
+                                let err_body = serde_json::json!({ "error": msg }).to_string();
+                                write_http(
+                                    &mut s,
+                                    if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
+                                    "application/json",
+                                    &err_body,
+                                );
+                                exit_if_halted(&svc);
+                                return;
+                            }
+                        };
+                        if role != factory_core::governance::ActorRole::Admin {
+                            write_http(
+                                &mut s,
+                                "403 Forbidden",
+                                "application/json",
+                                "{\"Err\":{\"code\":1,\"message\":\"仅 Admin 可配置外网上游\"}}",
+                            );
+                            return;
+                        }
+                        let (provider, url, model) = match parse_model_upstream(&body) {
+                            Ok(t) => t,
+                            Err(msg) => {
+                                let err_body = serde_json::json!({ "Err": { "code": abi::EINVAL, "message": msg } }).to_string();
+                                write_http(&mut s, "400 Bad Request", "application/json", &err_body);
+                                return;
+                            }
+                        };
+                        let bin = rongos_model_bin();
+                        match std::process::Command::new(&bin)
+                            .args(["upstream", "set", "--provider", &provider, "--url", &url, "--model", &model])
+                            .output()
+                        {
+                            Ok(o) => {
+                                let code = o.status.code().unwrap_or(-1);
+                                let ok = o.status.success() || code == 5;
+                                let payload = serde_json::json!({
+                                    "ok": ok,
+                                    "provider": provider,
+                                    "url": url,
+                                    "model": model,
+                                    "exit_code": code,
+                                    "stdout": String::from_utf8_lossy(&o.stdout).trim(),
+                                    "stderr": String::from_utf8_lossy(&o.stderr).trim(),
+                                })
+                                .to_string();
+                                write_http(&mut s, if ok { "200 OK" } else { "500 Internal Server Error" }, "application/json", &payload);
+                            }
+                            Err(e) => {
+                                let err_body = serde_json::json!({ "Err": { "code": abi::EIO, "message": format!("无法调用 {bin}: {e}") } }).to_string();
+                                write_http(&mut s, "503 Service Unavailable", "application/json", &err_body);
+                            }
+                        }
+                        return;
+                    }
                     ("POST", "/api/v1/models/route") => {
                         let role = match svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
                             Ok((_actor, role)) => role,
@@ -603,7 +751,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback, parse_budget_request, parse_model_route, read_http, status_for_resp, ReadError, PORTAL_HTML};
+    use super::{is_loopback, parse_budget_request, parse_model_route, parse_model_upstream, parse_model_use, read_http, status_for_resp, ReadError, PORTAL_HTML};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
@@ -621,6 +769,16 @@ mod tests {
         ] {
             assert!(parse_model_route(bad).is_err(), "{bad}");
         }
+        assert_eq!(parse_model_use(r#"{"id":"8b"}"#).unwrap(), "8b");
+        assert_eq!(parse_model_use(r#"{"id":"none"}"#).unwrap(), "none");
+        assert!(parse_model_use(r#"{"id":"8b;rm"}"#).is_err());
+        let (p, u, m) = parse_model_upstream(
+            r#"{"provider":"openai","url":"https://api.deepseek.com/v1/chat/completions","model":"deepseek-chat"}"#,
+        )
+        .unwrap();
+        assert_eq!((p.as_str(), u.as_str(), m.as_str()), ("openai", "https://api.deepseek.com/v1/chat/completions", "deepseek-chat"));
+        assert!(parse_model_upstream(r#"{"provider":"evil","url":"https://x","model":"m"}"#).is_err());
+        assert!(parse_model_upstream(r#"{"provider":"openai","url":"file:///etc/passwd","model":"m"}"#).is_err());
     }
 
     #[test]

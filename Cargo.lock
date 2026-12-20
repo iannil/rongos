@@ -217,6 +217,7 @@ dependencies = [
  "librongos",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
