@@ -82,6 +82,11 @@ struct InstallJournal {
     phase: String,
     #[serde(default)]
     original_metadata: std::collections::BTreeMap<String, DirectoryMetadata>,
+    // Only manager-defined keys are persisted, never arbitrary deletion paths.
+    #[serde(default)]
+    created_paths: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    created_metadata: std::collections::BTreeMap<String, DirectoryMetadata>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -183,8 +188,51 @@ impl InstallJournal {
         write_durable(path, &bytes)
     }
 
+    fn create_missing(&mut self, paths: &AppPaths, journal_path: &Path) -> Result<(), AppError> {
+        for (key, path) in mutable_directories(paths) {
+            if !self.created_paths.contains(key) {
+                continue;
+            }
+            let parent = path.parent().expect("managed directory has a parent");
+            fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
+            if let Err(error) = create_private_directory(path) {
+                // An exclusive mkdir that lost a race did not create this leaf.
+                self.created_paths.remove(key);
+                return Err(error);
+            }
+            self.created_metadata
+                .insert(key.into(), DirectoryMetadata::capture(path)?);
+            self.persist(journal_path, "prepared")?;
+            sync_directory(parent)?;
+        }
+        Ok(())
+    }
+
     fn undo(&mut self, root: &Path, paths: &AppPaths, journal_path: &Path) -> Result<(), AppError> {
         validate_mutable_paths(root, paths)?;
+        for (key, path) in mutable_directories(paths) {
+            if !self.created_paths.contains(key) {
+                continue;
+            }
+            if self.original_metadata.contains_key(key) {
+                return Err(AppError::InvalidField {
+                    field: "install_journal".into(),
+                    reason: "conflicting original and created directories".into(),
+                });
+            }
+            #[cfg(unix)]
+            if let Some(saved) = self.created_metadata.get(key) {
+                if artifact_exists(path)? {
+                    let found = DirectoryMetadata::capture(path)?;
+                    if (saved.dev, saved.ino) != (found.dev, found.ino) {
+                        return Err(AppError::InvalidField {
+                            field: "install_journal".into(),
+                            reason: "created directory has been replaced".into(),
+                        });
+                    }
+                }
+            }
+        }
         let backup = artifact_exists(&self.config_backup)?;
         let generated = artifact_exists(&self.config_path)?;
         if backup {
@@ -210,10 +258,19 @@ impl InstallJournal {
                 self.config_had_previous,
             )?;
         }
+        remove_path(&paths.config.join(".generated.staging"))?;
         // Derive all targets locally. A journal key is never interpreted as a path.
         for (key, path) in mutable_directories(paths) {
             if let Some(saved) = self.original_metadata.get(key) {
                 saved.restore(path)?;
+            }
+        }
+        // Only empty app leaves may be removed. Preserve user files and the
+        // recovery journal on conflicts, even for newly created directories.
+        for (key, path) in mutable_directories(paths).into_iter().rev() {
+            if self.created_paths.contains(key) && artifact_exists(path)? {
+                fs::remove_dir(path).map_err(|e| AppError::io(path, e))?;
+                sync_directory(path.parent().expect("managed directory has a parent"))?;
             }
         }
         Ok(())
@@ -276,6 +333,17 @@ impl Lifecycle {
         let staged = paths
             .bundle
             .with_file_name(format!(".{app_id}.registering.app"));
+        let applications = self.root.join("Applications");
+        let directory = applications.join(".rongos-transactions");
+        fs::create_dir_all(&directory).map_err(|e| AppError::io(&directory, e))?;
+        sync_directory(&applications)?;
+        let register_journal = directory.join(format!("register-{app_id}.json"));
+        let registry_path = self.registry_path();
+        if let Some(parent) = registry_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
+        }
+        let signature_status =
+            verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
         let input_digest = verified_bundle_digest(&verified)?;
         let (_, digest) = self.copy_verified(&verified, &input_digest, &staged)?;
         let now = now();
@@ -287,10 +355,7 @@ impl Lifecycle {
             enabled: false,
             service_state: "registered".to_string(),
             digest,
-            signature_status: verified_signature_status(
-                verified.manifest.signature.as_ref(),
-                &verified.executable,
-            )?,
+            signature_status,
             installed_at: now,
             updated_at: now,
             data_path: paths.data.clone(),
@@ -299,49 +364,52 @@ impl Lifecycle {
             log_path: paths.log.clone(),
             runtime_path: paths.runtime.clone(),
         };
-        registry.register(record.clone())?;
-
-        let register_journal = self
-            .root
-            .join("Applications/.rongos-transactions")
-            .join(format!("register-{app_id}.json"));
-        if let Some(parent) = register_journal.parent() {
-            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
-        }
-        let journal = RegisterJournal {
-            record: record.clone(),
-            staged_bundle: staged.clone(),
-            target_bundle: paths.bundle.clone(),
-        };
-        write_durable(
-            &register_journal,
-            &serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
-                path: register_journal.clone(),
-                source,
-            })?,
-        )?;
-        if let Err(error) =
-            fs::rename(&staged, &paths.bundle).map_err(|source| AppError::io(&paths.bundle, source))
-        {
-            remove_path(&staged)?;
-            remove_path(&register_journal)?;
+        let publication = (|| {
+            registry.register(record.clone())?;
+            let journal = RegisterJournal {
+                record: record.clone(),
+                staged_bundle: staged.clone(),
+                target_bundle: paths.bundle.clone(),
+            };
+            let bytes =
+                serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
+                    path: register_journal.clone(),
+                    source,
+                })?;
+            write_durable(&register_journal, &bytes)
+        })();
+        if let Err(error) = publication {
+            // A parent sync error can occur after the journal rename.
+            let cleanup = remove_path(&staged).and_then(|()| sync_directory(&applications));
+            if cleanup.is_ok() && artifact_exists(&register_journal)? {
+                fs::remove_file(&register_journal)
+                    .map_err(|e| AppError::io(&register_journal, e))?;
+                sync_directory(&directory)?;
+            }
+            cleanup?;
             return Err(error);
         }
+        if let Err(error) = fs::rename(&staged, &paths.bundle) {
+            remove_path(&register_journal)?;
+            sync_directory(&directory)?;
+            remove_path(&staged)?;
+            return Err(AppError::io(&paths.bundle, error));
+        }
+        sync_directory(&applications)?;
         make_tree_read_only(&paths.bundle)?;
         self.verify_record(&record)?;
-        let registry_path = self.registry_path();
-        if let Some(parent) = registry_path.parent() {
-            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
-        }
         if let Err(error) = registry.save_atomic(&registry_path) {
             if matches!(error, AppError::RegistrySync { .. }) {
                 return Err(error);
             }
-            remove_path(&paths.bundle)?;
             remove_path(&register_journal)?;
+            sync_directory(&directory)?;
+            remove_path(&paths.bundle)?;
+            sync_directory(&applications)?;
             return Err(error);
         }
         remove_path(&register_journal)?;
+        sync_directory(&directory)?;
         Ok(record)
     }
 
@@ -451,23 +519,20 @@ impl Lifecycle {
             config_backup: config_backup.clone(),
             config_had_previous: had_config,
             phase: String::new(),
+            created_paths: mutable_directories(&paths)
+                .into_iter()
+                .filter(|(key, _)| !original_metadata.contains_key(*key))
+                .map(|(key, _)| key.to_owned())
+                .collect(),
+            created_metadata: Default::default(),
             original_metadata,
         };
         let mutable_paths = mutable_directories(&paths).map(|(_, path)| path.to_owned());
-        let created = create_directories(&mutable_paths)?;
-        let staged = match stage_service_config(&paths.config, &service_units) {
-            Ok(staged) => staged,
-            Err(error) => {
-                cleanup_new_directories(&created);
-                return Err(error);
-            }
-        };
-        if let Err(error) = journal.persist(&journal_path, "prepared") {
-            remove_path(&staged)?;
-            cleanup_new_directories(&created);
-            return Err(error);
-        }
+        // Publish the complete creation plan before even the first mkdir.
+        journal.persist(&journal_path, "prepared")?;
         let result = (|| {
+            journal.create_missing(&paths, &journal_path)?;
+            let staged = stage_service_config(&paths.config, &service_units)?;
             let mut registry = AppRegistry::load(&self.registry_path())?;
             let current = registry
                 .apps
@@ -499,9 +564,8 @@ impl Lifecycle {
                 return Err(error);
             }
             journal.undo(&self.root, &paths, &journal_path)?;
-            remove_path(&staged)?;
             remove_path(&journal_path)?;
-            cleanup_new_directories(&created);
+            sync_directory(&directory)?;
             return Err(error);
         }
         validate_generated_units(&generated_config, &service_units)?;
@@ -743,6 +807,7 @@ impl Lifecycle {
         fs::create_dir_all(&versions).map_err(|e| AppError::io(&versions, e))?;
         let version = verified.manifest.version.clone();
         let archive = versions.join(format!("{version}.app"));
+        reject_existing_archive(&archive)?;
         let staging = versions.join(format!(
             ".incoming-{}-{}.app",
             std::process::id(),
@@ -859,12 +924,14 @@ impl Lifecycle {
         }
         let directory = self.root.join("Applications/.rongos-transactions");
         fs::create_dir_all(&directory).map_err(|e| AppError::io(&directory, e))?;
+        if incoming.is_some() {
+            // Staging and health evaluation can take time. Check again before
+            // creating a journal that would claim this archive during replay.
+            reject_existing_archive(archive)?;
+        }
         journal.persist(&journal_path, "pre_archive")?;
         let result = (|| {
             if let Some(incoming) = incoming {
-                remove_path(&archive.with_extension("committed"))?;
-                remove_path(&archive.with_extension("failed"))?;
-                remove_path(archive)?;
                 fs::rename(incoming, archive).map_err(|e| AppError::io(archive, e))?;
                 journal.persist(&journal_path, "archived")?;
             }
@@ -980,9 +1047,7 @@ impl Lifecycle {
         )?;
         let registry_path = self.registry_path();
         let mut registry = AppRegistry::load(&registry_path)?;
-        if self.recover_registration_transactions(&mut registry)? {
-            registry.save_atomic(&registry_path)?;
-        }
+        self.recover_registration_transactions(&mut registry)?;
         if self.recover_removal_transactions(&mut registry)? {
             registry.save_atomic(&registry_path)?;
         }
@@ -996,12 +1061,11 @@ impl Lifecycle {
     fn recover_registration_transactions(
         &self,
         registry: &mut AppRegistry,
-    ) -> Result<bool, AppError> {
+    ) -> Result<(), AppError> {
         let directory = self.root.join("Applications/.rongos-transactions");
         if !directory.is_dir() {
-            return Ok(false);
+            return Ok(());
         }
-        let mut changed = false;
         for entry in fs::read_dir(&directory).map_err(|source| AppError::io(&directory, source))? {
             let entry = entry.map_err(|source| AppError::io(&directory, source))?;
             let path = entry.path();
@@ -1012,6 +1076,7 @@ impl Lifecycle {
             {
                 continue;
             }
+            validate_recovery_artifact(&path, false)?;
             let bytes = fs::read(&path).map_err(|source| AppError::io(&path, source))?;
             let journal: RegisterJournal =
                 serde_json::from_slice(&bytes).map_err(|source| AppError::RegistryParse {
@@ -1043,43 +1108,58 @@ impl Lifecycle {
                 &journal.target_bundle,
                 &expected_paths.bundle,
             )?;
-            if registry.apps.contains_key(&journal.record.app_id) {
-                registry.save_atomic(&self.registry_path())?;
-                remove_path(&path)?;
-                continue;
+            let record = &journal.record;
+            validate_journal_path(
+                &self.root,
+                "registration_journal",
+                &path,
+                &directory.join(format!("register-{}.json", record.app_id)),
+            )?;
+            let existing = registry.apps.get(&record.app_id);
+            if existing.is_some_and(|stored| stored != record)
+                || paths_for_record(record) != expected_paths
+            {
+                return Err(AppError::InvalidField {
+                    field: "registration_journal".into(),
+                    reason: "record differs from registered application or derived paths".into(),
+                });
             }
-            if artifact_exists(&journal.target_bundle)? {
-                validate_recovery_artifact(&journal.target_bundle, true)?;
-                let record = revalidate_registration_bundle(
-                    &journal.target_bundle,
-                    &journal.record,
-                    &self.host_arch,
-                )?;
-                make_tree_read_only(&journal.target_bundle)?;
-                registry.register(record)?;
-                registry.save_atomic(&self.registry_path())?;
-                remove_path(&path)?;
-                changed = true;
-            } else if artifact_exists(&journal.staged_bundle)? {
-                validate_recovery_artifact(&journal.staged_bundle, true)?;
-                fs::rename(&journal.staged_bundle, &journal.target_bundle)
-                    .map_err(|source| AppError::io(&journal.target_bundle, source))?;
-                validate_recovery_artifact(&journal.target_bundle, true)?;
-                let record = revalidate_registration_bundle(
-                    &journal.target_bundle,
-                    &journal.record,
-                    &self.host_arch,
-                )?;
-                make_tree_read_only(&journal.target_bundle)?;
-                registry.register(record)?;
-                registry.save_atomic(&self.registry_path())?;
-                remove_path(&path)?;
-                changed = true;
-            } else {
-                remove_path(&path)?;
+            let target = &journal.target_bundle;
+            let staged = &journal.staged_bundle;
+            let has_staged = artifact_exists(staged)?;
+            if has_staged {
+                validate_recovery_artifact(staged, true)?;
             }
+            if !artifact_exists(target)? {
+                if !has_staged {
+                    return Err(AppError::InvalidField {
+                        field: "registration_journal".into(),
+                        reason: "both staged and target Bundles are missing".into(),
+                    });
+                }
+                if staged == &stage {
+                    revalidate_registration_bundle(staged, record, &self.host_arch)?;
+                }
+                fs::rename(staged, target).map_err(|e| AppError::io(target, e))?;
+            } else if has_staged {
+                return Err(AppError::InvalidField {
+                    field: "registration_journal".into(),
+                    reason: "both registration paths exist".into(),
+                });
+            }
+            sync_directory(&self.root.join("Applications"))?;
+            validate_recovery_artifact(target, true)?;
+            revalidate_registration_bundle(target, record, &self.host_arch)?;
+            make_tree_read_only(target)?;
+            self.verify_record(record)?;
+            if existing.is_none() {
+                registry.register(record.clone())?;
+            }
+            registry.save_atomic(&self.registry_path())?;
+            remove_path(&path)?;
+            sync_directory(&directory)?;
         }
-        Ok(changed)
+        Ok(())
     }
 
     fn recover_removal_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {
@@ -1695,7 +1775,7 @@ fn stage_service_config(
     fs::create_dir_all(config_path).map_err(|source| AppError::io(config_path, source))?;
     let staged = config_path.join(".generated.staging");
     remove_path(&staged)?;
-    fs::create_dir(&staged).map_err(|source| AppError::io(&staged, source))?;
+    create_private_directory(&staged)?;
     let result = (|| {
         for (name, unit) in units {
             write_durable(&staged.join(format!("{name}.service")), unit.as_bytes())?;
@@ -1855,6 +1935,23 @@ fn write_marker(bundle: &Path) -> Result<(), AppError> {
     write_durable(&bundle.with_extension("failed"), b"uncommitted upgrade")
 }
 
+fn reject_existing_archive(archive: &Path) -> Result<(), AppError> {
+    if artifact_exists(archive)?
+        || artifact_exists(&archive.with_extension("committed"))?
+        || artifact_exists(&archive.with_extension("failed"))?
+    {
+        return Err(AppError::Duplicate {
+            kind: "version",
+            name: archive
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn commit_archive(path: &Path, digest: &str) -> Result<(), AppError> {
     write_durable(&path.with_extension("committed"), digest.as_bytes())?;
     remove_path(&path.with_extension("failed"))
@@ -2008,26 +2105,14 @@ fn validate_existing_directory(field: &str, path: &Path) -> Result<(), AppError>
     }
 }
 
-fn create_directories(paths: &[PathBuf]) -> Result<Vec<PathBuf>, AppError> {
-    let mut created = Vec::new();
-    for path in paths {
-        if !path.exists() {
-            if let Err(error) =
-                fs::create_dir_all(path).map_err(|source| AppError::io(path, source))
-            {
-                cleanup_new_directories(&created);
-                return Err(error);
-            }
-            created.push(path.clone());
-        }
+fn create_private_directory(path: &Path) -> Result<(), AppError> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    Ok(created)
-}
-
-fn cleanup_new_directories(paths: &[PathBuf]) {
-    for path in paths {
-        let _ = fs::remove_dir_all(path);
-    }
+    builder.create(path).map_err(|e| AppError::io(path, e))
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> Result<(), AppError> {

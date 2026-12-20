@@ -794,3 +794,41 @@ fn committed_removal_retries_archive_cleanup_after_registry_directory_sync_error
     make_writable(&root);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn existing_version_archive_and_markers_survive_rejected_upgrade() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let first = bundle(&root, "1.0.0", None);
+    let record = lifecycle.register(&first).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    lifecycle.upgrade(&bundle(&root, "2.0.0", None)).unwrap();
+    let registry = fs::read(lifecycle.registry_path()).unwrap();
+    let versions = root
+        .join("Applications/.rongos-versions")
+        .join(&record.app_id);
+    let marker = versions.join("1.0.0.committed");
+    let original = fs::read(&marker).unwrap();
+    let failed = versions.join("1.0.0.failed");
+    fs::write(&failed, b"preserve").unwrap();
+    fs::write(first.join("Contents/MacOS/app"), b"replacement").unwrap();
+    assert!(matches!(
+        lifecycle.upgrade(&first),
+        Err(rongos_app::AppError::Duplicate { .. })
+    ));
+    assert_eq!(fs::read(lifecycle.registry_path()).unwrap(), registry);
+    assert_eq!(
+        fs::read(versions.join("1.0.0.app/Contents/MacOS/app")).unwrap(),
+        b"1.0.0"
+    );
+    assert_eq!(fs::read(marker).unwrap(), original);
+    assert_eq!(fs::read(failed).unwrap(), b"preserve");
+    assert_eq!(
+        fs::read_dir(root.join("Applications/.rongos-transactions"))
+            .unwrap()
+            .count(),
+        0
+    );
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}

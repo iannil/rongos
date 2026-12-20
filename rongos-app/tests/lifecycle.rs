@@ -1038,3 +1038,176 @@ fn jsonl_errors_keep_the_registered_app_context() {
     assert!(event.contains("\"error_code\":\"supervisor_unavailable\""));
     cleanup(&root);
 }
+
+fn registration_fixture(root: &Path) -> (Lifecycle, rongos_app::AppRecord, PathBuf, PathBuf) {
+    let lifecycle = Lifecycle::new(root);
+    let record = lifecycle.register(&bundle(root, "1.0.0", None)).unwrap();
+    let staged = record
+        .bundle_path
+        .with_file_name(format!(".{}.registering.app", record.app_id));
+    let journal = root.join(format!(
+        "Applications/.rongos-transactions/register-{}.json",
+        record.app_id
+    ));
+    fs::write(
+        &journal,
+        serde_json::json!({"record": &record, "staged_bundle":&staged,
+        "target_bundle":&record.bundle_path})
+        .to_string(),
+    )
+    .unwrap();
+    (lifecycle, record, staged, journal)
+}
+
+#[test]
+fn registration_replay_restores_missing_target_even_with_persisted_record() {
+    let root = root("recover-register-stage");
+    let (lifecycle, record, staged, journal) = registration_fixture(&root);
+    make_writable(&record.bundle_path);
+    fs::rename(&record.bundle_path, &staged).unwrap();
+    lifecycle.verify(&record.app_id).unwrap();
+    assert!(record.bundle_path.is_dir());
+    assert!(!staged.exists() && !journal.exists());
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[test]
+fn registration_replay_keeps_journal_for_missing_or_altered_target() {
+    for missing in [false, true] {
+        let root = root("invalid-register-target");
+        let (lifecycle, record, _, journal) = registration_fixture(&root);
+        make_writable(&record.bundle_path);
+        if missing {
+            fs::remove_dir_all(&record.bundle_path).unwrap();
+        } else {
+            fs::write(record.bundle_path.join("Contents/MacOS/app"), b"changed").unwrap();
+        }
+        assert!(lifecycle.list().is_err());
+        assert!(journal.is_file());
+        make_writable(&root);
+        cleanup(&root);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn registration_publication_failure_cleans_only_its_stage() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = root("journal-publish");
+    let lifecycle = Lifecycle::new(&root);
+    let source = bundle(&root, "1.0.0", None);
+    let transactions = root.join("Applications/.rongos-transactions");
+    fs::create_dir_all(&transactions).unwrap();
+    fs::set_permissions(&transactions, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = lifecycle.register(&source);
+    fs::set_permissions(&transactions, fs::Permissions::from_mode(0o700)).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(result.is_err());
+    }
+    assert!(!root
+        .join("Applications/.org.example.lifecycle.registering.app")
+        .exists());
+    assert!(source.is_dir());
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_install_removes_only_new_directories_and_restores_existing_modes() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for phase in ["prepared", "config_switched"] {
+        let root = root("install-created");
+        let lifecycle = Lifecycle::new(&root);
+        let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+        fs::create_dir_all(&record.data_path).unwrap();
+        fs::write(record.data_path.join("sentinel"), b"keep").unwrap();
+        let data = fs::metadata(&record.data_path).unwrap();
+        for dir in [
+            &record.config_path,
+            &record.cache_path,
+            &record.runtime_path,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let generated = record.config_path.join(".generated");
+        let stage = record.config_path.join(".generated.staging");
+        let units = if phase == "prepared" {
+            &stage
+        } else {
+            &generated
+        };
+        fs::create_dir(units).unwrap();
+        fs::write(units.join("worker.service"), b"new").unwrap();
+        let journal = root.join(format!(
+            "Applications/.rongos-transactions/install-{}.json",
+            record.app_id
+        ));
+        fs::write(&journal,serde_json::json!({"record":&record, "phase":phase,
+            "config_path":&generated, "config_backup":record.config_path.join(".generated.previous"),
+            "config_had_previous":false, "created_paths":["config","cache","log","runtime"],
+            "original_metadata":{"data":{"uid":data.uid(),"gid":data.gid(),"mode":0o750,"dev":data.dev(),"ino":data.ino()}}
+        }).to_string()).unwrap();
+        lifecycle.list().unwrap();
+        assert!(!journal.exists());
+        assert_eq!(
+            fs::read(record.data_path.join("sentinel")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            fs::metadata(&record.data_path).unwrap().mode() & 0o7777,
+            0o750
+        );
+        for dir in [
+            &record.config_path,
+            &record.cache_path,
+            &record.log_path,
+            &record.runtime_path,
+        ] {
+            assert!(!dir.exists(), "{dir:?}");
+        }
+        make_writable(&root);
+        cleanup(&root);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_install_never_erases_new_user_files_or_replacement_directories() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = root("created-identity");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    let data = &record.data_path;
+    fs::create_dir_all(data).unwrap();
+    let metadata = fs::metadata(data).unwrap();
+    let journal = root.join(format!(
+        "Applications/.rongos-transactions/install-{}.json",
+        record.app_id
+    ));
+    fs::write(&journal,serde_json::json!({"record":&record,"phase":"prepared",
+        "config_path":record.config_path.join(".generated"),"config_backup":record.config_path.join(".generated.previous"),
+        "config_had_previous":false,"created_paths":["data"],
+        "created_metadata":{"data":{"mode":0o700,"uid":metadata.uid(),"gid":metadata.gid(),"ino":metadata.ino(),"dev":metadata.dev()}}
+    }).to_string()).unwrap();
+    let original = root.join("original-data");
+    fs::rename(data, &original).unwrap();
+    fs::create_dir(data).unwrap();
+    fs::set_permissions(data, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(lifecycle.list().is_err());
+    assert!(journal.is_file() && data.is_dir());
+    assert_eq!(fs::metadata(data).unwrap().mode() & 0o7777, 0o750);
+    fs::remove_dir(data).unwrap();
+    fs::rename(&original, data).unwrap();
+    fs::write(data.join("user-data"), b"preserve").unwrap();
+    assert!(lifecycle.list().is_err());
+    assert_eq!(fs::read(data.join("user-data")).unwrap(), b"preserve");
+    assert!(journal.exists());
+    fs::remove_file(data.join("user-data")).unwrap();
+    lifecycle.list().unwrap();
+    assert!(!journal.exists() && !data.exists());
+    make_writable(&root);
+    cleanup(&root);
+}
