@@ -384,6 +384,9 @@ fn journal_recovery_restores_moved_paths_and_registry_on_later_invocation() {
     .unwrap();
     make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
+    for (name, path) in [("config", &record.config_path), ("cache", &record.cache_path), ("log", &record.log_path), ("runtime", &record.runtime_path)] {
+        fs::rename(path, transaction.join(name)).unwrap();
+    }
     let mut registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
     registry.apps.remove(&record.app_id);
     registry.save_atomic(&lifecycle.registry_path()).unwrap();
@@ -413,6 +416,9 @@ fn journal_recovery_restores_paths_when_registry_still_contains_the_app() {
     .unwrap();
     make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
+    for (name, path) in [("config", &record.config_path), ("cache", &record.cache_path), ("log", &record.log_path), ("runtime", &record.runtime_path)] {
+        fs::rename(path, transaction.join(name)).unwrap();
+    }
 
     let recovered = lifecycle.record(&record.app_id).unwrap();
     assert_eq!(recovered.app_id, record.app_id);
@@ -439,6 +445,9 @@ fn committed_removal_journal_is_not_resurrected() {
     .unwrap();
     make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
+    for (name, path) in [("config", &record.config_path), ("cache", &record.cache_path), ("log", &record.log_path), ("runtime", &record.runtime_path)] {
+        fs::rename(path, transaction.join(name)).unwrap();
+    }
     let mut registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
     registry.apps.remove(&record.app_id);
     registry.save_atomic(&lifecycle.registry_path()).unwrap();

@@ -501,6 +501,32 @@ impl Lifecycle {
         let versions = self.version_root(&app_id);
         validate_transaction_roots(&self.root, &versions)?;
         fs::create_dir_all(&versions).map_err(|source| AppError::io(&versions, source))?;
+        let config_backup = paths
+            .config
+            .with_file_name(format!(".{}.config.previous", app_id));
+        remove_path(&config_backup)?;
+        let had_config = paths.config.exists();
+        let old_archive = versions.join(format!("{}.app", old.version));
+        let journal_path = self.version_journal_path(&app_id);
+        if let Some(parent) = journal_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
+        }
+        let mut journal = VersionJournal {
+            record: old.clone(),
+            phase: "pre_archive".to_string(),
+            current_bundle: paths.bundle.clone(),
+            old_archive: old_archive.clone(),
+            config_path: paths.config.clone(),
+            config_backup: config_backup.clone(),
+            config_had_previous: had_config,
+        };
+        write_durable(
+            &journal_path,
+            &serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
+                path: journal_path.clone(),
+                source,
+            })?,
+        )?;
         let incoming_archive = versions.join(format!("{}.app", verified.manifest.version));
         let staging = versions.join(format!(".{}.incoming-{}.app", app_id, std::process::id()));
         remove_path(&staging)?;
@@ -552,32 +578,15 @@ impl Lifecycle {
         remove_path(&incoming_archive)?;
         fs::rename(&staging, &incoming_archive)
             .map_err(|source| AppError::io(&incoming_archive, source))?;
-
-        let config_backup = paths
-            .config
-            .with_file_name(format!(".{}.config.previous", app_id));
-        remove_path(&config_backup)?;
-        let had_config = paths.config.exists();
-        let old_archive = versions.join(format!("{}.app", old.version));
-        let journal_path = self.version_journal_path(&app_id);
-        if let Some(parent) = journal_path.parent() {
-            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
-        }
-        let mut journal = VersionJournal {
-            record: old.clone(),
-            phase: "pre_mutation".to_string(),
-            current_bundle: paths.bundle.clone(),
-            old_archive: old_archive.clone(),
-            config_path: paths.config.clone(),
-            config_backup: config_backup.clone(),
-            config_had_previous: had_config,
-        };
-        let journal_bytes =
-            serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
+        journal.phase = "archive_committed".to_string();
+        write_durable(
+            &journal_path,
+            &serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
                 path: journal_path.clone(),
                 source,
-            })?;
-        write_durable(&journal_path, &journal_bytes)?;
+            })?,
+        )?;
+
         let staged_config = stage_service_config(&paths.config, &app_id, &service_units)?;
         if had_config {
             fs::rename(&paths.config, &config_backup)
@@ -951,14 +960,6 @@ impl Lifecycle {
         {
             let entry = entry.map_err(|source| AppError::io(&applications, source))?;
             let path = entry.path();
-            let metadata =
-                fs::symlink_metadata(&path).map_err(|source| AppError::io(&path, source))?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(AppError::InvalidField {
-                    field: "removal_transaction".to_string(),
-                    reason: "removal transaction must be a real directory".to_string(),
-                });
-            }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -968,6 +969,17 @@ impl Lifecycle {
             else {
                 continue;
             };
+            if AppPaths::for_id(&self.root, app_id).is_err() {
+                continue;
+            }
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|source| AppError::io(&path, source))?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(AppError::InvalidField {
+                    field: "removal_transaction".to_string(),
+                    reason: "removal transaction must be a real directory".to_string(),
+                });
+            }
             let journal = path.join("record.json");
             let bytes = match fs::read(&journal) {
                 Ok(bytes) => bytes,
@@ -1681,11 +1693,15 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), AppError> {
 
 fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
     for (source, destination) in moved.iter().rev() {
-        if !destination.exists() {
-            continue;
+        let destination_exists = artifact_exists(destination)?;
+        if !destination_exists {
+            return Err(AppError::InvalidField {
+                field: "removal_transaction".to_string(),
+                reason: format!("recovery destination {:?} is absent", destination),
+            });
         }
         validate_recovery_artifact(destination, true)?;
-        if source.exists() {
+        if artifact_exists(source)? {
             return Err(AppError::InvalidField {
                 field: "removal_transaction".to_string(),
                 reason: format!(
