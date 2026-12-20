@@ -60,7 +60,7 @@ fn make_writable(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(if metadata.is_dir() { 0o755 } else { 0o644 });
+        permissions.set_mode(permissions.mode() | 0o200);
     }
     fs::set_permissions(path, permissions).unwrap();
     if metadata.is_dir() {
@@ -339,4 +339,163 @@ fn failed_health_check_diagnostics_include_status_stdout_and_stderr() {
         .join("health-2.0.0.log")
         .exists());
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn uncommitted_archive_is_quarantined_after_crash_and_cannot_be_rolled_back() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let initial = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&initial.app_id).unwrap();
+    lifecycle.upgrade(&bundle(&root, "1.1.0", None)).unwrap();
+    let active = lifecycle.record(&initial.app_id).unwrap();
+    let versions = root.join("Applications/.rongos-versions/org.example.upgrade");
+    let incoming = versions.join("9.0.0.app");
+    fs::rename(bundle(&root, "9.0.0", None), &incoming).unwrap();
+    let journal = root.join("Applications/.rongos-transactions/version-org.example.upgrade.json");
+    fs::write(&journal, serde_json::json!({
+        "record": &active, "phase":"archive_committed", "incoming_archive":&incoming,
+        "old_archive": versions.join("1.1.0.app"), "current_bundle": &active.bundle_path,
+        "config_path":active.config_path.join(".generated"),
+        "config_backup":active.config_path.join(".generated.previous"), "config_had_previous":true
+    }).to_string()).unwrap();
+    assert_eq!(lifecycle.record(&active.app_id).unwrap(), active);
+    assert!(!journal.exists());
+    assert!(!incoming.exists() || incoming.with_extension("failed").is_file());
+    lifecycle.verify(&active.app_id).unwrap();
+    // Even a valid, correctly named Bundle is ineligible without a commit marker.
+    fs::rename(bundle(&root, "8.0.0", None), versions.join("8.0.0.app")).unwrap();
+    assert_eq!(lifecycle.rollback(&active.app_id).unwrap().version, "1.0.0");
+    lifecycle.verify(&active.app_id).unwrap();
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rollback_requires_committed_content_even_if_archive_still_verifies() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let initial = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&initial.app_id).unwrap();
+    lifecycle.upgrade(&bundle(&root, "1.1.0", None)).unwrap();
+    let versions = root.join("Applications/.rongos-versions/org.example.upgrade");
+    let archive = versions.join("1.0.0.app");
+    let info = archive.join("Contents/Info.plist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&info, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    add_manifest_fields(&archive, "<key>Extra</key><string>changed</string>");
+    assert!(lifecycle.verify_path(&archive).is_ok());
+    assert!(matches!(
+        lifecycle.rollback(&initial.app_id),
+        Err(rongos_app::AppError::NoRollbackVersion { .. })
+    ));
+    assert_eq!(
+        lifecycle.verify(&initial.app_id).unwrap().manifest.version,
+        "1.1.0"
+    );
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn registered_and_upgraded_digests_match_the_installed_file_set() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    for version in ["1.0.0", "1.1.0"] {
+        let source = bundle(&root, version, None);
+        fs::create_dir_all(source.join("Contents/PlugIns")).unwrap();
+        let plugin = "Contents/PlugIns/extra";
+        fs::write(source.join(plugin), b"installed bytes").unwrap();
+        if version == "1.0.0" {
+            let first = lifecycle.register(&source).unwrap();
+            lifecycle.install(&first.app_id).unwrap();
+        } else {
+            lifecycle.upgrade(&source).unwrap();
+        }
+        fs::write(source.join(plugin), b"mutable source").unwrap();
+        let current = lifecycle.record("org.example.upgrade").unwrap();
+        assert_eq!(
+            current.digest,
+            rongos_app::Bundle::open(&current.bundle_path)
+                .unwrap()
+                .content_digest()
+                .unwrap()
+        );
+        assert_ne!(
+            current.digest,
+            rongos_app::Bundle::open(&source)
+                .unwrap()
+                .content_digest()
+                .unwrap()
+        );
+        lifecycle.verify(&current.app_id).unwrap();
+    }
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovery_completes_commit_markers_only_after_registry_switch() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let initial = lifecycle.register(&bundle(&root, "1.9.0", None)).unwrap();
+    lifecycle.install(&initial.app_id).unwrap();
+    let old = lifecycle.record(&initial.app_id).unwrap();
+    lifecycle.upgrade(&bundle(&root, "1.10.0", None)).unwrap();
+    let active = lifecycle.record(&initial.app_id).unwrap();
+    let versions = root.join("Applications/.rongos-versions/org.example.upgrade");
+    let journal = root.join("Applications/.rongos-transactions/version-org.example.upgrade.json");
+    for version in ["1.9.0", "1.10.0"] {
+        fs::remove_file(versions.join(format!("{version}.committed"))).unwrap();
+    }
+    fs::write(&journal, serde_json::json!({
+        "record": &old, "phase":"config_switched", "incoming_archive":versions.join("1.10.0.app"),
+        "old_archive": versions.join("1.9.0.app"), "current_bundle": &active.bundle_path,
+        "config_path":active.config_path.join(".generated"),
+        "config_backup":active.config_path.join(".generated.previous"), "config_had_previous":true
+    }).to_string()).unwrap();
+    assert_eq!(lifecycle.record(&active.app_id).unwrap(), active);
+    assert_eq!(
+        fs::read_to_string(versions.join("1.10.0.committed")).unwrap(),
+        active.digest
+    );
+    assert_eq!(
+        fs::read_to_string(versions.join("1.9.0.committed")).unwrap(),
+        old.digest
+    );
+    assert!(!journal.exists());
+    assert_eq!(
+        lifecycle.rollback(&active.app_id).unwrap().version,
+        old.version
+    );
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn configuration_staging_failure_does_not_admit_incoming_archive() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let initial = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&initial.app_id).unwrap();
+    let old = lifecycle.record(&initial.app_id).unwrap();
+    let blocker = old.config_path.join(".generated.staging");
+    std::os::unix::fs::symlink(&old.data_path, &blocker).unwrap();
+    let result = lifecycle.upgrade(&bundle(&root, "2.0.0", None));
+    assert!(result.is_err());
+    let versions = root.join("Applications/.rongos-versions/org.example.upgrade");
+    assert!(versions.join("2.0.0.failed").is_file());
+    assert!(!versions.join("2.0.0.committed").exists());
+    fs::remove_file(blocker).unwrap();
+    assert_eq!(lifecycle.record(&old.app_id).unwrap(), old);
+    assert!(matches!(
+        lifecycle.rollback(&old.app_id),
+        Err(rongos_app::AppError::NoRollbackVersion { .. })
+    ));
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
 }

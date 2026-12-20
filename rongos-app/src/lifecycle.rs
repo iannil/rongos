@@ -7,7 +7,6 @@ use crate::paths::AppPaths;
 use crate::registry::{AppRecord, AppRegistry};
 use crate::service::ServiceUnit;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -44,9 +43,23 @@ struct VersionJournal {
     phase: String,
     current_bundle: PathBuf,
     old_archive: PathBuf,
+    // Only upgrades publish a new archive. Rollback reuses an already committed one.
+    #[serde(default)]
+    incoming_archive: Option<PathBuf>,
     config_path: PathBuf,
     config_backup: PathBuf,
     config_had_previous: bool,
+}
+
+impl VersionJournal {
+    fn persist(&mut self, path: &Path, phase: &str) -> Result<(), AppError> {
+        self.phase = phase.into();
+        let bytes = serde_json::to_vec(self).map_err(|source| AppError::RegistrySerialize {
+            path: path.into(),
+            source,
+        })?;
+        write_durable(path, &bytes)
+    }
 }
 
 fn default_version_phase() -> String {
@@ -254,6 +267,17 @@ impl Lifecycle {
         let paths = AppPaths::for_id(&self.root, &app_id)?;
         validate_mutable_paths(&self.root, &paths)?;
         let mut registry = self.load_registry()?;
+        if registry.apps.contains_key(&app_id) || artifact_exists(&paths.bundle)? {
+            return Err(AppError::Duplicate {
+                kind: "app",
+                name: app_id,
+            });
+        }
+        let staged = paths
+            .bundle
+            .with_file_name(format!(".{app_id}.registering.app"));
+        let input_digest = verified_bundle_digest(&verified)?;
+        let (_, digest) = self.copy_verified(&verified, &input_digest, &staged)?;
         let now = now();
         let record = AppRecord {
             app_id: app_id.clone(),
@@ -262,7 +286,7 @@ impl Lifecycle {
             architecture: self.host_arch.clone(),
             enabled: false,
             service_state: "registered".to_string(),
-            digest: verified_bundle_digest(&verified)?,
+            digest,
             signature_status: verified_signature_status(
                 verified.manifest.signature.as_ref(),
                 &verified.executable,
@@ -277,21 +301,6 @@ impl Lifecycle {
         };
         registry.register(record.clone())?;
 
-        let staged = paths
-            .bundle
-            .with_file_name(format!(".{app_id}.app.registering"));
-        remove_path(&staged)?;
-        if let Err(error) = copy_tree(&verified.root, &staged) {
-            remove_path(&staged)?;
-            return Err(error);
-        }
-        if paths.bundle.exists() {
-            remove_path(&staged)?;
-            return Err(AppError::Duplicate {
-                kind: "bundle",
-                name: app_id,
-            });
-        }
         let register_journal = self
             .root
             .join("Applications/.rongos-transactions")
@@ -319,6 +328,7 @@ impl Lifecycle {
             return Err(error);
         }
         make_tree_read_only(&paths.bundle)?;
+        self.verify_record(&record)?;
         let registry_path = self.registry_path();
         if let Some(parent) = registry_path.parent() {
             fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
@@ -330,6 +340,43 @@ impl Lifecycle {
         }
         remove_path(&register_journal)?;
         Ok(record)
+    }
+
+    fn copy_verified(
+        &self,
+        source: &VerifiedBundle,
+        expected: &str,
+        staged: &Path,
+    ) -> Result<(VerifiedBundle, String), AppError> {
+        if artifact_exists(staged)? {
+            return Err(AppError::InvalidField {
+                field: "staging".into(),
+                reason: "staging path already exists".into(),
+            });
+        }
+        let result = (|| {
+            copy_tree(&source.root, staged)?;
+            let copy = self.verify_path(staged)?;
+            let digest = verified_bundle_digest(&copy)?;
+            if digest != expected {
+                return Err(AppError::DigestMismatch {
+                    path: "Bundle".into(),
+                    expected: expected.into(),
+                    actual: digest,
+                });
+            }
+            if copy.manifest != source.manifest {
+                return Err(AppError::InvalidField {
+                    field: "manifest".into(),
+                    reason: "manifest changed during copy".into(),
+                });
+            }
+            Ok((copy, digest))
+        })();
+        if result.is_err() {
+            remove_path(staged)?;
+        }
+        result
     }
 
     pub fn verify_path(&self, bundle_path: &Path) -> Result<VerifiedBundle, AppError> {
@@ -684,223 +731,147 @@ impl Lifecycle {
         if old.enabled {
             authorize_enabled_capabilities(&self.root, &old, &verified.manifest)?;
         }
-        let incoming_digest = verified_bundle_digest(&verified)?;
+        let input_digest = verified_bundle_digest(&verified)?;
         let service_units = authorized_services(&verified, &paths)?;
-        let _ = create_directories(std::slice::from_ref(&paths.log))?;
         let versions = self.version_root(&app_id);
         validate_transaction_roots(&self.root, &versions)?;
-        fs::create_dir_all(&versions).map_err(|source| AppError::io(&versions, source))?;
-        let generated_config = paths.config.join(".generated");
-        let config_backup = paths.config.join(".generated.previous");
-        remove_path(&config_backup)?;
-        let had_config = generated_config.exists();
-        let old_archive = versions.join(format!("{}.app", old.version));
-        let journal_path = self.version_journal_path(&app_id);
-        if let Some(parent) = journal_path.parent() {
-            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
-        }
-        let mut journal = VersionJournal {
-            record: old.clone(),
-            phase: "pre_archive".to_string(),
-            current_bundle: paths.bundle.clone(),
-            old_archive: old_archive.clone(),
-            config_path: generated_config.clone(),
-            config_backup: config_backup.clone(),
-            config_had_previous: had_config,
-        };
-        write_durable(
-            &journal_path,
-            &serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
-                path: journal_path.clone(),
-                source,
-            })?,
-        )?;
-        let incoming_archive = versions.join(format!("{}.app", verified.manifest.version));
-        let staging = versions.join(format!(".{}.incoming-{}.app", app_id, std::process::id()));
-        remove_path(&staging)?;
-        if let Err(error) = copy_tree(&verified.root, &staging) {
-            let _ = remove_path(&staging);
-            return Err(error);
-        }
-        let _staged_bundle =
-            match Bundle::open(&staging).and_then(|bundle| bundle.verify(&self.host_arch)) {
-                Ok(bundle) => bundle,
-                Err(error) => {
-                    let _ = remove_path(&staging);
-                    return Err(error);
-                }
-            };
+        fs::create_dir_all(&versions).map_err(|e| AppError::io(&versions, e))?;
+        let version = verified.manifest.version.clone();
+        let archive = versions.join(format!("{version}.app"));
+        let staging = versions.join(format!(
+            ".incoming-{}-{}.app",
+            std::process::id(),
+            NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (copy, digest) = self.copy_verified(&verified, &input_digest, &staging)?;
         make_tree_read_only(&staging)?;
-        let health_result = health_check_at(
+        if !health_check_at(
             &staging,
-            &verified.manifest,
+            &copy.manifest,
             &paths.log,
-            &verified.manifest.version,
+            &version,
             &self.host_arch,
-        );
-        let health_passed = match health_result {
-            Ok(passed) => passed,
-            Err(error) => {
-                write_marker(&staging)?;
-                return Err(error);
-            }
-        };
-        if !health_passed {
-            let diagnostics = paths
-                .log
-                .join(format!("upgrade-{}.log", verified.manifest.version));
-            let health_diagnostics = paths
-                .log
-                .join(format!("health-{}.log", verified.manifest.version));
-            let details = fs::read(&health_diagnostics).unwrap_or_else(|_| {
-                b"exit_status=1\nstdout=\nstderr=health check failed\n".to_vec()
-            });
-            fs::write(&diagnostics, details)
-                .map_err(|source| AppError::io(&diagnostics, source))?;
+        )? {
             write_marker(&staging)?;
+            let diagnostics = paths.log.join(format!("upgrade-{version}.log"));
+            let health = paths.log.join(format!("health-{version}.log"));
+            let details = fs::read(&health).map_err(|e| AppError::io(&health, e))?;
+            write_durable(&diagnostics, &details)?;
             return Err(AppError::HealthCheckFailed {
                 app_id,
-                version: verified.manifest.version.clone(),
+                version,
                 diagnostics,
             });
         }
-        remove_path(&incoming_archive)?;
-        fs::rename(&staging, &incoming_archive)
-            .map_err(|source| AppError::io(&incoming_archive, source))?;
-        journal.phase = "archive_committed".to_string();
-        write_durable(
-            &journal_path,
-            &serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
-                path: journal_path.clone(),
-                source,
-            })?,
-        )?;
-
-        let staged_config = match stage_service_config(&paths.config, &app_id, &service_units) {
-            Ok(staged) => staged,
-            Err(error) => {
-                write_marker(&incoming_archive)?;
-                return Err(error);
-            }
-        };
-        if had_config {
-            if let Err(error) = fs::rename(&generated_config, &config_backup)
-                .map_err(|source| AppError::io(&paths.config, source))
-            {
-                write_marker(&incoming_archive)?;
-                return Err(error);
-            }
+        let result = self.switch_version(&old, &archive, &digest, &service_units, Some(&staging));
+        if artifact_exists(&staging)? {
+            remove_path(&staging)?;
         }
-        if let Err(error) = fs::rename(&staged_config, &generated_config)
-            .map_err(|source| AppError::io(&paths.config, source))
-        {
-            restore_config(&generated_config, &config_backup, had_config)?;
-            write_marker(&incoming_archive)?;
-            return Err(error);
-        }
-        journal.phase = "config_switched".to_string();
-        if let Err(error) = write_durable(
-            &journal_path,
-            &serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
-                path: journal_path.clone(),
-                source,
-            })?,
-        ) {
-            write_marker(&incoming_archive)?;
-            return Err(error);
-        }
-        if let Err(error) = remove_path(&old_archive) {
-            remove_generated_config(&paths.config)?;
-            restore_config(&generated_config, &config_backup, had_config)?;
-            write_marker(&incoming_archive)?;
-            return Err(error);
-        }
-        make_tree_writable(&paths.bundle)?;
-        if let Err(error) = fs::rename(&paths.bundle, &old_archive)
-            .map_err(|source| AppError::io(&paths.bundle, source))
-        {
-            remove_generated_config(&paths.config)?;
-            restore_config(&generated_config, &config_backup, had_config)?;
-            write_marker(&incoming_archive)?;
-            return Err(error);
-        }
-        let staged = paths
-            .bundle
-            .with_file_name(format!(".{}.app.upgrading", old.app_id));
-        remove_path(&staged)?;
-        if let Err(error) = copy_tree(&incoming_archive, &staged) {
-            let _ = fs::rename(&old_archive, &paths.bundle);
-            remove_generated_config(&paths.config)?;
-            restore_config(&generated_config, &config_backup, had_config)?;
-            write_marker(&incoming_archive)?;
-            return Err(error);
-        }
-        if let Err(error) =
-            fs::rename(&staged, &paths.bundle).map_err(|source| AppError::io(&paths.bundle, source))
-        {
-            remove_path(&staged)?;
-            let _ = fs::rename(&old_archive, &paths.bundle);
-            remove_generated_config(&paths.config)?;
-            restore_config(&generated_config, &config_backup, had_config)?;
-            write_marker(&incoming_archive)?;
-            return Err(error);
-        }
-        if let Err(error) = make_tree_read_only(&paths.bundle) {
-            remove_path(&paths.bundle)?;
-            let _ = fs::rename(&old_archive, &paths.bundle);
-            restore_config(&generated_config, &config_backup, had_config)?;
-            write_marker(&incoming_archive)?;
-            return Err(error);
-        }
-
-        let mut registry = match AppRegistry::load(&self.registry_path()) {
-            Ok(registry) => registry,
-            Err(error) => {
-                remove_path(&paths.bundle)?;
-                let _ = fs::rename(&old_archive, &paths.bundle);
-                remove_generated_config(&paths.config)?;
-                restore_config(&generated_config, &config_backup, had_config)?;
-                write_marker(&incoming_archive)?;
-                return Err(error);
-            }
-        };
-        let current = match registry.apps.get_mut(&app_id) {
-            Some(current) => current,
-            None => {
-                remove_path(&paths.bundle)?;
-                let _ = fs::rename(&old_archive, &paths.bundle);
-                remove_generated_config(&paths.config)?;
-                restore_config(&generated_config, &config_backup, had_config)?;
-                write_marker(&incoming_archive)?;
-                return Err(AppError::UnknownApp {
-                    app_id: app_id.clone(),
-                });
-            }
-        };
-        current.version = verified.manifest.version.clone();
-        current.digest = incoming_digest;
-        current.signature_status =
-            verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
-        current.updated_at = now();
-        if let Err(error) = registry.save_atomic(&self.registry_path()) {
-            remove_path(&paths.bundle)?;
-            let _ = fs::rename(&old_archive, &paths.bundle);
-            remove_generated_config(&paths.config)?;
-            restore_config(&generated_config, &config_backup, had_config)?;
-            return Err(error);
-        }
-        remove_path(&config_backup)?;
-        remove_path(&journal_path)?;
+        result?;
         Ok(UpgradeResult {
             app_id,
             previous_version: old.version,
-            version: verified.manifest.version,
+            version,
         })
+    }
+
+    // The atomic registry update is the commit point. Until then a newly
+    // published archive is unmarked, even if the process dies during cleanup.
+    fn switch_version(
+        &self,
+        old: &AppRecord,
+        archive: &Path,
+        expected: &str,
+        units: &[(String, String)],
+        incoming: Option<&Path>,
+    ) -> Result<(), AppError> {
+        let app_id = &old.app_id;
+        let paths = paths_for_record(old);
+        let journal_path = self.version_journal_path(app_id);
+        let mut journal = VersionJournal {
+            record: old.clone(),
+            phase: "pre_archive".into(),
+            current_bundle: paths.bundle.clone(),
+            old_archive: self
+                .version_root(app_id)
+                .join(format!("{}.app", old.version)),
+            incoming_archive: incoming.map(|_| archive.to_owned()),
+            config_path: paths.config.join(".generated"),
+            config_backup: paths.config.join(".generated.previous"),
+            config_had_previous: artifact_exists(&paths.config.join(".generated"))?,
+        };
+        if journal.config_had_previous {
+            validate_recovery_artifact(&journal.config_path, true)?;
+        }
+        if artifact_exists(&journal.config_backup)? {
+            return Err(AppError::InvalidField {
+                field: "config_backup".into(),
+                reason: "unclaimed generated config backup".into(),
+            });
+        }
+        let staged = paths
+            .bundle
+            .with_file_name(format!(".{app_id}.activating.app"));
+        if artifact_exists(&staged)? {
+            return Err(AppError::Duplicate {
+                kind: "stage",
+                name: app_id.clone(),
+            });
+        }
+        let mut registry = AppRegistry::load(&self.registry_path())?;
+        if registry.apps.get(app_id) != Some(old) {
+            return Err(AppError::InvalidField {
+                field: "registry".into(),
+                reason: "active version changed".into(),
+            });
+        }
+        let directory = self.root.join("Applications/.rongos-transactions");
+        fs::create_dir_all(&directory).map_err(|e| AppError::io(&directory, e))?;
+        journal.persist(&journal_path, "pre_archive")?;
+        let result = (|| {
+            if let Some(incoming) = incoming {
+                remove_path(&archive.with_extension("committed"))?;
+                remove_path(&archive.with_extension("failed"))?;
+                remove_path(archive)?;
+                fs::rename(incoming, archive).map_err(|e| AppError::io(archive, e))?;
+                journal.persist(&journal_path, "archived")?;
+            }
+            let source = self.verify_path(archive)?;
+            let (copy, digest) = self.copy_verified(&source, expected, &staged)?;
+            let staged_config = stage_service_config(&paths.config, app_id, units)?;
+            if journal.config_had_previous {
+                fs::rename(&journal.config_path, &journal.config_backup)
+                    .map_err(|e| AppError::io(&journal.config_path, e))?;
+            }
+            fs::rename(&staged_config, &journal.config_path)
+                .map_err(|e| AppError::io(&journal.config_path, e))?;
+            journal.persist(&journal_path, "config_switched")?;
+            remove_path(&journal.old_archive.with_extension("committed"))?;
+            remove_path(&journal.old_archive)?;
+            move_bundle(&paths.bundle, &journal.old_archive)?;
+            fs::rename(&staged, &paths.bundle).map_err(|e| AppError::io(&paths.bundle, e))?;
+            make_tree_read_only(&paths.bundle)?;
+            let mut current = old.clone();
+            current.version = copy.manifest.version;
+            current.digest = digest;
+            current.architecture = self.host_arch.clone();
+            current.signature_status = "unsigned".into();
+            current.updated_at = now();
+            self.verify_record(&current)?;
+            registry.apps.insert(app_id.clone(), current);
+            registry.save_atomic(&self.registry_path())
+        })();
+        // Use the same commit decision and recovery steps for synchronous
+        // errors and crashes, including failures publishing a phase update.
+        let persisted = AppRegistry::load(&self.registry_path())?;
+        self.finish_version(&journal_path, &journal, &persisted)?;
+        result
     }
 
     pub fn rollback(&self, app_id: &str) -> Result<RollbackResult, AppError> {
         let current = self.record(app_id)?;
         ensure_installed(&current)?;
+        self.verify_record(&current)?;
         let versions = self.version_root(app_id);
         validate_transaction_roots(&self.root, &versions)?;
         if !versions.is_dir() {
@@ -912,13 +883,12 @@ impl Lifecycle {
         for entry in fs::read_dir(&versions).map_err(|source| AppError::io(&versions, source))? {
             let entry = entry.map_err(|source| AppError::io(&versions, source))?;
             let path = entry.path();
-            let metadata = match fs::symlink_metadata(&path) {
-                Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => metadata,
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {}
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(AppError::io(&path, error)),
             };
-            let _ = metadata;
             if path.extension().and_then(|ext| ext.to_str()) != Some("app")
                 || artifact_exists(&path.with_extension("failed"))?
             {
@@ -938,123 +908,31 @@ impl Lifecycle {
                 Bundle::open(&path).and_then(|bundle| bundle.verify(&self.host_arch))
             {
                 if verified.manifest.id == app_id && verified.manifest.version == version {
-                    candidates.push((version, path, verified));
+                    if let Some(digest) = committed_digest(&path, &verified)? {
+                        candidates.push((version, path, verified, digest));
+                    }
                 }
             }
         }
-        let (previous_version, previous_path, previous_verified) = candidates
+        let (previous_version, previous_path, previous_verified, previous_digest) = candidates
             .into_iter()
             .max_by(|left, right| compare_versions(&left.0, &right.0))
             .ok_or_else(|| AppError::NoRollbackVersion {
                 app_id: app_id.to_string(),
             })?;
-        let previous_digest = verified_bundle_digest(&previous_verified)?;
-        let previous_signature_status = verified_signature_status(
-            previous_verified.manifest.signature.as_ref(),
-            &previous_verified.executable,
-        )?;
         let paths = paths_for_record(&current);
         if current.enabled {
             authorize_enabled_capabilities(&self.root, &current, &previous_verified.manifest)?;
         }
         validate_mutable_paths(&self.root, &paths)?;
         let service_units = authorized_services(&previous_verified, &paths)?;
-        let generated_config = paths.config.join(".generated");
-        let staged_config = stage_service_config(&paths.config, app_id, &service_units)?;
-        let config_backup = paths.config.join(".generated.previous");
-        remove_path(&config_backup)?;
-        let had_config = generated_config.exists();
-        let current_archive = versions.join(format!("{}.app", current.version));
-        let journal_path = self.version_journal_path(app_id);
-        if let Some(parent) = journal_path.parent() {
-            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
-        }
-        let journal = VersionJournal {
-            record: current.clone(),
-            phase: "pre_mutation".to_string(),
-            current_bundle: current.bundle_path.clone(),
-            old_archive: current_archive.clone(),
-            config_path: generated_config.clone(),
-            config_backup: config_backup.clone(),
-            config_had_previous: had_config,
-        };
-        let journal_bytes =
-            serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
-                path: journal_path.clone(),
-                source,
-            })?;
-        write_durable(&journal_path, &journal_bytes)?;
-        if had_config {
-            fs::rename(&generated_config, &config_backup)
-                .map_err(|source| AppError::io(&paths.config, source))?;
-        }
-        if let Err(error) = fs::rename(&staged_config, &generated_config)
-            .map_err(|source| AppError::io(&paths.config, source))
-        {
-            restore_config(&generated_config, &config_backup, had_config)?;
-            remove_path(&journal_path)?;
-            return Err(error);
-        }
-        remove_path(&current_archive)?;
-        make_tree_writable(&current.bundle_path)?;
-        fs::rename(&current.bundle_path, &current_archive)
-            .map_err(|source| AppError::io(&current.bundle_path, source))?;
-        let staged = current
-            .bundle_path
-            .with_file_name(format!(".{app_id}.app.rollback"));
-        remove_path(&staged)?;
-        if let Err(error) = copy_tree(&previous_path, &staged) {
-            let _ = fs::rename(&current_archive, &current.bundle_path);
-            remove_generated_config(&paths.config)?;
-            restore_config(&generated_config, &config_backup, had_config)?;
-            return Err(error);
-        }
-        if let Err(error) = fs::rename(&staged, &current.bundle_path)
-            .map_err(|source| AppError::io(&current.bundle_path, source))
-        {
-            remove_path(&staged)?;
-            let _ = fs::rename(&current_archive, &current.bundle_path);
-            remove_generated_config(&paths.config)?;
-            restore_config(&generated_config, &config_backup, had_config)?;
-            return Err(error);
-        }
-        if let Err(error) = make_tree_read_only(&current.bundle_path) {
-            remove_path(&current.bundle_path)?;
-            let _ = fs::rename(&current_archive, &current.bundle_path);
-            restore_config(&generated_config, &config_backup, had_config)?;
-            return Err(error);
-        }
-        let mut registry = match AppRegistry::load(&self.registry_path()) {
-            Ok(registry) => registry,
-            Err(error) => {
-                remove_path(&current.bundle_path)?;
-                let _ = fs::rename(&current_archive, &current.bundle_path);
-                return Err(error);
-            }
-        };
-        let record = match registry.apps.get_mut(app_id) {
-            Some(record) => record,
-            None => {
-                remove_path(&current.bundle_path)?;
-                let _ = fs::rename(&current_archive, &current.bundle_path);
-                return Err(AppError::UnknownApp {
-                    app_id: app_id.to_string(),
-                });
-            }
-        };
-        record.version = previous_version.clone();
-        record.digest = previous_digest;
-        record.signature_status = previous_signature_status;
-        record.updated_at = now();
-        if let Err(error) = registry.save_atomic(&self.registry_path()) {
-            remove_path(&current.bundle_path)?;
-            let _ = fs::rename(&current_archive, &current.bundle_path);
-            remove_generated_config(&paths.config)?;
-            restore_config(&generated_config, &config_backup, had_config)?;
-            return Err(error);
-        }
-        remove_path(&config_backup)?;
-        remove_path(&journal_path)?;
+        self.switch_version(
+            &current,
+            &previous_path,
+            &previous_digest,
+            &service_units,
+            None,
+        )?;
         Ok(RollbackResult {
             app_id: app_id.to_string(),
             version: previous_version,
@@ -1074,9 +952,7 @@ impl Lifecycle {
         if self.recover_removal_transactions(&mut registry)? {
             registry.save_atomic(&registry_path)?;
         }
-        if self.recover_version_transactions(&mut registry)? {
-            registry.save_atomic(&registry_path)?;
-        }
+        self.recover_version_transactions(&registry)?;
         if self.recover_install_transactions(&mut registry)? {
             registry.save_atomic(&registry_path)?;
         }
@@ -1109,15 +985,23 @@ impl Lifecycle {
                     source,
                 })?;
             crate::manifest::validate_version(&journal.record.version)?;
-            validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
             let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
+            validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
+            let legacy_stage = expected_paths
+                .bundle
+                .with_file_name(format!(".{}.app.registering", journal.record.app_id));
+            let stage = expected_paths
+                .bundle
+                .with_file_name(format!(".{}.registering.app", journal.record.app_id));
             validate_journal_path(
                 &self.root,
                 "staged_bundle",
                 &journal.staged_bundle,
-                &expected_paths
-                    .bundle
-                    .with_file_name(format!(".{}.app.registering", journal.record.app_id)),
+                if journal.staged_bundle == legacy_stage {
+                    &legacy_stage
+                } else {
+                    &stage
+                },
             )?;
             validate_journal_path(
                 &self.root,
@@ -1407,12 +1291,11 @@ impl Lifecycle {
             .join(format!("version-{app_id}.json"))
     }
 
-    fn recover_version_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {
+    fn recover_version_transactions(&self, registry: &AppRegistry) -> Result<(), AppError> {
         let directory = self.root.join("Applications/.rongos-transactions");
         if !directory.is_dir() {
-            return Ok(false);
+            return Ok(());
         }
-        let mut changed = false;
         for entry in fs::read_dir(&directory).map_err(|source| AppError::io(&directory, source))? {
             let entry = entry.map_err(|source| AppError::io(&directory, source))?;
             let journal_path = entry.path();
@@ -1423,6 +1306,7 @@ impl Lifecycle {
             {
                 continue;
             }
+            validate_recovery_artifact(&journal_path, false)?;
             let bytes =
                 fs::read(&journal_path).map_err(|source| AppError::io(&journal_path, source))?;
             let journal: VersionJournal =
@@ -1431,8 +1315,8 @@ impl Lifecycle {
                     source,
                 })?;
             crate::manifest::validate_version(&journal.record.version)?;
-            validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
             let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
+            validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
             let expected_archive = self
                 .version_root(&journal.record.app_id)
                 .join(format!("{}.app", journal.record.version));
@@ -1460,62 +1344,106 @@ impl Lifecycle {
                 &journal.config_backup,
                 &expected_paths.config.join(".generated.previous"),
             )?;
-            let app_id = journal.record.app_id.as_str();
-            let current_version = registry
-                .apps
-                .get(app_id)
-                .map(|record| record.version.as_str());
-            if current_version == Some(journal.record.version.as_str()) {
-                if artifact_exists(&journal.old_archive)? {
-                    validate_recovery_artifact(&journal.old_archive, true)?;
-                }
-                if artifact_exists(&journal.current_bundle)? {
-                    validate_recovery_artifact(&journal.current_bundle, true)?;
-                }
-                if artifact_exists(&journal.config_backup)? {
-                    validate_recovery_artifact(&journal.config_backup, true)?;
-                }
-                if !artifact_exists(&journal.old_archive)? {
-                    if artifact_exists(&journal.config_backup)? {
-                        if artifact_exists(&journal.config_path)? {
-                            remove_path(&journal.config_path)?;
-                        }
-                        fs::rename(&journal.config_backup, &journal.config_path)
-                            .map_err(|source| AppError::io(&journal.config_path, source))?;
-                    } else if !journal.config_had_previous && artifact_exists(&journal.config_path)?
-                    {
-                        remove_path(&journal.config_path)?;
-                    }
-                    registry.save_atomic(&self.registry_path())?;
-                    remove_path(&journal_path)?;
-                    changed = true;
-                    continue;
-                }
-                if journal.config_backup != PathBuf::new()
-                    && artifact_exists(&journal.config_backup)?
-                {
-                    if artifact_exists(&journal.config_path)? {
-                        remove_path(&journal.config_path)?;
-                    }
-                    fs::rename(&journal.config_backup, &journal.config_path)
-                        .map_err(|source| AppError::io(&journal.config_path, source))?;
-                } else if !journal.config_had_previous && artifact_exists(&journal.config_path)? {
-                    remove_path(&journal.config_path)?;
-                }
-                if artifact_exists(&journal.current_bundle)? {
-                    remove_path(&journal.current_bundle)?;
-                }
-                fs::rename(&journal.old_archive, &journal.current_bundle)
-                    .map_err(|source| AppError::io(&journal.current_bundle, source))?;
-                if !registry.apps.contains_key(app_id) {
-                    registry.register(journal.record.clone())?;
-                }
-                registry.save_atomic(&self.registry_path())?;
-                changed = true;
-            }
-            remove_path(&journal_path)?;
+            self.finish_version(&journal_path, &journal, registry)?;
         }
-        Ok(changed)
+        Ok(())
+    }
+
+    fn finish_version(
+        &self,
+        journal_path: &Path,
+        journal: &VersionJournal,
+        registry: &AppRegistry,
+    ) -> Result<(), AppError> {
+        let old = &journal.record;
+        let id = &old.app_id;
+        validate_journal_path(
+            &self.root,
+            "version_journal",
+            journal_path,
+            &self.version_journal_path(id),
+        )?;
+        let current = registry
+            .apps
+            .get(id)
+            .ok_or_else(|| AppError::UnknownApp { app_id: id.clone() })?;
+        let versions = self.version_root(id);
+        if let Some(archive) = &journal.incoming_archive {
+            let version = archive
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .unwrap_or_default();
+            crate::manifest::validate_version(version)?;
+            validate_journal_path(
+                &self.root,
+                "incoming_archive",
+                archive,
+                &versions.join(format!("{version}.app")),
+            )?;
+            if version == old.version
+                || (current.version != old.version && current.version != version)
+            {
+                return Err(AppError::InvalidField {
+                    field: "incoming_archive".into(),
+                    reason: "unexpected journal version".into(),
+                });
+            }
+            if artifact_exists(archive)? {
+                validate_recovery_artifact(archive, true)?;
+            }
+        }
+        for path in [
+            &journal.current_bundle,
+            &journal.old_archive,
+            &journal.config_path,
+            &journal.config_backup,
+        ] {
+            if artifact_exists(path)? {
+                validate_recovery_artifact(path, true)?;
+            }
+        }
+        if current.version == old.version {
+            if let Some(archive) = &journal.incoming_archive {
+                if artifact_exists(archive)? {
+                    write_marker(archive)?;
+                    remove_path(&archive.with_extension("committed"))?;
+                }
+            }
+            // A duplicate of the active version may already exist in the
+            // archive directory. Never replace an intact active copy with it.
+            if revalidate_registration_bundle(&journal.current_bundle, current, &self.host_arch)
+                .is_err()
+            {
+                revalidate_registration_bundle(&journal.old_archive, current, &self.host_arch)?;
+                remove_path(&journal.current_bundle)?;
+                move_bundle(&journal.old_archive, &journal.current_bundle)?;
+            }
+            make_tree_read_only(&journal.current_bundle)?;
+            self.verify_record(current)?;
+            restore_config(
+                &journal.config_path,
+                &journal.config_backup,
+                journal.config_had_previous,
+            )?;
+        } else {
+            self.verify_record(current)?;
+            // Publish proof of prior activation only after the registry commits.
+            revalidate_registration_bundle(&journal.old_archive, old, &self.host_arch)?;
+            make_tree_read_only(&journal.old_archive)?;
+            commit_archive(&journal.old_archive, &old.digest)?;
+            if let Some(archive) = &journal.incoming_archive {
+                revalidate_registration_bundle(archive, current, &self.host_arch)?;
+                commit_archive(archive, &current.digest)?;
+            }
+            remove_path(&journal.config_backup)?;
+        }
+        remove_path(
+            &journal
+                .current_bundle
+                .with_file_name(format!(".{id}.activating.app")),
+        )?;
+        remove_path(&journal.config_path.with_file_name(".generated.staging"))?;
+        remove_path(journal_path)
     }
 
     fn update_state(&self, app_id: &str, enabled: bool, state: &str) -> Result<(), AppError> {
@@ -1810,8 +1738,40 @@ fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
 }
 
 fn write_marker(bundle: &Path) -> Result<(), AppError> {
-    let marker = bundle.with_extension("failed");
-    fs::write(&marker, b"failed health check").map_err(|source| AppError::io(marker, source))
+    write_durable(&bundle.with_extension("failed"), b"uncommitted upgrade")
+}
+
+fn commit_archive(path: &Path, digest: &str) -> Result<(), AppError> {
+    write_durable(&path.with_extension("committed"), digest.as_bytes())?;
+    remove_path(&path.with_extension("failed"))
+}
+
+fn committed_digest(path: &Path, bundle: &VerifiedBundle) -> Result<Option<String>, AppError> {
+    let marker = path.with_extension("committed");
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.is_file() && metadata.len() == 71 => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(AppError::io(&marker, e)),
+    }
+    let marker_bytes = fs::read(&marker).map_err(|e| AppError::io(&marker, e))?;
+    let digest = verified_bundle_digest(bundle)?;
+    Ok((marker_bytes == digest.as_bytes()).then_some(digest))
+}
+
+fn move_bundle(from: &Path, to: &Path) -> Result<(), AppError> {
+    // A directory move across parents may require permission to update `..`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(from, fs::Permissions::from_mode(0o755))
+            .map_err(|e| AppError::io(from, e))?;
+    }
+    if let Err(error) = fs::rename(from, to) {
+        make_tree_read_only(from)?;
+        return Err(AppError::io(from, error));
+    }
+    make_tree_read_only(to)
 }
 
 fn validate_mutable_paths(root: &Path, paths: &AppPaths) -> Result<(), AppError> {
@@ -2225,10 +2185,6 @@ fn validate_recovery_artifact(path: &Path, directory: bool) -> Result<(), AppErr
     Ok(())
 }
 
-fn remove_generated_config(config: &Path) -> Result<(), AppError> {
-    remove_path(&config.join(".generated"))
-}
-
 fn remove_path(path: &Path) -> Result<(), AppError> {
     if !artifact_exists(path)? {
         return Ok(());
@@ -2258,18 +2214,6 @@ fn verified_bundle_digest(bundle: &VerifiedBundle) -> Result<String, AppError> {
     Bundle::open(&bundle.root)?.content_digest()
 }
 
-#[allow(dead_code)]
-fn executable_digest(path: &Path) -> Result<String, AppError> {
-    let bytes = fs::read(path).map_err(|source| AppError::io(path, source))?;
-    Ok(format!(
-        "sha256:{}",
-        Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    ))
-}
-
 fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
     let left_parts: Vec<u64> = left
         .split('.')
@@ -2291,4 +2235,56 @@ fn now() -> u64 {
 
 fn host_architecture() -> String {
     normalize_architecture(std::env::consts::ARCH).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_source_between_verification_and_copy_is_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "rongos-copy-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let input = root.join("source.app");
+        fs::create_dir_all(input.join("Contents/MacOS")).unwrap();
+        let executable = input.join("Contents/MacOS/app");
+        fs::write(&executable, b"unchanged").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(
+            input.join("Contents/Info.plist"),
+            r#"<?xml version="1.0"?><plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>org.example.copy</string>
+        <key>CFBundleName</key><string>Copy</string>
+        <key>CFBundleVersion</key><string>1.0.0</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+        <key>RongOSMainExecutable</key><string>Contents/MacOS/app</string>
+        <key>RongOSArchitectures</key><array><string>aarch64</string></array>
+        <key>RongOSCapabilities</key><array/></dict></plist>"#,
+        )
+        .unwrap();
+        let resource = input.join("Contents/plugin");
+        fs::write(&resource, b"original").unwrap();
+        let lifecycle = Lifecycle::with_host_arch(&root, "aarch64");
+        let verified = lifecycle.verify_path(&input).unwrap();
+        let expected = verified_bundle_digest(&verified).unwrap();
+        // Deterministically simulate the source changing after the input snapshot.
+        fs::write(resource, b"changed").unwrap();
+        let staged = root.join("copy.app");
+        assert!(matches!(
+            lifecycle.copy_verified(&verified, &expected, &staged),
+            Err(AppError::DigestMismatch { .. })
+        ));
+        assert!(!staged.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
