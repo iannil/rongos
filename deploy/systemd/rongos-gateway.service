@@ -25,8 +25,17 @@ RuntimeDirectory=rongos
 RuntimeDirectoryPreserve=yes
 StateDirectory=rongos/gateway
 LogsDirectory=rongos
+UMask=0077
 NoNewPrivileges=yes
+PrivateTmp=yes
 ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
 ReadWritePaths=/run/rongos /var/lib/rongos/gateway /var/log/rongos
 LimitNOFILE=65536
 
