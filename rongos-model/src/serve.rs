@@ -344,6 +344,8 @@ impl<S: Spawner, H: Health> Supervisor<S, H> {
                 "--ctx-size".into(),
                 "32768".into(),
                 "--jinja".into(),
+                "--reasoning".into(),
+                "off".into(),
             ];
             match self.spawner.spawn(&p.llama_bin, &args, &p.llama_task_log()) {
                 Ok(pid) => {
@@ -631,7 +633,7 @@ mod tests {
         assert_eq!(args[1], d.join("models/8b/model.gguf").to_str().unwrap());
         assert_eq!(&args[2..9], &["--host", "127.0.0.1", "--port", "8902", "--alias", "8b", "-t"]);
         assert!(args[9].parse::<usize>().unwrap() >= 1);
-        assert_eq!(&args[10..], &["--ctx-size", "32768", "--jinja"]);
+        assert_eq!(&args[10..], &["--ctx-size", "32768", "--jinja", "--reasoning", "off"]);
         assert!(d.join("run/task.pid").exists());
         assert!(!d.join("run/task.ready").exists());
 

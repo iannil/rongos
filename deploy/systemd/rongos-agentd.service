@@ -6,6 +6,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# 特权边界说明:agentd 需要管理 cgroup v2(Delegate=yes)、为受管 Agent 创建隔离 namespaces
+# (CLONE_NEWNET/UTS/IPC/NS)、挂载私有 tmpfs 并以 rongos-agent 降权 execveat 启动子进程,
+# 同时对 UDS 调用方做 SO_PEERCRED 校验。因此不能启用 RestrictNamespaces=yes /
+# ProtectControlGroups=yes / ProtectSystem=strict;其余服务(llama/gateway/factoryd/toolsvc)均已加固。
 EnvironmentFile=-/etc/rongos/agentd.env
 ExecStart=/usr/local/bin/rongos-agentd
 Restart=always
