@@ -1,4 +1,6 @@
 use crate::error::AppError;
+use crate::manifest::AppManifest;
+use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -41,6 +43,12 @@ impl fmt::Display for CapabilityName {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapabilityAuthorization {
+    Automatic,
+    AdminApproval,
+    UserConfirmation,
+    SandboxOnly,
+    GatewayOnly,
+    ReadOnly,
     Required,
     Optional,
     Prompt,
@@ -49,6 +57,12 @@ pub enum CapabilityAuthorization {
 impl CapabilityAuthorization {
     pub(crate) fn parse(value: &str) -> Result<Self, AppError> {
         match value {
+            "automatic" => Ok(Self::Automatic),
+            "admin_approval" => Ok(Self::AdminApproval),
+            "user_confirmation" => Ok(Self::UserConfirmation),
+            "sandbox_only" => Ok(Self::SandboxOnly),
+            "gateway_only" => Ok(Self::GatewayOnly),
+            "read_only" => Ok(Self::ReadOnly),
             "required" => Ok(Self::Required),
             "optional" => Ok(Self::Optional),
             "prompt" => Ok(Self::Prompt),
@@ -75,5 +89,114 @@ impl CapabilityGrant {
 
     pub fn allows(&self, requested: &CapabilityName) -> bool {
         &self.name == requested
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ApprovalContext {
+    pub admin_approved: bool,
+    pub user_confirmed: bool,
+    pub sandboxed_agent: bool,
+    pub gateway: bool,
+}
+
+impl ApprovalContext {
+    pub fn admin_approved() -> Self {
+        Self {
+            admin_approved: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn user_confirmed() -> Self {
+        Self {
+            user_confirmed: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn sandboxed() -> Self {
+        Self {
+            sandboxed_agent: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn via_gateway() -> Self {
+        Self {
+            gateway: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CapabilityPolicy {
+    grants: BTreeMap<CapabilityName, CapabilityAuthorization>,
+}
+
+impl CapabilityPolicy {
+    pub fn from_manifest(manifest: &AppManifest) -> Result<Self, AppError> {
+        let mut grants = BTreeMap::new();
+        for grant in &manifest.capabilities {
+            grants.insert(grant.name.clone(), grant.authorization);
+        }
+        Ok(Self { grants })
+    }
+
+    pub fn authorize(&self, capability: &str, approval: ApprovalContext) -> Result<(), AppError> {
+        let name = CapabilityName::parse(capability)?;
+        let Some(level) = self.grants.get(&name).copied() else {
+            return Err(AppError::CapabilityNotDeclared {
+                capability: capability.to_string(),
+            });
+        };
+        let authorized = if capability == "network.external" {
+            approval.admin_approved
+        } else if capability == "network.gateway" {
+            approval.gateway
+        } else {
+            match level {
+                CapabilityAuthorization::Automatic
+                | CapabilityAuthorization::ReadOnly
+                | CapabilityAuthorization::Required
+                | CapabilityAuthorization::Optional => true,
+                CapabilityAuthorization::AdminApproval => approval.admin_approved,
+                CapabilityAuthorization::UserConfirmation | CapabilityAuthorization::Prompt => {
+                    approval.user_confirmed
+                }
+                CapabilityAuthorization::SandboxOnly => approval.sandboxed_agent,
+                CapabilityAuthorization::GatewayOnly => approval.gateway,
+            }
+        };
+        if authorized {
+            Ok(())
+        } else {
+            Err(AppError::CapabilityApprovalRequired {
+                capability: capability.to_string(),
+                level: authorization_name(level).to_string(),
+            })
+        }
+    }
+
+    pub fn is_read_only(&self, capability: &str) -> bool {
+        CapabilityName::parse(capability)
+            .ok()
+            .and_then(|name| self.grants.get(&name))
+            .is_some_and(|level| *level == CapabilityAuthorization::ReadOnly)
+    }
+}
+
+fn authorization_name(authorization: CapabilityAuthorization) -> &'static str {
+    match authorization {
+        CapabilityAuthorization::Automatic => "automatic",
+        CapabilityAuthorization::AdminApproval => "admin_approval",
+        CapabilityAuthorization::UserConfirmation => "user_confirmation",
+        CapabilityAuthorization::SandboxOnly => "sandbox_only",
+        CapabilityAuthorization::GatewayOnly => "gateway_only",
+        CapabilityAuthorization::ReadOnly => "read_only",
+        CapabilityAuthorization::Required => "required",
+        CapabilityAuthorization::Optional => "optional",
+        CapabilityAuthorization::Prompt => "prompt",
     }
 }

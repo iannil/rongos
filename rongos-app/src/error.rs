@@ -36,6 +36,10 @@ pub enum AppError {
     Duplicate { kind: &'static str, name: String },
     #[error("unknown capability authorization level {level}")]
     UnknownCapabilityAuthorization { level: String },
+    #[error("capability {capability} is not declared by the application")]
+    CapabilityNotDeclared { capability: String },
+    #[error("capability {capability} requires {level}")]
+    CapabilityApprovalRequired { capability: String, level: String },
     #[error("unsupported architecture {architecture}")]
     UnsupportedArchitecture { architecture: String },
     #[error("host architecture {architecture} is not supported by this bundle")]

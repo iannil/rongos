@@ -1,0 +1,230 @@
+use crate::error::AppError;
+use crate::manifest::{AppManifest, AppService};
+use crate::paths::{AppPaths, RelativePath};
+use std::path::Path;
+
+const GATEWAY_SOCKET: &str = "/run/rongos/gateway.sock";
+
+#[derive(Debug, Default)]
+pub struct ServiceUnit;
+
+impl ServiceUnit {
+    pub fn render(
+        app: &AppManifest,
+        service: &AppService,
+        paths: &AppPaths,
+    ) -> Result<String, AppError> {
+        validate_value("app.id", &app.id)?;
+        validate_value("service.name", &service.name)?;
+        reject_command_properties(service)?;
+        let executable = property_string(service, &["executable", "Executable"])?
+            .unwrap_or_else(|| app.main_executable.clone());
+        validate_command_token("executable", &executable)?;
+        let executable = RelativePath::parse("service.executable", &executable)?;
+        if executable
+            .as_path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_shell_interpreter)
+        {
+            return Err(AppError::InvalidField {
+                field: "service.executable".to_string(),
+                reason: "shell interpreters are not allowed".to_string(),
+            });
+        }
+        let executable_path = paths.bundle.join(executable.as_path());
+
+        let arguments = property_arguments(service)?;
+        for argument in &arguments {
+            validate_command_token("service.arguments", argument)?;
+        }
+
+        let user = property_string(service, &["user", "User"])?;
+        if user.as_deref() == Some("root") {
+            return Err(AppError::InvalidField {
+                field: "service.user".to_string(),
+                reason: "application services may not run as root".to_string(),
+            });
+        }
+        if let Some(user) = &user {
+            validate_value("service.user", user)?;
+        }
+        let group = property_string(service, &["group", "Group"])?;
+        if let Some(group) = &group {
+            validate_value("service.group", group)?;
+        }
+
+        let mut exec_start = shell_quote(&executable_path);
+        for argument in &arguments {
+            exec_start.push(' ');
+            exec_start.push_str(&shell_quote(Path::new(argument)));
+        }
+
+        let mut unit = format!(
+            "[Unit]\nDescription=RongOS application {} service {}\nAfter=local-fs.target\n\n[Service]\nType=simple\n",
+            app.id, service.name
+        );
+        if let Some(user) = user {
+            unit.push_str(&format!("User={user}\n"));
+        }
+        if let Some(group) = group {
+            unit.push_str(&format!("Group={group}\n"));
+        }
+        unit.push_str(&format!(
+            "EnvironmentFile=-{}/service.env\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nReadOnlyPaths={}\nReadWritePaths={} {} {} {} {}\n",
+            paths.config.display(),
+            paths.log.display(),
+            paths.runtime.display(),
+            paths.bundle.display(),
+            paths.data.display(),
+            paths.config.display(),
+            paths.cache.display(),
+            paths.log.display(),
+            paths.runtime.display(),
+        ));
+
+        if app
+            .capabilities
+            .iter()
+            .any(|grant| grant.name.as_str() == "network.gateway")
+        {
+            unit.push_str(&format!(
+                "Environment=RONGOS_GATEWAY_SOCKET={GATEWAY_SOCKET}\nRestrictAddressFamilies=AF_UNIX\n"
+            ));
+        } else {
+            unit.push_str("RestrictAddressFamilies=AF_UNIX\n");
+        }
+        unit.push_str("Restart=on-failure\n\n[Install]\nWantedBy=multi-user.target\n");
+        Ok(unit)
+    }
+}
+
+fn property_string(service: &AppService, keys: &[&str]) -> Result<Option<String>, AppError> {
+    for key in keys {
+        if let Some(value) = service.properties.get(*key) {
+            return value
+                .as_string()
+                .map(ToOwned::to_owned)
+                .map(Some)
+                .ok_or_else(|| AppError::InvalidFieldType {
+                    field: format!("service.{key}"),
+                    expected: "string",
+                });
+        }
+    }
+    Ok(None)
+}
+
+fn property_arguments(service: &AppService) -> Result<Vec<String>, AppError> {
+    let Some(value) = service
+        .properties
+        .get("arguments")
+        .or_else(|| service.properties.get("Arguments"))
+    else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .ok_or_else(|| AppError::InvalidFieldType {
+            field: "service.arguments".to_string(),
+            expected: "array of strings",
+        })?
+        .iter()
+        .map(|value| {
+            value
+                .as_string()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| AppError::InvalidFieldType {
+                    field: "service.arguments".to_string(),
+                    expected: "array of strings",
+                })
+        })
+        .collect()
+}
+
+fn reject_command_properties(service: &AppService) -> Result<(), AppError> {
+    for key in service.properties.keys() {
+        let normalized = key.to_ascii_lowercase().replace('-', "_");
+        if matches!(
+            normalized.as_str(),
+            "command"
+                | "commandline"
+                | "command_line"
+                | "shell"
+                | "shell_hook"
+                | "install_hook"
+                | "preinstall"
+                | "postinstall"
+        ) {
+            return Err(AppError::ForbiddenInstallHook {
+                service: service.name.clone(),
+                field: key.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_command_token(field: &str, value: &str) -> Result<(), AppError> {
+    validate_value(field, value)?;
+    if value.is_empty()
+        || value.chars().any(|character| {
+            matches!(
+                character,
+                ';' | '|'
+                    | '&'
+                    | '$'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '!'
+                    | '\''
+                    | '"'
+                    | '\\'
+                    | '#'
+                    | '\n'
+                    | '\r'
+            )
+        })
+    {
+        return Err(AppError::InvalidField {
+            field: field.to_string(),
+            reason: "shell metacharacters are not allowed".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn is_shell_interpreter(name: &str) -> bool {
+    matches!(name, "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh")
+}
+
+fn validate_value(field: &str, value: &str) -> Result<(), AppError> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(AppError::InvalidField {
+            field: field.to_string(),
+            reason: "value must be non-empty and contain no control characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn shell_quote(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    if value
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || "/._-=:".contains(character))
+    {
+        value.into_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}

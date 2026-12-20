@@ -1,0 +1,18 @@
+[Unit]
+Description=RongOS application service %i
+After=local-fs.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/rongos/apps/%i/service.env
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/Applications
+# Validated Bundle-specific values are written to this instance's drop-in.
+# The drop-in supplies User, Group, ExecStart, ReadWritePaths and capability env.
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
