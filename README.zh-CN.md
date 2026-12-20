@@ -133,14 +133,14 @@ exit aid=1 code=0 signal=none reason=Normal
     sudo rongos-model install 8b     # 下载 → SHA-256 → 落盘 → 激活（要 root）
     rongos-model status              # 两个槽位、路由、回落目标、外网配置、硬件(用户态包里要 sudo)
 
-档位就是清单 id：`small`（系统槽，命令翻译）、`8b` 与 `30b`（任务槽，Agent 推理）、`test`（只给门禁用）。`8b` 要 16 GiB 内存与 8 GiB 空闲磁盘，`30b` 要 32 GiB 与 20 GiB；不达标时退出码 `3` 并打印差多少，`--force` 放行并记日志。下载失败退出码 `1`；SHA-256 不符退出码 `4` 并删掉半截文件；已装的档不重下。清单编在二进制里，`/etc/rongos/models.toml` 可覆盖或新增档位——换同量级的别的型号就改这里。模型落在 `/var/lib/rongos/models`（镜像里是 `/models`），运行态在 `/run/rongos/models`，日志在 `/var/log/rongos`。任务档同一时刻只能激活一个。
+档位就是清单 id：`small`（系统槽，命令翻译）、`8b` 与 `30b`（任务槽，Agent 推理）、`test`（只给门禁用）。`8b` 要 16 GiB 内存与 8 GiB 空闲磁盘，`30b` 要 32 GiB 与 20 GiB；不达标时退出码 `3` 并打印差多少，`--force` 放行，只在 stdout 打一行 `rongos-model: --force 跳过门槛检查(<原因>)`（`model.log` 里没有专门的记录）。下载失败退出码 `1`；SHA-256 不符退出码 `4` 并删掉半截文件；已装的档不重下。清单编在二进制里，`/etc/rongos/models.toml` 可覆盖或新增档位——换同量级的别的型号就改这里。模型落在 `/var/lib/rongos/models`（镜像里是 `/models`），运行态在 `/run/rongos/models`，日志在 `/var/log/rongos`。任务档同一时刻只能激活一个。
 
 ### 换档
 
     sudo rongos-model use 30b        # 在已装的档位间切换
     sudo rongos-model use --none     # 停用任务槽
 
-换档会停掉旧的 `llama-server` 再按新 id 起新的；新档就绪前任务槽是 `down`，本地回落算不可用（30B 加载是几十秒级）。`install`、`use`、`use --none` 之后，`rongos-model` 同步 `gateway.env` 里的 `RONGOS_LLM_LOCAL_UPSTREAM` 与 `RONGOS_LLM_LOCAL_MODEL` 并给网关发 `SIGHUP`；网关没在运行时退出码 `5`，配置在下次启动时生效。
+换档会停掉旧的 `llama-server` 再按新 id 起新的；新档加载期间 `rongos-model status` 报任务槽 `loading`，不是 `down`。网关不检查本地是否就绪：本地是否可用只看 `RONGOS_LLM_LOCAL_UPSTREAM` 有没有设，而 `rongos-model` 在激活时就写了它（早于新档就绪），所以换档期间落到本地的调用会失败，直到任务槽就绪（30B 加载是几十秒级）。`install`、`use`、`use --none` 之后，`rongos-model` 同步 `gateway.env` 里的 `RONGOS_LLM_LOCAL_UPSTREAM` 与 `RONGOS_LLM_LOCAL_MODEL` 并给网关发 `SIGHUP`；网关没在运行时退出码 `5`，配置在下次启动时生效。
 
 ### 四种路由
 
@@ -157,7 +157,7 @@ exit aid=1 code=0 signal=none reason=Normal
 
 ### 离线行为
 
-- 装了任务档且用缺省的 `remote-first` 时，远端连不上就回落本地模型，账本记 `upstream=local`；没装任务档时远端失败就是失败，系统其余照常。
+- 本地已配置（`RONGOS_LLM_LOCAL_UPSTREAM` 已设；激活的任务档会写它，`install --no-activate` 不写）且用缺省的 `remote-first` 时，远端连不上就回落本地模型，账本记 `upstream=local`；本地没配置时远端失败就是失败，系统其余照常。
 - `local-only` 下即使配了 key 也不连远端——这就是「显式只用本地」。
 - 命令翻译只依赖系统槽。独立 OS 交互模式下系统槽就绪时 `RONGOS_NL` 缺省 `on`（测试场景仍缺省 `mock`）；系统槽没就绪时提示 `智能功能不可用,确定性命令仍可用`，确定性命令照常可用。
 

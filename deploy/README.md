@@ -34,7 +34,7 @@ tar -xzf rongos-factory-1.0.0-linux-x86_64.tar.gz
 cd rongos-factory-1.0.0-linux-x86_64 && sudo ./deploy/install-factory.sh ./bin && cd ..
 ```
 
-安装后服务**不自动启动**（`rongos-llama.service` 是例外：它随包启用，没有模型时空转，见下节）。放好密钥再启动：
+安装后服务**不自动启动**（`rongos-llama.service` 是例外：它随包启用，没有模型时空转，见下节）。没有外网 key 也能启动，只是外网 LLM 调用不可用（网关会打一行警告）；放好密钥再启动：
 
 ```sh
 printf '%s' "$YOUR_API_KEY" | sudo tee /etc/rongos/secrets/llm_key >/dev/null
@@ -46,7 +46,7 @@ sudo systemctl enable --now rongos-agentd rongos-gateway rongos-toolsvc rongos-f
 
 ## 模型供给（线 2）
 
-底座包带 `rongos-model` 与对应架构的静态 `llama-server`（`/usr/lib/rongos/llama-server`），**不带模型**：模型按需下载。`rongos-llama.service` 随包启用：`ExecStart=/usr/bin/rongos-model serve`，以 `rongos-agent` 运行，`RuntimeDirectory=rongos/models`、`LogsDirectory=rongos/models`、`Environment=RONGOS_LLAMA_BIN=/usr/lib/rongos/llama-server`、`Environment=RONGOS_MODEL_LOG_DIR=/var/log/rongos/models`；没有模型时它空转，装了模型不用重启它。它独占 `/var/log/rongos/models/`（`llama.log`、`llama-task.log`、`model.log`），因为 `rongos-gateway` 与 `rongos-agentd` 以 root 声明同一个 `LogsDirectory=rongos`，systemd 每次启动都会把目录 chown 给该单元的用户，三者共用会让 `rongos-llama` 随机失去写权限（计划裁定 P-9）。以 root 执行的命令行 `rongos-model` 仍按缺省写 `/var/log/rongos/model.log`。
+底座包带 `rongos-model` 与对应架构的静态 `llama-server`（`/usr/lib/rongos/llama-server`），**不带模型**：模型按需下载。`rongos-llama.service` 随包启用：`ExecStart=/usr/bin/rongos-model serve`，以 `rongos-agent` 运行，`RuntimeDirectory=rongos/models`、`LogsDirectory=rongos/models`、`Environment=RONGOS_LLAMA_BIN=/usr/lib/rongos/llama-server`、`Environment=RONGOS_MODEL_LOG_DIR=/var/log/rongos/models`；没有模型时它空转，装了模型不用重启它。它独占 `/var/log/rongos/models/`（`llama.log`、`llama-task.log`），因为 `rongos-gateway` 与 `rongos-agentd` 以 root 声明同一个 `LogsDirectory=rongos`，systemd 每次启动都会把目录 chown 给该单元的用户，三者共用会让 `rongos-llama` 随机失去写权限（计划裁定 P-9）。`model.log` 不在这个目录：只有命令行写操作会追加它，以 root 执行的命令行 `rongos-model` 按缺省写 `/var/log/rongos/model.log`，`serve` 从不碰它。
 
 ### 装模型
 
@@ -57,7 +57,7 @@ sudo systemctl enable --now rongos-agentd rongos-gateway rongos-toolsvc rongos-f
     sudo rongos-model use 30b             # 换档；use --none 停用任务槽
     sudo rongos-model status              # 两个槽位、路由、回落目标、外网配置、硬件(要读 0640 的 gateway.env)
 
-装好后任务槽在 `127.0.0.1:8902` 提供服务（系统槽 `127.0.0.1:8901` 只给命令翻译用），`rongos-model status` 报 `task slot=ready`。换档后任务槽就绪前算不可用。
+装好后任务槽在 `127.0.0.1:8902` 提供服务（系统槽 `127.0.0.1:8901` 只给命令翻译用），`rongos-model status` 报 `task slot=ready`。换档后新档加载期间 `rongos-model status` 报任务槽 `loading`，不是 `down`；网关不检查本地是否就绪，本地是否可用只看 `RONGOS_LLM_LOCAL_UPSTREAM` 有没有设，而 `rongos-model` 在激活时就写了它（早于新档就绪），所以换档期间落到本地的调用会失败，直到任务槽就绪。
 
 ### 网关的路由键
 
@@ -71,6 +71,12 @@ sudo systemctl enable --now rongos-agentd rongos-gateway rongos-toolsvc rongos-f
 
 路由三键**文件里有就用文件，没有才看环境变量**（这样 `rongos-model` 写文件后能真正改变路由）；其余键环境变量优先于文件。网关启动时读 `RONGOS_LLM_ENV_FILE` 指向的文件，缺省 `/var/lib/rongos/gateway.env`，不存在就取 `/etc/rongos/gateway.env`；`rongos-gateway.service` 把它钉成 `/etc/rongos/gateway.env`。`RONGOS_LLM_FALLBACK_LOCAL` **不再读**：没设 `RONGOS_LLM_ROUTE` 时，有 `RONGOS_LLM_LOCAL_UPSTREAM` 就是 `remote-first`，否则 `remote-only`。
 
+`rongos-model` 写的文件与网关读的文件由两个不同的变量决定：`rongos-model` 认 `RONGOS_GATEWAY_ENV`，没设时 `/var/lib/rongos/gateway.env` 存在就用它，否则 `/etc/rongos/gateway.env`；它**不认** `RONGOS_LLM_ENV_FILE`。网关认 `RONGOS_LLM_ENV_FILE`（用户态的 unit 钉在 `/etc/rongos/gateway.env`）。两者不一致时，`rongos-model` 写完自己的文件、照常给网关发 SIGHUP、退出码 0，但改动不会生效；为此它会在写完之后打一行警告：
+
+    rongos-model: 警告:网关读的是 {gw},本工具写的是 {mine};这次改动不会生效(网关认 RONGOS_LLM_ENV_FILE,本工具认 RONGOS_GATEWAY_ENV)
+
+默认安装下两者一致：用户态没有东西会创建 `/var/lib/rongos/gateway.env`；镜像里 `rongos-model` 的 `--gateway-env` 由装机脚本传。
+
 ### 热重载与 pid
 
 `rongos-model` 改完路由键后，按 `RONGOS_LLM_PID_FILE`（缺省 `/run/rongos/gateway.pid`）里的 pid 给网关发 `SIGHUP`；网关重读 env 文件、原子替换配置，在途请求继续用旧配置（`RONGOS_LLM_PROBE` 与 `RONGOS_GATEWAY_METRICS_ADDR` 不受重载影响）。手动重载：
@@ -82,7 +88,7 @@ sudo systemctl enable --now rongos-agentd rongos-gateway rongos-toolsvc rongos-f
 ### 可观测
 
 - 指标新增 `rongos_gateway_local_first_total` 与 `rongos_gateway_local_only_total`（`local-first` / `local-only` 路由的调用计数）；原有的 `rongos_gateway_fallback_local_total` 保留。
-- 审计日志每条记录多一个 `upstream` 字段（`remote` / `local`）；账本同样记上游，token 记账不变，本地也记 token。
+- 审计日志每条记录多一个 `upstream` 字段（`remote` / `local` / `none`）：`none` 表示这次调用没有成功用到任何上游——配额拒绝、鉴权拒绝、无可用上游，或上游调用失败（试过的两边都没成功）。账本同样记上游（只记成功结算的调用，`remote` / `local`），token 记账不变，本地也记 token。
 - 网关在 stderr 打固定行：`gateway: route=<r> local=<url|none> local_model=<id|none>`（启动与每次重载后各一次）、`gateway: fallback remote->local aid=<n> reason=<…>`、`gateway: llm done aid=<n> upstream=<remote|local> route=<r>`。
 - 升级后要让新的 `llama-server` 生效：`sudo systemctl restart rongos-llama`。
 
@@ -109,3 +115,5 @@ sudo ./deploy/install-host.sh --uninstall
 ```
 
 卸载会停服务、删二进制、单元与程序目录，**保留** `/etc/rongos`（配置、密钥、工具服务令牌）与 `/var/lib/rongos`（工作区、账本、工厂状态）。要彻底清干净再手工删这两个目录。
+
+`deploy/install-host.sh --uninstall` 删模型供给两件（`/usr/bin/rongos-model`、`/usr/lib/rongos/llama-server`）时按安装记录 `/var/lib/rongos/install-host.files` 来：只在是本脚本装的时才删，属于 deb / rpm 包的不碰；安装时跳过了模型供给的，没有旧记录就写一个空记录，卸载时一个都不删（有旧记录则保留，仍按旧记录删）；修复前的旧安装没有记录，按老办法删（不属于 deb / rpm 包的才删）。

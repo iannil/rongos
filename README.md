@@ -135,14 +135,14 @@ Deep-dive docs: [Architecture Blueprint (`CONTEXT.md`)](CONTEXT.md) · [Original
     sudo rongos-model install 8b     # download → SHA-256 → land → activate (root)
     rongos-model status              # both inference slots, route, fallback target, upstream, hardware (user-space packages: needs sudo)
 
-Tiers are the manifest ids `small` (system slot, command translation), `8b` and `30b` (task slot, agent inference) and `test` (gates only). `8b` needs 16 GiB RAM and 8 GiB free disk, `30b` needs 32 GiB and 20 GiB; below the threshold the command exits `3` and prints how much is missing — `--force` overrides it and is logged. A failed download exits `1`, a SHA-256 mismatch exits `4` and deletes the partial file, and an already installed tier is not downloaded again. The manifest is embedded in the binary; `/etc/rongos/models.toml` can override or add tiers, which is where a different model of the same class goes. Models land in `/var/lib/rongos/models` (images: `/models`), runtime state in `/run/rongos/models`, logs in `/var/log/rongos`. Only one task tier can be active at a time.
+Tiers are the manifest ids `small` (system slot, command translation), `8b` and `30b` (task slot, agent inference) and `test` (gates only). `8b` needs 16 GiB RAM and 8 GiB free disk, `30b` needs 32 GiB and 20 GiB; below the threshold the command exits `3` and prints how much is missing — `--force` overrides it and prints one line on stdout, `rongos-model: --force 跳过门槛检查(<reason>)` (`model.log` gets no dedicated record of the override). A failed download exits `1`, a SHA-256 mismatch exits `4` and deletes the partial file, and an already installed tier is not downloaded again. The manifest is embedded in the binary; `/etc/rongos/models.toml` can override or add tiers, which is where a different model of the same class goes. Models land in `/var/lib/rongos/models` (images: `/models`), runtime state in `/run/rongos/models`, logs in `/var/log/rongos`. Only one task tier can be active at a time.
 
 ### Switch tiers
 
     sudo rongos-model use 30b        # switch between installed tiers
     sudo rongos-model use --none     # stop the task slot
 
-Switching stops the old `llama-server` and starts the new one; until the new tier is ready the task slot is `down` and local fallback counts as unavailable (30B takes tens of seconds to load). After `install`, `use` and `use --none`, `rongos-model` rewrites `RONGOS_LLM_LOCAL_UPSTREAM` and `RONGOS_LLM_LOCAL_MODEL` in `gateway.env` and sends the gateway `SIGHUP`; if the gateway is not running the command exits `5` and the new configuration takes effect at its next start.
+Switching stops the old `llama-server` and starts the new one; while the new tier is still loading, `rongos-model status` reports the task slot as `loading`, not `down`. The gateway does not check whether the local slot is ready: the local side counts as available as soon as `RONGOS_LLM_LOCAL_UPSTREAM` is set, and `rongos-model` writes it at activation, before the new tier is ready — so during a switch calls routed to the local side fail until the slot is ready (30B takes tens of seconds to load). After `install`, `use` and `use --none`, `rongos-model` rewrites `RONGOS_LLM_LOCAL_UPSTREAM` and `RONGOS_LLM_LOCAL_MODEL` in `gateway.env` and sends the gateway `SIGHUP`; if the gateway is not running the command exits `5` and the new configuration takes effect at its next start.
 
 ### Four routes
 
@@ -150,7 +150,7 @@ Switching stops the old `llama-server` and starts the new one; until the new tie
 
 | Route | Tries first | Switches to the other side when | Without a target |
 |---|---|---|---|
-| `remote-first` | remote | the remote fails before anything was sent to the caller and a task tier is active | fails |
+| `remote-first` | remote | the remote fails before anything was sent to the caller and a local upstream is configured (`RONGOS_LLM_LOCAL_UPSTREAM` is set) | fails |
 | `remote-only` | remote | never | fails |
 | `local-first` | local | the local model fails before anything was sent and a remote upstream is configured | fails |
 | `local-only` | local | never — the gateway opens no remote connection at all | fails |
@@ -159,7 +159,7 @@ Remote failures that allow a fallback are connect errors, timeouts, 5xx and an o
 
 ### Offline behaviour
 
-- With a task tier active and the default `remote-first`, an unreachable remote falls back to the local model and the ledger records `upstream=local`; with no task tier a remote failure is an honest failure and the rest of the system keeps running.
+- With a local upstream configured (`RONGOS_LLM_LOCAL_UPSTREAM` is set; activating a task tier writes it, `install --no-activate` does not) and the default `remote-first`, an unreachable remote falls back to the local model and the ledger records `upstream=local`; with no local upstream configured a remote failure is an honest failure and the rest of the system keeps running.
 - `local-only` never contacts the remote even when a key is configured — that is the explicitly-local mode.
 - Command translation only needs the system slot. In the standalone OS, `RONGOS_NL` defaults to `on` when the system slot is ready in interactive mode (test scenarios still default to `mock`); when the slot is not ready you get `智能功能不可用,确定性命令仍可用` and deterministic commands keep working.
 

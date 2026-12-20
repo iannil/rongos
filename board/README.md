@@ -118,7 +118,7 @@ sudo dd if=build-pc/rongos-pc-x86_64-uefi.img of=/dev/sdX bs=4M status=progress 
 
 - 模型根目录 `RONGOS_MODEL_ROOT=/models`（模型盘或 DATA 的绑定挂载）：`<root>/model.gguf` 是系统槽小模型，`<root>/<id>/model.gguf` 与 `<root>/<id>/model.sha256` 是任务档各档，`<root>/active-task` 一行写着当前激活的任务档 id（空或不存在表示没有）。
 - 运行态在 `/run/rongos/models/`：`system.ready`、`task.ready`（内容是任务档 id）、`system.pid`、`task.pid`；日志在 `/var/log/rongos/`：`llama.log`（系统槽）、`llama-task.log`（任务槽）、`model.log`（命令行操作）。
-- 系统槽监听 `127.0.0.1:8901`（命令翻译），任务槽监听 `127.0.0.1:8902`（大模型）；换档后任务槽就绪前算不可用。`8b` 与 `30b` 不能同时激活。
+- 系统槽监听 `127.0.0.1:8901`（命令翻译），任务槽监听 `127.0.0.1:8902`（大模型）；换档后新档加载期间 `rongos-model status` 报任务槽 `loading`，不是 `down`；网关不检查本地是否就绪，本地是否可用只看 `RONGOS_LLM_LOCAL_UPSTREAM` 有没有设，而 `rongos-model` 在激活时就写了它（早于新档就绪），所以换档期间落到本地的调用会失败，直到任务槽就绪。`8b` 与 `30b` 不能同时激活。
 - 独立 OS 交互模式下系统槽就绪时 `RONGOS_NL` 缺省 `on`（带 `rongos_test` 的测试场景仍缺省 `mock`）。
 
 ### 重装与失败后重跑（两块 rongos 盘）
@@ -142,11 +142,11 @@ sudo dd if=build-pc/rongos-pc-x86_64-uefi.img of=/dev/sdX bs=4M status=progress 
 
 | 产物 | 来源 | 磁盘 / 网卡 | 固件 |
 |---|---|---|---|
-| `rongos-1.0.0-vm-x86_64.qcow2` | PC 标准镜像 | virtio-blk（32 GiB 虚拟盘）/ virtio-net | UEFI（OVMF），Secure Boot 关 |
-| `rongos-1.0.0-vm-aarch64.qcow2` | aarch64 UEFI 标准镜像 | virtio-blk（32 GiB 虚拟盘）/ virtio-net | UEFI（AAVMF），Secure Boot 关 |
+| `rongos-1.0.0-vm-x86_64.qcow2` | `make vm-image-x86_64` 单独构建的 32 GiB 稀疏原始盘（`board/scripts/mk-uefi-image.sh --disk-mb 32768`，同一份 `build-pc/bzImage` + 小模型 + `llama-server`）再 `qemu-img convert` 转 qcow2 | virtio-blk（32 GiB 虚拟盘）/ virtio-net | UEFI（OVMF），Secure Boot 关 |
+| `rongos-1.0.0-vm-aarch64.qcow2` | `make vm-image-aarch64` 单独构建的 32 GiB 稀疏原始盘（`board/scripts/mk-uefi-image.sh --disk-mb 32768`，同一份 `build-arm64-uefi/Image` + 小模型 + `build/llama-server-aarch64`）再 `qemu-img convert` 转 qcow2 | virtio-blk（32 GiB 虚拟盘）/ virtio-net | UEFI（AAVMF），Secure Boot 关 |
 | `rongos-1.0.0-vm-x86_64.ova` | x86_64 qcow2 → VMDK | **SATA（AHCI，32 GiB 虚拟盘）/ Intel e1000e** | UEFI，Secure Boot 关 |
 
-线 2 起这两个 qcow2 与 OVA 的虚拟盘标称 32 GiB：用 `--disk-mb 32768` 单独构建稀疏的原始盘再转换，不再由 2 GiB 的 PC 镜像转换（2 GiB 装不下 `8b` 档的 5 GB）。PC 原始镜像与板卡镜像的容量不变，产物个数与文件名不变；导入 VirtualBox / VMware 后看到的磁盘容量就是 32 GiB。
+线 2 起这两个 qcow2 与 OVA 的虚拟盘标称 32 GiB：用 `--disk-mb 32768` 单独构建稀疏的原始盘再转换，不再由 2 GiB 的 PC 镜像转换（2 GiB 装不下 `8b` 档的 5 GB）。PC 原始镜像与板卡镜像的容量不变，产物个数与文件名不变；导入 VirtualBox / VMware 后看到的磁盘容量按设计应为 32 GiB，实际以人工门禁（线 1 清单的 OVA 两格）核对为准。
 
 OVA 必须钉 SATA 与 e1000e：内核没有 LSI Logic / PVSCSI 控制器与 vmxnet3 驱动，而它们是 VMware 与 VirtualBox 导入时的默认。
 

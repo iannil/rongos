@@ -10,7 +10,7 @@ All notable changes to `rongos` are documented in this file.
 
 ### Added
 - **PC 镜像两档**：`make pc-image`（2 GiB，含小模型与 `llama-server`）与 `make pc-image-min`（384 MiB）；BOOT 分区扩到 128 MiB，DATA 为 ext4。
-- **`rongos-install`**：`status` 与 `install <目标盘>`（预检、确认、分区、写 BOOT、初始化 DATA、导入密钥、校验、收尾八步；失败即停不回滚）。
+- **`rongos-install`**：`status` 与 `install <目标盘>`（预检、确认、分区、写 BOOT、初始化 DATA、导入密钥、校验、收尾九步；失败即停不回滚）。
 - **应用层进镜像**：`factoryd`、`factoryctl`、`rongos-toolsvc` 随镜像启动；镜像内工具服务令牌开机生成。应用层本身仍是 alpha（P1–P6 生产门禁未全过，见 `REQUIREMENTS.md` §8）；随 1.0 交付是用户已批准的裁定。
 - **虚拟机镜像**：`make vm-image-x86_64`、`make vm-image-aarch64`（aarch64 UEFI 新路径，`board/configs/aarch64-virt.cfg`）、`make ova`（VMDK + OVF + `.mf`，钉 SATA + e1000e + UEFI）。
 - **板卡镜像**：`make board-image` / `make board-image-min` 填满四分区（squashfs gzip 根、空 ROOT_B、DATA）；`make test-board` QEMU 直接内核引导冷启验收。
@@ -30,7 +30,7 @@ All notable changes to `rongos` are documented in this file.
 - `image/init.sh` 先按 GPT 分区名找持久盘（带 GPT 的 `/dev/vda` 不再被 `mkfs.minix` 抹掉），并支持只读 squashfs 根。
 - `board/scripts/mk-pc-uefi-image.sh` 变成参数化 `board/scripts/mk-uefi-image.sh` 的兼容入口；`board/scripts/mk-board-image.sh` 改为容器内格式化并填充分区。
 - `gateway`（线 2）读 `RONGOS_LLM_ENV_FILE`（缺省 `/var/lib/rongos/gateway.env`，不存在取 `/etc/rongos/gateway.env`）；路由三键文件优先于环境变量；启动时把 pid 写到 `RONGOS_LLM_PID_FILE`（缺省 `/run/rongos/gateway.pid`）；SIGHUP 热重载，在途请求继续用旧配置。
-- 记账与可观测（线 2）：账本与审计日志加「上游」字段（`remote` / `local`），指标加 `rongos_gateway_local_first_total` 与 `rongos_gateway_local_only_total`。
+- 记账与可观测（线 2）：账本与审计日志加「上游」字段（`remote` / `local`；审计日志另有 `none`，表示这次调用没有成功用到任何上游——配额拒绝、鉴权拒绝、无可用上游，或上游调用失败），指标加 `rongos_gateway_local_first_total` 与 `rongos_gateway_local_only_total`。
 - `image/init.sh`（线 2）：模型启动段改由 `rongos-model serve` 托管；独立 OS 交互模式下系统槽就绪时 `RONGOS_NL` 缺省 `on`；`agsh` 的就绪文件改读 `RONGOS_MODEL_SYSTEM_READY`（缺省 `/run/rongos/models/system.ready`）。
 - `deploy/install-host.sh`（线 2）：同步装 `rongos-model`、`llama-server` 与 `rongos-llama.service`，提示里的 `anthropic_key` 改成 `llm_key`；`rongos-gateway.service` 加 `Environment=RONGOS_LLM_ENV_FILE=/etc/rongos/gateway.env`。
 

@@ -67,7 +67,7 @@
 - **模型落盘与 guest 内推理**：ext4 第二 virtio 盘承载静态 musl `llama-server` 与 `Qwen3-0.6B` Q8 GGUF，guest 内监听 `127.0.0.1:8901`。
 - **硬分层路由**：
   - 系统行为（`agsh` NL 入口、`health` agent）**只走本地**、零远端依赖、不过 `gateway` 记账；本地不可用时诚实降级（输出 `智能功能不可用,确定性命令仍可用`）。
-  - Agent 推理任务**默认远端**（`remote-first`）；1.0 线 2 起是否回落本地由四条路由决定（`remote-first` / `remote-only` / `local-first` / `local-only`），装了任务档就自动可回落，不再需要显式开启 `rongos_fallback_local=1`；网关不再读 `RONGOS_LLM_FALLBACK_LOCAL`（见 §10）。
+  - Agent 推理任务**默认远端**（`remote-first`）；1.0 线 2 起是否回落本地由四条路由决定（`remote-first` / `remote-only` / `local-first` / `local-only`），本地已配置（`RONGOS_LLM_LOCAL_UPSTREAM` 已设；激活的任务档会写它，`install --no-activate` 不写）就自动可回落，不再需要显式开启 `rongos_fallback_local=1`；网关不再读 `RONGOS_LLM_FALLBACK_LOCAL`（见 §10）。
 - **`agsh` 自然语言入口**：按 `RONGOS_NL`（`on` / `mock` / `off`）路由非保留字输入；1.0 线 2 起独立 OS 交互模式下系统槽就绪时缺省 `on`（带 `rongos_test` 的测试场景仍缺省 `mock`）；保留字（`agent` / `exit` / `help`）永不被劫持。
 - **`health` 服务 Agent**：定期扫描全量 agent 的 RSS 与 cgroup `cpu.stat`，RSS 连续上涨超阈值 → `kill_tree`，低 CPU 长运行 → `suspend deep`；完全走公开 ABI，零特权后门。
 
