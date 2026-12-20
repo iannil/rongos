@@ -48,6 +48,16 @@ fn cleanup(path: &Path) {
     let _ = fs::remove_dir_all(path);
 }
 
+fn add_manifest_fields(path: &Path, fields: &str) {
+    let info = path.join("Contents/Info.plist");
+    let contents = fs::read_to_string(&info).unwrap();
+    fs::write(
+        &info,
+        contents.replace("</dict>", &format!("{fields}</dict>")),
+    )
+    .unwrap();
+}
+
 #[test]
 fn lifecycle_keeps_install_separate_from_enable_and_preserves_data_on_remove() {
     let root = root("install");
@@ -80,6 +90,77 @@ fn lifecycle_keeps_install_separate_from_enable_and_preserves_data_on_remove() {
 }
 
 #[test]
+fn launch_returns_unsupported_without_marking_the_app_running() {
+    let root = root("supervisor");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    lifecycle.enable(&record.app_id).unwrap();
+
+    let error = lifecycle.launch(&record.app_id).unwrap_err();
+    assert!(matches!(
+        error,
+        rongos_app::AppError::SupervisorUnavailable { .. }
+    ));
+    assert_eq!(
+        lifecycle.record(&record.app_id).unwrap().service_state,
+        "enabled"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn failed_reinstall_preserves_existing_mutable_directories() {
+    let root = root("reinstall");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let stored = lifecycle.record(&record.app_id).unwrap();
+    for path in [
+        &stored.data_path,
+        &stored.config_path,
+        &stored.cache_path,
+        &stored.log_path,
+        &stored.runtime_path,
+    ] {
+        fs::write(path.join("sentinel"), b"keep").unwrap();
+    }
+    add_manifest_fields(
+        &stored.bundle_path,
+        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>network.external</string><key>authorization</key><string>required</string></dict></array>"#,
+    );
+
+    assert!(lifecycle.install(&record.app_id).is_err());
+    for path in [
+        &stored.data_path,
+        &stored.config_path,
+        &stored.cache_path,
+        &stored.log_path,
+        &stored.runtime_path,
+    ] {
+        assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"keep");
+    }
+    cleanup(&root);
+}
+
+#[test]
+fn remove_restores_the_bundle_when_registry_commit_cannot_load() {
+    let root = root("remove-recovery");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    fs::write(lifecycle.registry_path(), b"{").unwrap();
+
+    assert!(lifecycle.remove(&record.app_id).is_err());
+    assert!(record.bundle_path.is_dir());
+    assert_eq!(fs::read(lifecycle.registry_path()).unwrap(), b"{");
+    cleanup(&root);
+}
+
+#[test]
 fn install_is_transactional_when_app_is_unknown() {
     let root = root("unknown");
     let lifecycle = Lifecycle::new(&root);
@@ -99,5 +180,33 @@ fn cli_rejects_missing_arguments_without_creating_registry_state() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(!root.join("var/lib/rongos/apps/registry.json").exists());
+    cleanup(&root);
+}
+
+#[test]
+fn jsonl_errors_keep_the_registered_app_context() {
+    let root = root("cli-jsonl");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    lifecycle.enable(&record.app_id).unwrap();
+    let binary =
+        std::env::var_os("CARGO_BIN_EXE_rongos-app").expect("cargo exposes the app binary");
+    let output = std::process::Command::new(binary)
+        .args([
+            "--jsonl",
+            "--root",
+            root.to_str().unwrap(),
+            "launch",
+            &record.app_id,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let event = String::from_utf8(output.stdout).unwrap();
+    assert!(event.contains(&format!("\"app_id\":\"{}\"", record.app_id)));
+    assert!(event.contains("\"version\":\"1.0.0\""));
+    assert!(event.contains("\"error_code\":\"supervisor_unavailable\""));
     cleanup(&root);
 }

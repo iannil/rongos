@@ -84,6 +84,8 @@ pub enum AppError {
     },
     #[error("application {app_id} has no previous version to roll back to")]
     NoRollbackVersion { app_id: String },
+    #[error("application {app_id} has no configured service supervisor")]
+    SupervisorUnavailable { app_id: String },
     #[error("invalid lifecycle state for application {app_id}: {state}")]
     InvalidLifecycleState { app_id: String, state: String },
 }

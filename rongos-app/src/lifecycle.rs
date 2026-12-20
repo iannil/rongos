@@ -135,18 +135,47 @@ impl Lifecycle {
             });
         }
         let paths = paths_for_record(&record);
-        let created = [
+        let mutable_paths = [
             paths.data.clone(),
-            paths.config.clone(),
             paths.cache.clone(),
             paths.log.clone(),
             paths.runtime.clone(),
         ];
-        if let Err(error) = create_directories(&created) {
-            cleanup_new_directories(&created);
-            return Err(error);
+        let created = match create_directories(&mutable_paths) {
+            Ok(created) => created,
+            Err(error) => {
+                cleanup_new_directories(&mutable_paths);
+                return Err(error);
+            }
+        };
+        let service_units = match authorized_services(&verified, &paths) {
+            Ok(units) => units,
+            Err(error) => {
+                cleanup_new_directories(&created);
+                return Err(error);
+            }
+        };
+        let staged_config =
+            match stage_service_config(&paths.config, &record.app_id, &service_units) {
+                Ok(path) => path,
+                Err(error) => {
+                    cleanup_new_directories(&created);
+                    return Err(error);
+                }
+            };
+        let config_backup = paths
+            .config
+            .with_file_name(format!(".{}.config.previous", record.app_id));
+        remove_path(&config_backup)?;
+        let had_config = paths.config.exists();
+        if had_config {
+            fs::rename(&paths.config, &config_backup)
+                .map_err(|source| AppError::io(&paths.config, source))?;
         }
-        if let Err(error) = authorize_and_render(&verified, &paths) {
+        if let Err(error) = fs::rename(&staged_config, &paths.config)
+            .map_err(|source| AppError::io(&paths.config, source))
+        {
+            restore_config(&paths.config, &config_backup, had_config);
             cleanup_new_directories(&created);
             return Err(error);
         }
@@ -160,9 +189,12 @@ impl Lifecycle {
         current.service_state = "installed".to_string();
         current.updated_at = now();
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
+            remove_path(&paths.config)?;
+            restore_config(&paths.config, &config_backup, had_config);
             cleanup_new_directories(&created);
             return Err(error);
         }
+        remove_path(&config_backup)?;
         Ok(())
     }
 
@@ -194,26 +226,9 @@ impl Lifecycle {
                 app_id: app_id.to_string(),
             });
         }
-        let bundle = Bundle::open(&record.bundle_path)?;
-        if !health_check(&bundle, &record.log_path, &record.version)? {
-            return Err(AppError::HealthCheckFailed {
-                app_id: app_id.to_string(),
-                version: record.version.clone(),
-                diagnostics: record
-                    .log_path
-                    .join(format!("health-{}.log", record.version)),
-            });
-        }
-        let mut registry = self.load_registry()?;
-        let current = registry
-            .apps
-            .get_mut(app_id)
-            .ok_or_else(|| AppError::UnknownApp {
-                app_id: app_id.to_string(),
-            })?;
-        current.service_state = "running".to_string();
-        current.updated_at = now();
-        registry.save_atomic(&self.registry_path())
+        Err(AppError::SupervisorUnavailable {
+            app_id: app_id.to_string(),
+        })
     }
 
     pub fn stop(&self, app_id: &str) -> Result<(), AppError> {
@@ -239,27 +254,48 @@ impl Lifecycle {
     pub fn remove(&self, app_id: &str) -> Result<(), AppError> {
         let record = self.record(app_id)?;
         let paths = paths_for_record(&record);
-        let trash = self
+        let transaction = self
             .root
             .join("Applications")
-            .join(format!(".{app_id}.app.removing"));
-        remove_path(&trash)?;
-        if paths.bundle.exists() {
-            fs::rename(&paths.bundle, &trash)
-                .map_err(|source| AppError::io(&paths.bundle, source))?;
+            .join(format!(".{app_id}.removing"));
+        remove_path(&transaction)?;
+        fs::create_dir_all(&transaction).map_err(|source| AppError::io(&transaction, source))?;
+        let movable = [
+            ("bundle", paths.bundle.as_path()),
+            ("config", paths.config.as_path()),
+            ("cache", paths.cache.as_path()),
+            ("log", paths.log.as_path()),
+            ("runtime", paths.runtime.as_path()),
+        ];
+        let mut moved = Vec::new();
+        for (name, source) in movable {
+            if source.exists() {
+                let destination = transaction.join(name);
+                if let Err(error) =
+                    fs::rename(source, &destination).map_err(|error| AppError::io(source, error))
+                {
+                    restore_moved(&moved);
+                    let _ = remove_path(&transaction);
+                    return Err(error);
+                }
+                moved.push((source.to_path_buf(), destination));
+            }
         }
-        let mut registry = self.load_registry()?;
+        let mut registry = match self.load_registry() {
+            Ok(registry) => registry,
+            Err(error) => {
+                restore_moved(&moved);
+                let _ = remove_path(&transaction);
+                return Err(error);
+            }
+        };
         registry.apps.remove(app_id);
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
-            if trash.exists() {
-                let _ = fs::rename(&trash, &paths.bundle);
-            }
+            restore_moved(&moved);
+            let _ = remove_path(&transaction);
             return Err(error);
         }
-        for path in [&paths.config, &paths.cache, &paths.log, &paths.runtime] {
-            remove_path(path)?;
-        }
-        remove_path(&trash)
+        remove_path(&transaction)
     }
 
     pub fn upgrade(&self, bundle_path: &Path) -> Result<UpgradeResult, AppError> {
@@ -270,7 +306,8 @@ impl Lifecycle {
         ensure_installed(&old)?;
         let paths = paths_for_record(&old);
         let incoming_digest = executable_digest(&verified.executable)?;
-        create_directories(&[paths.log.clone()])?;
+        let service_units = authorized_services(&verified, &paths)?;
+        let _ = create_directories(std::slice::from_ref(&paths.log))?;
         let versions = self.version_root(&app_id);
         fs::create_dir_all(&versions).map_err(|source| AppError::io(&versions, source))?;
         let incoming_archive = versions.join(format!("{}.app", verified.manifest.version));
@@ -285,7 +322,14 @@ impl Lifecycle {
             let diagnostics = paths
                 .log
                 .join(format!("upgrade-{}.log", verified.manifest.version));
-            write_diagnostics(&diagnostics, "health check failed")?;
+            let health_diagnostics = paths
+                .log
+                .join(format!("health-{}.log", verified.manifest.version));
+            let details = fs::read(&health_diagnostics).unwrap_or_else(|_| {
+                b"exit_status=1\nstdout=\nstderr=health check failed\n".to_vec()
+            });
+            fs::write(&diagnostics, details)
+                .map_err(|source| AppError::io(&diagnostics, source))?;
             write_marker(&incoming_archive)?;
             return Err(AppError::HealthCheckFailed {
                 app_id,
@@ -294,16 +338,44 @@ impl Lifecycle {
             });
         }
 
+        let staged_config = stage_service_config(&paths.config, &app_id, &service_units)?;
+        let config_backup = paths
+            .config
+            .with_file_name(format!(".{}.config.previous", app_id));
+        remove_path(&config_backup)?;
+        let had_config = paths.config.exists();
+        if had_config {
+            fs::rename(&paths.config, &config_backup)
+                .map_err(|source| AppError::io(&paths.config, source))?;
+        }
+        if let Err(error) = fs::rename(&staged_config, &paths.config)
+            .map_err(|source| AppError::io(&paths.config, source))
+        {
+            restore_config(&paths.config, &config_backup, had_config);
+            return Err(error);
+        }
+
         let old_archive = versions.join(format!("{}.app", old.version));
-        remove_path(&old_archive)?;
-        fs::rename(&paths.bundle, &old_archive)
-            .map_err(|source| AppError::io(&paths.bundle, source))?;
+        if let Err(error) = remove_path(&old_archive) {
+            remove_path(&paths.config)?;
+            restore_config(&paths.config, &config_backup, had_config);
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&paths.bundle, &old_archive)
+            .map_err(|source| AppError::io(&paths.bundle, source))
+        {
+            remove_path(&paths.config)?;
+            restore_config(&paths.config, &config_backup, had_config);
+            return Err(error);
+        }
         let staged = paths
             .bundle
             .with_file_name(format!(".{}.app.upgrading", old.app_id));
         remove_path(&staged)?;
         if let Err(error) = copy_tree(&incoming_archive, &staged) {
             let _ = fs::rename(&old_archive, &paths.bundle);
+            remove_path(&paths.config)?;
+            restore_config(&paths.config, &config_backup, had_config);
             return Err(error);
         }
         if let Err(error) =
@@ -311,16 +383,33 @@ impl Lifecycle {
         {
             remove_path(&staged)?;
             let _ = fs::rename(&old_archive, &paths.bundle);
+            remove_path(&paths.config)?;
+            restore_config(&paths.config, &config_backup, had_config);
             return Err(error);
         }
 
-        let mut registry = self.load_registry()?;
-        let current = registry
-            .apps
-            .get_mut(&app_id)
-            .ok_or_else(|| AppError::UnknownApp {
-                app_id: app_id.clone(),
-            })?;
+        let mut registry = match self.load_registry() {
+            Ok(registry) => registry,
+            Err(error) => {
+                remove_path(&paths.bundle)?;
+                let _ = fs::rename(&old_archive, &paths.bundle);
+                remove_path(&paths.config)?;
+                restore_config(&paths.config, &config_backup, had_config);
+                return Err(error);
+            }
+        };
+        let current = match registry.apps.get_mut(&app_id) {
+            Some(current) => current,
+            None => {
+                remove_path(&paths.bundle)?;
+                let _ = fs::rename(&old_archive, &paths.bundle);
+                remove_path(&paths.config)?;
+                restore_config(&paths.config, &config_backup, had_config);
+                return Err(AppError::UnknownApp {
+                    app_id: app_id.clone(),
+                });
+            }
+        };
         current.version = verified.manifest.version.clone();
         current.digest = incoming_digest;
         current.signature_status = if verified.manifest.signature.is_some() {
@@ -333,8 +422,11 @@ impl Lifecycle {
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
             remove_path(&paths.bundle)?;
             let _ = fs::rename(&old_archive, &paths.bundle);
+            remove_path(&paths.config)?;
+            restore_config(&paths.config, &config_backup, had_config);
             return Err(error);
         }
+        remove_path(&config_backup)?;
         Ok(UpgradeResult {
             app_id,
             previous_version: old.version,
@@ -364,6 +456,13 @@ impl Lifecycle {
             .ok_or_else(|| AppError::NoRollbackVersion {
                 app_id: app_id.to_string(),
             })?;
+        let previous_verified = Bundle::open(&previous.1)?.verify(&self.host_arch)?;
+        let previous_digest = executable_digest(&previous_verified.executable)?;
+        let previous_signature_status = if previous_verified.manifest.signature.is_some() {
+            "present".to_string()
+        } else {
+            "unsigned".to_string()
+        };
         let current_archive = versions.join(format!("{}.app", current.version));
         remove_path(&current_archive)?;
         fs::rename(&current.bundle_path, &current_archive)
@@ -376,16 +475,34 @@ impl Lifecycle {
             let _ = fs::rename(&current_archive, &current.bundle_path);
             return Err(error);
         }
-        fs::rename(&staged, &current.bundle_path)
-            .map_err(|source| AppError::io(&current.bundle_path, source))?;
-        let mut registry = self.load_registry()?;
-        let record = registry
-            .apps
-            .get_mut(app_id)
-            .ok_or_else(|| AppError::UnknownApp {
-                app_id: app_id.to_string(),
-            })?;
+        if let Err(error) = fs::rename(&staged, &current.bundle_path)
+            .map_err(|source| AppError::io(&current.bundle_path, source))
+        {
+            remove_path(&staged)?;
+            let _ = fs::rename(&current_archive, &current.bundle_path);
+            return Err(error);
+        }
+        let mut registry = match self.load_registry() {
+            Ok(registry) => registry,
+            Err(error) => {
+                remove_path(&current.bundle_path)?;
+                let _ = fs::rename(&current_archive, &current.bundle_path);
+                return Err(error);
+            }
+        };
+        let record = match registry.apps.get_mut(app_id) {
+            Some(record) => record,
+            None => {
+                remove_path(&current.bundle_path)?;
+                let _ = fs::rename(&current_archive, &current.bundle_path);
+                return Err(AppError::UnknownApp {
+                    app_id: app_id.to_string(),
+                });
+            }
+        };
         record.version = previous.0.clone();
+        record.digest = previous_digest;
+        record.signature_status = previous_signature_status;
         record.updated_at = now();
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
             remove_path(&current.bundle_path)?;
@@ -443,21 +560,54 @@ fn ensure_installed(record: &AppRecord) -> Result<(), AppError> {
     Ok(())
 }
 
-fn authorize_and_render(bundle: &VerifiedBundle, paths: &AppPaths) -> Result<(), AppError> {
+fn authorized_services(
+    bundle: &VerifiedBundle,
+    paths: &AppPaths,
+) -> Result<Vec<(String, String)>, AppError> {
     let policy = CapabilityPolicy::from_manifest(&bundle.manifest)?;
     for grant in &bundle.manifest.capabilities {
         policy.authorize(grant.name.as_str(), ApprovalContext::default())?;
     }
-    for service in &bundle.manifest.services {
-        let unit = ServiceUnit::render(&bundle.manifest, service, paths)?;
-        let service_path = paths.config.join(format!("{}.service", service.name));
-        fs::write(&service_path, unit).map_err(|source| AppError::io(&service_path, source))?;
-    }
-    Ok(())
+    bundle
+        .manifest
+        .services
+        .iter()
+        .map(|service| {
+            Ok((
+                service.name.clone(),
+                ServiceUnit::render(&bundle.manifest, service, paths)?,
+            ))
+        })
+        .collect()
 }
 
-fn health_check(bundle: &Bundle, log_dir: &Path, version: &str) -> Result<bool, AppError> {
-    health_check_at(&bundle_path(bundle), bundle.manifest(), log_dir, version)
+fn stage_service_config(
+    config_path: &Path,
+    app_id: &str,
+    units: &[(String, String)],
+) -> Result<PathBuf, AppError> {
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| AppError::io(config_path, std::io::Error::other("missing config parent")))?;
+    fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
+    let staged = parent.join(format!(".{app_id}.config.staging"));
+    remove_path(&staged)?;
+    fs::create_dir_all(&staged).map_err(|source| AppError::io(&staged, source))?;
+    for (name, unit) in units {
+        let path = staged.join(format!("{name}.service"));
+        if let Err(error) = fs::write(&path, unit).map_err(|source| AppError::io(&path, source)) {
+            remove_path(&staged)?;
+            return Err(error);
+        }
+    }
+    Ok(staged)
+}
+
+fn restore_config(config: &Path, backup: &Path, had_config: bool) {
+    let _ = remove_path(config);
+    if had_config {
+        let _ = fs::rename(backup, config);
+    }
 }
 
 fn health_check_at(
@@ -475,35 +625,48 @@ fn health_check_at(
     }
     let diagnostics = log_dir.join(format!("health-{version}.log"));
     if matches!(normalized.as_str(), "fail" | "false") {
-        write_diagnostics(&diagnostics, "health check failed")?;
+        write_health_diagnostics(&diagnostics, Some(1), "", "declared health check failure")?;
         return Ok(false);
     }
     let relative = crate::paths::RelativePath::parse("RongOSHealthCheck", check)?;
     let executable = root.join("Contents/MacOS").join(relative.as_path());
     let result = Command::new(&executable).output();
-    let passed = result.as_ref().is_ok_and(|output| output.status.success());
-    if !passed {
-        write_diagnostics(&diagnostics, "health check failed")?;
+    match result {
+        Ok(output) => {
+            let passed = output.status.success();
+            if !passed {
+                write_health_diagnostics(
+                    &diagnostics,
+                    output.status.code(),
+                    &String::from_utf8_lossy(&output.stdout),
+                    &String::from_utf8_lossy(&output.stderr),
+                )?;
+            }
+            Ok(passed)
+        }
+        Err(error) => {
+            write_health_diagnostics(&diagnostics, None, "", &error.to_string())?;
+            Ok(false)
+        }
     }
-    Ok(passed)
 }
 
-fn bundle_path(bundle: &Bundle) -> PathBuf {
-    // Bundle::open canonicalizes its root. Re-open is avoided by using the executable's parent chain.
-    bundle
-        .executable_path()
-        .unwrap_or_default()
-        .ancestors()
-        .nth(3)
-        .unwrap_or(Path::new("/"))
-        .to_path_buf()
-}
-
-fn write_diagnostics(path: &Path, message: &str) -> Result<(), AppError> {
+fn write_health_diagnostics(
+    path: &Path,
+    status: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
     }
-    fs::write(path, message.as_bytes()).map_err(|source| AppError::io(path, source))
+    let contents = format!(
+        "exit_status={}\nstdout={}\nstderr={}\n",
+        status.map_or_else(|| "terminated".to_string(), |code| code.to_string()),
+        stdout,
+        stderr
+    );
+    fs::write(path, contents.as_bytes()).map_err(|source| AppError::io(path, source))
 }
 
 fn write_marker(bundle: &Path) -> Result<(), AppError> {
@@ -511,15 +674,19 @@ fn write_marker(bundle: &Path) -> Result<(), AppError> {
     fs::write(&marker, b"failed health check").map_err(|source| AppError::io(marker, source))
 }
 
-fn create_directories(paths: &[PathBuf]) -> Result<(), AppError> {
+fn create_directories(paths: &[PathBuf]) -> Result<Vec<PathBuf>, AppError> {
+    let mut created = Vec::new();
     for path in paths {
-        fs::create_dir_all(path).map_err(|source| AppError::io(path, source))?;
+        if !path.exists() {
+            fs::create_dir_all(path).map_err(|source| AppError::io(path, source))?;
+            created.push(path.clone());
+        }
     }
-    Ok(())
+    Ok(created)
 }
 
 fn cleanup_new_directories(paths: &[PathBuf]) {
-    for path in paths.iter().skip(1) {
+    for path in paths {
         let _ = fs::remove_dir_all(path);
     }
 }
@@ -545,6 +712,12 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), AppError> {
         fs::copy(source, destination).map_err(|error| AppError::io(destination, error))?;
     }
     Ok(())
+}
+
+fn restore_moved(moved: &[(PathBuf, PathBuf)]) {
+    for (source, destination) in moved.iter().rev() {
+        let _ = fs::rename(destination, source);
+    }
 }
 
 fn remove_path(path: &Path) -> Result<(), AppError> {

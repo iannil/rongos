@@ -44,16 +44,41 @@ fn bundle(parent: &Path, version: &str, health: Option<&str>) -> PathBuf {
     path
 }
 
+fn add_manifest_fields(path: &Path, fields: &str) {
+    let info = path.join("Contents/Info.plist");
+    let contents = fs::read_to_string(&info).unwrap();
+    fs::write(
+        &info,
+        contents.replace("</dict>", &format!("{fields}</dict>")),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn add_health_program(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let check = path.join("Contents/MacOS/check");
+    fs::write(&check, b"#!/bin/sh\nprintf out\nprintf err >&2\nexit 3\n").unwrap();
+    let mut permissions = fs::metadata(&check).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(check, permissions).unwrap();
+}
+
 #[test]
 fn failed_upgrade_restores_previous_version_and_keeps_failed_bundle_diagnostics() {
     let root = root();
     let v1 = bundle(&root, "1.0.0", None);
     let v11 = bundle(&root, "1.1.0", Some("pass"));
+    add_manifest_fields(
+        &v11,
+        r#"<key>RongOSSignature</key><string>signed-v11</string>"#,
+    );
     let bad = bundle(&root, "2.0.0", Some("fail"));
     let lifecycle = Lifecycle::new(&root);
 
     lifecycle.register(&v1).unwrap();
     lifecycle.install("org.example.upgrade").unwrap();
+    let initial = lifecycle.record("org.example.upgrade").unwrap();
     let upgraded = lifecycle.upgrade(&v11).unwrap();
     assert_eq!(upgraded.version, "1.1.0");
     assert_eq!(
@@ -73,9 +98,62 @@ fn failed_upgrade_restores_previous_version_and_keeps_failed_bundle_diagnostics(
 
     let rollback = lifecycle.rollback("org.example.upgrade").unwrap();
     assert_eq!(rollback.version, "1.0.0");
+    let rolled_back = lifecycle.record("org.example.upgrade").unwrap();
+    assert_eq!(rolled_back.version, "1.0.0");
+    assert_eq!(rolled_back.digest, initial.digest);
+    assert_eq!(rolled_back.signature_status, initial.signature_status);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn upgrade_authorizes_and_renders_before_switching_the_current_bundle() {
+    let root = root();
+    let v1 = bundle(&root, "1.0.0", None);
+    let v2 = bundle(&root, "1.1.0", None);
+    add_manifest_fields(
+        &v2,
+        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>network.external</string><key>authorization</key><string>required</string></dict></array>
+<key>RongOSServices</key><array><dict><key>name</key><string>worker</string><key>executable</key><string>app;bad</string></dict></array>"#,
+    );
+    let lifecycle = Lifecycle::new(&root);
+    lifecycle.register(&v1).unwrap();
+    lifecycle.install("org.example.upgrade").unwrap();
+
+    let error = lifecycle.upgrade(&v2).unwrap_err();
+    assert!(matches!(
+        error,
+        rongos_app::AppError::CapabilityApprovalRequired { .. }
+    ));
     assert_eq!(
         lifecycle.record("org.example.upgrade").unwrap().version,
         "1.0.0"
     );
+    assert!(!root
+        .join("Applications/.rongos-versions/org.example.upgrade/1.1.0.app")
+        .exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_health_check_diagnostics_include_status_stdout_and_stderr() {
+    let root = root();
+    let v1 = bundle(&root, "1.0.0", None);
+    let bad = bundle(&root, "2.0.0", Some("check"));
+    add_health_program(&bad);
+    let lifecycle = Lifecycle::new(&root);
+    lifecycle.register(&v1).unwrap();
+    lifecycle.install("org.example.upgrade").unwrap();
+
+    assert!(lifecycle.upgrade(&bad).is_err());
+    let diagnostics = lifecycle
+        .record("org.example.upgrade")
+        .unwrap()
+        .log_path
+        .join("health-2.0.0.log");
+    let contents = fs::read_to_string(diagnostics).unwrap();
+    assert!(contents.contains("exit_status=3"));
+    assert!(contents.contains("stdout=out"));
+    assert!(contents.contains("stderr=err"));
     let _ = fs::remove_dir_all(root);
 }

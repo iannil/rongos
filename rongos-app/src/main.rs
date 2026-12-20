@@ -1,3 +1,4 @@
+use rongos_app::bundle::Bundle;
 use rongos_app::error::AppError;
 use rongos_app::lifecycle::Lifecycle;
 use serde::Serialize;
@@ -56,7 +57,19 @@ fn run(args: Vec<String>) -> i32 {
         return usage_error(jsonl, "the command requires exactly one argument");
     }
     let argument = &positional[1];
-    let lifecycle = Lifecycle::new(root);
+    let lifecycle = Lifecycle::new(&root);
+    let known_context = match command {
+        "register" | "upgrade" => Bundle::open(&PathBuf::from(argument)).ok().map(|bundle| {
+            (
+                bundle.manifest().id.clone(),
+                bundle.manifest().version.clone(),
+            )
+        }),
+        _ => lifecycle
+            .record(argument)
+            .ok()
+            .map(|record| (record.app_id, record.version)),
+    };
     let result = match command {
         "register" => lifecycle
             .register(&PathBuf::from(argument))
@@ -110,14 +123,13 @@ fn run(args: Vec<String>) -> i32 {
             0
         }
         Err(error) => {
-            let app_id = match command {
-                "register" | "upgrade" => "",
-                _ => argument.as_str(),
-            };
+            let (app_id, version) = known_context
+                .map(|(app_id, version)| (app_id, version))
+                .unwrap_or_else(|| (argument.to_string(), String::new()));
             emit(
                 jsonl,
-                app_id,
-                "",
+                &app_id,
+                &version,
                 command,
                 "error",
                 Some(error_code(&error)),
@@ -172,6 +184,7 @@ fn error_code(error: &AppError) -> &'static str {
         AppError::NotEnabled { .. } => "not_enabled",
         AppError::HealthCheckFailed { .. } => "health_check_failed",
         AppError::NoRollbackVersion { .. } => "no_rollback_version",
+        AppError::SupervisorUnavailable { .. } => "supervisor_unavailable",
         AppError::CapabilityApprovalRequired { .. } => "capability_approval_required",
         AppError::Duplicate { .. } => "duplicate",
         AppError::UnsupportedHostArchitecture { .. } => "unsupported_host_architecture",
