@@ -38,11 +38,17 @@ struct RemovalJournal {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VersionJournal {
     record: AppRecord,
+    #[serde(default = "default_version_phase")]
+    phase: String,
     current_bundle: PathBuf,
     old_archive: PathBuf,
     config_path: PathBuf,
     config_backup: PathBuf,
     config_had_previous: bool,
+}
+
+fn default_version_phase() -> String {
+    "pre_mutation".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -407,6 +413,9 @@ impl Lifecycle {
         ensure_installed(&old)?;
         let paths = paths_for_record(&old);
         validate_mutable_paths(&self.root, &paths)?;
+        if old.enabled {
+            authorize_enabled_capabilities(&self.root, &old, &verified.manifest)?;
+        }
         let incoming_digest = executable_digest(&verified.executable)?;
         let service_units = authorized_services(&verified, &paths)?;
         let _ = create_directories(std::slice::from_ref(&paths.log))?;
@@ -451,8 +460,9 @@ impl Lifecycle {
         if let Some(parent) = journal_path.parent() {
             fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
         }
-        let journal = VersionJournal {
+        let mut journal = VersionJournal {
             record: old.clone(),
+            phase: "pre_mutation".to_string(),
             current_bundle: paths.bundle.clone(),
             old_archive: old_archive.clone(),
             config_path: paths.config.clone(),
@@ -476,6 +486,14 @@ impl Lifecycle {
             restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
+        journal.phase = "config_switched".to_string();
+        write_durable(
+            &journal_path,
+            &serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
+                path: journal_path.clone(),
+                source,
+            })?,
+        )?;
         if let Err(error) = remove_path(&old_archive) {
             remove_path(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
@@ -581,6 +599,9 @@ impl Lifecycle {
             &previous_verified.executable,
         )?;
         let paths = paths_for_record(&current);
+        if current.enabled {
+            authorize_enabled_capabilities(&self.root, &current, &previous_verified.manifest)?;
+        }
         validate_mutable_paths(&self.root, &paths)?;
         let service_units = authorized_services(&previous_verified, &paths)?;
         let staged_config = stage_service_config(&paths.config, app_id, &service_units)?;
@@ -596,6 +617,7 @@ impl Lifecycle {
         }
         let journal = VersionJournal {
             record: current.clone(),
+            phase: "pre_mutation".to_string(),
             current_bundle: current.bundle_path.clone(),
             old_archive: current_archive.clone(),
             config_path: paths.config.clone(),
@@ -734,6 +756,7 @@ impl Lifecycle {
                 continue;
             }
             let record = journal_state.record;
+            crate::manifest::validate_version(&record.version)?;
             let registry_has_record = registry.apps.contains_key(app_id);
             if !registry_has_record {
                 registry.register(record.clone())?;
@@ -775,6 +798,7 @@ impl Lifecycle {
                     path: path.clone(),
                     source,
                 })?;
+            crate::manifest::validate_version(&journal.record.version)?;
             let installed = registry
                 .apps
                 .get(&journal.record.app_id)
@@ -827,12 +851,26 @@ impl Lifecycle {
                     path: journal_path.clone(),
                     source,
                 })?;
+            crate::manifest::validate_version(&journal.record.version)?;
             let app_id = journal.record.app_id.as_str();
             let current_version = registry
                 .apps
                 .get(app_id)
                 .map(|record| record.version.as_str());
             if !journal.old_archive.exists() {
+                if journal.phase == "config_switched"
+                    && current_version == Some(journal.record.version.as_str())
+                {
+                    if journal.config_backup.exists() {
+                        if journal.config_path.exists() {
+                            remove_path(&journal.config_path)?;
+                        }
+                        fs::rename(&journal.config_backup, &journal.config_path)
+                            .map_err(|source| AppError::io(&journal.config_path, source))?;
+                    }
+                    remove_path(&journal_path)?;
+                    changed = true;
+                }
                 continue;
             }
             if current_version == Some(journal.record.version.as_str()) {

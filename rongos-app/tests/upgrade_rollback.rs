@@ -143,7 +143,36 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
         b"old"
     );
     assert!(!record.config_path.join("new.conf").exists());
-    assert!(!journal_dir.join("version-org.example.upgrade.json").exists());
+    assert!(!journal_dir
+        .join("version-org.example.upgrade.json")
+        .exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn enabled_upgrade_requires_external_capability_approval_before_staging() {
+    let root = root();
+    let v1 = bundle(&root, "1.0.0", None);
+    let v2 = bundle(&root, "1.1.0", None);
+    add_manifest_fields(
+        &v2,
+        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>network.external</string><key>authorization</key><string>admin_approval</string></dict></array>"#,
+    );
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&v1).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let mut registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
+    registry.set_enabled(&record.app_id, true).unwrap();
+    registry.save_atomic(&lifecycle.registry_path()).unwrap();
+
+    assert!(matches!(
+        lifecycle.upgrade(&v2),
+        Err(rongos_app::AppError::CapabilityApprovalRequired { .. })
+    ));
+    assert_eq!(lifecycle.record(&record.app_id).unwrap().version, "1.0.0");
+    assert!(!root
+        .join("Applications/.rongos-versions/org.example.upgrade/1.1.0.app")
+        .exists());
     let _ = fs::remove_dir_all(root);
 }
 

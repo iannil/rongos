@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use crate::manifest::validate_version;
 use crate::paths::validate_app_id;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -89,6 +90,7 @@ impl AppRegistry {
     }
 
     pub fn set_current_version(&mut self, app_id: &str, version: &str) -> Result<(), AppError> {
+        validate_version(version)?;
         let record = self
             .apps
             .get_mut(app_id)
@@ -160,6 +162,7 @@ fn validate_registry(
 
 fn validate_record(record: &AppRecord, root: Option<&Path>) -> Result<(), AppError> {
     validate_app_id(&record.app_id)?;
+    validate_version(&record.version)?;
     let inferred_root;
     let root = match root {
         Some(root) => root,

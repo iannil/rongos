@@ -115,7 +115,7 @@ impl AppManifest {
     }
 }
 
-fn validate_version(version: &str) -> Result<(), AppError> {
+pub(crate) fn validate_version(version: &str) -> Result<(), AppError> {
     if version.is_empty()
         || version == "."
         || version == ".."

@@ -86,6 +86,18 @@ fn unsafe_app_ids_are_rejected_by_registry_registration() {
 }
 
 #[test]
+fn registry_rejects_unsafe_versions_on_register_and_set_current_version() {
+    let mut registry = AppRegistry::default();
+    let mut value = record("org.rongos.factory");
+    value.version = "../escape".to_string();
+    assert!(registry.register(value).is_err());
+    registry.register(record("org.rongos.factory")).unwrap();
+    assert!(registry
+        .set_current_version("org.rongos.factory", "a/b")
+        .is_err());
+}
+
+#[test]
 fn registration_rejects_each_record_path_outside_the_derived_layout() {
     let mut invalid_bundle = record("org.rongos.factory");
     invalid_bundle.bundle_path = PathBuf::from("/outside/org.rongos.factory.app");
