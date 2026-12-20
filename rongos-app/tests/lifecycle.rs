@@ -238,6 +238,72 @@ fn journal_recovery_restores_moved_paths_and_registry_on_later_invocation() {
 }
 
 #[test]
+fn journal_recovery_restores_paths_when_registry_still_contains_the_app() {
+    let root = root("journal-registry-present");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let transaction = root
+        .join("Applications")
+        .join(format!(".{}.removing", record.app_id));
+    fs::create_dir_all(&transaction).unwrap();
+    fs::write(
+        transaction.join("record.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
+
+    let recovered = lifecycle.record(&record.app_id).unwrap();
+    assert_eq!(recovered.app_id, record.app_id);
+    assert!(record.bundle_path.is_dir());
+    assert!(!transaction.exists());
+    cleanup(&root);
+}
+
+#[test]
+fn recovery_keeps_the_journal_and_reports_restore_conflicts() {
+    let root = root("journal-restore-conflict");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let transaction = root
+        .join("Applications")
+        .join(format!(".{}.removing", record.app_id));
+    fs::create_dir_all(&transaction).unwrap();
+    fs::write(
+        transaction.join("record.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(transaction.join("bundle/Contents/MacOS")).unwrap();
+    fs::copy(
+        record.bundle_path.join("Contents/Info.plist"),
+        transaction.join("bundle/Contents/Info.plist"),
+    )
+    .unwrap();
+    fs::copy(
+        record.bundle_path.join("Contents/MacOS/app"),
+        transaction.join("bundle/Contents/MacOS/app"),
+    )
+    .unwrap();
+    let mut registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
+    registry.apps.remove(&record.app_id);
+    registry.save_atomic(&lifecycle.registry_path()).unwrap();
+
+    let error = lifecycle.record(&record.app_id).unwrap_err();
+    assert!(
+        matches!(error, rongos_app::AppError::InvalidField { field, .. } if field == "removal_transaction")
+    );
+    assert!(transaction.is_dir());
+    let registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
+    assert!(registry.apps.contains_key(&record.app_id));
+    cleanup(&root);
+}
+
+#[test]
 fn remove_restores_the_bundle_when_registry_commit_cannot_load() {
     let root = root("remove-recovery");
     let bundle_path = bundle(&root, "1.0.0", None);

@@ -277,9 +277,11 @@ impl Lifecycle {
                 if let Err(error) =
                     fs::rename(source, &destination).map_err(|error| AppError::io(source, error))
                 {
-                    restore_moved(&moved);
-                    let _ = remove_path(&transaction);
-                    return Err(error);
+                    let restore_error = restore_moved(&moved).err();
+                    if restore_error.is_none() {
+                        let _ = remove_path(&transaction);
+                    }
+                    return Err(restore_error.unwrap_or(error));
                 }
                 moved.push((source.to_path_buf(), destination));
             }
@@ -287,24 +289,29 @@ impl Lifecycle {
         let mut registry = match self.load_registry() {
             Ok(registry) => registry,
             Err(error) => {
-                restore_moved(&moved);
-                let _ = remove_path(&transaction);
-                return Err(error);
+                let restore_error = restore_moved(&moved).err();
+                if restore_error.is_none() {
+                    let _ = remove_path(&transaction);
+                }
+                return Err(restore_error.unwrap_or(error));
             }
         };
         registry.apps.remove(app_id);
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
-            restore_moved(&moved);
-            let _ = remove_path(&transaction);
-            return Err(error);
+            let restore_error = restore_moved(&moved).err();
+            if restore_error.is_none() {
+                let _ = remove_path(&transaction);
+            }
+            return Err(restore_error.unwrap_or(error));
         }
         if let Err(cleanup_error) = remove_path(&transaction) {
-            restore_moved(&moved);
-            let mut recovery = self.load_registry()?;
-            if !recovery.apps.contains_key(app_id) {
-                recovery.register(record.clone())?;
-                recovery.save_atomic(&self.registry_path())?;
+            let restore_result = restore_moved(&moved);
+            let recovery_result = self.load_registry();
+            if let Err(restore_error) = restore_result {
+                let _ = recovery_result;
+                return Err(restore_error);
             }
+            recovery_result?;
             return Err(cleanup_error);
         }
         Ok(())
@@ -571,22 +578,19 @@ impl Lifecycle {
                     path: journal.clone(),
                     source,
                 })?;
-            if registry.apps.contains_key(app_id) {
-                continue;
+            let registry_has_record = registry.apps.contains_key(app_id);
+            if !registry_has_record {
+                registry.register(record.clone())?;
+                registry.save_atomic(&self.registry_path())?;
             }
-            for (destination, source) in [
-                (path.join("bundle"), record.bundle_path.clone()),
-                (path.join("config"), record.config_path.clone()),
-                (path.join("cache"), record.cache_path.clone()),
-                (path.join("log"), record.log_path.clone()),
-                (path.join("runtime"), record.runtime_path.clone()),
-            ] {
-                if destination.exists() && !source.exists() {
-                    fs::rename(&destination, &source)
-                        .map_err(|error| AppError::io(&source, error))?;
-                }
-            }
-            registry.register(record)?;
+            let moved = [
+                (record.bundle_path.clone(), path.join("bundle")),
+                (record.config_path.clone(), path.join("config")),
+                (record.cache_path.clone(), path.join("cache")),
+                (record.log_path.clone(), path.join("log")),
+                (record.runtime_path.clone(), path.join("runtime")),
+            ];
+            restore_moved(&moved)?;
             remove_path(&path)?;
             recovered = true;
         }
@@ -817,10 +821,23 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-fn restore_moved(moved: &[(PathBuf, PathBuf)]) {
+fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
     for (source, destination) in moved.iter().rev() {
-        let _ = fs::rename(destination, source);
+        if !destination.exists() {
+            continue;
+        }
+        if source.exists() {
+            return Err(AppError::InvalidField {
+                field: "removal_transaction".to_string(),
+                reason: format!(
+                    "cannot restore {:?} because the original path exists",
+                    source
+                ),
+            });
+        }
+        fs::rename(destination, source).map_err(|error| AppError::io(source, error))?;
     }
+    Ok(())
 }
 
 fn remove_path(path: &Path) -> Result<(), AppError> {
