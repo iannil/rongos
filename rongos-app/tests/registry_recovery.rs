@@ -324,3 +324,29 @@ fn atomic_registry_file_is_private() {
     assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     remove(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn registry_reports_directory_sync_failure_after_publishing_new_contents() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = test_root();
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("registry.json");
+    let mut registry = AppRegistry::load(&path).unwrap();
+    registry
+        .register(record_under(&root, "org.example.sync"))
+        .unwrap();
+    // Search/write permissions allow rename but opening the parent for sync
+    // requires read permission. Privileged runners can still open the directory.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+    let can_open = fs::File::open(&root).is_ok();
+    let result = registry.save_atomic(&path);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(AppRegistry::load(&path).unwrap(), registry);
+    if can_open {
+        result.unwrap();
+    } else {
+        assert!(result.is_err());
+    }
+    remove(&root);
+}

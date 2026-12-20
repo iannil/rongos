@@ -622,3 +622,175 @@ fn staged_health_errors_keep_diagnostics_and_never_leave_unmarked_bundles() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn removal_retires_version_history_before_reusing_an_app_id() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let first = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&first.app_id).unwrap();
+    lifecycle.upgrade(&bundle(&root, "2.0.0", None)).unwrap();
+    let versions = root
+        .join("Applications/.rongos-versions")
+        .join(&first.app_id);
+    assert!(versions.join("1.0.0.committed").is_file());
+    fs::write(versions.join("3.0.0.failed"), b"failed").unwrap();
+    fs::write(first.data_path.join("state"), b"keep").unwrap();
+    lifecycle.remove(&first.app_id).unwrap();
+    assert!(!versions.exists());
+    let next = lifecycle.register(&bundle(&root, "4.0.0", None)).unwrap();
+    lifecycle.install(&next.app_id).unwrap();
+    assert_eq!(fs::read(next.data_path.join("state")).unwrap(), b"keep");
+    assert!(matches!(
+        lifecycle.rollback(&next.app_id),
+        Err(rongos_app::AppError::NoRollbackVersion { .. })
+    ));
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn interrupted_removal_restores_version_tree_even_when_move_list_is_stale() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let first = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&first.app_id).unwrap();
+    lifecycle.upgrade(&bundle(&root, "2.0.0", None)).unwrap();
+    let current = lifecycle.record(&first.app_id).unwrap();
+    let versions = root
+        .join("Applications/.rongos-versions")
+        .join(&first.app_id);
+    let tx = root.join(format!("Applications/.{}.removing", first.app_id));
+    fs::create_dir(&tx).unwrap();
+    fs::write(
+        tx.join("record.json"),
+        serde_json::json!({"record": &current, "phase": "pre_commit", "moved": []}).to_string(),
+    )
+    .unwrap();
+    fs::rename(&versions, tx.join("versions")).unwrap();
+    assert_eq!(lifecycle.record(&first.app_id).unwrap(), current);
+    assert!(versions.join("1.0.0.committed").is_file());
+    assert!(!tx.exists());
+    assert_eq!(lifecycle.rollback(&first.app_id).unwrap().version, "1.0.0");
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn doctor_rejects_missing_extra_and_altered_generated_units_before_health() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let next = bundle(&root, "2.0.0", Some("service_declared"));
+    add_manifest_fields(
+        &next,
+        r#"<key>RongOSServices</key><array><dict><key>Name</key><string>worker</string><key>Executable</key><string>app</string></dict></array>"#,
+    );
+    lifecycle.upgrade(&next).unwrap();
+    lifecycle.doctor(&record.app_id).unwrap();
+    let health = record.log_path.join("health-2.0.0.log");
+    fs::remove_file(&health).unwrap();
+    let dir = record.config_path.join(".generated");
+    let unit = dir.join("worker.service");
+    let bytes = fs::read(&unit).unwrap();
+    fs::write(&unit, vec![b'x'; bytes.len()]).unwrap();
+    assert!(lifecycle.doctor(&record.app_id).is_err());
+    fs::remove_file(&unit).unwrap();
+    assert!(lifecycle.doctor(&record.app_id).is_err());
+    fs::remove_dir(&dir).unwrap();
+    assert!(lifecycle.doctor(&record.app_id).is_err());
+    fs::create_dir(&dir).unwrap();
+    fs::write(&unit, bytes).unwrap();
+    fs::write(dir.join("extra.service"), b"unexpected").unwrap();
+    assert!(lifecycle.doctor(&record.app_id).is_err());
+    assert!(!health.exists());
+    fs::remove_file(dir.join("extra.service")).unwrap();
+    lifecycle.doctor(&record.app_id).unwrap();
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn doctor_requires_all_installed_mutable_directories_without_recreating_them() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle
+        .register(&bundle(&root, "1.0.0", Some("bundle_integrity")))
+        .unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    for path in [
+        &record.data_path,
+        &record.cache_path,
+        &record.log_path,
+        &record.runtime_path,
+        &record.config_path,
+    ] {
+        let saved = path.with_extension("saved");
+        fs::rename(path, &saved).unwrap();
+        assert!(
+            lifecycle.doctor(&record.app_id).is_err(),
+            "{}",
+            path.display()
+        );
+        assert!(!path.exists());
+        fs::write(path, b"not a directory").unwrap();
+        assert!(lifecycle.doctor(&record.app_id).is_err());
+        fs::remove_file(path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&saved, path).unwrap();
+            assert!(lifecycle.doctor(&record.app_id).is_err());
+            fs::remove_file(path).unwrap();
+        }
+        fs::rename(saved, path).unwrap();
+    }
+    lifecycle.doctor(&record.app_id).unwrap();
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_removal_retries_archive_cleanup_after_registry_directory_sync_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let first = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&first.app_id).unwrap();
+    lifecycle.upgrade(&bundle(&root, "2.0.0", None)).unwrap();
+    let registry = lifecycle.registry_path();
+    let parent = registry.parent().unwrap();
+    let permissions = fs::metadata(parent).unwrap().permissions();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o300)).unwrap();
+    let can_open = fs::File::open(parent).is_ok();
+    let result = lifecycle.remove(&first.app_id);
+    fs::set_permissions(parent, permissions).unwrap();
+    let tx = root.join(format!("Applications/.{}.removing", first.app_id));
+    if !can_open {
+        assert!(matches!(
+            result,
+            Err(rongos_app::AppError::RegistrySync { .. })
+        ));
+        assert!(tx.join("versions/1.0.0.committed").is_file());
+        let journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(tx.join("record.json")).unwrap()).unwrap();
+        assert_eq!(journal["phase"], "committed");
+        assert!(journal["moved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "versions"));
+    } else {
+        result.unwrap();
+    }
+    assert!(lifecycle.list().unwrap().is_empty());
+    assert!(!tx.exists());
+    assert!(!root
+        .join("Applications/.rongos-versions")
+        .join(&first.app_id)
+        .exists());
+    assert!(first.data_path.is_dir());
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}

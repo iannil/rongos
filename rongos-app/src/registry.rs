@@ -314,7 +314,27 @@ fn write_and_rename(temp_path: &Path, path: &Path, bytes: &[u8]) -> Result<(), A
     file.sync_all()
         .map_err(|source| AppError::io(temp_path, source))?;
     drop(file);
-    fs::rename(temp_path, path).map_err(|source| AppError::io(path, source))
+    fs::rename(temp_path, path).map_err(|source| AppError::io(path, source))?;
+    sync_registry_parent(path)
+}
+
+pub(crate) fn sync_registry_parent(path: &Path) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|source| AppError::RegistrySync {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(not(unix))]

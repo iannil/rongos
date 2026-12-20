@@ -72,6 +72,14 @@ pub enum AppError {
         #[source]
         source: serde_json::Error,
     },
+    // The rename has already published the new registry. Keep recovery data
+    // until the parent directory has also been synced.
+    #[error("cannot sync registry directory {path}: {source}")]
+    RegistrySync {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("application {app_id} is not installed")]
     NotInstalled { app_id: String },
     #[error("application {app_id} must be enabled before launch")]

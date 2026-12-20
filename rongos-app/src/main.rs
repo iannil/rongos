@@ -320,7 +320,7 @@ fn error_code(error: &AppError) -> &'static str {
         AppError::UnsupportedHostArchitecture { .. } => "unsupported_host_architecture",
         AppError::RegistryParse { .. } => "registry_parse",
         AppError::RegistrySerialize { .. } => "registry_serialize",
-        AppError::Io { .. } => "io",
+        AppError::Io { .. } | AppError::RegistrySync { .. } => "io",
         _ => "validation",
     }
 }

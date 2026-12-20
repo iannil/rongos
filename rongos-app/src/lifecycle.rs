@@ -334,6 +334,9 @@ impl Lifecycle {
             fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
         }
         if let Err(error) = registry.save_atomic(&registry_path) {
+            if matches!(error, AppError::RegistrySync { .. }) {
+                return Err(error);
+            }
             remove_path(&paths.bundle)?;
             remove_path(&register_journal)?;
             return Err(error);
@@ -492,6 +495,9 @@ impl Lifecycle {
             registry.save_atomic(&self.registry_path())
         })();
         if let Err(error) = result {
+            if matches!(error, AppError::RegistrySync { .. }) {
+                return Err(error);
+            }
             journal.undo(&self.root, &paths, &journal_path)?;
             remove_path(&staged)?;
             remove_path(&journal_path)?;
@@ -552,15 +558,16 @@ impl Lifecycle {
 
     pub fn doctor(&self, app_id: &str) -> Result<(), AppError> {
         let record = self.record(app_id)?;
-        let verified = self.verify(app_id)?;
-        if verified_bundle_digest(&verified)? != record.digest {
-            return Err(AppError::InvalidField {
-                field: "digest".to_string(),
-                reason: "stored digest does not match current Bundle".to_string(),
-            });
-        }
+        ensure_installed(&record)?;
         let paths = paths_for_record(&record);
-        let _ = authorized_services(&verified, &paths)?;
+        validate_mutable_paths(&self.root, &paths)?;
+        for (_, path) in mutable_directories(&paths) {
+            let metadata = fs::symlink_metadata(path).map_err(|e| AppError::io(path, e))?;
+            if !metadata.is_dir() {
+                return Err(AppError::NotDirectory(path.to_owned()));
+            }
+        }
+        let verified = self.validate_committed_config(&record)?;
         let passed = health_check_at(
             &record.bundle_path,
             &verified.manifest,
@@ -593,6 +600,8 @@ impl Lifecycle {
         let record = self.record(app_id)?;
         let paths = paths_for_record(&record);
         validate_mutable_paths(&self.root, &paths)?;
+        let versions = self.version_root(app_id);
+        validate_transaction_roots(&self.root, &versions)?;
         let transaction = self
             .root
             .join("Applications")
@@ -610,13 +619,8 @@ impl Lifecycle {
             source,
         })?;
         write_durable(&journal, &record_bytes)?;
-        let movable = [
-            ("bundle", paths.bundle.as_path()),
-            ("config", paths.config.as_path()),
-            ("cache", paths.cache.as_path()),
-            ("log", paths.log.as_path()),
-            ("runtime", paths.runtime.as_path()),
-        ];
+        sync_directory(&self.root.join("Applications"))?;
+        let movable = removal_artifacts(&paths, &versions);
         let mut moved = Vec::new();
         for (name, source) in movable {
             if artifact_exists(source)? {
@@ -652,7 +656,12 @@ impl Lifecycle {
                     path: journal.clone(),
                     source,
                 })?;
-                if let Err(error) = write_durable(&journal, &journal_bytes) {
+                // Sync both sides of a cross-directory move before committing removal.
+                // write_durable syncs the destination directory with its journal.
+                let source_parent = source.parent().expect("managed removal path has a parent");
+                if let Err(error) = sync_directory(source_parent)
+                    .and_then(|()| write_durable(&journal, &journal_bytes))
+                {
                     let restore_error = restore_moved(&moved).err();
                     if restore_error.is_none() {
                         let _ = remove_path(&transaction);
@@ -703,13 +712,9 @@ impl Lifecycle {
             source,
         })?;
         write_durable(&journal, &committed_journal)?;
-        if let Err(error) = registry.save_atomic(&self.registry_path()) {
-            return Err(error);
-        }
-        if let Err(cleanup_error) = remove_path(&transaction) {
-            return Err(cleanup_error);
-        }
-        Ok(())
+        registry.save_atomic(&self.registry_path())?;
+        remove_path(&transaction)?;
+        sync_directory(&self.root.join("Applications"))
     }
 
     pub fn upgrade(&self, bundle_path: &Path) -> Result<UpgradeResult, AppError> {
@@ -889,6 +894,9 @@ impl Lifecycle {
         })();
         // Use the same commit decision and recovery steps for synchronous
         // errors and crashes, including failures publishing a phase update.
+        if matches!(result, Err(AppError::RegistrySync { .. })) {
+            return result;
+        }
         let persisted = AppRegistry::load(&self.registry_path())?;
         self.finish_version(&journal_path, &journal, &persisted)?;
         result
@@ -1129,10 +1137,26 @@ impl Lifecycle {
                     reason: "unknown removal phase".into(),
                 });
             }
+            let versions = self.version_root(app_id);
+            validate_transaction_roots(&self.root, &versions)?;
             if journal_state.phase == "committed" {
+                // Older removal journals may still have the archive tree in place.
+                if artifact_exists(&versions)? {
+                    let retired = path.join("versions");
+                    if artifact_exists(&retired)? {
+                        return Err(AppError::InvalidField {
+                            field: "removal_transaction".into(),
+                            reason: "conflicting version histories".into(),
+                        });
+                    }
+                    fs::rename(&versions, &retired).map_err(|e| AppError::io(&versions, e))?;
+                    sync_directory(&applications.join(".rongos-versions"))?;
+                    sync_directory(&path)?;
+                }
                 registry.apps.remove(app_id);
                 registry.save_atomic(&self.registry_path())?;
                 remove_path(&path)?;
+                sync_directory(&applications)?;
                 recovered = true;
                 continue;
             }
@@ -1169,17 +1193,11 @@ impl Lifecycle {
             // A crash can leave record.json one rename behind. The actual leaves
             // are authoritative, including when moved is empty or absent.
             let mut moved = Vec::new();
-            for (name, original) in [
-                ("bundle", expected_paths.bundle),
-                ("config", expected_paths.config),
-                ("cache", expected_paths.cache),
-                ("log", expected_paths.log),
-                ("runtime", expected_paths.runtime),
-            ] {
+            for (name, original) in removal_artifacts(&expected_paths, &versions) {
                 let staged = path.join(name);
                 if artifact_exists(&staged)? {
                     validate_recovery_artifact(&staged, true)?;
-                    moved.push((original, staged));
+                    moved.push((original.to_owned(), staged));
                 }
             }
             restore_moved(&moved)?;
@@ -1224,11 +1242,12 @@ impl Lifecycle {
         Ok(recovered)
     }
 
-    fn validate_committed_config(&self, record: &AppRecord) -> Result<(), AppError> {
+    fn validate_committed_config(&self, record: &AppRecord) -> Result<VerifiedBundle, AppError> {
         let active = self.verify_record(record)?;
         let paths = paths_for_record(record);
         let expected = authorized_services(&active, &paths)?;
-        validate_generated_units(&paths.config.join(".generated"), &expected)
+        validate_generated_units(&paths.config.join(".generated"), &expected)?;
+        Ok(active)
     }
 
     fn recover_install_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {
@@ -1297,6 +1316,7 @@ impl Lifecycle {
                 && current.version == journal.record.version
                 && current.digest == journal.record.digest
             {
+                crate::registry::sync_registry_parent(&self.registry_path())?;
                 self.validate_committed_config(current)?;
                 if artifact_exists(&journal.config_backup)? {
                     validate_recovery_artifact(&journal.config_backup, true)?;
@@ -1460,6 +1480,7 @@ impl Lifecycle {
                 journal.config_had_previous,
             )?;
         } else {
+            crate::registry::sync_registry_parent(&self.registry_path())?;
             self.validate_committed_config(current)?;
             // Publish proof of prior activation only after the registry commits.
             revalidate_registration_bundle(&journal.old_archive, old, &self.host_arch)?;
@@ -2037,6 +2058,19 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+// Archive contents, commit markers and failed versions move as one tree.
+// Persistent application data stays in place.
+fn removal_artifacts<'a>(paths: &'a AppPaths, versions: &'a Path) -> [(&'static str, &'a Path); 6] {
+    [
+        ("bundle", &paths.bundle),
+        ("config", &paths.config),
+        ("cache", &paths.cache),
+        ("log", &paths.log),
+        ("runtime", &paths.runtime),
+        ("versions", versions),
+    ]
+}
+
 fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
     for (source, destination) in moved.iter().rev() {
         let destination_exists = artifact_exists(destination)?;
@@ -2057,6 +2091,15 @@ fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
             });
         }
         fs::rename(destination, source).map_err(|error| AppError::io(source, error))?;
+        if destination.file_name().is_some_and(|name| name == "bundle") {
+            make_tree_read_only(source)?;
+        }
+        sync_directory(source.parent().expect("managed artifact has a parent"))?;
+        sync_directory(
+            destination
+                .parent()
+                .expect("transaction artifact has a parent"),
+        )?;
     }
     Ok(())
 }
