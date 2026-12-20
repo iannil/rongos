@@ -852,16 +852,29 @@ fn reinstall_commit_failure_undoes_mode_changes_and_restores_previous_units() {
     registry.apps.get_mut(&record.app_id).unwrap().updated_at = u64::MAX;
     registry.save_atomic(&registry_path).unwrap();
     let before = fs::read(&registry_path).unwrap();
-    fs::set_permissions(&record.log_path, fs::Permissions::from_mode(0o750)).unwrap();
+    let dirs = [
+        &record.data_path,
+        &record.cache_path,
+        &record.log_path,
+        &record.runtime_path,
+        &record.config_path,
+    ];
+    for (path, mode) in dirs.into_iter().zip([0o751, 0o710, 0o750, 0o711, 0o740]) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let snapshot = || {
+        dirs.map(|path| {
+            let meta = fs::metadata(path).unwrap();
+            (meta.uid(), meta.gid(), meta.mode() & 0o7777)
+        })
+    };
+    let original = snapshot();
     let old = record.config_path.join(".generated/old.service");
     fs::write(&old, b"previous").unwrap();
     assert!(
         matches!(lifecycle.install(&record.app_id), Err(rongos_app::AppError::InvalidField {field, ..}) if field == "updated_at")
     );
-    assert_eq!(
-        fs::metadata(&record.log_path).unwrap().mode() & 0o7777,
-        0o750
-    );
+    assert_eq!(snapshot(), original);
     assert_eq!(fs::read(&registry_path).unwrap(), before);
     assert_eq!(fs::read(old).unwrap(), b"previous");
     assert_eq!(

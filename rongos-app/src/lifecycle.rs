@@ -159,6 +159,30 @@ impl DirectoryMetadata {
         })
     }
 
+    // Preserve the inode, but derive committed permissions from trusted account
+    // policy. The journal's original owner and mode are exclusively for undo.
+    #[cfg(unix)]
+    fn installed(
+        &self,
+        key: &str,
+        service: (u32, u32),
+        manager: (u32, u32),
+    ) -> Result<Self, AppError> {
+        let (uid, gid) = match key {
+            "data" | "cache" | "log" | "runtime" => service,
+            "config" if self.uid == manager.0 => manager,
+            "config" => return Err(config_error("config directory is not manager-owned")),
+            _ => return Err(config_error("unknown application directory")),
+        };
+        Ok(Self {
+            uid,
+            gid,
+            mode: 0o700,
+            dev: self.dev,
+            ino: self.ino,
+        })
+    }
+
     fn restore(&self, path: &Path) -> Result<(), AppError> {
         #[cfg(unix)]
         {
@@ -205,11 +229,11 @@ impl DirectoryMetadata {
         }
         // A retry must also sync if a previous chmod succeeded but its sync failed.
         sync(&dir).map_err(|e| AppError::io(path, e))?;
-        let actual = dir.metadata().map_err(|e| AppError::io(path, e))?;
-        if (actual.uid(), actual.gid(), actual.mode() & 0o7777) != (self.uid, self.gid, self.mode) {
+        // The descriptor alone cannot detect a replacement at the managed path.
+        if Self::capture(path)? != *self {
             return Err(AppError::InvalidField {
                 field: "mutable_path".into(),
-                reason: "directory owner or mode did not persist".into(),
+                reason: "directory identity, owner or mode did not persist".into(),
             });
         }
         Ok(())
@@ -2775,42 +2799,44 @@ fn check_mutable_directories(
     if !manifest.services.is_empty() {
         return Err(config_error("service ownership is unavailable"));
     }
+    #[cfg(unix)]
+    let manager = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+    let mut targets = Vec::new();
     for (key, path) in mutable_directories(paths) {
         let actual = DirectoryMetadata::capture(path)?;
-        let mut expected = actual.clone();
         #[cfg(unix)]
-        {
+        let expected = {
             if let Some(saved) = repair.and_then(|journal| {
                 journal
                     .original_metadata
                     .get(key)
                     .or_else(|| journal.created_metadata.get(key))
             }) {
-                if (saved.dev, saved.ino) != (expected.dev, expected.ino) {
+                if (saved.dev, saved.ino) != (actual.dev, actual.ino) {
                     return Err(config_error(
                         "refusing to change a replaced application directory",
                     ));
                 }
             }
-            // Only data/cache/log/runtime are service-writable. The manager
-            // owns config, generated units and EnvironmentFile throughout.
-            if key != "config" {
-                (expected.uid, expected.gid) = owner;
-            } else {
-                if actual.uid != unsafe { libc::geteuid() } {
-                    return Err(config_error("config directory is not manager-owned"));
-                }
-                expected.gid = unsafe { libc::getegid() };
-            }
-            expected.mode = 0o700;
-        }
+            actual.installed(key, owner, manager)?
+        };
         #[cfg(not(unix))]
-        {
-            expected.readonly = false;
-        }
-        if repair.is_some() {
+        let expected = {
+            let mut target = actual;
+            target.readonly = false;
+            target
+        };
+        targets.push((key, path, expected));
+    }
+    if repair.is_some() {
+        for (_, path, expected) in &targets {
             expected.restore(path)?;
-        } else if expected != actual {
+        }
+    }
+    // Recheck the entire set after the last mutation, before publishing the
+    // registry or retiring a committed journal. Doctor only runs this check.
+    for (key, path, expected) in targets {
+        if DirectoryMetadata::capture(path)? != expected {
             return Err(AppError::InvalidField {
                 field: format!("{key}_path"),
                 reason: "unexpected application directory owner, group or mode".into(),
@@ -3115,6 +3141,52 @@ mod tests {
         assert!(validate_service_groups(501, None, &[501, 42]).is_err());
         validate_service_groups(501, Some(501), &[501]).unwrap();
         validate_service_groups(501, None, &[501, 501]).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_directory_owners_are_independent_of_rollback_metadata() {
+        let manager = (501, 20);
+        let service = (701, 702);
+        let paths = AppPaths::for_id(Path::new("/"), "org.example.copy").unwrap();
+        for (key, _) in mutable_directories(&paths) {
+            let original = DirectoryMetadata {
+                uid: if key == "config" { manager.0 } else { 601 },
+                gid: 602,
+                mode: 0o2750,
+                dev: 3,
+                ino: 42,
+            };
+            let rollback = original.clone();
+            let target = original.installed(key, service, manager).unwrap();
+            let owner = if key == "config" { manager } else { service };
+            assert_eq!((target.uid, target.gid), owner);
+            assert_eq!(target.mode, 0o700);
+            assert_eq!((target.dev, target.ino), (3, 42));
+            assert_eq!(original, rollback);
+            assert_eq!(target.installed(key, service, manager).unwrap(), target);
+            if key != "config" {
+                assert!(target.installed("config", service, manager).is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_metadata_rejects_path_replacement_during_sync() {
+        let (root, _) = source_bundle();
+        let data = root.join("data");
+        fs::create_dir(&data).unwrap();
+        let mut expected = DirectoryMetadata::capture(&data).unwrap();
+        expected.mode = 0o700;
+        let result = expected.restore_with_sync(&data, |dir| {
+            dir.sync_all()?;
+            fs::rename(&data, root.join("old-data"))?;
+            fs::create_dir(&data)?;
+            fs::set_permissions(&data, dir.metadata()?.permissions())
+        });
+        remove_path(&root).unwrap();
+        assert!(matches!(result, Err(AppError::InvalidField { .. })));
     }
 
     #[cfg(unix)]
