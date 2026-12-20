@@ -59,6 +59,27 @@ impl Bundle {
         &self.manifest
     }
 
+    pub fn content_digest(&self) -> Result<String, AppError> {
+        let mut files = Vec::new();
+        collect_regular_files(&self.root, &self.root, &mut files)?;
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut hasher = Sha256::new();
+        for (relative, bytes) in files {
+            hasher.update(relative.as_bytes());
+            hasher.update([0]);
+            hasher.update(bytes);
+            hasher.update([0]);
+        }
+        Ok(format!(
+            "sha256:{}",
+            hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ))
+    }
+
     pub fn executable_path(&self) -> Result<PathBuf, AppError> {
         Self::resolve_executable_path(&self.root, &self.manifest.main_executable)
     }
@@ -137,6 +158,43 @@ impl Bundle {
             executable,
         })
     }
+}
+
+fn collect_regular_files(
+    root: &Path,
+    current: &Path,
+    files: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), AppError> {
+    for entry in fs::read_dir(current).map_err(|source| AppError::io(current, source))? {
+        let entry = entry.map_err(|source| AppError::io(current, source))?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|source| AppError::io(&path, source))?;
+        if metadata.file_type().is_symlink() {
+            return Err(AppError::UnsafePath {
+                field: "Bundle".to_string(),
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+        if metadata.is_dir() {
+            collect_regular_files(root, &path, files)?;
+        } else if metadata.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            files.push((
+                relative,
+                fs::read(&path).map_err(|source| AppError::io(&path, source))?,
+            ));
+        } else {
+            return Err(AppError::InvalidField {
+                field: "Bundle".to_string(),
+                reason: "Bundle contains a special file".to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_bundle_tree(root: &Path) -> Result<(), AppError> {

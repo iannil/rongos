@@ -124,7 +124,7 @@ impl Lifecycle {
             architecture: self.host_arch.clone(),
             enabled: false,
             service_state: "registered".to_string(),
-            digest: executable_digest(&verified.executable)?,
+            digest: verified_bundle_digest(&verified)?,
             signature_status: verified_signature_status(
                 verified.manifest.signature.as_ref(),
                 &verified.executable,
@@ -216,7 +216,26 @@ impl Lifecycle {
                 reason: "registered Bundle canonical path is not a directory".to_string(),
             });
         }
-        self.verify_path(&record.bundle_path)
+        let verified = self.verify_path(&record.bundle_path)?;
+        let digest = verified_bundle_digest(&verified)?;
+        let signature =
+            verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
+        if verified.manifest.id != record.app_id
+            || verified.manifest.version != record.version
+            || !verified
+                .manifest
+                .architectures
+                .iter()
+                .any(|arch| arch == &record.architecture)
+            || digest != record.digest
+            || signature != record.signature_status
+        {
+            return Err(AppError::InvalidField {
+                field: "registry_binding".to_string(),
+                reason: "registered Bundle metadata or content does not match registry".to_string(),
+            });
+        }
+        Ok(verified)
     }
 
     pub fn install(&self, app_id: &str) -> Result<(), AppError> {
@@ -354,7 +373,7 @@ impl Lifecycle {
         let record = self.record(app_id)?;
         ensure_installed(&record)?;
         let verified = self.verify(app_id)?;
-        let digest = executable_digest(&verified.executable)?;
+        let digest = verified_bundle_digest(&verified)?;
         if digest != record.digest {
             return Err(AppError::InvalidField {
                 field: "digest".to_string(),
@@ -399,7 +418,7 @@ impl Lifecycle {
     pub fn doctor(&self, app_id: &str) -> Result<(), AppError> {
         let record = self.record(app_id)?;
         let verified = self.verify(app_id)?;
-        if executable_digest(&verified.executable)? != record.digest {
+        if verified_bundle_digest(&verified)? != record.digest {
             return Err(AppError::InvalidField {
                 field: "digest".to_string(),
                 reason: "stored digest does not match current Bundle".to_string(),
@@ -570,7 +589,7 @@ impl Lifecycle {
         if old.enabled {
             authorize_enabled_capabilities(&self.root, &old, &verified.manifest)?;
         }
-        let incoming_digest = executable_digest(&verified.executable)?;
+        let incoming_digest = verified_bundle_digest(&verified)?;
         let service_units = authorized_services(&verified, &paths)?;
         let _ = create_directories(std::slice::from_ref(&paths.log))?;
         let versions = self.version_root(&app_id);
@@ -833,7 +852,7 @@ impl Lifecycle {
             .ok_or_else(|| AppError::NoRollbackVersion {
                 app_id: app_id.to_string(),
             })?;
-        let previous_digest = executable_digest(&previous_verified.executable)?;
+        let previous_digest = verified_bundle_digest(&previous_verified)?;
         let previous_signature_status = verified_signature_status(
             previous_verified.manifest.signature.as_ref(),
             &previous_verified.executable,
@@ -1963,7 +1982,7 @@ fn revalidate_registration_bundle(
     host_arch: &str,
 ) -> Result<AppRecord, AppError> {
     let verified = Bundle::open(path)?.verify(host_arch)?;
-    let digest = executable_digest(&verified.executable)?;
+    let digest = verified_bundle_digest(&verified)?;
     let signature_status =
         verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
     if verified.manifest.id != journal_record.app_id
@@ -2046,6 +2065,11 @@ fn verified_signature_status(
     }
 }
 
+fn verified_bundle_digest(bundle: &VerifiedBundle) -> Result<String, AppError> {
+    Bundle::open(&bundle.root)?.content_digest()
+}
+
+#[allow(dead_code)]
 fn executable_digest(path: &Path) -> Result<String, AppError> {
     let bytes = fs::read(path).map_err(|source| AppError::io(path, source))?;
     Ok(format!(
