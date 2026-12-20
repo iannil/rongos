@@ -325,7 +325,7 @@ impl Lifecycle {
         if let Err(error) = fs::rename(&staged_config, &generated_config)
             .map_err(|source| AppError::io(&paths.config, source))
         {
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             cleanup_new_directories(&created);
             return Err(error);
         }
@@ -360,7 +360,7 @@ impl Lifecycle {
         current.updated_at = now();
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
             remove_generated_config(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             cleanup_new_directories(&created);
             return Err(error);
         }
@@ -507,18 +507,22 @@ impl Lifecycle {
                             .map(str::to_string)
                     })
                     .collect();
-                write_durable(
-                    &journal,
-                    &serde_json::to_vec(&RemovalJournal {
-                        record: record.clone(),
-                        phase: "pre_commit".to_string(),
-                        moved: Some(moved_names),
-                    })
-                    .map_err(|source| AppError::RegistrySerialize {
-                        path: journal.clone(),
-                        source,
-                    })?,
-                )?;
+                let journal_bytes = serde_json::to_vec(&RemovalJournal {
+                    record: record.clone(),
+                    phase: "pre_commit".to_string(),
+                    moved: Some(moved_names),
+                })
+                .map_err(|source| AppError::RegistrySerialize {
+                    path: journal.clone(),
+                    source,
+                })?;
+                if let Err(error) = write_durable(&journal, &journal_bytes) {
+                    let restore_error = restore_moved(&moved).err();
+                    if restore_error.is_none() {
+                        let _ = remove_path(&transaction);
+                    }
+                    return Err(restore_error.unwrap_or(error));
+                }
             }
         }
         let moved_names: Vec<String> = moved
@@ -698,7 +702,7 @@ impl Lifecycle {
         if let Err(error) = fs::rename(&staged_config, &generated_config)
             .map_err(|source| AppError::io(&paths.config, source))
         {
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             write_marker(&incoming_archive)?;
             return Err(error);
         }
@@ -715,7 +719,7 @@ impl Lifecycle {
         }
         if let Err(error) = remove_path(&old_archive) {
             remove_generated_config(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             write_marker(&incoming_archive)?;
             return Err(error);
         }
@@ -724,7 +728,7 @@ impl Lifecycle {
             .map_err(|source| AppError::io(&paths.bundle, source))
         {
             remove_generated_config(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             write_marker(&incoming_archive)?;
             return Err(error);
         }
@@ -735,7 +739,7 @@ impl Lifecycle {
         if let Err(error) = copy_tree(&incoming_archive, &staged) {
             let _ = fs::rename(&old_archive, &paths.bundle);
             remove_generated_config(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             write_marker(&incoming_archive)?;
             return Err(error);
         }
@@ -745,14 +749,14 @@ impl Lifecycle {
             remove_path(&staged)?;
             let _ = fs::rename(&old_archive, &paths.bundle);
             remove_generated_config(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             write_marker(&incoming_archive)?;
             return Err(error);
         }
         if let Err(error) = make_tree_read_only(&paths.bundle) {
             remove_path(&paths.bundle)?;
             let _ = fs::rename(&old_archive, &paths.bundle);
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             write_marker(&incoming_archive)?;
             return Err(error);
         }
@@ -763,7 +767,7 @@ impl Lifecycle {
                 remove_path(&paths.bundle)?;
                 let _ = fs::rename(&old_archive, &paths.bundle);
                 remove_generated_config(&paths.config)?;
-                restore_config(&paths.config, &config_backup, had_config)?;
+                restore_config(&generated_config, &config_backup, had_config)?;
                 write_marker(&incoming_archive)?;
                 return Err(error);
             }
@@ -774,7 +778,7 @@ impl Lifecycle {
                 remove_path(&paths.bundle)?;
                 let _ = fs::rename(&old_archive, &paths.bundle);
                 remove_generated_config(&paths.config)?;
-                restore_config(&paths.config, &config_backup, had_config)?;
+                restore_config(&generated_config, &config_backup, had_config)?;
                 write_marker(&incoming_archive)?;
                 return Err(AppError::UnknownApp {
                     app_id: app_id.clone(),
@@ -790,7 +794,7 @@ impl Lifecycle {
             remove_path(&paths.bundle)?;
             let _ = fs::rename(&old_archive, &paths.bundle);
             remove_generated_config(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             return Err(error);
         }
         remove_path(&config_backup)?;
@@ -895,7 +899,7 @@ impl Lifecycle {
         if let Err(error) = fs::rename(&staged_config, &generated_config)
             .map_err(|source| AppError::io(&paths.config, source))
         {
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             remove_path(&journal_path)?;
             return Err(error);
         }
@@ -910,7 +914,7 @@ impl Lifecycle {
         if let Err(error) = copy_tree(&previous_path, &staged) {
             let _ = fs::rename(&current_archive, &current.bundle_path);
             remove_generated_config(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             return Err(error);
         }
         if let Err(error) = fs::rename(&staged, &current.bundle_path)
@@ -919,13 +923,13 @@ impl Lifecycle {
             remove_path(&staged)?;
             let _ = fs::rename(&current_archive, &current.bundle_path);
             remove_generated_config(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             return Err(error);
         }
         if let Err(error) = make_tree_read_only(&current.bundle_path) {
             remove_path(&current.bundle_path)?;
             let _ = fs::rename(&current_archive, &current.bundle_path);
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             return Err(error);
         }
         let mut registry = match AppRegistry::load(&self.registry_path()) {
@@ -954,7 +958,7 @@ impl Lifecycle {
             remove_path(&current.bundle_path)?;
             let _ = fs::rename(&current_archive, &current.bundle_path);
             remove_generated_config(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config)?;
+            restore_config(&generated_config, &config_backup, had_config)?;
             return Err(error);
         }
         remove_path(&config_backup)?;
