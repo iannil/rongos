@@ -340,7 +340,7 @@ impl Lifecycle {
         current.service_state = "installed".to_string();
         current.updated_at = now();
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
-            remove_path(&paths.config)?;
+            remove_generated_config(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
             cleanup_new_directories(&created);
             return Err(error);
@@ -399,14 +399,21 @@ impl Lifecycle {
     pub fn doctor(&self, app_id: &str) -> Result<(), AppError> {
         let record = self.record(app_id)?;
         let bundle = Bundle::open(&record.bundle_path)?;
-        let passed = health_check_at(&record.bundle_path, bundle.manifest(), &record.log_path, &record.version)?;
+        let passed = health_check_at(
+            &record.bundle_path,
+            bundle.manifest(),
+            &record.log_path,
+            &record.version,
+        )?;
         if passed {
             Ok(())
         } else {
             Err(AppError::HealthCheckFailed {
                 app_id: app_id.to_string(),
                 version: record.version.clone(),
-                diagnostics: record.log_path.join(format!("health-{}.log", record.version)),
+                diagnostics: record
+                    .log_path
+                    .join(format!("health-{}.log", record.version)),
             })
         }
     }
@@ -464,11 +471,37 @@ impl Lifecycle {
                     return Err(restore_error.unwrap_or(error));
                 }
                 moved.push((source.to_path_buf(), destination));
+                let moved_names: Vec<String> = moved
+                    .iter()
+                    .filter_map(|(_, destination)| {
+                        destination
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .map(str::to_string)
+                    })
+                    .collect();
+                write_durable(
+                    &journal,
+                    &serde_json::to_vec(&RemovalJournal {
+                        record: record.clone(),
+                        phase: "pre_commit".to_string(),
+                        moved: moved_names,
+                    })
+                    .map_err(|source| AppError::RegistrySerialize {
+                        path: journal.clone(),
+                        source,
+                    })?,
+                )?;
             }
         }
         let moved_names: Vec<String> = moved
             .iter()
-            .filter_map(|(_, destination)| destination.file_name().and_then(|name| name.to_str()).map(str::to_string))
+            .filter_map(|(_, destination)| {
+                destination
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
             .collect();
         write_durable(
             &journal,
@@ -477,7 +510,10 @@ impl Lifecycle {
                 phase: "pre_commit".to_string(),
                 moved: moved_names.clone(),
             })
-            .map_err(|source| AppError::RegistrySerialize { path: journal.clone(), source })?,
+            .map_err(|source| AppError::RegistrySerialize {
+                path: journal.clone(),
+                source,
+            })?,
         )?;
         let mut registry = match AppRegistry::load(&self.registry_path()) {
             Ok(registry) => registry,
@@ -617,10 +653,20 @@ impl Lifecycle {
             })?,
         )?;
 
-        let staged_config = stage_service_config(&paths.config, &app_id, &service_units)?;
+        let staged_config = match stage_service_config(&paths.config, &app_id, &service_units) {
+            Ok(staged) => staged,
+            Err(error) => {
+                write_marker(&incoming_archive)?;
+                return Err(error);
+            }
+        };
         if had_config {
-            fs::rename(&generated_config, &config_backup)
-                .map_err(|source| AppError::io(&paths.config, source))?;
+            if let Err(error) = fs::rename(&generated_config, &config_backup)
+                .map_err(|source| AppError::io(&paths.config, source))
+            {
+                write_marker(&incoming_archive)?;
+                return Err(error);
+            }
         }
         if let Err(error) = fs::rename(&staged_config, &generated_config)
             .map_err(|source| AppError::io(&paths.config, source))
@@ -630,15 +676,18 @@ impl Lifecycle {
             return Err(error);
         }
         journal.phase = "config_switched".to_string();
-        write_durable(
+        if let Err(error) = write_durable(
             &journal_path,
             &serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
                 path: journal_path.clone(),
                 source,
             })?,
-        )?;
+        ) {
+            write_marker(&incoming_archive)?;
+            return Err(error);
+        }
         if let Err(error) = remove_path(&old_archive) {
-            remove_path(&paths.config)?;
+            remove_generated_config(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
             write_marker(&incoming_archive)?;
             return Err(error);
@@ -647,7 +696,7 @@ impl Lifecycle {
         if let Err(error) = fs::rename(&paths.bundle, &old_archive)
             .map_err(|source| AppError::io(&paths.bundle, source))
         {
-            remove_path(&paths.config)?;
+            remove_generated_config(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
             write_marker(&incoming_archive)?;
             return Err(error);
@@ -658,7 +707,7 @@ impl Lifecycle {
         remove_path(&staged)?;
         if let Err(error) = copy_tree(&incoming_archive, &staged) {
             let _ = fs::rename(&old_archive, &paths.bundle);
-            remove_path(&paths.config)?;
+            remove_generated_config(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
             write_marker(&incoming_archive)?;
             return Err(error);
@@ -668,7 +717,7 @@ impl Lifecycle {
         {
             remove_path(&staged)?;
             let _ = fs::rename(&old_archive, &paths.bundle);
-            remove_path(&paths.config)?;
+            remove_generated_config(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
             write_marker(&incoming_archive)?;
             return Err(error);
@@ -679,7 +728,7 @@ impl Lifecycle {
             Err(error) => {
                 remove_path(&paths.bundle)?;
                 let _ = fs::rename(&old_archive, &paths.bundle);
-                remove_path(&paths.config)?;
+                remove_generated_config(&paths.config)?;
                 restore_config(&paths.config, &config_backup, had_config)?;
                 write_marker(&incoming_archive)?;
                 return Err(error);
@@ -690,7 +739,7 @@ impl Lifecycle {
             None => {
                 remove_path(&paths.bundle)?;
                 let _ = fs::rename(&old_archive, &paths.bundle);
-                remove_path(&paths.config)?;
+                remove_generated_config(&paths.config)?;
                 restore_config(&paths.config, &config_backup, had_config)?;
                 write_marker(&incoming_archive)?;
                 return Err(AppError::UnknownApp {
@@ -706,7 +755,7 @@ impl Lifecycle {
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
             remove_path(&paths.bundle)?;
             let _ = fs::rename(&old_archive, &paths.bundle);
-            remove_path(&paths.config)?;
+            remove_generated_config(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
@@ -825,7 +874,7 @@ impl Lifecycle {
         remove_path(&staged)?;
         if let Err(error) = copy_tree(&previous_path, &staged) {
             let _ = fs::rename(&current_archive, &current.bundle_path);
-            remove_path(&paths.config)?;
+            remove_generated_config(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
@@ -834,7 +883,7 @@ impl Lifecycle {
         {
             remove_path(&staged)?;
             let _ = fs::rename(&current_archive, &current.bundle_path);
-            remove_path(&paths.config)?;
+            remove_generated_config(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
@@ -863,7 +912,7 @@ impl Lifecycle {
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
             remove_path(&current.bundle_path)?;
             let _ = fs::rename(&current_archive, &current.bundle_path);
-            remove_path(&paths.config)?;
+            remove_generated_config(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
@@ -1073,7 +1122,10 @@ impl Lifecycle {
             ];
             let moved: Vec<_> = all_moved
                 .into_iter()
-                .filter(|(name, _, _)| journal_state.moved.is_empty() || journal_state.moved.iter().any(|moved| moved == name))
+                .filter(|(name, _, _)| {
+                    journal_state.moved.is_empty()
+                        || journal_state.moved.iter().any(|moved| moved == name)
+                })
                 .map(|(_, source, destination)| (source, destination))
                 .collect();
             restore_moved(&moved)?;
@@ -1526,9 +1578,14 @@ fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
         sequence
     ));
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(&temp)
             .map_err(|source| AppError::io(&temp, source))?;
         file.write_all(bytes)
@@ -1927,6 +1984,10 @@ fn validate_recovery_artifact(path: &Path, directory: bool) -> Result<(), AppErr
         }
     }
     Ok(())
+}
+
+fn remove_generated_config(config: &Path) -> Result<(), AppError> {
+    remove_path(&config.join(".generated"))
 }
 
 fn remove_path(path: &Path) -> Result<(), AppError> {

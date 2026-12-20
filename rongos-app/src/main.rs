@@ -172,9 +172,11 @@ fn run(args: Vec<String>) -> i32 {
         "info" => lifecycle
             .record(argument)
             .map(|record| (record.app_id, record.version)),
-        "doctor" => lifecycle
-            .doctor(argument)
-            .and_then(|_| lifecycle.record(argument).map(|record| (record.app_id, record.version))),
+        "doctor" => lifecycle.doctor(argument).and_then(|_| {
+            lifecycle
+                .record(argument)
+                .map(|record| (record.app_id, record.version))
+        }),
         _ => unreachable!(),
     };
     match result {
@@ -190,7 +192,11 @@ fn run(args: Vec<String>) -> i32 {
                         } else {
                             "registry"
                         },
-                        if command == "doctor" { "passed" } else { "unknown" },
+                        if command == "doctor" {
+                            "passed"
+                        } else {
+                            "unknown"
+                        },
                     );
                     return 0;
                 }
