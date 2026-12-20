@@ -235,13 +235,16 @@ impl Lifecycle {
             paths.runtime.clone(),
         ];
         let created = create_directories(&mutable_paths)?;
-        if let Err(error) = prepare_mutable_directories(&[
-            paths.data.clone(),
-            paths.config.clone(),
-            paths.cache.clone(),
-            paths.log.clone(),
-            paths.runtime.clone(),
-        ]) {
+        if let Err(error) = prepare_mutable_directories(
+            &[
+                paths.data.clone(),
+                paths.config.clone(),
+                paths.cache.clone(),
+                paths.log.clone(),
+                paths.runtime.clone(),
+            ],
+            &verified.manifest,
+        ) {
             cleanup_new_directories(&created);
             return Err(error);
         }
@@ -315,6 +318,10 @@ impl Lifecycle {
                     source,
                 }
             })?,
+        )?;
+        prepare_mutable_directories(
+            &[paths.data.clone(), paths.config.clone(), paths.cache.clone(), paths.log.clone(), paths.runtime.clone()],
+            &verified.manifest,
         )?;
         let mut registry = AppRegistry::load(&self.registry_path())?;
         let current = registry
@@ -698,7 +705,9 @@ impl Lifecycle {
             if let Ok(verified) =
                 Bundle::open(&path).and_then(|bundle| bundle.verify(&self.host_arch))
             {
-                candidates.push((version, path, verified));
+                if verified.manifest.id == app_id && verified.manifest.version == version {
+                    candidates.push((version, path, verified));
+                }
             }
         }
         let (previous_version, previous_path, previous_verified) = candidates
@@ -1634,7 +1643,10 @@ fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
     Ok(())
 }
 
-fn prepare_mutable_directories(paths: &[PathBuf]) -> Result<(), AppError> {
+fn prepare_mutable_directories(
+    paths: &[PathBuf],
+    manifest: &crate::manifest::AppManifest,
+) -> Result<(), AppError> {
     for path in paths {
         let metadata = fs::symlink_metadata(path).map_err(|source| AppError::io(path, source))?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -1652,6 +1664,46 @@ fn prepare_mutable_directories(paths: &[PathBuf]) -> Result<(), AppError> {
         #[cfg(not(unix))]
         permissions.set_readonly(false);
         fs::set_permissions(path, permissions).map_err(|source| AppError::io(path, source))?;
+    }
+    let service_user = manifest.services.first().and_then(|service| {
+        service
+            .properties
+            .get("user")
+            .or_else(|| service.properties.get("User"))
+            .and_then(|value| value.as_string())
+    });
+    let service_user =
+        service_user.or_else(|| (!manifest.services.is_empty()).then_some("rongos-agent"));
+    if let Some(user) = service_user {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let user = CString::new(user).map_err(|_| AppError::InvalidField {
+                field: "service.user".to_string(),
+                reason: "service account contains a NUL byte".to_string(),
+            })?;
+            let passwd = unsafe { libc::getpwnam(user.as_ptr()) };
+            if passwd.is_null() {
+                return Err(AppError::InvalidField {
+                    field: "service.user".to_string(),
+                    reason: "service account is not provisioned".to_string(),
+                });
+            }
+            let uid = unsafe { (*passwd).pw_uid };
+            let gid = unsafe { (*passwd).pw_gid };
+            for path in paths {
+                let bytes = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                    AppError::InvalidField {
+                        field: "mutable_path".to_string(),
+                        reason: "path contains a NUL byte".to_string(),
+                    }
+                })?;
+                if unsafe { libc::chown(bytes.as_ptr(), uid, gid) } != 0 {
+                    return Err(AppError::io(path, std::io::Error::last_os_error()));
+                }
+            }
+        }
     }
     Ok(())
 }

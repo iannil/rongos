@@ -165,12 +165,7 @@ impl CapabilityPolicy {
                 capability: capability.to_string(),
             });
         };
-        if level == CapabilityAuthorization::ReadOnly
-            && matches!(
-                capability,
-                "deployment.apply" | "workspace.write" | "artifact.publish"
-            )
-        {
+        if level == CapabilityAuthorization::ReadOnly && is_mutating_or_sensitive(capability) {
             return Err(AppError::CapabilityApprovalRequired {
                 capability: capability.to_string(),
                 level: "read_only".to_string(),
@@ -210,6 +205,25 @@ impl CapabilityPolicy {
             .and_then(|name| self.grants.get(&name))
             .is_some_and(|level| *level == CapabilityAuthorization::ReadOnly)
     }
+}
+
+fn is_mutating_or_sensitive(capability: &str) -> bool {
+    matches!(
+        capability,
+        "agent.spawn"
+            | "agent.observe"
+            | "model.chat"
+            | "model.embedding"
+            | "tool.proxy"
+            | "workspace.write"
+            | "artifact.publish"
+            | "deployment.plan"
+            | "deployment.apply"
+            | "network.gateway"
+            | "network.external"
+    ) || capability.ends_with(".execute")
+        || capability.ends_with(".write")
+        || capability.ends_with(".publish")
 }
 
 fn authorization_name(authorization: CapabilityAuthorization) -> &'static str {

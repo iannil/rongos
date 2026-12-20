@@ -72,8 +72,9 @@ fn renders_a_hardened_service_with_explicit_application_paths() {
     assert!(unit.contains("NoNewPrivileges=yes"));
     assert!(unit.contains("PrivateTmp=yes"));
     assert!(unit.contains("ProtectSystem=strict"));
-    assert!(unit.contains("InaccessiblePaths="));
+    assert!(unit.contains("InaccessiblePaths=/Applications /etc/rongos/apps /var/lib/rongos/apps"));
     assert!(unit.contains("/etc/rongos/secrets"));
+    assert!(unit.contains(&format!("BindReadOnlyPaths={}:{}", paths.bundle.display(), paths.runtime.join("bundle").display())));
     assert!(unit.contains(&format!("ReadOnlyPaths={}", paths.bundle.display())));
     let writable_paths = unit
         .lines()

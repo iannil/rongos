@@ -142,6 +142,18 @@ fn read_only_capability_is_authorized_and_remains_marked_read_only() {
 }
 
 #[test]
+fn read_only_grants_deny_mutating_and_execution_capabilities() {
+    for name in ["deployment.apply", "agent.spawn", "network.external"] {
+        let policy = CapabilityPolicy::from_manifest(&manifest_with(&[(
+            name,
+            CapabilityAuthorization::ReadOnly,
+        )]))
+        .unwrap();
+        assert!(policy.authorize(name, ApprovalContext::default()).is_err(), "{name}");
+    }
+}
+
+#[test]
 fn undeclared_capability_is_denied() {
     let policy = CapabilityPolicy::from_manifest(&manifest_with(&[])).unwrap();
 
