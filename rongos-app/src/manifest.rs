@@ -1,0 +1,366 @@
+use crate::capability::{CapabilityAuthorization, CapabilityGrant, CapabilityName};
+use crate::error::AppError;
+use crate::paths::RelativePath;
+use plist::{Dictionary, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppManifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub package_type: String,
+    pub architectures: Vec<String>,
+    pub main_executable: String,
+    pub capabilities: Vec<CapabilityGrant>,
+    pub dependencies: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub services: Vec<AppService>,
+    pub tools: Vec<String>,
+    pub agents: Vec<String>,
+    pub skills: Vec<String>,
+    pub rules: Vec<String>,
+    pub config_schema: Option<String>,
+    pub health_check: Option<String>,
+    pub default_quota: Option<Quota>,
+    pub content_digest: Option<ContentDigest>,
+    pub signature: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppService {
+    pub name: String,
+    pub properties: plist::Dictionary,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Quota {
+    pub cpu_ms: Option<u64>,
+    pub memory_bytes: Option<u64>,
+    pub pids: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentDigest {
+    pub files: BTreeMap<String, String>,
+}
+
+impl AppManifest {
+    pub fn from_plist(path: &Path) -> Result<Self, AppError> {
+        let value = Value::from_file(path).map_err(|source| AppError::Plist {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_value(&value)
+    }
+
+    pub fn from_value(value: &Value) -> Result<Self, AppError> {
+        let dictionary = value
+            .as_dictionary()
+            .ok_or_else(|| AppError::InvalidFieldType {
+                field: "root".to_string(),
+                expected: "dictionary",
+            })?;
+
+        let id = required_string(dictionary, "CFBundleIdentifier")?;
+        let name = required_string(dictionary, "CFBundleName")?;
+        let version = dictionary
+            .get("CFBundleShortVersionString")
+            .or_else(|| dictionary.get("CFBundleVersion"))
+            .and_then(Value::as_string)
+            .ok_or_else(|| AppError::MissingField {
+                field: "CFBundleShortVersionString".to_string(),
+            })?
+            .to_string();
+        let package_type = required_string(dictionary, "CFBundlePackageType")?;
+        if package_type != "APPL" {
+            return Err(AppError::UnsupportedPackageType {
+                actual: package_type,
+            });
+        }
+        let main_executable = required_string(dictionary, "CFBundleExecutable")?;
+        RelativePath::parse("CFBundleExecutable", &main_executable)?;
+        let architectures = parse_architectures(dictionary)?;
+        let capabilities = parse_capabilities(dictionary)?;
+        let services = parse_services(dictionary)?;
+
+        Ok(Self {
+            id,
+            name,
+            version,
+            package_type,
+            architectures,
+            main_executable,
+            capabilities,
+            dependencies: optional_strings(dictionary, "RongOSDependencies")?,
+            conflicts: optional_strings(dictionary, "RongOSConflicts")?,
+            services,
+            tools: optional_strings(dictionary, "RongOSTools")?,
+            agents: optional_strings(dictionary, "RongOSAgents")?,
+            skills: optional_strings(dictionary, "RongOSSkills")?,
+            rules: optional_strings(dictionary, "RongOSRules")?,
+            config_schema: optional_string(dictionary, "RongOSConfigSchema")?,
+            health_check: optional_string(dictionary, "RongOSHealthCheck")?,
+            default_quota: parse_quota(dictionary.get("RongOSDefaultQuota"))?,
+            content_digest: parse_content_digest(dictionary.get("RongOSContentDigest"))?,
+            signature: optional_string(dictionary, "RongOSSignature")?,
+        })
+    }
+}
+
+fn required_string(dictionary: &Dictionary, field: &str) -> Result<String, AppError> {
+    dictionary
+        .get(field)
+        .and_then(Value::as_string)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| match dictionary.get(field) {
+            Some(_) => AppError::InvalidFieldType {
+                field: field.to_string(),
+                expected: "string",
+            },
+            None => AppError::MissingField {
+                field: field.to_string(),
+            },
+        })
+}
+
+fn optional_string(dictionary: &Dictionary, field: &str) -> Result<Option<String>, AppError> {
+    match dictionary.get(field) {
+        None => Ok(None),
+        Some(value) => value
+            .as_string()
+            .map(ToOwned::to_owned)
+            .map(Some)
+            .ok_or_else(|| AppError::InvalidFieldType {
+                field: field.to_string(),
+                expected: "string",
+            }),
+    }
+}
+
+fn optional_strings(dictionary: &Dictionary, field: &str) -> Result<Vec<String>, AppError> {
+    let Some(value) = dictionary.get(field) else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .ok_or_else(|| AppError::InvalidFieldType {
+            field: field.to_string(),
+            expected: "array",
+        })?
+        .iter()
+        .map(|value| {
+            value
+                .as_string()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| AppError::InvalidFieldType {
+                    field: field.to_string(),
+                    expected: "array of strings",
+                })
+        })
+        .collect()
+}
+
+fn parse_architectures(dictionary: &Dictionary) -> Result<Vec<String>, AppError> {
+    let architectures = optional_strings(dictionary, "RongOSArchitectures")?;
+    if architectures.is_empty() {
+        return Err(AppError::MissingField {
+            field: "RongOSArchitectures".to_string(),
+        });
+    }
+    let allowed = ["x86_64", "aarch64", "arm64", "loongarch64", "riscv64"];
+    for architecture in &architectures {
+        if !allowed.contains(&architecture.as_str()) {
+            return Err(AppError::UnsupportedArchitecture {
+                architecture: architecture.clone(),
+            });
+        }
+    }
+    Ok(architectures)
+}
+
+fn parse_capabilities(dictionary: &Dictionary) -> Result<Vec<CapabilityGrant>, AppError> {
+    let Some(value) = dictionary.get("RongOSCapabilities") else {
+        return Ok(Vec::new());
+    };
+    let values = value.as_array().ok_or_else(|| AppError::InvalidFieldType {
+        field: "RongOSCapabilities".to_string(),
+        expected: "array",
+    })?;
+    let mut grants = Vec::with_capacity(values.len());
+    let mut names = BTreeSet::new();
+    for value in values {
+        let (name, authorization) = match value {
+            Value::String(name) => (name.clone(), CapabilityAuthorization::Required),
+            Value::Dictionary(properties) => {
+                let name = required_string(properties, "name")?;
+                let authorization = required_string(properties, "authorization")?;
+                (name, CapabilityAuthorization::parse(&authorization)?)
+            }
+            _ => {
+                return Err(AppError::InvalidFieldType {
+                    field: "RongOSCapabilities".to_string(),
+                    expected: "array of strings or dictionaries",
+                })
+            }
+        };
+        let name = CapabilityName::parse(&name)?;
+        if !names.insert(name.clone()) {
+            return Err(AppError::Duplicate {
+                kind: "capability",
+                name: name.to_string(),
+            });
+        }
+        grants.push(CapabilityGrant::new(name, authorization));
+    }
+    Ok(grants)
+}
+
+fn parse_services(dictionary: &Dictionary) -> Result<Vec<AppService>, AppError> {
+    let Some(value) = dictionary.get("RongOSServices") else {
+        return Ok(Vec::new());
+    };
+    let values = value.as_array().ok_or_else(|| AppError::InvalidFieldType {
+        field: "RongOSServices".to_string(),
+        expected: "array",
+    })?;
+    let mut services = Vec::with_capacity(values.len());
+    let mut names = BTreeSet::new();
+    for value in values {
+        let properties = value
+            .as_dictionary()
+            .ok_or_else(|| AppError::InvalidFieldType {
+                field: "RongOSServices".to_string(),
+                expected: "array of dictionaries",
+            })?;
+        let name = required_string(properties, "name")?;
+        if !names.insert(name.clone()) {
+            return Err(AppError::Duplicate {
+                kind: "service",
+                name,
+            });
+        }
+        if let Some(field) = forbidden_hook(properties) {
+            return Err(AppError::ForbiddenInstallHook {
+                service: name,
+                field,
+            });
+        }
+        services.push(AppService {
+            name,
+            properties: properties.clone(),
+        });
+    }
+    Ok(services)
+}
+
+fn forbidden_hook(value: &Dictionary) -> Option<String> {
+    for (key, nested) in value {
+        let normalized = key.to_ascii_lowercase();
+        if matches!(
+            normalized.as_str(),
+            "preinstall" | "postinstall" | "install_hook" | "shell" | "shell_hook"
+        ) {
+            return Some(key.clone());
+        }
+        if let Value::Dictionary(dictionary) = nested {
+            if let Some(field) = forbidden_hook(dictionary) {
+                return Some(field);
+            }
+        }
+        if let Value::Array(values) = nested {
+            for nested in values {
+                if let Value::Dictionary(dictionary) = nested {
+                    if let Some(field) = forbidden_hook(dictionary) {
+                        return Some(field);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_quota(value: Option<&Value>) -> Result<Option<Quota>, AppError> {
+    let Some(Value::Dictionary(dictionary)) = value else {
+        return match value {
+            None => Ok(None),
+            Some(_) => Err(AppError::InvalidFieldType {
+                field: "RongOSDefaultQuota".to_string(),
+                expected: "dictionary",
+            }),
+        };
+    };
+    Ok(Some(Quota {
+        cpu_ms: optional_integer(dictionary, "cpu_ms")?,
+        memory_bytes: optional_integer(dictionary, "memory_bytes")?,
+        pids: optional_integer(dictionary, "pids")?,
+    }))
+}
+
+fn optional_integer(dictionary: &Dictionary, field: &str) -> Result<Option<u64>, AppError> {
+    match dictionary.get(field) {
+        None => Ok(None),
+        Some(Value::Integer(value)) => {
+            value
+                .as_unsigned()
+                .map(Some)
+                .ok_or_else(|| AppError::InvalidField {
+                    field: field.to_string(),
+                    reason: "expected a non-negative integer".to_string(),
+                })
+        }
+        Some(_) => Err(AppError::InvalidFieldType {
+            field: field.to_string(),
+            expected: "integer",
+        }),
+    }
+}
+
+fn parse_content_digest(value: Option<&Value>) -> Result<Option<ContentDigest>, AppError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let mut files = BTreeMap::new();
+    match value {
+        Value::String(digest) => {
+            files.insert(
+                "__executable__".to_string(),
+                validate_digest("__executable__", digest)?,
+            );
+        }
+        Value::Dictionary(dictionary) => {
+            for (path, value) in dictionary {
+                let relative = RelativePath::parse("RongOSContentDigest", path)?;
+                let digest = value
+                    .as_string()
+                    .ok_or_else(|| AppError::InvalidFieldType {
+                        field: format!("RongOSContentDigest.{path}"),
+                        expected: "string",
+                    })?;
+                files.insert(
+                    relative.as_path().to_string_lossy().into_owned(),
+                    validate_digest(path, digest)?,
+                );
+            }
+        }
+        _ => {
+            return Err(AppError::InvalidFieldType {
+                field: "RongOSContentDigest".to_string(),
+                expected: "string or dictionary",
+            })
+        }
+    }
+    Ok(Some(ContentDigest { files }))
+}
+
+fn validate_digest(path: &str, digest: &str) -> Result<String, AppError> {
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AppError::InvalidDigest {
+            path: path.to_string(),
+            digest: digest.to_string(),
+        });
+    }
+    Ok(digest.to_ascii_lowercase())
+}

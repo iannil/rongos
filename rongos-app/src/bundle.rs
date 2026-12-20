@@ -1,0 +1,161 @@
+use crate::error::AppError;
+use crate::manifest::{AppManifest, ContentDigest};
+use crate::paths::{ensure_inside, RelativePath};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+pub struct Bundle {
+    root: PathBuf,
+    manifest: AppManifest,
+}
+
+#[derive(Debug)]
+pub struct VerifiedBundle {
+    pub root: PathBuf,
+    pub manifest: AppManifest,
+    pub executable: PathBuf,
+}
+
+impl Bundle {
+    pub fn open(path: &Path) -> Result<Self, AppError> {
+        let root = fs::canonicalize(path).map_err(|source| AppError::io(path, source))?;
+        let metadata = fs::metadata(&root).map_err(|source| AppError::io(&root, source))?;
+        if !metadata.is_dir() {
+            return Err(AppError::NotDirectory(root));
+        }
+        if root.extension().and_then(|extension| extension.to_str()) != Some("app") {
+            return Err(AppError::InvalidBundleExtension(root));
+        }
+        let manifest_path = root.join("Contents/Info.plist");
+        if !manifest_path.is_file() {
+            return Err(AppError::MissingDeclaredFile {
+                path: "Contents/Info.plist".to_string(),
+            });
+        }
+        let manifest = AppManifest::from_plist(&manifest_path)?;
+        let bundle = Self { root, manifest };
+        bundle.executable_path()?;
+        Ok(bundle)
+    }
+
+    pub fn manifest(&self) -> &AppManifest {
+        &self.manifest
+    }
+
+    pub fn executable_path(&self) -> Result<PathBuf, AppError> {
+        let relative = RelativePath::parse("CFBundleExecutable", &self.manifest.main_executable)?;
+        let relative = Path::new("Contents/MacOS").join(relative.as_path());
+        let path = ensure_inside(
+            &self.root,
+            &RelativePath::parse("executable", &relative.to_string_lossy())?,
+        );
+        if !path.is_file() {
+            return Err(AppError::MissingExecutable { path });
+        }
+        let resolved = fs::canonicalize(&path).map_err(|source| AppError::io(&path, source))?;
+        if !resolved.starts_with(&self.root) {
+            return Err(AppError::UnsafePath {
+                field: "CFBundleExecutable".to_string(),
+                path: self.manifest.main_executable.clone(),
+            });
+        }
+        Ok(resolved)
+    }
+
+    pub fn verify(&self, host_arch: &str) -> Result<VerifiedBundle, AppError> {
+        if !architecture_matches(&self.manifest.architectures, host_arch) {
+            return Err(AppError::UnsupportedHostArchitecture {
+                architecture: host_arch.to_string(),
+            });
+        }
+        let executable = self.executable_path()?;
+        verify_digests(
+            &self.root,
+            &executable,
+            self.manifest.content_digest.as_ref(),
+        )?;
+        Ok(VerifiedBundle {
+            root: self.root.clone(),
+            manifest: self.manifest.clone(),
+            executable,
+        })
+    }
+}
+
+fn architecture_matches(architectures: &[String], host_arch: &str) -> bool {
+    let host_arch = match host_arch {
+        "amd64" => "x86_64",
+        "arm64" => "aarch64",
+        other => other,
+    };
+    architectures.iter().any(|architecture| {
+        let architecture = match architecture.as_str() {
+            "arm64" => "aarch64",
+            other => other,
+        };
+        architecture == host_arch
+    })
+}
+
+fn verify_digests(
+    root: &Path,
+    executable: &Path,
+    content_digest: Option<&ContentDigest>,
+) -> Result<(), AppError> {
+    let Some(content_digest) = content_digest else {
+        return Ok(());
+    };
+    for (relative, expected) in &content_digest.files {
+        let path = if relative == "__executable__" {
+            executable.to_path_buf()
+        } else {
+            let relative = RelativePath::parse("RongOSContentDigest", relative)?;
+            ensure_inside(root, &relative)
+        };
+        if !path.is_file() {
+            return Err(AppError::MissingDeclaredFile {
+                path: if relative == "__executable__" {
+                    executable
+                        .strip_prefix(root)
+                        .unwrap_or(executable)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    relative.clone()
+                },
+            });
+        }
+        let resolved = fs::canonicalize(&path).map_err(|source| AppError::io(&path, source))?;
+        if !resolved.starts_with(root) {
+            return Err(AppError::UnsafePath {
+                field: "RongOSContentDigest".to_string(),
+                path: relative.clone(),
+            });
+        }
+        let actual = digest_file(&resolved)?;
+        if actual != *expected {
+            return Err(AppError::DigestMismatch {
+                path: if relative == "__executable__" {
+                    executable
+                        .strip_prefix(root)
+                        .unwrap_or(executable)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    relative.clone()
+                },
+                expected: expected.clone(),
+                actual,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn digest_file(path: &Path) -> Result<String, AppError> {
+    let bytes = fs::read(path).map_err(|source| AppError::io(path, source))?;
+    let digest = Sha256::digest(bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
