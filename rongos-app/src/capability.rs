@@ -221,9 +221,12 @@ fn is_mutating_or_sensitive(capability: &str) -> bool {
             | "deployment.apply"
             | "network.gateway"
             | "network.external"
-    ) || capability.ends_with(".execute")
-        || capability.ends_with(".write")
-        || capability.ends_with(".publish")
+    ) || [
+        "delete", "remove", "create", "update", "write", "apply", "publish", "spawn", "exec",
+        "network",
+    ]
+    .iter()
+    .any(|suffix| capability == *suffix || capability.ends_with(&format!(".{suffix}")))
 }
 
 fn authorization_name(authorization: CapabilityAuthorization) -> &'static str {

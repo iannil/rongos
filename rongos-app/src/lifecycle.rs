@@ -584,6 +584,7 @@ impl Lifecycle {
             .map_err(|source| AppError::io(&paths.config, source))
         {
             restore_config(&paths.config, &config_backup, had_config)?;
+            write_marker(&incoming_archive)?;
             return Err(error);
         }
         journal.phase = "config_switched".to_string();
@@ -597,6 +598,7 @@ impl Lifecycle {
         if let Err(error) = remove_path(&old_archive) {
             remove_path(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
+            write_marker(&incoming_archive)?;
             return Err(error);
         }
         if let Err(error) = fs::rename(&paths.bundle, &old_archive)
@@ -604,6 +606,7 @@ impl Lifecycle {
         {
             remove_path(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
+            write_marker(&incoming_archive)?;
             return Err(error);
         }
         let staged = paths
@@ -614,6 +617,7 @@ impl Lifecycle {
             let _ = fs::rename(&old_archive, &paths.bundle);
             remove_path(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
+            write_marker(&incoming_archive)?;
             return Err(error);
         }
         if let Err(error) =
@@ -623,6 +627,7 @@ impl Lifecycle {
             let _ = fs::rename(&old_archive, &paths.bundle);
             remove_path(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
+            write_marker(&incoming_archive)?;
             return Err(error);
         }
 
@@ -660,7 +665,6 @@ impl Lifecycle {
             let _ = fs::rename(&old_archive, &paths.bundle);
             remove_path(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
-            write_marker(&incoming_archive)?;
             return Err(error);
         }
         remove_path(&config_backup)?;
