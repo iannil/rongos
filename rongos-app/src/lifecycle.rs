@@ -581,6 +581,7 @@ impl Lifecycle {
                 let _ = fs::rename(&old_archive, &paths.bundle);
                 remove_path(&paths.config)?;
                 restore_config(&paths.config, &config_backup, had_config)?;
+                write_marker(&incoming_archive)?;
                 return Err(error);
             }
         };
@@ -591,6 +592,7 @@ impl Lifecycle {
                 let _ = fs::rename(&old_archive, &paths.bundle);
                 remove_path(&paths.config)?;
                 restore_config(&paths.config, &config_backup, had_config)?;
+                write_marker(&incoming_archive)?;
                 return Err(AppError::UnknownApp {
                     app_id: app_id.clone(),
                 });
@@ -606,6 +608,7 @@ impl Lifecycle {
             let _ = fs::rename(&old_archive, &paths.bundle);
             remove_path(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
+            write_marker(&incoming_archive)?;
             return Err(error);
         }
         remove_path(&config_backup)?;
@@ -830,12 +833,14 @@ impl Lifecycle {
                 &expected_paths.bundle,
             )?;
             if registry.apps.contains_key(&journal.record.app_id) {
+                registry.save_atomic(&self.registry_path())?;
                 remove_path(&path)?;
                 continue;
             }
             if artifact_exists(&journal.target_bundle)? {
                 validate_recovery_artifact(&journal.target_bundle, true)?;
                 registry.register(journal.record)?;
+                registry.save_atomic(&self.registry_path())?;
                 remove_path(&path)?;
                 changed = true;
             } else if artifact_exists(&journal.staged_bundle)? {
@@ -843,6 +848,7 @@ impl Lifecycle {
                 fs::rename(&journal.staged_bundle, &journal.target_bundle)
                     .map_err(|source| AppError::io(&journal.target_bundle, source))?;
                 registry.register(journal.record)?;
+                registry.save_atomic(&self.registry_path())?;
                 remove_path(&path)?;
                 changed = true;
             } else {
@@ -900,6 +906,7 @@ impl Lifecycle {
             }
             if journal_state.phase == "committed" {
                 registry.apps.remove(app_id);
+                registry.save_atomic(&self.registry_path())?;
                 remove_path(&path)?;
                 recovered = true;
                 continue;
@@ -942,6 +949,7 @@ impl Lifecycle {
                 (record.runtime_path.clone(), path.join("runtime")),
             ];
             restore_moved(&moved)?;
+            registry.save_atomic(&self.registry_path())?;
             remove_path(&path)?;
             recovered = true;
         }
@@ -1003,6 +1011,7 @@ impl Lifecycle {
                     journal.config_had_previous,
                 )?;
             }
+            registry.save_atomic(&self.registry_path())?;
             remove_path(&path)?;
             changed = true;
         }
@@ -1100,11 +1109,14 @@ impl Lifecycle {
                     {
                         remove_path(&journal.config_path)?;
                     }
+                    registry.save_atomic(&self.registry_path())?;
                     remove_path(&journal_path)?;
                     changed = true;
                     continue;
                 }
-                if journal.config_backup != PathBuf::new() && journal.config_backup.exists() {
+                if journal.config_backup != PathBuf::new()
+                    && artifact_exists(&journal.config_backup)?
+                {
                     if artifact_exists(&journal.config_path)? {
                         remove_path(&journal.config_path)?;
                     }
@@ -1121,6 +1133,7 @@ impl Lifecycle {
                 if !registry.apps.contains_key(app_id) {
                     registry.register(journal.record.clone())?;
                 }
+                registry.save_atomic(&self.registry_path())?;
                 changed = true;
             }
             remove_path(&journal_path)?;
@@ -1284,9 +1297,16 @@ fn stage_service_config(
 }
 
 fn restore_config(config: &Path, backup: &Path, had_config: bool) -> Result<(), AppError> {
-    remove_path(config)?;
+    if artifact_exists(config)? && !artifact_exists(backup)? {
+        return Ok(());
+    }
     if had_config {
+        if artifact_exists(config)? {
+            remove_path(config)?;
+        }
         fs::rename(backup, config).map_err(|source| AppError::io(config, source))?;
+    } else if artifact_exists(config)? {
+        remove_path(config)?;
     }
     Ok(())
 }
