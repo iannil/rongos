@@ -177,7 +177,7 @@ $entries"
     || fail "OVA .mf 里 VMDK 的 SHA-256 不对"
   grep -q '<rasd:ResourceSubType>E1000e</rasd:ResourceSubType>' "$tmp/$base.ovf" || fail "OVF 网卡不是 e1000e"
   grep -q '<rasd:ResourceSubType>AHCI</rasd:ResourceSubType>' "$tmp/$base.ovf" || fail "OVF 磁盘控制器不是 AHCI"
-  grep -q 'ovf:key="firmware" ovf:value="efi"' "$tmp/$base.ovf" || fail "OVF 未声明 UEFI"
+  grep -q 'vmw:key="firmware" vmw:value="efi"' "$tmp/$base.ovf" || fail "OVF 未声明 UEFI"
   # OVF 声明的磁盘容量与文件大小必须与实际一致(Task 5 首轮把 qcow2 文件长度写进过 ovf:capacity,当时没有自动门禁能发现)
   [ "$(sed -n 's/.*ovf:capacity="\([0-9]*\)".*/\1/p' "$tmp/$base.ovf" | head -1)" = 34359738368 ] \
     || fail "OVF 的 ovf:capacity 不是 34359738368"
