@@ -34,7 +34,7 @@ struct RemovalJournal {
     record: AppRecord,
     phase: String,
     #[serde(default)]
-    moved: Vec<String>,
+    moved: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -398,10 +398,18 @@ impl Lifecycle {
 
     pub fn doctor(&self, app_id: &str) -> Result<(), AppError> {
         let record = self.record(app_id)?;
-        let bundle = Bundle::open(&record.bundle_path)?;
+        let verified = self.verify(app_id)?;
+        if executable_digest(&verified.executable)? != record.digest {
+            return Err(AppError::InvalidField {
+                field: "digest".to_string(),
+                reason: "stored digest does not match current Bundle".to_string(),
+            });
+        }
+        let paths = paths_for_record(&record);
+        let _ = authorized_services(&verified, &paths)?;
         let passed = health_check_at(
             &record.bundle_path,
-            bundle.manifest(),
+            &verified.manifest,
             &record.log_path,
             &record.version,
         )?;
@@ -440,7 +448,7 @@ impl Lifecycle {
         let record_bytes = serde_json::to_vec(&RemovalJournal {
             record: record.clone(),
             phase: "pre_commit".to_string(),
-            moved: Vec::new(),
+            moved: Some(Vec::new()),
         })
         .map_err(|source| AppError::RegistrySerialize {
             path: journal.clone(),
@@ -485,7 +493,7 @@ impl Lifecycle {
                     &serde_json::to_vec(&RemovalJournal {
                         record: record.clone(),
                         phase: "pre_commit".to_string(),
-                        moved: moved_names,
+                        moved: Some(moved_names),
                     })
                     .map_err(|source| AppError::RegistrySerialize {
                         path: journal.clone(),
@@ -508,7 +516,7 @@ impl Lifecycle {
             &serde_json::to_vec(&RemovalJournal {
                 record: record.clone(),
                 phase: "pre_commit".to_string(),
-                moved: moved_names.clone(),
+                moved: Some(moved_names.clone()),
             })
             .map_err(|source| AppError::RegistrySerialize {
                 path: journal.clone(),
@@ -529,7 +537,7 @@ impl Lifecycle {
         let committed_journal = serde_json::to_vec(&RemovalJournal {
             record: record.clone(),
             phase: "committed".to_string(),
-            moved: moved_names,
+            moved: Some(moved_names),
         })
         .map_err(|source| AppError::RegistrySerialize {
             path: journal.clone(),
@@ -722,6 +730,13 @@ impl Lifecycle {
             write_marker(&incoming_archive)?;
             return Err(error);
         }
+        if let Err(error) = make_tree_read_only(&paths.bundle) {
+            remove_path(&paths.bundle)?;
+            let _ = fs::rename(&old_archive, &paths.bundle);
+            restore_config(&paths.config, &config_backup, had_config)?;
+            write_marker(&incoming_archive)?;
+            return Err(error);
+        }
 
         let mut registry = match AppRegistry::load(&self.registry_path()) {
             Ok(registry) => registry,
@@ -866,6 +881,7 @@ impl Lifecycle {
             return Err(error);
         }
         remove_path(&current_archive)?;
+        make_tree_writable(&current.bundle_path)?;
         fs::rename(&current.bundle_path, &current_archive)
             .map_err(|source| AppError::io(&current.bundle_path, source))?;
         let staged = current
@@ -884,6 +900,12 @@ impl Lifecycle {
             remove_path(&staged)?;
             let _ = fs::rename(&current_archive, &current.bundle_path);
             remove_generated_config(&paths.config)?;
+            restore_config(&paths.config, &config_backup, had_config)?;
+            return Err(error);
+        }
+        if let Err(error) = make_tree_read_only(&current.bundle_path) {
+            remove_path(&current.bundle_path)?;
+            let _ = fs::rename(&current_archive, &current.bundle_path);
             restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
@@ -1120,11 +1142,20 @@ impl Lifecycle {
                 ("log", record.log_path.clone(), path.join("log")),
                 ("runtime", record.runtime_path.clone(), path.join("runtime")),
             ];
+            if journal_state.moved.is_none() {
+                for (_, _, destination) in &all_moved {
+                    if artifact_exists(destination)? {
+                        validate_recovery_artifact(destination, true)?;
+                    }
+                }
+            }
             let moved: Vec<_> = all_moved
                 .into_iter()
                 .filter(|(name, _, _)| {
-                    journal_state.moved.is_empty()
-                        || journal_state.moved.iter().any(|moved| moved == name)
+                    journal_state
+                        .moved
+                        .as_ref()
+                        .map_or(true, |moved| moved.iter().any(|item| item == name))
                 })
                 .map(|(_, source, destination)| (source, destination))
                 .collect();
