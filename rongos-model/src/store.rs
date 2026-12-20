@@ -10,6 +10,8 @@ use std::path::Path;
 pub enum FinishError {
     Io(String),
     Sha { got: String, want: String },
+    /// .part 比清单里的 size 短:没下完,不算 SHA、也不删 .part,等下次续传。
+    Short { have: u64, want: u64 },
 }
 
 /// 已装 = 模型文件在、大小与清单一致(清单给了大小)、sidecar 的 SHA-256 与清单一致。
@@ -37,9 +39,18 @@ pub fn copy_from_file(src: &Path, part: &Path) -> std::io::Result<u64> {
     Ok(n)
 }
 
-/// 校验 .part 的 SHA-256:相符就 fsync、改名成 model.gguf、写 model.sha256;
+/// 校验 .part:比清单里的 size 短就报 Short(不算 SHA、也不删 .part,等下次续传);
+/// 长度够(或清单没给大小)才校验 SHA-256:相符就 fsync、改名成 model.gguf、写 model.sha256;
 /// 不符就删掉 .part 并报 Sha(目录里已有的正式文件不动)。
 pub fn verify_and_finish(paths: &Paths, m: &Model, part: &Path) -> Result<(), FinishError> {
+    let len = std::fs::metadata(part)
+        .map_err(|e| FinishError::Io(format!("读 {} 失败: {e}", part.display())))?
+        .len();
+    if let Some(size) = m.size {
+        if len < size {
+            return Err(FinishError::Short { have: len, want: size });
+        }
+    }
     let got = sha256_file(part).map_err(|e| FinishError::Io(format!("读 {} 失败: {e}", part.display())))?;
     if !got.eq_ignore_ascii_case(&m.sha256) {
         let _ = std::fs::remove_file(part);
@@ -185,6 +196,34 @@ mod tests {
         }
         assert!(!part.exists(), "SHA 不符必须删掉 .part");
         assert_eq!(std::fs::read(p.model_file("task", "t")).unwrap(), b"hello", "已有的正式文件不动");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn short_part_is_not_hashed_and_not_removed() {
+        let d = tmp("short");
+        let p = paths(&d);
+        let want = crate::sha256::sha256_bytes(b"hello");
+        let m = model("t", "task", Some(5), &want);
+        let part = p.part_file("task", "t");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, b"hel").unwrap();
+        match verify_and_finish(&p, &m, &part) {
+            Err(FinishError::Short { have, want: w }) => {
+                assert_eq!(have, 3);
+                assert_eq!(w, 5);
+            }
+            other => panic!("应报没下完: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&part).unwrap(), b"hel", ".part 要留着续传");
+        assert!(!p.model_file("task", "t").exists());
+        assert!(!p.sha_file("task", "t").exists());
+
+        // 清单没给大小时照旧走 SHA(不判短)。
+        let unknown = model("t", "task", None, &want);
+        std::fs::write(&part, b"hel").unwrap();
+        assert!(matches!(verify_and_finish(&p, &unknown, &part), Err(FinishError::Sha { .. })));
+        assert!(!part.exists(), "SHA 不符仍然删 .part");
         std::fs::remove_dir_all(&d).ok();
     }
 

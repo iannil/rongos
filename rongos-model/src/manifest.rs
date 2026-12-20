@@ -33,6 +33,26 @@ pub struct Manifest {
     pub model: Vec<Model>,
 }
 
+/// 覆盖文件里的一条模型(id / path 会拼进落盘路径,所以先校验;内置清单不校验)。
+/// id:非空、不含 `/`、不含 NUL、不是 `.` 也不是 `..`。
+/// path:非空、不是绝对路径、按 `/` 切开后没有任何一段是 `..`、不含 NUL。
+fn validate_override(p: &Path, m: &Model) -> Result<(), String> {
+    let bad_id = m.id.is_empty() || m.id.contains('/') || m.id.contains('\0') || m.id == "." || m.id == "..";
+    if bad_id {
+        return Err(format!("清单 {} 的模型 id「{}」不合法:不能为空、含 /、或是 . / ..", p.display(), m.id));
+    }
+    let bad_path =
+        m.path.is_empty() || m.path.starts_with('/') || m.path.contains('\0') || m.path.split('/').any(|s| s == "..");
+    if bad_path {
+        return Err(format!(
+            "清单 {} 的模型 path「{}」不合法:不能为空、不能是绝对路径、不能含 .. 段",
+            p.display(),
+            m.path
+        ));
+    }
+    Ok(())
+}
+
 impl Manifest {
     pub fn parse(text: &str) -> Result<Manifest, String> {
         toml::from_str(text).map_err(|e| format!("清单解析失败: {e}"))
@@ -52,6 +72,9 @@ impl Manifest {
         }
         let text = std::fs::read_to_string(p).map_err(|e| format!("读 {} 失败: {e}", p.display()))?;
         let over = Self::parse(&text)?;
+        for om in &over.model {
+            validate_override(p, om)?;
+        }
         if !over.mirrors.is_empty() {
             m.mirrors = over.mirrors;
         }
@@ -132,6 +155,41 @@ sha256 = "bb"
         assert_eq!(m.find("small").unwrap().sha256, "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031");
         let none = Manifest::load_from(Some(&dir.join("absent.toml"))).unwrap();
         assert_eq!(none, Manifest::embedded());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn override_rejects_bad_ids_and_paths() {
+        let dir = std::env::temp_dir().join(format!("rongos-model-manifest-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("models.toml");
+        let doc = |id: &str, path: &str| {
+            format!("[[model]]\nid = \"{id}\"\nslot = \"task\"\npath = \"{path}\"\nsha256 = \"aa\"\n")
+        };
+        for id in ["..", "a/b", ""] {
+            std::fs::write(&p, doc(id, "x/y.gguf")).unwrap();
+            let err = Manifest::load_from(Some(&p)).unwrap_err();
+            assert!(err.contains(&p.display().to_string()), "{err}");
+            assert!(err.contains("id「"), "{err}");
+        }
+        for path in ["/abs/x.gguf", "../x.gguf", "a/../b"] {
+            std::fs::write(&p, doc("home", path)).unwrap();
+            let err = Manifest::load_from(Some(&p)).unwrap_err();
+            assert!(err.contains(&p.display().to_string()), "{err}");
+            assert!(err.contains("path「"), "{err}");
+        }
+        // 合法的覆盖照旧通过。
+        std::fs::write(&p, doc("home", "h/ome.gguf")).unwrap();
+        assert!(Manifest::load_from(Some(&p)).is_ok());
+
+        // NUL 不经 TOML 解析(转义写法靠不住),直接构造一条来验 id 与 path 都要拒。
+        let mut m = Manifest::embedded().model[0].clone();
+        m.id = "a\0b".into();
+        assert!(validate_override(&p, &m).is_err());
+        let mut m = Manifest::embedded().model[0].clone();
+        m.path = "a\0b".into();
+        assert!(validate_override(&p, &m).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

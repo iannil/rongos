@@ -1,8 +1,9 @@
 //! gateway.env 的保行读写、原子写,以及给网关发 SIGHUP。
 
+use crate::paths::{DEFAULT_GATEWAY_ENV, FALLBACK_GATEWAY_ENV};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const K_ROUTE: &str = "RONGOS_LLM_ROUTE";
 pub const K_LOCAL_UPSTREAM: &str = "RONGOS_LLM_LOCAL_UPSTREAM";
@@ -126,6 +127,45 @@ pub fn sync_task_keys(env: &mut EnvFile, active: Option<&str>) {
     }
 }
 
+fn canonical_or_same(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// 写完 env 文件后提醒:本工具写的文件与正在运行的网关实际读的不是同一个。
+/// 读不到网关进程 / 它的 environ 时静默返回(网关没在跑,后续发信号会报退出码 5)。
+pub fn warn_if_gateway_reads_another_file(mine: &Path, pid_file: &Path, out: &mut dyn Write) {
+    let Ok(text) = std::fs::read_to_string(pid_file) else { return };
+    let Ok(pid) = text.trim().parse::<i32>() else { return };
+    // 与 signal_gateway 一致:pid ≤ 1 永远不碰(免得读到 PID 1 的 environ)。
+    if pid <= 1 {
+        return;
+    }
+    let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else { return };
+    // 网关认 RONGOS_LLM_ENV_FILE;没设或空值(网关自己用 nonempty)都按它的缺省规则(data 优先,再 etc)。
+    let gw = environ
+        .split(|b| *b == 0)
+        .filter_map(|e| std::str::from_utf8(e).ok())
+        .find_map(|e| e.strip_prefix("RONGOS_LLM_ENV_FILE="))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if Path::new(DEFAULT_GATEWAY_ENV).exists() {
+                DEFAULT_GATEWAY_ENV.into()
+            } else {
+                FALLBACK_GATEWAY_ENV.into()
+            }
+        });
+    if canonical_or_same(&gw) == canonical_or_same(mine) {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "rongos-model: 警告:网关读的是 {},本工具写的是 {};这次改动不会生效(网关认 RONGOS_LLM_ENV_FILE,本工具认 RONGOS_GATEWAY_ENV)",
+        gw.display(),
+        mine.display()
+    );
+}
+
 /// 给网关发 SIGHUP。只认进程名 gateway / rongos-gateway,免得 pid 文件过期时打错人。
 pub fn signal_gateway(pid_file: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(pid_file).map_err(|e| format!("读 {} 失败: {e}", pid_file.display()))?;
@@ -225,5 +265,151 @@ mod tests {
         std::fs::write(&pid_file, "1\n").unwrap();
         assert!(signal_gateway(&pid_file).is_err(), "pid 1 永远不发");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    // 读 /proc/<pid>/environ,宿主是 macOS 时没有 /proc,所以只在 Linux 上跑。
+    #[cfg(target_os = "linux")]
+    mod warn {
+        use super::*;
+        use std::process::{Child, Command, Stdio};
+
+        fn tmp(tag: &str) -> std::path::PathBuf {
+            let d = std::env::temp_dir().join(format!("rongos-model-warn-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        /// 起一个 `sleep 30`,environ 里带 RONGOS_LLM_ENV_FILE。
+        fn sleeper(env_file: &str) -> Child {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            cmd.env("RONGOS_LLM_ENV_FILE", env_file);
+            cmd.spawn().expect("起 sleep 30")
+        }
+
+        /// 子进程 exec 之前 /proc/<pid>/environ 还是父进程的;等它换成 exec 后的样子。
+        fn wait_for_environ(pid: u32, needle: &str) {
+            for _ in 0..300 {
+                if let Ok(bytes) = std::fs::read(format!("/proc/{pid}/environ")) {
+                    if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("子进程 {pid} 的 environ 里一直没出现 {needle}");
+        }
+
+        #[test]
+        fn warns_when_the_gateway_reads_another_file() {
+            let d = tmp("other");
+            let mine = d.join("gateway.env");
+            let other = d.join("other.env");
+            std::fs::write(&mine, "A=1\n").unwrap();
+            std::fs::write(&other, "A=1\n").unwrap();
+            let mut child = sleeper(other.to_str().unwrap());
+            let pid_file = d.join("gateway.pid");
+            std::fs::write(&pid_file, format!("{}\n", child.id())).unwrap();
+            wait_for_environ(child.id(), &format!("RONGOS_LLM_ENV_FILE={}", other.to_str().unwrap()));
+
+            let mut out = Vec::new();
+            warn_if_gateway_reads_another_file(&mine, &pid_file, &mut out);
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(text.lines().count(), 1, "{text}");
+            assert!(text.starts_with("rongos-model: 警告:网关读的是 "), "{text}");
+            assert!(text.contains(other.to_str().unwrap()), "{text}");
+            assert!(text.contains(mine.to_str().unwrap()), "{text}");
+
+            let _ = child.kill();
+            let _ = child.wait();
+            std::fs::remove_dir_all(&d).ok();
+        }
+
+        #[test]
+        fn silent_when_both_sides_read_the_same_file() {
+            let d = tmp("same");
+            let mine = d.join("gateway.env");
+            std::fs::write(&mine, "A=1\n").unwrap();
+            let mut child = sleeper(mine.to_str().unwrap());
+            let pid_file = d.join("gateway.pid");
+            std::fs::write(&pid_file, format!("{}\n", child.id())).unwrap();
+            wait_for_environ(child.id(), &format!("RONGOS_LLM_ENV_FILE={}", mine.to_str().unwrap()));
+
+            let mut out = Vec::new();
+            warn_if_gateway_reads_another_file(&mine, &pid_file, &mut out);
+            assert!(out.is_empty(), "两边读同一个文件时不该打警告");
+
+            let _ = child.kill();
+            let _ = child.wait();
+            std::fs::remove_dir_all(&d).ok();
+        }
+
+        #[test]
+        fn empty_env_file_value_falls_back_to_the_gateway_default() {
+            let d = tmp("empty");
+            let mine = d.join("gateway.env");
+            std::fs::write(&mine, "A=1\n").unwrap();
+            // 网关自己用 nonempty():空值等于没设,按它自己的缺省规则取文件。
+            let want = if Path::new(DEFAULT_GATEWAY_ENV).exists() {
+                DEFAULT_GATEWAY_ENV
+            } else {
+                FALLBACK_GATEWAY_ENV
+            };
+            let mut child = sleeper("");
+            let pid_file = d.join("gateway.pid");
+            std::fs::write(&pid_file, format!("{}\n", child.id())).unwrap();
+            // 末尾带 NUL:只认「键 = 空值」这一种形状,不认带值的。
+            wait_for_environ(child.id(), "RONGOS_LLM_ENV_FILE=\0");
+
+            let mut out = Vec::new();
+            warn_if_gateway_reads_another_file(&mine, &pid_file, &mut out);
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(text.lines().count(), 1, "{text}");
+            assert!(!text.contains("网关读的是 ,"), "{text}");
+            assert!(text.contains(&format!("网关读的是 {want},")), "{text}");
+
+            let _ = child.kill();
+            let _ = child.wait();
+            std::fs::remove_dir_all(&d).ok();
+        }
+
+        #[test]
+        fn silent_without_a_pid_file_or_a_live_gateway() {
+            let d = tmp("silent");
+            let mine = d.join("gateway.env");
+            std::fs::write(&mine, "A=1\n").unwrap();
+            let pid_file = d.join("gateway.pid");
+
+            let mut out = Vec::new();
+            warn_if_gateway_reads_another_file(&mine, &pid_file, &mut out);
+            assert!(out.is_empty(), "没有 pid 文件时静默");
+
+            std::fs::write(&pid_file, "not-a-pid\n").unwrap();
+            let mut out = Vec::new();
+            warn_if_gateway_reads_another_file(&mine, &pid_file, &mut out);
+            assert!(out.is_empty(), "pid 解析不出来时静默");
+
+            // pid ≤ 1 永远不碰:与 signal_gateway 一致,pid 文件里写着 1 也不能去读 PID 1 的 environ。
+            for bad in ["1", "0", "-1"] {
+                std::fs::write(&pid_file, format!("{bad}\n")).unwrap();
+                let mut out = Vec::new();
+                warn_if_gateway_reads_another_file(&mine, &pid_file, &mut out);
+                assert!(out.is_empty(), "pid {bad} 时必须静默");
+            }
+
+            // 网关进程已经没了:/proc/<pid>/environ 读不到,静默。
+            let other = d.join("other.env");
+            std::fs::write(&other, "A=1\n").unwrap();
+            let mut child = sleeper(other.to_str().unwrap());
+            std::fs::write(&pid_file, format!("{}\n", child.id())).unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut out = Vec::new();
+            warn_if_gateway_reads_another_file(&mine, &pid_file, &mut out);
+            assert!(out.is_empty(), "网关进程没了时静默");
+
+            std::fs::remove_dir_all(&d).ok();
+        }
     }
 }

@@ -15,6 +15,7 @@ pub const USAGE: &str = "\
 用法: rongos-model [--root <目录>] [--gateway-env <文件>] [--no-signal] <命令>
 
   list                              列出清单里的档位与本机状态
+  tiers                             机器可读:每行 id<TAB>slot<TAB>内存门槛 MiB<TAB>磁盘门槛 MiB
   status                            打印槽位、路由、上游与资源五行情形
   install <id> [--from-file <路径>] [--force] [--mirror <url>] [--no-activate]
                                     下载(或拷入)并校验落盘,任务档随后激活
@@ -23,7 +24,7 @@ pub const USAGE: &str = "\
   upstream show | set --provider <openai|anthropic> --url <url> --model <名> [--key-file <路径>] | clear
   serve                             守护系统槽与任务槽(由 init 或 systemd 拉起)
 
-退出码: 0 成功;1 运行期失败;2 用法错误;3 硬件门槛;4 SHA-256 不符;5 配置已写但网关没在运行
+退出码: 0 成功;1 运行期失败;2 用法错误;3 硬件门槛;4 校验不符(SHA-256 不符或没下完);5 配置已写但网关没在运行
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -129,6 +130,10 @@ pub fn run_with(paths: Paths, args: &[String], no_signal: bool, out: &mut dyn Wr
             expect_no_extra(&args[1..])?;
             ctx.list()
         }
+        Some("tiers") => {
+            expect_no_extra(&args[1..])?;
+            ctx.tiers()
+        }
         Some("status") => {
             expect_no_extra(&args[1..])?;
             ctx.status()
@@ -204,6 +209,19 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// 机器可读:按清单顺序每档一行 `id<TAB>slot<TAB>内存门槛 MiB<TAB>磁盘门槛 MiB`。
+    /// 门槛在清单里是 GiB,这里换算成 MiB(0 = 无门槛,原样输出 0)。
+    /// 不读 env 文件、不探测硬件、不需要 root。
+    fn tiers(&mut self) -> Result<(), CliError> {
+        for m in &self.manifest.model {
+            say(
+                &mut *self.out,
+                &format!("{}\t{}\t{}\t{}", m.id, m.slot, m.min_ram_gib * 1024, m.min_disk_gib * 1024),
+            );
+        }
+        Ok(())
+    }
+
     fn status(&mut self) -> Result<(), CliError> {
         let p = self.paths.clone();
         let system = if p.system_ready().exists() {
@@ -237,12 +255,25 @@ impl Ctx<'_> {
         let env = EnvFile::load(&p.gateway_env)
             .map_err(|e| CliError::Runtime(format!("读 {} 失败: {e}", p.gateway_env.display())))?;
         let local = env.get(gatewayenv::K_LOCAL_UPSTREAM);
-        let route = match env.get(gatewayenv::K_ROUTE) {
-            Some(r) => r,
-            None if local.is_some() => "remote-first".to_string(),
-            None => "remote-only".to_string(),
+        // 与网关一致:非法路由按未设置处理(多打一行提示),空值同未设置(不打提示)。
+        let unset_route = if local.is_some() { "remote-first" } else { "remote-only" };
+        let route = match env.get(gatewayenv::K_ROUTE).filter(|v| !v.is_empty()) {
+            Some(r) if ROUTES.contains(&r.as_str()) => r,
+            Some(r) => {
+                say(
+                    &mut *self.out,
+                    &format!("rongos-model: RONGOS_LLM_ROUTE={r} 不是合法路由,按未设置处理"),
+                );
+                unset_route.to_string()
+            }
+            None => unset_route.to_string(),
         };
-        let fallback = if route == "remote-first" && local.is_some() { "local" } else { "none" };
+        // fallback 报路由的另一侧。
+        let fallback = match route.as_str() {
+            "remote-first" if local.is_some() => "local",
+            "local-first" => "remote",
+            _ => "none",
+        };
         say(&mut *self.out, &format!("rongos-model: route={route} fallback={fallback}"));
 
         let upstream = env.get(gatewayenv::K_UPSTREAM).unwrap_or_else(|| "none".into());
@@ -336,6 +367,15 @@ impl Ctx<'_> {
         gatewayenv::signal_gateway(&self.paths.gateway_pid_file).map_err(CliError::NoGateway)
     }
 
+    /// 写完 gateway.env 之后、发 SIGHUP 之前:网关读的不是同一个文件时打一行警告。
+    fn warn_env_mismatch(&mut self) {
+        gatewayenv::warn_if_gateway_reads_another_file(
+            &self.paths.gateway_env,
+            &self.paths.gateway_pid_file,
+            &mut *self.out,
+        );
+    }
+
     fn install(&mut self, args: &[String]) -> Result<(), CliError> {
         let mut id: Option<String> = None;
         let mut from_file: Option<PathBuf> = None;
@@ -423,13 +463,18 @@ impl Ctx<'_> {
             }
         }
 
-        // 4. 校验转正:SHA-256 不符时 .part 已被 store 删掉。
+        // 4. 校验转正:SHA-256 不符时 .part 已被 store 删掉;没下完时 .part 留着续传。
         match store::verify_and_finish(&p, &model, &part) {
             Ok(()) => {
                 if let Err(reason) = pin_install_modes(&p, &model, root_created) {
                     oplog::append(&log, "install", &id, false, &reason);
                     return Err(CliError::Runtime(reason));
                 }
+            }
+            Err(FinishError::Short { have, want }) => {
+                let reason = format!("没下完: .part 只有 {have} 字节,清单要 {want} 字节");
+                oplog::append(&log, "install", &id, false, &reason);
+                return Err(CliError::Sha(format!("{id}: {reason}(.part 已保留,重跑会续传)")));
             }
             Err(FinishError::Sha { got, want }) => {
                 let reason = format!("sha256 不符: 实际 {got} 清单 {want}");
@@ -470,6 +515,7 @@ impl Ctx<'_> {
         save_env(&env, &p.gateway_env)?;
         oplog::append(&p.model_log(), "use", id.unwrap_or("none"), true, "ok");
         say(&mut *self.out, &format!("rongos-model: active task model={}", id.unwrap_or("none")));
+        self.warn_env_mismatch();
         self.signal()
     }
 
@@ -519,6 +565,7 @@ impl Ctx<'_> {
         save_env(&env, &p.gateway_env)?;
         oplog::append(&p.model_log(), "route", r, true, "ok");
         say(&mut *self.out, &format!("rongos-model: route={r}"));
+        self.warn_env_mismatch();
         self.signal()
     }
 
@@ -578,6 +625,7 @@ impl Ctx<'_> {
                     &mut *self.out,
                     &format!("rongos-model: upstream set provider={provider} url={url} model={model}"),
                 );
+                self.warn_env_mismatch();
                 self.signal()
             }
             Some("clear") => {
@@ -593,6 +641,7 @@ impl Ctx<'_> {
                 save_env(&env, &p.gateway_env)?;
                 oplog::append(&p.model_log(), "upstream", "clear", true, "ok");
                 say(&mut *self.out, "rongos-model: upstream cleared");
+                self.warn_env_mismatch();
                 self.signal()
             }
             Some(other) => Err(CliError::Usage(format!("upstream 只收 show / set / clear,收到 {other}"))),
@@ -710,6 +759,73 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    fn status_lines(d: &Path, env: &str) -> Vec<String> {
+        std::fs::write(d.join("gateway.env"), env).unwrap();
+        let mut out = Vec::new();
+        run_with(paths(d), &args(&["status"]), true, &mut out).unwrap();
+        String::from_utf8(out).unwrap().lines().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn status_route_matches_the_gateway_and_fallback_is_the_other_side() {
+        let d = tmp("status-route");
+        let local = "RONGOS_LLM_LOCAL_UPSTREAM=http://127.0.0.1:8902/v1/chat/completions\n";
+
+        // 非法路由:先打一行提示,再按未设置处理。
+        let l = status_lines(&d, "RONGOS_LLM_ROUTE=sideways\n");
+        assert_eq!(l.len(), 6);
+        assert_eq!(l[2], "rongos-model: RONGOS_LLM_ROUTE=sideways 不是合法路由,按未设置处理");
+        assert_eq!(l[3], "rongos-model: route=remote-only fallback=none");
+
+        let l = status_lines(&d, &format!("RONGOS_LLM_ROUTE=sideways\n{local}"));
+        assert_eq!(l.len(), 6);
+        assert_eq!(l[2], "rongos-model: RONGOS_LLM_ROUTE=sideways 不是合法路由,按未设置处理");
+        assert_eq!(l[3], "rongos-model: route=remote-first fallback=local");
+
+        // 空值:按未设置处理,不打提示行。
+        let l = status_lines(&d, &format!("RONGOS_LLM_ROUTE=\n{local}"));
+        assert_eq!(l.len(), 5);
+        assert_eq!(l[2], "rongos-model: route=remote-first fallback=local");
+
+        // fallback 报路由的另一侧。
+        let l = status_lines(&d, &format!("RONGOS_LLM_ROUTE=remote-first\n{local}"));
+        assert_eq!(l[2], "rongos-model: route=remote-first fallback=local");
+        let l = status_lines(&d, "RONGOS_LLM_ROUTE=local-first\n");
+        assert_eq!(l[2], "rongos-model: route=local-first fallback=remote");
+        let l = status_lines(&d, &format!("RONGOS_LLM_ROUTE=remote-only\n{local}"));
+        assert_eq!(l[2], "rongos-model: route=remote-only fallback=none");
+        let l = status_lines(&d, "RONGOS_LLM_ROUTE=local-only\n");
+        assert_eq!(l[2], "rongos-model: route=local-only fallback=none");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn tiers_prints_one_machine_readable_line_per_tier() {
+        let d = tmp("tiers");
+        let mut out = Vec::new();
+        let mut c = ctx(&d, manifest(vec![model("8b", "task", 5, &sha(b"hello"), 16, 8)]), &mut out);
+        c.tiers().unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "8b\ttask\t16384\t8192\n");
+
+        let mut out = Vec::new();
+        let mut c = ctx(&d, Manifest::embedded(), &mut out);
+        c.tiers().unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let cols: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(cols.len(), 4);
+        assert_eq!(cols[0], ["small", "system", "0", "0"]);
+        assert_eq!(cols[1], ["8b", "task", "16384", "8192"]);
+        assert_eq!(cols[2], ["30b", "task", "32768", "20480"]);
+        assert_eq!(cols[3], ["test", "task", "0", "0"]);
+        assert_eq!(text, "small\tsystem\t0\t0\n8b\ttask\t16384\t8192\n30b\ttask\t32768\t20480\ntest\ttask\t0\t0\n");
+
+        let mut out = Vec::new();
+        let err = run_with(paths(&d), &args(&["tiers", "x"]), true, &mut out).unwrap_err();
+        assert!(matches!(err, CliError::Usage(_)));
+        assert_eq!(err.exit_code(), 2);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     fn model(id: &str, slot: &str, size: u64, sha: &str, ram: u64, disk: u64) -> Model {
         Model {
             id: id.into(),
@@ -788,6 +904,29 @@ mod tests {
         assert!(!d.join("models/active-task").exists());
         assert!(!d.join("gateway.env").exists(), "校验失败不该碰网关配置");
         assert!(std::fs::read_to_string(d.join("log/model.log")).unwrap().contains(" install t fail sha256 不符"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn install_with_short_file_is_exit_4_and_keeps_part() {
+        let d = tmp("short");
+        let src = d.join("src.gguf");
+        std::fs::write(&src, b"hel").unwrap();
+        let m = manifest(vec![model("t", "task", 5, &sha(b"hello"), 0, 0)]);
+        let mut out = Vec::new();
+        let mut c = ctx(&d, m, &mut out);
+        let err = c.install(&args(&["t", "--from-file", src.to_str().unwrap()])).unwrap_err();
+        assert!(matches!(err, CliError::Sha(_)));
+        assert_eq!(err.exit_code(), 4);
+        let msg = err.to_string();
+        assert!(msg.contains("没下完"), "{msg}");
+        assert!(msg.contains(".part 已保留"), "{msg}");
+        assert_eq!(std::fs::read(d.join("models/t/model.gguf.part")).unwrap(), b"hel", ".part 要留着续传");
+        assert!(!d.join("models/t/model.gguf").exists());
+        assert!(!d.join("models/active-task").exists());
+        assert!(!d.join("gateway.env").exists(), "校验失败不该碰网关配置");
+        let log = std::fs::read_to_string(d.join("log/model.log")).unwrap();
+        assert!(log.contains(" install t fail 没下完"), "{log}");
         std::fs::remove_dir_all(&d).ok();
     }
 

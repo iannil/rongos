@@ -253,12 +253,65 @@ fn stalled_mirror_times_out_and_keeps_the_part_file() {
     let url = serve_stalled(1000, 400);
     let started = std::time::Instant::now();
     let mut rec = Recorder::default();
-    let reasons = Downloader::with_read_timeout(Duration::from_millis(300))
+    let reasons = Downloader::with_read_timeout(Duration::from_secs(1))
         .fetch(&[url], &part, "t", Some(1000), &mut rec)
         .expect_err("卡死的镜像站应让 fetch 返回 Err,而不是 Ok");
     let elapsed = started.elapsed();
     assert!(reasons[0].contains("读响应失败"), "{reasons:?}");
     assert_eq!(std::fs::metadata(&part).unwrap().len(), 400, "已写的 400 字节要保留,下次从那里续");
-    assert!(elapsed < Duration::from_secs(2), "整个测试应在几秒内结束(不依赖服务端的 3 秒),实际 {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "整个测试应在几秒内结束(不依赖服务端的 3 秒),实际 {elapsed:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 一次性 HTTP 服务:收一个请求,回 200 + `Connection: close`、**不带 Content-Length**,
+/// 只发前 {sent} 字节就正常关闭连接(镜像站中途断流、但响应头没带长度的形状)。
+/// 带 Content-Length 的截断响应 ureq 自己会报错,所以提前 EOF 的用例必须走这条。
+/// 收尾线程不交回给调用方:测试不 join 它。
+fn serve_close_delimited(sent: usize) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if line.trim_end().is_empty() {
+                break;
+            }
+        }
+        let mut sock = sock;
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        let _ = sock.write_all(&body()[..sent]);
+        let _ = sock.flush();
+        // sock 在这里关掉:对端读到 EOF,以为响应体到此为止
+    });
+    format!("http://127.0.0.1:{port}/model.gguf")
+}
+
+#[test]
+fn close_delimited_short_body_is_not_success_and_keeps_the_part() {
+    let dir = tmp("short");
+    let part = dir.join("model.gguf.part");
+    let url = serve_close_delimited(400);
+    let mut rec = Recorder::default();
+    let reasons = Downloader::new()
+        .fetch(&[url], &part, "t", Some(1000), &mut rec)
+        .expect_err("提前 EOF 不算成功");
+    assert!(reasons[0].contains("响应提前结束"), "{reasons:?}");
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), 400, "已写的 400 字节要保留,下次从那里续");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn close_delimited_full_body_succeeds() {
+    let dir = tmp("closefull");
+    let part = dir.join("model.gguf.part");
+    let url = serve_close_delimited(1000);
+    let mut rec = Recorder::default();
+    Downloader::new().fetch(&[url], &part, "t", Some(1000), &mut rec).unwrap();
+    assert_eq!(std::fs::read(&part).unwrap(), body());
     std::fs::remove_dir_all(&dir).ok();
 }

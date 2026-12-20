@@ -148,6 +148,13 @@ impl Downloader {
             }
         }
         file.sync_all().map_err(|e| format!("fsync {} 失败: {e}", part.display()))?;
+        // 提前 EOF 不算成功:镜像站没带 Content-Length 时,读端把连接关掉当成「body 到此为止」。
+        // .part 不动,fetch 会带着已写下的字节试下一个镜像站(下一次从那里续)。
+        if let Some(t) = total {
+            if done < t {
+                return Err(format!("响应提前结束:只收到 {done}/{t} 字节(.part 已保留,续传)"));
+            }
+        }
         Ok(())
     }
 }

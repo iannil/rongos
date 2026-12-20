@@ -1,8 +1,9 @@
 #!/bin/sh
 # 线 2 场景:D2-1b 下载链路(规格 §9.1)。
 # ① rongos-model install test → task.ready → route local-only → llm-demo 退出码 0
-# ② 负向一:已装时用 --from-file 喂错文件 → 退出码 4、.part 被删、目录不变
-# ③ 负向二:预置半截 .part → 续传成功并打印 resume from <N>
+# ② 负向一:已装时用 --force 喂满长的错文件 → 退出码 4、.part 被删、目录不变
+# ②b 负向二:喂一个明显短于清单的文件 → 退出码 4、.part 保留(续传用)、正式文件不动
+# ③ 负向三:预置半截 .part → 续传成功并打印 resume from <N>
 # 「[tokens] output= 大于 0」与「网关日志有 upstream=local route=local-only」在串口上,
 # 由宿主侧 tests/host/d2-model-supply.sh 核对(镜像里读不到串口)。
 # test 档是 19 MB 的 stories 模型,只给门禁用;回复文本无意义,只看退出码与 token 数。
@@ -36,9 +37,12 @@ aid=$(printf '%s\n' "$out" | sed -n 's/.*spawned aid=\([0-9][0-9]*\).*/\1/p' | h
 w=$(agsh -c "agent wait $aid" 2>&1); echo "$w"
 echo "$w" | grep -q "code=0" || fail "llm-demo 应 exit 0: $w"
 
-# ② 负向一:已装时用 --force 喂错文件 → 退出码 4,.part 被删,目录不变(正式的 model.gguf 不动)
+# ② 负向一:已装时用 --force 喂满长的错文件 → 退出码 4,.part 被删,目录不变(正式的 model.gguf 不动)
+# 错文件的长度取已装 sidecar 里的字节数,内容用 /dev/zero 填满:长度够才走到 SHA 校验。
 before=$(ls -A "$DIR" | sort | tr '\n' ' ')
-printf 'this is not the test model' > /tmp/wrong.gguf
+SZ=$(awk '{print $2}' "$DIR/model.sha256")
+[ -n "$SZ" ] || fail "sidecar 里读不到字节数: $(cat "$DIR/model.sha256" 2>/dev/null)"
+head -c "$SZ" /dev/zero > /tmp/wrong.gguf || fail "造不出满长的错文件"
 out=$("$RM" install test --from-file /tmp/wrong.gguf --force 2>&1); rc=$?
 echo "$out"
 [ "$rc" = 4 ] || fail "--from-file 喂错文件应退出码 4,实际 $rc: $out"
@@ -47,7 +51,18 @@ after=$(ls -A "$DIR" | sort | tr '\n' ' ')
 [ "$before" = "$after" ] || fail "目录变了: [$before] -> [$after]"
 rm -f /tmp/wrong.gguf
 
-# ③ 负向二:预置半截 .part(取已装文件的前 1 MiB)→ 删掉正式文件 → 续传
+# ②b 负向二:喂一个明显短于清单的文件 → 退出码 4、报「没下完」,.part 保留(下次续传),正式文件不动
+printf 'this is not the test model' > /tmp/short.gguf
+out=$("$RM" install test --from-file /tmp/short.gguf --force 2>&1); rc=$?
+echo "$out"
+[ "$rc" = 4 ] || fail "--from-file 喂短文件应退出码 4,实际 $rc: $out"
+echo "$out" | grep -q "没下完" || fail "短文件应报没下完: $out"
+[ -e "$PART" ] || fail "没下完时 .part 应保留"
+cmp -s /tmp/short.gguf "$PART" || fail ".part 的内容应等于喂进去的字节"
+[ -f "$DIR/model.gguf" ] || fail "正式的 model.gguf 不该被动"
+rm -f /tmp/short.gguf "$PART"
+
+# ③ 负向三:预置半截 .part(取已装文件的前 1 MiB)→ 删掉正式文件 → 续传
 dd if="$DIR/model.gguf" of="$PART" bs=1048576 count=1 2>/dev/null || fail "造不出半截 .part"
 rm -f "$DIR/model.gguf" "$DIR/model.sha256"
 out=$("$RM" install test 2>&1); rc=$?
