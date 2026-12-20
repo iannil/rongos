@@ -34,7 +34,7 @@ fn manifest_with(capabilities: &[(&str, CapabilityAuthorization)]) -> AppManifes
 }
 
 #[test]
-fn automatic_capability_is_available_without_an_approval_record() {
+fn automatic_capability_is_not_authorized_by_the_manifest_alone() {
     let policy = CapabilityPolicy::from_manifest(&manifest_with(&[(
         "workspace.read",
         CapabilityAuthorization::Automatic,
@@ -43,6 +43,9 @@ fn automatic_capability_is_available_without_an_approval_record() {
 
     assert!(policy
         .authorize("workspace.read", ApprovalContext::default())
+        .is_err());
+    assert!(policy
+        .authorize("workspace.read", ApprovalContext::automatic_approved())
         .is_ok());
 }
 

@@ -39,16 +39,15 @@ impl ServiceUnit {
             validate_command_token("service.arguments", argument)?;
         }
 
-        let user = property_string(service, &["user", "User"])?;
-        if user.as_deref() == Some("root") {
+        let user = property_string(service, &["user", "User"])?
+            .unwrap_or_else(|| "rongos-app".to_string());
+        if user == "root" {
             return Err(AppError::InvalidField {
                 field: "service.user".to_string(),
                 reason: "application services may not run as root".to_string(),
             });
         }
-        if let Some(user) = &user {
-            validate_value("service.user", user)?;
-        }
+        validate_value("service.user", &user)?;
         let group = property_string(service, &["group", "Group"])?;
         if let Some(group) = &group {
             validate_value("service.group", group)?;
@@ -64,9 +63,7 @@ impl ServiceUnit {
             "[Unit]\nDescription=RongOS application {} service {}\nAfter=local-fs.target\n\n[Service]\nType=simple\n",
             app.id, service.name
         );
-        if let Some(user) = user {
-            unit.push_str(&format!("User={user}\n"));
-        }
+        unit.push_str(&format!("User={user}\n"));
         if let Some(group) = group {
             unit.push_str(&format!("Group={group}\n"));
         }
@@ -89,7 +86,8 @@ impl ServiceUnit {
             .any(|grant| grant.name.as_str() == "network.gateway")
         {
             unit.push_str(&format!(
-                "Environment=RONGOS_GATEWAY_SOCKET={GATEWAY_SOCKET}\nRestrictAddressFamilies=AF_UNIX\n"
+                "Environment=RONGOS_GATEWAY_SOCKET={GATEWAY_SOCKET}\nRestrictAddressFamilies=AF_UNIX\nInaccessiblePaths=/run/rongos\nBindReadOnlyPaths={GATEWAY_SOCKET}\nBindPaths={}\n",
+                paths.runtime.display()
             ));
         } else {
             unit.push_str("RestrictAddressFamilies=AF_UNIX\n");

@@ -94,13 +94,21 @@ impl CapabilityGrant {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ApprovalContext {
-    pub admin_approved: bool,
-    pub user_confirmed: bool,
-    pub sandboxed_agent: bool,
-    pub gateway: bool,
+    admin_approved: bool,
+    user_confirmed: bool,
+    sandboxed_agent: bool,
+    gateway: bool,
+    automatic_approved: bool,
 }
 
 impl ApprovalContext {
+    pub fn automatic_approved() -> Self {
+        Self {
+            automatic_approved: true,
+            ..Self::default()
+        }
+    }
+
     pub fn admin_approved() -> Self {
         Self {
             admin_approved: true,
@@ -157,8 +165,8 @@ impl CapabilityPolicy {
             approval.gateway
         } else {
             match level {
-                CapabilityAuthorization::Automatic
-                | CapabilityAuthorization::ReadOnly
+                CapabilityAuthorization::Automatic => approval.automatic_approved,
+                CapabilityAuthorization::ReadOnly
                 | CapabilityAuthorization::Required
                 | CapabilityAuthorization::Optional => true,
                 CapabilityAuthorization::AdminApproval => approval.admin_approved,

@@ -73,7 +73,12 @@ fn renders_a_hardened_service_with_explicit_application_paths() {
     assert!(unit.contains("PrivateTmp=yes"));
     assert!(unit.contains("ProtectSystem=strict"));
     assert!(unit.contains(&format!("ReadOnlyPaths={}", paths.bundle.display())));
-    assert!(unit.contains(&format!("ReadWritePaths={}", paths.data.display())));
+    let writable_paths = unit
+        .lines()
+        .find(|line| line.starts_with("ReadWritePaths="))
+        .unwrap();
+    assert!(writable_paths.contains(&paths.data.display().to_string()));
+    assert!(!writable_paths.contains(&paths.bundle.display().to_string()));
     assert!(unit.contains(&paths.config.display().to_string()));
     assert!(unit.contains(&paths.cache.display().to_string()));
     assert!(unit.contains(&paths.log.display().to_string()));
@@ -105,8 +110,12 @@ fn gateway_capability_exposes_only_the_gateway_socket() {
 
     let unit = ServiceUnit::render(&app, &service, &paths).unwrap();
 
+    assert!(unit.contains("User=rongos-app"));
     assert!(unit.contains("Environment=RONGOS_GATEWAY_SOCKET=/run/rongos/gateway.sock"));
     assert!(unit.contains("RestrictAddressFamilies=AF_UNIX"));
+    assert!(unit.contains("InaccessiblePaths=/run/rongos"));
+    assert!(unit.contains("BindReadOnlyPaths=/run/rongos/gateway.sock"));
+    assert!(unit.contains(&format!("BindPaths={}", paths.runtime.display())));
     assert!(!unit.contains("RONGOS_EXTERNAL_NETWORK"));
 }
 
