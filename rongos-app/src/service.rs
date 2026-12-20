@@ -88,6 +88,16 @@ impl ServiceUnit {
             .capabilities
             .iter()
             .any(|grant| grant.name.as_str() == "network.gateway");
+        let external_network = app
+            .capabilities
+            .iter()
+            .any(|grant| grant.name.as_str() == "network.external");
+        if gateway_only && external_network {
+            return Err(AppError::InvalidField {
+                field: "capabilities".to_string(),
+                reason: "network.gateway and network.external cannot be combined".to_string(),
+            });
+        }
         let writable_paths = if gateway_only {
             format!(
                 "{} {} {} {}",
@@ -145,6 +155,8 @@ impl ServiceUnit {
                 gateway_destination.display(),
                 gateway_destination.display()
             ));
+        } else if external_network {
+            unit.push_str("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n");
         } else {
             unit.push_str("RestrictAddressFamilies=AF_UNIX\n");
         }

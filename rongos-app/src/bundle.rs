@@ -60,11 +60,23 @@ impl Bundle {
 
     pub fn declared_executable_path(root: &Path, declared: &str) -> Result<PathBuf, AppError> {
         let declared = RelativePath::parse("RongOSMainExecutable", declared)?;
-        let relative = if declared.as_path().starts_with("Contents") {
-            declared.as_path().to_path_buf()
-        } else {
-            Path::new("Contents/MacOS").join(declared.as_path())
+        let components: Vec<_> = declared.as_path().components().collect();
+        let entry = match components.as_slice() {
+            [std::path::Component::Normal(contents), std::path::Component::Normal(macos), std::path::Component::Normal(entry)]
+                if *contents == std::ffi::OsStr::new("Contents")
+                    && *macos == std::ffi::OsStr::new("MacOS") =>
+            {
+                entry
+            }
+            [std::path::Component::Normal(entry)] => entry,
+            _ => {
+                return Err(AppError::UnsafePath {
+                    field: "RongOSMainExecutable".to_string(),
+                    path: declared.as_path().to_string_lossy().into_owned(),
+                })
+            }
         };
+        let relative = Path::new("Contents/MacOS").join(entry);
         Ok(ensure_inside(
             root,
             &RelativePath::parse("executable", &relative.to_string_lossy())?,

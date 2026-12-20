@@ -804,10 +804,12 @@ impl Lifecycle {
                 continue;
             }
             if journal.target_bundle.exists() {
+                validate_recovery_artifact(&journal.target_bundle, true)?;
                 registry.register(journal.record)?;
                 remove_path(&path)?;
                 changed = true;
             } else if journal.staged_bundle.exists() {
+                validate_recovery_artifact(&journal.staged_bundle, true)?;
                 fs::rename(&journal.staged_bundle, &journal.target_bundle)
                     .map_err(|source| AppError::io(&journal.target_bundle, source))?;
                 registry.register(journal.record)?;
@@ -960,6 +962,9 @@ impl Lifecycle {
                 .get(&journal.record.app_id)
                 .is_some_and(|record| record.service_state == "installed");
             if installed {
+                if journal.config_backup.exists() {
+                    validate_recovery_artifact(&journal.config_backup, true)?;
+                }
                 remove_path(&journal.config_backup)?;
             } else if journal.phase != "prepared" || journal.config_backup.exists() {
                 restore_config(
@@ -1045,6 +1050,15 @@ impl Lifecycle {
                 .get(app_id)
                 .map(|record| record.version.as_str());
             if current_version == Some(journal.record.version.as_str()) {
+                if journal.old_archive.exists() {
+                    validate_recovery_artifact(&journal.old_archive, true)?;
+                }
+                if journal.current_bundle.exists() {
+                    validate_recovery_artifact(&journal.current_bundle, true)?;
+                }
+                if journal.config_backup.exists() {
+                    validate_recovery_artifact(&journal.config_backup, true)?;
+                }
                 if !journal.old_archive.exists() {
                     if journal.config_backup.exists() {
                         if journal.config_path.exists() {
@@ -1496,6 +1510,7 @@ fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
         if !destination.exists() {
             continue;
         }
+        validate_recovery_artifact(destination, true)?;
         if source.exists() {
             return Err(AppError::InvalidField {
                 field: "removal_transaction".to_string(),
@@ -1506,6 +1521,36 @@ fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
             });
         }
         fs::rename(destination, source).map_err(|error| AppError::io(source, error))?;
+    }
+    Ok(())
+}
+
+fn validate_recovery_artifact(path: &Path, directory: bool) -> Result<(), AppError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| AppError::io(path, source))?;
+    if metadata.file_type().is_symlink()
+        || (directory && !metadata.is_dir())
+        || (!directory && !metadata.is_file())
+    {
+        return Err(AppError::InvalidField {
+            field: "recovery_artifact".to_string(),
+            reason: format!("recovery artifact {:?} has an unsafe type", path),
+        });
+    }
+    let resolved = fs::canonicalize(path).map_err(|source| AppError::io(path, source))?;
+    let mut root = path;
+    while let Some(parent) = root.parent() {
+        root = parent;
+        if root.file_name().and_then(|name| name.to_str()) == Some("Applications") {
+            let resolved_root =
+                fs::canonicalize(root).map_err(|source| AppError::io(root, source))?;
+            if !resolved.starts_with(&resolved_root) {
+                return Err(AppError::UnsafePath {
+                    field: "recovery_artifact".to_string(),
+                    path: path.to_string_lossy().into_owned(),
+                });
+            }
+            break;
+        }
     }
     Ok(())
 }
