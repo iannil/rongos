@@ -44,6 +44,7 @@ pub struct AppRegistry {
 
 impl AppRegistry {
     pub fn load(path: &Path) -> Result<Self, AppError> {
+        validate_registry_location(path)?;
         let root = registry_root(path);
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -102,6 +103,7 @@ impl AppRegistry {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), AppError> {
+        validate_registry_location(path)?;
         if path.exists() {
             Self::load(path)?;
         }
@@ -204,6 +206,29 @@ fn validate_record(record: &AppRecord, root: Option<&Path>) -> Result<(), AppErr
                 });
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_registry_location(path: &Path) -> Result<(), AppError> {
+    let root = registry_root(path);
+    let mut current = path.parent();
+    while let Some(directory) = current {
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(AppError::InvalidField {
+                    field: "registry_path".to_string(),
+                    reason: "registry path ancestors must be real directories".to_string(),
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(AppError::io(directory, error)),
+        }
+        if directory == root {
+            break;
+        }
+        current = directory.parent();
     }
     Ok(())
 }

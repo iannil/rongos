@@ -52,6 +52,13 @@ fn default_version_phase() -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct RegisterJournal {
+    record: AppRecord,
+    staged_bundle: PathBuf,
+    target_bundle: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct InstallJournal {
     record: AppRecord,
     config_path: PathBuf,
@@ -145,10 +152,30 @@ impl Lifecycle {
                 name: app_id,
             });
         }
+        let register_journal = self
+            .root
+            .join("Applications/.rongos-transactions")
+            .join(format!("register-{app_id}.json"));
+        if let Some(parent) = register_journal.parent() {
+            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
+        }
+        let journal = RegisterJournal {
+            record: record.clone(),
+            staged_bundle: staged.clone(),
+            target_bundle: paths.bundle.clone(),
+        };
+        write_durable(
+            &register_journal,
+            &serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
+                path: register_journal.clone(),
+                source,
+            })?,
+        )?;
         if let Err(error) =
             fs::rename(&staged, &paths.bundle).map_err(|source| AppError::io(&paths.bundle, source))
         {
             remove_path(&staged)?;
+            remove_path(&register_journal)?;
             return Err(error);
         }
         let registry_path = self.registry_path();
@@ -157,8 +184,10 @@ impl Lifecycle {
         }
         if let Err(error) = registry.save_atomic(&registry_path) {
             remove_path(&paths.bundle)?;
+            remove_path(&register_journal)?;
             return Err(error);
         }
+        remove_path(&register_journal)?;
         Ok(record)
     }
 
@@ -411,6 +440,12 @@ impl Lifecycle {
         let app_id = verified.manifest.id.clone();
         let old = self.record(&app_id)?;
         ensure_installed(&old)?;
+        if old.version == verified.manifest.version {
+            return Err(AppError::InvalidField {
+                field: "CFBundleVersion".to_string(),
+                reason: "upgrade version must differ from the current version".to_string(),
+            });
+        }
         let paths = paths_for_record(&old);
         validate_mutable_paths(&self.root, &paths)?;
         if old.enabled {
@@ -703,6 +738,9 @@ impl Lifecycle {
     fn load_registry(&self) -> Result<AppRegistry, AppError> {
         let registry_path = self.registry_path();
         let mut registry = AppRegistry::load(&registry_path)?;
+        if self.recover_registration_transactions(&mut registry)? {
+            registry.save_atomic(&registry_path)?;
+        }
         if self.recover_removal_transactions(&mut registry)? {
             registry.save_atomic(&registry_path)?;
         }
@@ -713,6 +751,53 @@ impl Lifecycle {
             registry.save_atomic(&registry_path)?;
         }
         Ok(registry)
+    }
+
+    fn recover_registration_transactions(
+        &self,
+        registry: &mut AppRegistry,
+    ) -> Result<bool, AppError> {
+        let directory = self.root.join("Applications/.rongos-transactions");
+        if !directory.is_dir() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for entry in fs::read_dir(&directory).map_err(|source| AppError::io(&directory, source))? {
+            let entry = entry.map_err(|source| AppError::io(&directory, source))?;
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_none_or(|name| !name.starts_with("register-") || !name.ends_with(".json"))
+            {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|source| AppError::io(&path, source))?;
+            let journal: RegisterJournal =
+                serde_json::from_slice(&bytes).map_err(|source| AppError::RegistryParse {
+                    path: path.clone(),
+                    source,
+                })?;
+            crate::manifest::validate_version(&journal.record.version)?;
+            if registry.apps.contains_key(&journal.record.app_id) {
+                remove_path(&path)?;
+                continue;
+            }
+            if journal.target_bundle.exists() {
+                registry.register(journal.record)?;
+                remove_path(&path)?;
+                changed = true;
+            } else if journal.staged_bundle.exists() {
+                fs::rename(&journal.staged_bundle, &journal.target_bundle)
+                    .map_err(|source| AppError::io(&journal.target_bundle, source))?;
+                registry.register(journal.record)?;
+                remove_path(&path)?;
+                changed = true;
+            } else {
+                remove_path(&path)?;
+            }
+        }
+        Ok(changed)
     }
 
     fn recover_removal_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {

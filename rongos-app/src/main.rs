@@ -103,8 +103,11 @@ fn run(args: Vec<String>) -> i32 {
         "register" => lifecycle
             .register(&PathBuf::from(argument))
             .map(|record| (record.app_id, record.version)),
-        "verify" => lifecycle
+        "verify" if argument.ends_with(".app") => lifecycle
             .verify_path(&PathBuf::from(argument))
+            .map(|bundle| (bundle.manifest.id, bundle.manifest.version)),
+        "verify" => lifecycle
+            .verify(argument)
             .map(|bundle| (bundle.manifest.id, bundle.manifest.version)),
         "install" if argument.ends_with(".app") => lifecycle
             .register(&PathBuf::from(argument))

@@ -29,12 +29,22 @@ impl Bundle {
             return Err(AppError::InvalidBundleExtension(root));
         }
         let manifest_path = root.join("Contents/Info.plist");
-        if !manifest_path.is_file() {
+        let manifest_metadata = fs::symlink_metadata(&manifest_path)
+            .map_err(|source| AppError::io(&manifest_path, source))?;
+        if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
             return Err(AppError::MissingDeclaredFile {
                 path: "Contents/Info.plist".to_string(),
             });
         }
-        let manifest = AppManifest::from_plist(&manifest_path)?;
+        let resolved_manifest = fs::canonicalize(&manifest_path)
+            .map_err(|source| AppError::io(&manifest_path, source))?;
+        if !resolved_manifest.starts_with(&root) {
+            return Err(AppError::UnsafePath {
+                field: "Contents/Info.plist".to_string(),
+                path: manifest_path.to_string_lossy().into_owned(),
+            });
+        }
+        let manifest = AppManifest::from_plist(&resolved_manifest)?;
         let bundle = Self { root, manifest };
         bundle.executable_path()?;
         Ok(bundle)
