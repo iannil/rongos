@@ -452,7 +452,7 @@ impl Lifecycle {
         };
         let mutable_paths = mutable_directories(&paths).map(|(_, path)| path.to_owned());
         let created = create_directories(&mutable_paths)?;
-        let staged = match stage_service_config(&paths.config, app_id, &service_units) {
+        let staged = match stage_service_config(&paths.config, &service_units) {
             Ok(staged) => staged,
             Err(error) => {
                 cleanup_new_directories(&created);
@@ -473,12 +473,11 @@ impl Lifecycle {
                     app_id: app_id.to_owned(),
                 })?;
             if had_config {
-                fs::rename(&generated_config, &config_backup)
-                    .map_err(|e| AppError::io(&generated_config, e))?;
+                rename_config(&generated_config, &config_backup)?;
             }
             journal.persist(&journal_path, "backup_created")?;
-            fs::rename(&staged, &generated_config)
-                .map_err(|e| AppError::io(&generated_config, e))?;
+            rename_config(&staged, &generated_config)?;
+            validate_generated_units(&generated_config, &service_units)?;
             journal.persist(&journal_path, "config_switched")?;
             prepare_mutable_directories(&mutable_paths, &verified.manifest)?;
             current.service_state = "installed".into();
@@ -499,6 +498,7 @@ impl Lifecycle {
             cleanup_new_directories(&created);
             return Err(error);
         }
+        validate_generated_units(&generated_config, &service_units)?;
         remove_path(&config_backup)?;
         remove_path(&journal_path)?;
         Ok(())
@@ -744,19 +744,45 @@ impl Lifecycle {
             NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let (copy, digest) = self.copy_verified(&verified, &input_digest, &staging)?;
-        make_tree_read_only(&staging)?;
-        if !health_check_at(
-            &staging,
-            &copy.manifest,
-            &paths.log,
-            &version,
-            &self.host_arch,
-        )? {
-            write_marker(&staging)?;
+        // Quarantine before checking. A crash, verification error or failed log
+        // write must never leave an unmarked staging tree behind.
+        let marker = staging.with_extension("failed");
+        if let Err(error) = write_durable(
+            &marker,
+            b"exit_status=1\nstdout=\nstderr=staged health check incomplete\n",
+        ) {
+            remove_path(&staging)?;
+            return Err(error);
+        }
+        let checked = make_tree_read_only(&staging).and_then(|()| {
+            health_check_at(
+                &staging,
+                &copy.manifest,
+                &paths.log,
+                &version,
+                &self.host_arch,
+            )
+        });
+        let failure = match checked {
+            Ok(true) => None,
+            Ok(false) => Some("no declared service".to_owned()),
+            Err(AppError::Io { source, .. }) => {
+                Some(format!("health check error ({:?})", source.kind()))
+            }
+            Err(_) => Some("health check error (staged Bundle verification failed)".to_owned()),
+        };
+        if let Some(reason) = failure {
+            let details = health_diagnostics(Some(1), "", &reason);
             let diagnostics = paths.log.join(format!("upgrade-{version}.log"));
-            let health = paths.log.join(format!("health-{version}.log"));
-            let details = fs::read(&health).map_err(|e| AppError::io(&health, e))?;
-            write_durable(&diagnostics, &details)?;
+            // The private marker doubles as a diagnostic if both log paths fail.
+            let quarantine = write_durable(&marker, details.as_bytes());
+            let diagnostics = match write_durable(&diagnostics, details.as_bytes()) {
+                Ok(()) => diagnostics,
+                Err(_) => {
+                    quarantine?;
+                    marker
+                }
+            };
             return Err(AppError::HealthCheckFailed {
                 app_id,
                 version,
@@ -767,6 +793,7 @@ impl Lifecycle {
         if artifact_exists(&staging)? {
             remove_path(&staging)?;
         }
+        remove_path(&marker)?;
         result?;
         Ok(UpgradeResult {
             app_id,
@@ -838,13 +865,12 @@ impl Lifecycle {
             }
             let source = self.verify_path(archive)?;
             let (copy, digest) = self.copy_verified(&source, expected, &staged)?;
-            let staged_config = stage_service_config(&paths.config, app_id, units)?;
+            let staged_config = stage_service_config(&paths.config, units)?;
             if journal.config_had_previous {
-                fs::rename(&journal.config_path, &journal.config_backup)
-                    .map_err(|e| AppError::io(&journal.config_path, e))?;
+                rename_config(&journal.config_path, &journal.config_backup)?;
             }
-            fs::rename(&staged_config, &journal.config_path)
-                .map_err(|e| AppError::io(&journal.config_path, e))?;
+            rename_config(&staged_config, &journal.config_path)?;
+            validate_generated_units(&journal.config_path, units)?;
             journal.persist(&journal_path, "config_switched")?;
             remove_path(&journal.old_archive.with_extension("committed"))?;
             remove_path(&journal.old_archive)?;
@@ -1198,6 +1224,13 @@ impl Lifecycle {
         Ok(recovered)
     }
 
+    fn validate_committed_config(&self, record: &AppRecord) -> Result<(), AppError> {
+        let active = self.verify_record(record)?;
+        let paths = paths_for_record(record);
+        let expected = authorized_services(&active, &paths)?;
+        validate_generated_units(&paths.config.join(".generated"), &expected)
+    }
+
     fn recover_install_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {
         let directory = self.root.join("Applications/.rongos-transactions");
         if !directory.is_dir() {
@@ -1264,6 +1297,7 @@ impl Lifecycle {
                 && current.version == journal.record.version
                 && current.digest == journal.record.digest
             {
+                self.validate_committed_config(current)?;
                 if artifact_exists(&journal.config_backup)? {
                     validate_recovery_artifact(&journal.config_backup, true)?;
                     remove_path(&journal.config_backup)?;
@@ -1426,7 +1460,7 @@ impl Lifecycle {
                 journal.config_had_previous,
             )?;
         } else {
-            self.verify_record(current)?;
+            self.validate_committed_config(current)?;
             // Publish proof of prior activation only after the registry commits.
             revalidate_registration_bundle(&journal.old_archive, old, &self.host_arch)?;
             make_tree_read_only(&journal.old_archive)?;
@@ -1611,23 +1645,82 @@ fn authorized_services(
         .collect()
 }
 
+fn sync_directory(path: &Path) -> Result<(), AppError> {
+    #[cfg(unix)]
+    fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| AppError::io(path, e))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+// The generated trees are siblings. Sync the renamed entry before recording
+// the new phase in the journal, which lives on a possibly different volume.
+fn rename_config(from: &Path, to: &Path) -> Result<(), AppError> {
+    let parent = to.parent().ok_or_else(|| AppError::InvalidField {
+        field: "generated_config".into(),
+        reason: "missing config parent".into(),
+    })?;
+    fs::rename(from, to).map_err(|e| AppError::io(to, e))?;
+    sync_directory(to)?;
+    sync_directory(parent)
+}
+
 fn stage_service_config(
     config_path: &Path,
-    _app_id: &str,
     units: &[(String, String)],
 ) -> Result<PathBuf, AppError> {
     fs::create_dir_all(config_path).map_err(|source| AppError::io(config_path, source))?;
     let staged = config_path.join(".generated.staging");
     remove_path(&staged)?;
-    fs::create_dir_all(&staged).map_err(|source| AppError::io(&staged, source))?;
-    for (name, unit) in units {
-        let path = staged.join(format!("{name}.service"));
-        if let Err(error) = fs::write(&path, unit).map_err(|source| AppError::io(&path, source)) {
-            remove_path(&staged)?;
-            return Err(error);
+    fs::create_dir(&staged).map_err(|source| AppError::io(&staged, source))?;
+    let result = (|| {
+        for (name, unit) in units {
+            write_durable(&staged.join(format!("{name}.service")), unit.as_bytes())?;
         }
+        // Empty service sets also require a durable directory.
+        sync_directory(&staged)?;
+        sync_directory(config_path)
+    })();
+    if let Err(error) = result {
+        remove_path(&staged)?;
+        return Err(error);
     }
     Ok(staged)
+}
+
+fn validate_generated_units(dir: &Path, units: &[(String, String)]) -> Result<(), AppError> {
+    validate_recovery_artifact(dir, true)?;
+    let mismatch = || AppError::InvalidField {
+        field: "generated_config".into(),
+        reason: "generated units differ from the active Bundle".into(),
+    };
+    let mut expected: std::collections::BTreeMap<_, _> = units
+        .iter()
+        .map(|(name, unit)| {
+            (
+                std::ffi::OsString::from(format!("{name}.service")),
+                unit.as_bytes(),
+            )
+        })
+        .collect();
+    for entry in fs::read_dir(dir).map_err(|e| AppError::io(dir, e))? {
+        let entry = entry.map_err(|e| AppError::io(dir, e))?;
+        let path = entry.path();
+        let bytes = expected.remove(&entry.file_name()).ok_or_else(mismatch)?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| AppError::io(&path, e))?;
+        if !meta.is_file()
+            || meta.len() != bytes.len() as u64
+            || fs::read(&path).map_err(|e| AppError::io(&path, e))? != bytes
+        {
+            return Err(mismatch());
+        }
+    }
+    if !expected.is_empty() {
+        return Err(mismatch());
+    }
+    Ok(())
 }
 
 fn restore_config(config: &Path, backup: &Path, had_config: bool) -> Result<(), AppError> {
@@ -1638,7 +1731,7 @@ fn restore_config(config: &Path, backup: &Path, had_config: bool) -> Result<(), 
         if artifact_exists(config)? {
             remove_path(config)?;
         }
-        fs::rename(backup, config).map_err(|source| AppError::io(config, source))?;
+        rename_config(backup, config)?;
     } else if artifact_exists(config)? {
         remove_path(config)?;
     }
@@ -1688,13 +1781,16 @@ fn write_health_diagnostics(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
     }
-    let contents = format!(
+    write_durable(path, health_diagnostics(status, stdout, stderr).as_bytes())
+}
+
+fn health_diagnostics(status: Option<i32>, stdout: &str, stderr: &str) -> String {
+    format!(
         "exit_status={}\nstdout={}\nstderr={}\n",
         status.map_or_else(|| "terminated".to_string(), |code| code.to_string()),
         stdout,
         stderr
-    );
-    fs::write(path, contents.as_bytes()).map_err(|source| AppError::io(path, source))
+    )
 }
 
 fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
@@ -1707,27 +1803,24 @@ fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
         std::process::id(),
         sequence
     ));
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temp)
+        .map_err(|source| AppError::io(&temp, source))?;
     let result = (|| {
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temp)
-            .map_err(|source| AppError::io(&temp, source))?;
         file.write_all(bytes)
             .map_err(|source| AppError::io(&temp, source))?;
         file.sync_all()
             .map_err(|source| AppError::io(&temp, source))?;
         fs::rename(&temp, path).map_err(|source| AppError::io(path, source))?;
-        #[cfg(unix)]
         if let Some(parent) = path.parent() {
-            fs::File::open(parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|e| AppError::io(parent, e))?;
+            sync_directory(parent)?;
         }
         Ok(())
     })();

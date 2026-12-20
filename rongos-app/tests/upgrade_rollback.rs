@@ -499,3 +499,126 @@ fn configuration_staging_failure_does_not_admit_incoming_archive() {
     make_writable(&root);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn committed_install_retains_backup_until_generated_config_matches() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let generated = record.config_path.join(".generated");
+    let backup = record.config_path.join(".generated.previous");
+    fs::rename(&generated, &backup).unwrap();
+    fs::write(backup.join("previous.service"), b"keep").unwrap();
+    let journal = root.join("Applications/.rongos-transactions/install-org.example.upgrade.json");
+    fs::write(
+        &journal,
+        serde_json::json!({
+            "record": &record, "phase":"config_switched", "config_path":&generated,
+            "config_backup":&backup, "config_had_previous":true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(lifecycle.list().is_err());
+    assert_eq!(fs::read(backup.join("previous.service")).unwrap(), b"keep");
+    assert!(journal.is_file());
+    fs::create_dir(&generated).unwrap();
+    fs::write(generated.join("unexpected.service"), b"extra").unwrap();
+    assert!(lifecycle.list().is_err());
+    assert!(backup.exists() && journal.exists());
+    fs::remove_file(generated.join("unexpected.service")).unwrap();
+    lifecycle.list().unwrap();
+    assert!(!backup.exists() && !journal.exists());
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn committed_version_recovery_checks_unit_bytes_before_discarding_backup() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let initial = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&initial.app_id).unwrap();
+    let old = lifecycle.record(&initial.app_id).unwrap();
+    let next = bundle(&root, "2.0.0", Some("service_declared"));
+    add_manifest_fields(
+        &next,
+        r#"<key>RongOSServices</key><array><dict><key>Name</key><string>worker</string><key>Executable</key><string>app</string></dict></array>"#,
+    );
+    lifecycle.upgrade(&next).unwrap();
+    let generated = old.config_path.join(".generated");
+    let unit = generated.join("worker.service");
+    let expected = fs::read(&unit).unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(fs::read_dir(&generated).unwrap().count(), 1);
+    let backup = old.config_path.join(".generated.previous");
+    fs::create_dir(&backup).unwrap();
+    fs::write(backup.join("old.service"), b"keep").unwrap();
+    let journal = root.join("Applications/.rongos-transactions/version-org.example.upgrade.json");
+    let versions = root.join("Applications/.rongos-versions/org.example.upgrade");
+    fs::write(&journal, serde_json::json!({
+        "record": &old, "phase":"config_switched", "incoming_archive":versions.join("2.0.0.app"),
+        "old_archive":versions.join("1.0.0.app"), "current_bundle":&old.bundle_path,
+        "config_path":&generated, "config_backup":&backup,"config_had_previous":true
+    }).to_string()).unwrap();
+    fs::write(&unit, b"truncated").unwrap();
+    assert!(lifecycle.list().is_err());
+    assert_eq!(fs::read(backup.join("old.service")).unwrap(), b"keep");
+    assert!(journal.is_file());
+    fs::write(&unit, &expected).unwrap();
+    assert_eq!(lifecycle.record(&old.app_id).unwrap().version, "2.0.0");
+    assert!(!journal.exists() && !backup.exists());
+    assert_eq!(fs::read(unit).unwrap(), expected);
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn staged_health_errors_keep_diagnostics_and_never_leave_unmarked_bundles() {
+    for (check, block_health, block_upgrade) in [
+        ("service_declared", false, false),
+        ("bundle_integrity", true, false),
+        ("service_declared", false, true),
+        ("bundle_integrity", true, true),
+    ] {
+        let root = root();
+        let lifecycle = Lifecycle::new(&root);
+        let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+        lifecycle.install(&record.app_id).unwrap();
+        let old = lifecycle.record(&record.app_id).unwrap();
+        // Directory collisions work even when the test runner has root privileges.
+        if block_health {
+            fs::create_dir(old.log_path.join("health-2.0.0.log")).unwrap();
+        }
+        if block_upgrade {
+            fs::create_dir(old.log_path.join("upgrade-2.0.0.log")).unwrap();
+        }
+        let result = lifecycle.upgrade(&bundle(&root, "2.0.0", Some(check)));
+        let Err(rongos_app::AppError::HealthCheckFailed { diagnostics, .. }) = result else {
+            panic!("expected a health failure, got {result:?}")
+        };
+        let details = fs::read_to_string(&diagnostics).unwrap();
+        assert!(details.contains("exit_status=") && details.contains("stderr="));
+        assert!(details.contains(if block_health {
+            "health check error"
+        } else {
+            "no declared service"
+        }));
+        let versions = root.join("Applications/.rongos-versions/org.example.upgrade");
+        assert!(!versions.join("2.0.0.app").exists());
+        for entry in fs::read_dir(&versions).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                assert!(path.with_extension("failed").is_file(), "unmarked {path:?}");
+            }
+        }
+        assert_eq!(lifecycle.record(&old.app_id).unwrap(), old);
+        assert!(matches!(
+            lifecycle.rollback(&old.app_id),
+            Err(rongos_app::AppError::NoRollbackVersion { .. })
+        ));
+        make_writable(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
