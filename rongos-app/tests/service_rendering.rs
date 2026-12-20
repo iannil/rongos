@@ -72,15 +72,25 @@ fn renders_a_hardened_service_with_explicit_application_paths() {
     assert!(unit.contains("NoNewPrivileges=yes"));
     assert!(unit.contains("PrivateTmp=yes"));
     assert!(unit.contains("ProtectSystem=strict"));
-    assert!(unit.contains("InaccessiblePaths=/Applications /etc/rongos/apps /var/lib/rongos/apps"));
-    assert!(unit.contains("/etc/rongos/secrets"));
-    assert!(unit.contains("/etc/rongos/secrets"));
+    for root in [
+        "Applications",
+        "etc/rongos",
+        "var/lib/rongos",
+        "var/cache/rongos",
+        "var/log/rongos",
+        "run/rongos",
+    ] {
+        assert!(unit.contains(&format!("TemporaryFileSystem=/srv/rongos/{root}:ro\n")));
+    }
     assert!(unit.contains(&format!(
         "BindReadOnlyPaths={}:{}",
         paths.bundle.display(),
         paths.runtime.join("bundle").display()
     )));
-    assert!(unit.contains(&format!("ReadOnlyPaths={}", paths.bundle.display())));
+    assert!(unit.contains(&format!(
+        "ReadOnlyPaths={}",
+        paths.runtime.join("bundle").display()
+    )));
     let writable_paths = unit
         .lines()
         .find(|line| line.starts_with("ReadWritePaths="))
@@ -127,7 +137,7 @@ fn gateway_capability_exposes_only_the_gateway_socket() {
         paths.runtime.display()
     )));
     assert!(unit.contains("RestrictAddressFamilies=AF_UNIX"));
-    assert!(unit.contains("InaccessiblePaths=/run/rongos"));
+    assert!(unit.contains("TemporaryFileSystem=/run/rongos:ro"));
     assert!(unit.contains(&format!(
         "BindReadOnlyPaths=/run/rongos/gateway.sock:{}/gateway.sock",
         paths.runtime.display()
@@ -203,4 +213,72 @@ fn rejects_root_and_shell_interpreter_services() {
         ),
     ]);
     assert!(ServiceUnit::render(&app, &shell_service, &paths).is_err());
+}
+
+#[test]
+fn shared_roots_are_masked_without_inaccessible_bind_ancestors() {
+    for gateway in [false, true] {
+        let mut app = manifest_with_capabilities(&[]);
+        if gateway {
+            app = manifest_with_capabilities(&[(
+                "network.gateway",
+                CapabilityAuthorization::GatewayOnly,
+            )]);
+        }
+        let paths = AppPaths::for_id(Path::new("/"), &app.id).unwrap();
+        let unit = ServiceUnit::render(&app, &service(&[]), &paths).unwrap();
+        let values = |key: &str| {
+            unit.lines()
+                .filter_map(|line| line.strip_prefix(key))
+                .flat_map(str::split_whitespace)
+                .collect::<Vec<_>>()
+        };
+        let hidden = values("InaccessiblePaths=");
+        let overlays = values("TemporaryFileSystem=");
+        for parent in [
+            "/Applications",
+            "/etc/rongos/apps",
+            "/var/lib/rongos/apps",
+            "/var/cache/rongos/apps",
+            "/var/log/rongos/apps",
+            "/run/rongos/apps",
+            "/etc/rongos/secrets",
+            "/var/lib/rongos/gateway",
+            "/var/log/rongos/gateway-audit.jsonl",
+        ] {
+            assert!(
+                overlays.iter().any(|mount| mount
+                    .strip_suffix(":ro")
+                    .is_some_and(|root| Path::new(parent).starts_with(root))),
+                "unmasked {parent}"
+            );
+        }
+        for bind in values("BindPaths=")
+            .into_iter()
+            .chain(values("BindReadOnlyPaths="))
+        {
+            for component in bind.split(':') {
+                assert!(
+                    !hidden
+                        .iter()
+                        .any(|root| Path::new(component).starts_with(root.trim_start_matches('-'))),
+                    "inaccessible {component}"
+                );
+            }
+        }
+        let writable = values("BindPaths=");
+        for own in [&paths.log, &paths.data, &paths.cache] {
+            assert!(writable.contains(&own.to_str().unwrap()));
+        }
+        assert_eq!(
+            writable.contains(&paths.runtime.to_str().unwrap()),
+            !gateway
+        );
+        assert!(!writable.contains(&paths.config.to_str().unwrap()));
+        assert!(values("BindReadOnlyPaths=").contains(&paths.config.to_str().unwrap()));
+        assert!(unit.contains(&format!(
+            "ExecStart={}/bundle/Contents/MacOS/app",
+            paths.runtime.display()
+        )));
+    }
 }

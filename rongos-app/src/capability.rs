@@ -158,6 +158,12 @@ impl CapabilityPolicy {
         Ok(Self { grants })
     }
 
+    // Manager policy approves automatic access only to the closed set of
+    // read operations. A Bundle cannot extend that set by naming a grant.
+    pub(crate) fn automatic_allowed(name: &CapabilityName) -> bool {
+        is_explicit_read_only(name.as_str())
+    }
+
     pub fn authorize(&self, capability: &str, approval: ApprovalContext) -> Result<(), AppError> {
         let name = CapabilityName::parse(capability)?;
         let Some(level) = self.grants.get(&name).copied() else {

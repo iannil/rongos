@@ -183,13 +183,7 @@ fn trusted_installation_context_allows_declared_automatic_capability() {
     let lifecycle = Lifecycle::new(&root);
     let record = lifecycle.register(&bundle_path).unwrap();
     assert!(lifecycle.install(&record.app_id).is_ok());
-    fs::create_dir_all(root.join("etc/rongos/app-approvals")).unwrap();
-    fs::write(
-        root.join("etc/rongos/app-approvals")
-            .join(format!("{}.json", record.app_id)),
-        serde_json::to_vec(&vec!["filesystem.read"]).unwrap(),
-    )
-    .unwrap();
+    assert!(!root.join("etc/rongos/app-approvals").exists());
     assert!(lifecycle.enable(&record.app_id).is_ok());
     cleanup(&root);
 }
@@ -1208,6 +1202,154 @@ fn interrupted_install_never_erases_new_user_files_or_replacement_directories() 
     fs::remove_file(data.join("user-data")).unwrap();
     lifecycle.list().unwrap();
     assert!(!journal.exists() && !data.exists());
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[test]
+fn manifest_cannot_self_approve_arbitrary_automatic_capabilities() {
+    for name in ["network.external", "deployment.apply", "unknown.read"] {
+        let root = root("automatic-denied");
+        let source = bundle(&root, "1.0.0", None);
+        add_manifest_fields(&source,&format!("<key>RongOSCapabilities</key><array><dict><key>name</key><string>{name}</string><key>authorization</key><string>automatic</string></dict></array>"));
+        let lifecycle = Lifecycle::new(&root);
+        let record = lifecycle.register(&source).unwrap();
+        lifecycle.install(&record.app_id).unwrap();
+        assert!(matches!(
+            lifecycle.enable(&record.app_id),
+            Err(rongos_app::AppError::CapabilityApprovalRequired { .. })
+        ));
+        assert!(!lifecycle.record(&record.app_id).unwrap().enabled);
+        make_writable(&root);
+        cleanup(&root);
+    }
+}
+
+#[test]
+fn registration_retry_quarantines_orphan_without_using_its_contents() {
+    let root = root("orphan-registration");
+    let source = bundle(&root, "1.0.0", None);
+    let orphan = root.join("Applications/.org.example.lifecycle.registering.app");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("partial"), b"incomplete").unwrap();
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&source).unwrap();
+    assert!(!orphan.exists());
+    assert!(!record.bundle_path.join("partial").exists());
+    lifecycle.verify(&record.app_id).unwrap();
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[test]
+fn startup_quarantines_orphan_incoming_before_rollback() {
+    let root = root("orphan-upgrade");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let versions = root
+        .join("Applications/.rongos-versions")
+        .join(&record.app_id);
+    let orphan = versions.join(".incoming-123-42.app");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("partial"), b"incomplete").unwrap();
+    let diagnostic = versions.join(".incoming-123-41.failed");
+    fs::create_dir(versions.join(".incoming-123-41.app")).unwrap();
+    fs::write(&diagnostic, b"retain").unwrap();
+    lifecycle.list().unwrap();
+    assert!(!orphan.exists() || orphan.with_extension("failed").is_file());
+    assert_eq!(fs::read(diagnostic).unwrap(), b"retain");
+    assert!(matches!(
+        lifecycle.rollback(&record.app_id),
+        Err(rongos_app::AppError::NoRollbackVersion { .. })
+    ));
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[test]
+fn concurrent_registration_is_serialized_across_apps_and_rejects_duplicates() {
+    let root = root("concurrent");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut threads = Vec::new();
+    for index in 0..8 {
+        let root = root.clone();
+        let path = bundle(&root, &format!("1.0.{index}"), None);
+        let info = path.join("Contents/Info.plist");
+        let id = format!("org.example.app{}", index % 4);
+        fs::write(
+            &info,
+            fs::read_to_string(&info)
+                .unwrap()
+                .replace("org.example.lifecycle", &id),
+        )
+        .unwrap();
+        let barrier = barrier.clone();
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            Lifecycle::new(root).register(&path)
+        }));
+    }
+    let results: Vec<_> = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 4);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(rongos_app::AppError::Duplicate { .. })))
+            .count(),
+        4
+    );
+    let lifecycle = Lifecycle::new(&root);
+    let records = lifecycle.list().unwrap();
+    assert_eq!(records.len(), 4);
+    for record in records {
+        lifecycle.verify(&record.app_id).unwrap();
+    }
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[test]
+fn cli_recovery_waits_for_the_app_lock_before_quarantining_an_incoming_copy() {
+    use std::time::{Duration, Instant};
+    let root = root("recovery-concurrency");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    let applications = root.join("Applications");
+    let locks = applications.join(".rongos-locks");
+    let app = fs::File::open(locks.join(format!("app-{}.lock", record.app_id))).unwrap();
+    let registry = fs::File::open(locks.join("registry.lock")).unwrap();
+    let orphan = applications
+        .join(".rongos-versions")
+        .join(&record.app_id)
+        .join(".incoming-12-0.app");
+    fs::create_dir_all(&orphan).unwrap();
+    app.lock().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rongos-app"))
+        .arg("--root")
+        .arg(&root)
+        .arg("list")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match registry.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => break,
+            Err(error) => panic!("{error}"),
+            Ok(()) => registry.unlock().unwrap(),
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline, "child did not reach recovery");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!orphan.with_extension("failed").exists());
+    app.unlock().unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(orphan.with_extension("failed").is_file());
     make_writable(&root);
     cleanup(&root);
 }

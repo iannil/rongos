@@ -277,6 +277,72 @@ impl InstallJournal {
     }
 }
 
+// The registry is shared by all apps and replaced by rename. Lock a stable
+// sibling namespace first, then the App ID. Never unlink live lock files.
+struct Transaction {
+    directory: PathBuf,
+    app: Option<(String, fs::File)>,
+    _registry: fs::File,
+}
+
+impl Transaction {
+    fn begin(root: &Path, app_id: Option<&str>) -> Result<Self, AppError> {
+        if let Some(id) = app_id {
+            crate::paths::validate_app_id(id)?;
+        }
+        let directory = root.join("Applications/.rongos-locks");
+        validate_transaction_roots(root, &directory)?;
+        fs::create_dir_all(&directory).map_err(|e| AppError::io(&directory, e))?;
+        validate_transaction_roots(root, &directory)?;
+        let mut tx = Self {
+            _registry: Self::lock(&directory.join("registry.lock"))?,
+            directory,
+            app: None,
+        };
+        if let Some(id) = app_id {
+            tx.app = Some((id.to_owned(), tx.lock_app(id)?));
+        }
+        Ok(tx)
+    }
+
+    fn lock(path: &Path) -> Result<fs::File, AppError> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path).map_err(|e| AppError::io(path, e))?;
+        if !file
+            .metadata()
+            .map_err(|e| AppError::io(path, e))?
+            .is_file()
+        {
+            return Err(AppError::InvalidField {
+                field: "transaction_lock".into(),
+                reason: "expected regular lock file".into(),
+            });
+        }
+        file.lock().map_err(|e| AppError::io(path, e))?;
+        Ok(file)
+    }
+
+    fn lock_app(&self, id: &str) -> Result<fs::File, AppError> {
+        crate::paths::validate_app_id(id)?;
+        Self::lock(&self.directory.join(format!("app-{id}.lock")))
+    }
+
+    fn recovery_lock(&self, id: &str) -> Result<Option<fs::File>, AppError> {
+        if self.app.as_ref().is_some_and(|(held, _)| held == id) {
+            return Ok(None);
+        }
+        self.lock_app(id).map(Some)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Lifecycle {
     root: PathBuf,
@@ -303,15 +369,19 @@ impl Lifecycle {
     }
 
     pub fn list(&self) -> Result<Vec<AppRecord>, AppError> {
-        Ok(self.load_registry()?.apps.into_values().collect())
+        let tx = Transaction::begin(&self.root, None)?;
+        Ok(self.load_registry(&tx)?.apps.into_values().collect())
     }
 
     pub fn record(&self, app_id: &str) -> Result<AppRecord, AppError> {
-        let registry = self.load_registry()?;
-        registry
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        self.record_locked(&tx, app_id)
+    }
+
+    fn record_locked(&self, tx: &Transaction, app_id: &str) -> Result<AppRecord, AppError> {
+        self.load_registry(tx)?
             .apps
-            .get(app_id)
-            .cloned()
+            .remove(app_id)
             .ok_or_else(|| AppError::UnknownApp {
                 app_id: app_id.to_string(),
             })
@@ -322,8 +392,9 @@ impl Lifecycle {
         let verified = bundle.verify(&self.host_arch)?;
         let app_id = verified.manifest.id.clone();
         let paths = AppPaths::for_id(&self.root, &app_id)?;
+        let tx = Transaction::begin(&self.root, Some(&app_id))?;
         validate_mutable_paths(&self.root, &paths)?;
-        let mut registry = self.load_registry()?;
+        let mut registry = self.load_registry(&tx)?;
         if registry.apps.contains_key(&app_id) || artifact_exists(&paths.bundle)? {
             return Err(AppError::Duplicate {
                 kind: "app",
@@ -455,7 +526,8 @@ impl Lifecycle {
     }
 
     pub fn verify(&self, app_id: &str) -> Result<VerifiedBundle, AppError> {
-        let record = self.record(app_id)?;
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        let record = self.record_locked(&tx, app_id)?;
         self.verify_record(&record)
     }
 
@@ -482,7 +554,8 @@ impl Lifecycle {
     }
 
     pub fn install(&self, app_id: &str) -> Result<(), AppError> {
-        let record = self.record(app_id)?;
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        let record = self.record_locked(&tx, app_id)?;
         let verified = self.verify_record(&record)?;
         if record.service_state == "removed" {
             return Err(AppError::NotInstalled {
@@ -575,40 +648,16 @@ impl Lifecycle {
     }
 
     pub fn enable(&self, app_id: &str) -> Result<(), AppError> {
-        let record = self.record(app_id)?;
-        ensure_installed(&record)?;
-        let verified = self.verify(app_id)?;
-        let digest = verified_bundle_digest(&verified)?;
-        if digest != record.digest {
-            return Err(AppError::InvalidField {
-                field: "digest".to_string(),
-                reason: "Bundle executable changed since registration".to_string(),
-            });
-        }
-        let _ =
-            verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
-        authorize_enabled_capabilities(&self.root, &record, &verified.manifest)?;
         self.update_state(app_id, true, "enabled")
     }
 
     pub fn disable(&self, app_id: &str) -> Result<(), AppError> {
-        let record = self.record(app_id)?;
-        ensure_installed(&record)?;
-        let mut registry = self.load_registry()?;
-        let current = registry
-            .apps
-            .get_mut(app_id)
-            .ok_or_else(|| AppError::UnknownApp {
-                app_id: app_id.to_string(),
-            })?;
-        current.enabled = false;
-        current.service_state = "disabled".to_string();
-        current.updated_at = now();
-        registry.save_atomic(&self.registry_path())
+        self.update_state(app_id, false, "disabled")
     }
 
     pub fn launch(&self, app_id: &str) -> Result<(), AppError> {
-        let record = self.record(app_id)?;
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        let record = self.record_locked(&tx, app_id)?;
         ensure_installed(&record)?;
         if !record.enabled {
             return Err(AppError::NotEnabled {
@@ -621,7 +670,8 @@ impl Lifecycle {
     }
 
     pub fn doctor(&self, app_id: &str) -> Result<(), AppError> {
-        let record = self.record(app_id)?;
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        let record = self.record_locked(&tx, app_id)?;
         ensure_installed(&record)?;
         let paths = paths_for_record(&record);
         validate_mutable_paths(&self.root, &paths)?;
@@ -653,7 +703,8 @@ impl Lifecycle {
     }
 
     pub fn stop(&self, app_id: &str) -> Result<(), AppError> {
-        let record = self.record(app_id)?;
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        let record = self.record_locked(&tx, app_id)?;
         ensure_installed(&record)?;
         Err(AppError::SupervisorUnavailable {
             app_id: app_id.to_string(),
@@ -661,7 +712,8 @@ impl Lifecycle {
     }
 
     pub fn remove(&self, app_id: &str) -> Result<(), AppError> {
-        let record = self.record(app_id)?;
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        let record = self.record_locked(&tx, app_id)?;
         let paths = paths_for_record(&record);
         validate_mutable_paths(&self.root, &paths)?;
         let versions = self.version_root(app_id);
@@ -785,7 +837,8 @@ impl Lifecycle {
         let incoming = Bundle::open(bundle_path)?;
         let verified = incoming.verify(&self.host_arch)?;
         let app_id = verified.manifest.id.clone();
-        let old = self.record(&app_id)?;
+        let tx = Transaction::begin(&self.root, Some(&app_id))?;
+        let old = self.record_locked(&tx, &app_id)?;
         ensure_installed(&old)?;
         let active = self.verify_record(&old)?;
         if old.version == verified.manifest.version {
@@ -808,11 +861,17 @@ impl Lifecycle {
         let version = verified.manifest.version.clone();
         let archive = versions.join(format!("{version}.app"));
         reject_existing_archive(&archive)?;
-        let staging = versions.join(format!(
-            ".incoming-{}-{}.app",
-            std::process::id(),
-            NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed)
-        ));
+        // Retain diagnostics even if a later process reuses the same PID.
+        let staging = loop {
+            let path = versions.join(format!(
+                ".incoming-{}-{}.app",
+                std::process::id(),
+                NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            if !artifact_exists(&path)? && !artifact_exists(&path.with_extension("failed"))? {
+                break path;
+            }
+        };
         let (copy, digest) = self.copy_verified(&verified, &input_digest, &staging)?;
         // Quarantine before checking. A crash, verification error or failed log
         // write must never leave an unmarked staging tree behind.
@@ -970,7 +1029,8 @@ impl Lifecycle {
     }
 
     pub fn rollback(&self, app_id: &str) -> Result<RollbackResult, AppError> {
-        let current = self.record(app_id)?;
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        let current = self.record_locked(&tx, app_id)?;
         ensure_installed(&current)?;
         self.verify_record(&current)?;
         let versions = self.version_root(app_id);
@@ -1040,26 +1100,102 @@ impl Lifecycle {
         })
     }
 
-    fn load_registry(&self) -> Result<AppRegistry, AppError> {
+    fn load_registry(&self, tx: &Transaction) -> Result<AppRegistry, AppError> {
         validate_transaction_roots(
             &self.root,
             &self.root.join("Applications/.rongos-transactions"),
         )?;
         let registry_path = self.registry_path();
         let mut registry = AppRegistry::load(&registry_path)?;
-        self.recover_registration_transactions(&mut registry)?;
-        if self.recover_removal_transactions(&mut registry)? {
+        self.recover_registration_transactions(tx, &mut registry)?;
+        if self.recover_removal_transactions(tx, &mut registry)? {
             registry.save_atomic(&registry_path)?;
         }
-        self.recover_version_transactions(&registry)?;
-        if self.recover_install_transactions(&mut registry)? {
+        self.recover_version_transactions(tx, &registry)?;
+        if self.recover_install_transactions(tx, &mut registry)? {
             registry.save_atomic(&registry_path)?;
         }
+        // Replay owned journals before looking for copies left by a crash
+        // before journal publication. The registry lock excludes live writers.
+        self.quarantine_orphans(tx)?;
         Ok(registry)
+    }
+
+    fn quarantine_orphans(&self, tx: &Transaction) -> Result<(), AppError> {
+        let applications = self.root.join("Applications");
+        for entry in fs::read_dir(&applications).map_err(|e| AppError::io(&applications, e))? {
+            let entry = entry.map_err(|e| AppError::io(&applications, e))?;
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix('.'))
+                .and_then(|s| s.strip_suffix(".registering.app"))
+            else {
+                continue;
+            };
+            if crate::paths::validate_app_id(id).is_err() {
+                continue;
+            }
+            let _lock = tx.recovery_lock(id)?;
+            let orphan = entry.path();
+            validate_recovery_artifact(&orphan, true)?;
+            // Never activate or recursively delete an unjournaled copy.
+            let quarantine = applications.join(format!(
+                ".{id}.registering-{}-{}.orphan",
+                std::process::id(),
+                NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            if artifact_exists(&quarantine)? {
+                return Err(AppError::Duplicate {
+                    kind: "quarantine",
+                    name: id.into(),
+                });
+            }
+            fs::rename(&orphan, &quarantine).map_err(|e| AppError::io(&orphan, e))?;
+            sync_directory(&applications)?;
+        }
+        let versions = applications.join(".rongos-versions");
+        validate_transaction_roots(&self.root, &versions)?;
+        if !artifact_exists(&versions)? {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&versions).map_err(|e| AppError::io(&versions, e))? {
+            let entry = entry.map_err(|e| AppError::io(&versions, e))?;
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .filter(|id| crate::paths::validate_app_id(id).is_ok())
+            else {
+                continue;
+            };
+            let dir = entry.path();
+            validate_transaction_roots(&self.root, &dir)?;
+            for candidate in fs::read_dir(&dir).map_err(|e| AppError::io(&dir, e))? {
+                let candidate = candidate.map_err(|e| AppError::io(&dir, e))?;
+                let name = candidate.file_name();
+                if !name
+                    .to_str()
+                    .is_some_and(|s| s.starts_with(".incoming-") && s.ends_with(".app"))
+                {
+                    continue;
+                }
+                let _lock = tx.recovery_lock(id)?;
+                let path = candidate.path();
+                validate_recovery_artifact(&path, true)?;
+                let marker = path.with_extension("failed");
+                if artifact_exists(&marker)? {
+                    validate_recovery_artifact(&marker, false)?;
+                } else if !artifact_exists(&path.with_extension("committed"))? {
+                    write_marker(&path)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn recover_registration_transactions(
         &self,
+        tx: &Transaction,
         registry: &mut AppRegistry,
     ) -> Result<(), AppError> {
         let directory = self.root.join("Applications/.rongos-transactions");
@@ -1083,6 +1219,7 @@ impl Lifecycle {
                     path: path.clone(),
                     source,
                 })?;
+            let _app_lock = tx.recovery_lock(&journal.record.app_id)?;
             crate::manifest::validate_version(&journal.record.version)?;
             let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
             validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
@@ -1162,7 +1299,11 @@ impl Lifecycle {
         Ok(())
     }
 
-    fn recover_removal_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {
+    fn recover_removal_transactions(
+        &self,
+        tx: &Transaction,
+        registry: &mut AppRegistry,
+    ) -> Result<bool, AppError> {
         let applications = self.root.join("Applications");
         if !applications.is_dir() {
             return Ok(false);
@@ -1185,6 +1326,7 @@ impl Lifecycle {
             if AppPaths::for_id(&self.root, app_id).is_err() {
                 continue;
             }
+            let _app_lock = tx.recovery_lock(app_id)?;
             let metadata =
                 fs::symlink_metadata(&path).map_err(|source| AppError::io(&path, source))?;
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -1330,7 +1472,11 @@ impl Lifecycle {
         Ok(active)
     }
 
-    fn recover_install_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {
+    fn recover_install_transactions(
+        &self,
+        tx: &Transaction,
+        registry: &mut AppRegistry,
+    ) -> Result<bool, AppError> {
         let directory = self.root.join("Applications/.rongos-transactions");
         if !directory.is_dir() {
             return Ok(false);
@@ -1353,6 +1499,7 @@ impl Lifecycle {
                     path: path.clone(),
                     source,
                 })?;
+            let _app_lock = tx.recovery_lock(&journal.record.app_id)?;
             crate::manifest::validate_version(&journal.record.version)?;
             let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
             validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
@@ -1425,7 +1572,11 @@ impl Lifecycle {
             .join(format!("version-{app_id}.json"))
     }
 
-    fn recover_version_transactions(&self, registry: &AppRegistry) -> Result<(), AppError> {
+    fn recover_version_transactions(
+        &self,
+        tx: &Transaction,
+        registry: &AppRegistry,
+    ) -> Result<(), AppError> {
         let directory = self.root.join("Applications/.rongos-transactions");
         if !directory.is_dir() {
             return Ok(());
@@ -1448,6 +1599,7 @@ impl Lifecycle {
                     path: journal_path.clone(),
                     source,
                 })?;
+            let _app_lock = tx.recovery_lock(&journal.record.app_id)?;
             crate::manifest::validate_version(&journal.record.version)?;
             let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
             validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
@@ -1582,15 +1734,19 @@ impl Lifecycle {
     }
 
     fn update_state(&self, app_id: &str, enabled: bool, state: &str) -> Result<(), AppError> {
-        let record = self.record(app_id)?;
-        ensure_installed(&record)?;
-        let mut registry = self.load_registry()?;
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        let mut registry = self.load_registry(&tx)?;
         let current = registry
             .apps
             .get_mut(app_id)
             .ok_or_else(|| AppError::UnknownApp {
                 app_id: app_id.to_string(),
             })?;
+        ensure_installed(current)?;
+        if enabled {
+            let verified = self.verify_record(current)?;
+            authorize_enabled_capabilities(&self.root, current, &verified.manifest)?;
+        }
         current.enabled = enabled;
         current.service_state = state.to_string();
         current.updated_at = now();
@@ -1631,14 +1787,23 @@ fn authorize_enabled_capabilities(
     manifest: &crate::manifest::AppManifest,
 ) -> Result<(), AppError> {
     let policy = CapabilityPolicy::from_manifest(manifest)?;
-    let approvals = load_approvals(root, &record.app_id)?;
+    let approvals = if manifest.capabilities.iter().any(|grant| {
+        matches!(
+            grant.authorization,
+            CapabilityAuthorization::AdminApproval | CapabilityAuthorization::GatewayOnly
+        )
+    }) {
+        load_approvals(root, &record.app_id)?
+    } else {
+        Default::default()
+    };
     for grant in &manifest.capabilities {
         let context = match grant.authorization {
             CapabilityAuthorization::Automatic => {
-                if !approvals.contains(grant.name.as_str()) {
+                if !CapabilityPolicy::automatic_allowed(&grant.name) {
                     return Err(AppError::CapabilityApprovalRequired {
                         capability: grant.name.to_string(),
-                        level: "automatic".to_string(),
+                        level: "automatic".into(),
                     });
                 }
                 ApprovalContext::automatic_approved()

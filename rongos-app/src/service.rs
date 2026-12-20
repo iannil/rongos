@@ -99,43 +99,37 @@ impl ServiceUnit {
                 reason: "network.gateway and network.external cannot be combined".to_string(),
             });
         }
-        let writable_paths = if gateway_only {
-            format!(
-                "{} {} {} {}",
-                paths.data.display(),
-                paths.config.display(),
-                paths.cache.display(),
-                paths.log.display()
-            )
-        } else {
-            format!(
-                "{} {} {} {} {}",
-                paths.data.display(),
-                paths.config.display(),
-                paths.cache.display(),
-                paths.log.display(),
-                paths.runtime.display()
-            )
-        };
-
-        let bind_paths = if gateway_only {
-            format!(
-                "{} {} {} {}",
-                paths.data.display(),
-                paths.config.display(),
-                paths.cache.display(),
-                paths.log.display()
-            )
-        } else {
-            format!(
-                "{} {} {} {} {}",
-                paths.data.display(),
-                paths.config.display(),
-                paths.cache.display(),
-                paths.log.display(),
-                paths.runtime.display()
-            )
-        };
+        // systemd resolves bind sources on the host. A read-only tmpfs can
+        // contain nested bind mounts, unlike an InaccessiblePaths mount.
+        let mut masked = vec![paths
+            .bundle
+            .parent()
+            .ok_or_else(|| AppError::NotDirectory(paths.bundle.clone()))?];
+        for path in [
+            &paths.config,
+            &paths.data,
+            &paths.cache,
+            &paths.log,
+            &paths.runtime,
+        ] {
+            let root = path
+                .ancestors()
+                .nth(2)
+                .ok_or_else(|| AppError::NotDirectory(path.clone()))?;
+            masked.push(root);
+        }
+        if gateway_only && !masked.contains(&Path::new("/run/rongos")) {
+            masked.push(Path::new("/run/rongos"));
+        }
+        let mut writable = vec![&paths.data, &paths.cache, &paths.log];
+        if !gateway_only {
+            writable.push(&paths.runtime);
+        }
+        let writable_paths = writable
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut exec_start = shell_quote(&executable_path);
         for argument in &arguments {
             exec_start.push(' ');
@@ -159,20 +153,19 @@ impl ServiceUnit {
         if let Some(group) = group {
             unit.push_str(&format!("Group={group}\n"));
         }
+        for root in masked {
+            unit.push_str(&format!("TemporaryFileSystem={}:ro\n", root.display()));
+        }
         unit.push_str(&format!(
-            "EnvironmentFile=-{}/service.env\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nInaccessiblePaths=/Applications /etc/rongos/apps /var/lib/rongos/apps /var/cache/rongos/apps /var/log/rongos/apps /run/rongos/apps /etc/rongos/secrets /var/lib/rongos/ledger /var/log/rongos/audit /var/lib/rongos/gateway /var/log/rongos/gateway-audit.jsonl\nBindPaths={bind_paths}\nBindReadOnlyPaths={}:{}\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
-            paths.config.display(),
-            paths.log.display(),
-            paths.runtime.display(),
-            paths.bundle.display(),
-            bundle_mount.display(),
-            bundle_mount.display(),
+            "EnvironmentFile=-{}/service.env\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nBindPaths={writable_paths}\nBindReadOnlyPaths={}\nBindReadOnlyPaths={}:{}\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
+            paths.config.display(), paths.log.display(), paths.runtime.display(),
+            paths.config.display(), paths.bundle.display(), bundle_mount.display(), bundle_mount.display(),
         ));
 
         if gateway_only {
             let gateway_destination = paths.runtime.join("gateway.sock");
             unit.push_str(&format!(
-                "Environment=RONGOS_GATEWAY_SOCKET={}\nRestrictAddressFamilies=AF_UNIX\nInaccessiblePaths=/run/rongos\nBindReadOnlyPaths={GATEWAY_SOCKET_SOURCE}:{}\n",
+                "Environment=RONGOS_GATEWAY_SOCKET={}\nRestrictAddressFamilies=AF_UNIX\nBindReadOnlyPaths={GATEWAY_SOCKET_SOURCE}:{}\n",
                 gateway_destination.display(),
                 gateway_destination.display()
             ));
