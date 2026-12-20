@@ -19,6 +19,10 @@ fn env_path(key: &str, default: &str) -> PathBuf {
 }
 
 fn lookup_gid(name: &str) -> Option<u32> {
+    // 最小 initramfs 里可能没有 /etc/group,getgrnam("root") 会返回空;POSIX 下 root 组恒为 GID 0。
+    if name == "root" {
+        return Some(0);
+    }
     let c = std::ffi::CString::new(name).ok()?;
     // SAFETY: getgrnam 返回的指针只在本次调用期间使用，这里只读取 gr_gid。
     unsafe {
