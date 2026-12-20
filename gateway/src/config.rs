@@ -99,6 +99,32 @@ pub fn default_model(provider: Provider) -> &'static str {
     }
 }
 
+/// 解析多模型别名表：`alias1=target1,alias2=target2`（如 `glm=glm-4.5,kimi=kimi-k2,deepseek=deepseek-chat`）。
+pub fn parse_model_aliases(spec: &str) -> Vec<(String, String)> {
+    spec.split(',')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() || v.is_empty() {
+                None
+            } else {
+                Some((k.to_string(), v.to_string()))
+            }
+        })
+        .collect()
+}
+
+/// 若 `name` 命中别名表则返回映射后的目标模型名，否则原样返回。
+pub fn resolve_model_alias(spec: &str, name: &str) -> String {
+    parse_model_aliases(spec)
+        .into_iter()
+        .rev()
+        .find(|(alias, _)| alias == name)
+        .map(|(_, target)| target)
+        .unwrap_or_else(|| name.to_string())
+}
+
 /// 装配一份 Config。`env` 只读进程环境;`file` 是 env 文件的内容(没有文件就传 `FileConfig::default()`)。
 pub fn load_from(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Config {
     // 路由三键:文件里有就用文件,没有才看环境变量(L2-10)
@@ -109,7 +135,11 @@ pub fn load_from(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Con
     let provider = env_first("RONGOS_LLM_PROVIDER").map(|s| Provider::from_env_str(&s)).unwrap_or(Provider::Anthropic);
     let upstream_set = env_first("RONGOS_LLM_UPSTREAM");
     let upstream_url = upstream_set.clone().unwrap_or_else(|| default_upstream(provider).to_string());
-    let model = env_first("RONGOS_LLM_MODEL").unwrap_or_else(|| default_model(provider).to_string());
+    let raw_model = env_first("RONGOS_LLM_MODEL").unwrap_or_else(|| default_model(provider).to_string());
+    let model = match env_first("RONGOS_LLM_MODEL_ALIASES") {
+        Some(spec) => resolve_model_alias(&spec, &raw_model),
+        None => raw_model,
+    };
     let api_key = env_first("RONGOS_LLM_KEY_FILE")
         .and_then(|p| read_key_file(&p))
         .or_else(|| env_first("RONGOS_ANTHROPIC_KEY_FILE").and_then(|p| read_key_file(&p)))
@@ -291,5 +321,18 @@ mod tests {
         // 只有 RONGOS_ANTHROPIC_KEY 时也能从文件拿到
         let c3 = load_from(&FileConfig::parse("RONGOS_ANTHROPIC_KEY=file-anthropic\n"), &env_of(&[]));
         assert_eq!(c3.api_key.as_deref(), Some("file-anthropic"));
+    }
+
+    #[test]
+    fn model_aliases_resolve_configured_names() {
+        let env = env_of(&[
+            ("RONGOS_LLM_PROVIDER", "openai"),
+            ("RONGOS_LLM_MODEL", "glm"),
+            ("RONGOS_LLM_MODEL_ALIASES", "glm=glm-4.5,kimi=kimi-k2, bad , deepseek=deepseek-chat"),
+        ]);
+        let c = load_from(&FileConfig::default(), &env);
+        assert_eq!(c.model, "glm-4.5");
+        assert_eq!(resolve_model_alias("glm=glm-4.5,kimi=kimi-k2", "kimi"), "kimi-k2");
+        assert_eq!(resolve_model_alias("glm=glm-4.5", "deepseek-chat"), "deepseek-chat");
     }
 }

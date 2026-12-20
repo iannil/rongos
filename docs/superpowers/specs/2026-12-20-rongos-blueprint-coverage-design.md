@@ -84,6 +84,6 @@ assets = []
 
 ## 4. 国产化与外部基础设施适配边界
 
-- **国产化自主可控**：`rongos` 双架构（`x86_64` / `aarch64`）静态 musl 构建已具备迁移基础；下一步新增 `openEuler 24.03` 用户态验证与 `loongarch64`（鲲鹏/飞腾/龙芯 + 麒麟/统信）适配矩阵。
+- **国产化自主可控**：`rongos` 双架构（`x86_64` / `aarch64`）静态 musl 构建已具备迁移基础；`openEuler 24.03`（`arm64`，OrbStack VM，`task-680`）已实测通过 `rongos-1.0.0-1.aarch64.rpm` 与 `rongos-factory-1.0.0-1.aarch64.rpm` 安装、全部 5 个加固 systemd 服务拉起、`rongos-model status` 与 `:9108/:9109 /healthz` 验收。下一步补充 `loongarch64`（鲲鹏/飞腾/龙芯 + 麒麟/统信）实机适配矩阵。
 - **分布式调度（`rongos-clusterd`）**：若需多机 `Connect` / `Runtime Registry` / `Team Router`，作为可选上层集群控制面通过 mTLS 纳管多台单机 `rongos` 节点。
 - **外部系统适配（L5）**：CECSTACK V5、CeaEdge、K8s、SDN/NFV、SSO/OIDC、军用地图/通讯、IDE 插件与低代码画布均为外部独立组件，通过标准 REST / gRPC / MCP 与 `factoryd` 和 `gateway` 集成。
