@@ -91,7 +91,7 @@ struct InstallJournal {
     create_environment: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct DirectoryMetadata {
     #[cfg(unix)]
     uid: u32,
@@ -115,6 +115,25 @@ fn mutable_directories(paths: &AppPaths) -> [(&'static str, &Path); 5] {
         ("log", &paths.log),
         ("runtime", &paths.runtime),
     ]
+}
+
+// Derive journal keys from the managed layout, never deletion paths from the
+// journal. Sorted paths place each ancestor before its children.
+fn install_directories<'a>(root: &Path, paths: &'a AppPaths) -> Vec<(String, &'a Path)> {
+    let mut directories = std::collections::BTreeMap::new();
+    for (key, leaf) in mutable_directories(paths) {
+        for parent in leaf.ancestors().skip(1).take_while(|p| *p != root) {
+            let relative = parent
+                .strip_prefix(root)
+                .expect("managed ancestor inside root");
+            directories.insert(parent, format!("parent:{}", relative.display()));
+        }
+        directories.insert(leaf, key.to_owned());
+    }
+    directories
+        .into_iter()
+        .map(|(path, key)| (key, path))
+        .collect()
 }
 
 impl DirectoryMetadata {
@@ -207,40 +226,48 @@ impl InstallJournal {
         write_durable(path, &bytes)
     }
 
-    fn create_missing(&mut self, paths: &AppPaths, journal_path: &Path) -> Result<(), AppError> {
-        for (key, path) in mutable_directories(paths) {
-            if !self.created_paths.contains(key) {
+    fn create_missing(
+        &mut self,
+        root: &Path,
+        paths: &AppPaths,
+        journal_path: &Path,
+    ) -> Result<(), AppError> {
+        for (key, path) in install_directories(root, paths) {
+            if !self.created_paths.contains(&key) {
                 continue;
             }
-            let parent = path.parent().expect("managed directory has a parent");
-            fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-            if let Err(error) = create_private_directory(path) {
-                // An exclusive mkdir that lost a race did not create this leaf.
-                self.created_paths.remove(key);
+            let result = if key.starts_with("parent:") {
+                fs::create_dir(path).map_err(|e| AppError::io(path, e))
+            } else {
+                create_private_directory(path)
+            };
+            if let Err(error) = result {
+                self.created_paths.remove(&key);
                 return Err(error);
             }
             self.created_metadata
-                .insert(key.into(), DirectoryMetadata::capture(path)?);
+                .insert(key, DirectoryMetadata::capture(path)?);
             self.persist(journal_path, "prepared")?;
-            sync_directory(parent)?;
+            sync_directory(path)?;
+            sync_directory(path.parent().expect("managed directory has a parent"))?;
         }
         Ok(())
     }
 
     fn undo(&mut self, root: &Path, paths: &AppPaths, journal_path: &Path) -> Result<(), AppError> {
         validate_mutable_paths(root, paths)?;
-        for (key, path) in mutable_directories(paths) {
-            if !self.created_paths.contains(key) {
+        for (key, path) in install_directories(root, paths) {
+            if !self.created_paths.contains(&key) {
                 continue;
             }
-            if self.original_metadata.contains_key(key) {
+            if self.original_metadata.contains_key(&key) {
                 return Err(AppError::InvalidField {
                     field: "install_journal".into(),
                     reason: "conflicting original and created directories".into(),
                 });
             }
             #[cfg(unix)]
-            if let Some(saved) = self.created_metadata.get(key) {
+            if let Some(saved) = self.created_metadata.get(&key) {
                 if artifact_exists(path)? {
                     let found = DirectoryMetadata::capture(path)?;
                     if (saved.dev, saved.ino) != (found.dev, found.ino) {
@@ -293,12 +320,21 @@ impl InstallJournal {
                 saved.restore(path)?;
             }
         }
-        // Only empty app leaves may be removed. Preserve user files and the
-        // recovery journal on conflicts, even for newly created directories.
-        for (key, path) in mutable_directories(paths).into_iter().rev() {
-            if self.created_paths.contains(key) && artifact_exists(path)? {
-                fs::remove_dir(path).map_err(|e| AppError::io(path, e))?;
-                sync_directory(path.parent().expect("managed directory has a parent"))?;
+        // Never recurse into user files or remove a now-shared ancestor.
+        for (key, path) in install_directories(root, paths).into_iter().rev() {
+            if self.created_paths.contains(&key) && artifact_exists(path)? {
+                match fs::remove_dir(path) {
+                    Ok(()) => {
+                        sync_directory(path.parent().expect("managed directory has a parent"))?
+                    }
+                    Err(e)
+                        if key.starts_with("parent:")
+                            && e.kind() == std::io::ErrorKind::DirectoryNotEmpty =>
+                    {
+                        continue
+                    }
+                    Err(e) => return Err(AppError::io(path, e)),
+                }
             }
         }
         Ok(())
@@ -439,7 +475,21 @@ impl Lifecycle {
         let register_journal = directory.join(format!("register-{app_id}.json"));
         let registry_path = self.registry_path();
         if let Some(parent) = registry_path.parent() {
-            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
+            // The registry itself shares the data hierarchy. The install journal
+            // must not own these directories, but their names must be durable.
+            let mut directory = self.root.clone();
+            for part in parent
+                .strip_prefix(&self.root)
+                .expect("registry within root")
+            {
+                let child = directory.join(part);
+                if !artifact_exists(&child)? {
+                    fs::create_dir(&child).map_err(|e| AppError::io(&child, e))?;
+                }
+                validate_existing_directory("registry_path", &child)?;
+                sync_directory(&directory)?;
+                directory = child;
+            }
         }
         let signature_status =
             verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
@@ -615,17 +665,19 @@ impl Lifecycle {
         let directory = self.root.join("Applications/.rongos-transactions");
         fs::create_dir_all(&directory).map_err(|e| AppError::io(&directory, e))?;
         let journal_path = directory.join(format!("install-{app_id}.json"));
+        let mut created_paths = std::collections::BTreeSet::new();
+        for (key, path) in install_directories(&self.root, &paths) {
+            if !artifact_exists(path)? {
+                created_paths.insert(key);
+            }
+        }
         let mut journal = InstallJournal {
             record,
             config_path: generated_config.clone(),
             config_backup: config_backup.clone(),
             config_had_previous: had_config,
             phase: String::new(),
-            created_paths: mutable_directories(&paths)
-                .into_iter()
-                .filter(|(key, _)| !original_metadata.contains_key(*key))
-                .map(|(key, _)| key.to_owned())
-                .collect(),
+            created_paths,
             created_metadata: Default::default(),
             create_environment,
             original_metadata,
@@ -633,7 +685,7 @@ impl Lifecycle {
         // Publish the complete creation plan before even the first mkdir.
         journal.persist(&journal_path, "prepared")?;
         let result = (|| {
-            journal.create_missing(&paths, &journal_path)?;
+            journal.create_missing(&self.root, &paths, &journal_path)?;
             let staged = stage_service_config(&paths.config, &service_units)?;
             let mut registry = AppRegistry::load(&self.registry_path())?;
             let current = registry
@@ -649,7 +701,7 @@ impl Lifecycle {
             rename_config(&staged, &generated_config)?;
             validate_generated_units(&generated_config, &service_units)?;
             journal.persist(&journal_path, "config_switched")?;
-            prepare_mutable_directories(&paths, &verified.manifest, &journal)?;
+            check_mutable_directories(&paths, &verified.manifest, Some(&journal))?;
             if journal.create_environment {
                 create_environment_file(&paths.config)?;
             }
@@ -675,8 +727,8 @@ impl Lifecycle {
             return Err(error);
         }
         validate_generated_units(&generated_config, &service_units)?;
-        remove_path(&config_backup)?;
-        remove_path(&journal_path)?;
+        remove_durable(&config_backup)?;
+        remove_durable(&journal_path)?;
         Ok(())
     }
 
@@ -701,6 +753,7 @@ impl Lifecycle {
             });
         }
         let verified = self.validate_committed_config(&record)?;
+        check_mutable_directories(&paths_for_record(&record), &verified.manifest, None)?;
         let manifest = &verified.manifest;
         authorize_enabled_capabilities(&self.root, &record, manifest)?;
         let policy = CapabilityPolicy::from_manifest(manifest)?;
@@ -739,13 +792,8 @@ impl Lifecycle {
         ensure_installed(&record)?;
         let paths = paths_for_record(&record);
         validate_mutable_paths(&self.root, &paths)?;
-        for (_, path) in mutable_directories(&paths) {
-            let metadata = fs::symlink_metadata(path).map_err(|e| AppError::io(path, e))?;
-            if !metadata.is_dir() {
-                return Err(AppError::NotDirectory(path.to_owned()));
-            }
-        }
         let verified = self.validate_committed_config(&record)?;
+        check_mutable_directories(&paths, &verified.manifest, None)?;
         let passed = health_check_at(
             &record.bundle_path,
             &verified.manifest,
@@ -926,6 +974,7 @@ impl Lifecycle {
         validate_mutable_paths(&self.root, &paths)?;
         authorized_services(&active, &paths)?;
         if old.enabled {
+            check_mutable_directories(&paths, &verified.manifest, None)?;
             authorize_enabled_capabilities(&self.root, &old, &verified.manifest)?;
         }
         let input_digest = verified_bundle_digest(&verified)?;
@@ -1160,6 +1209,7 @@ impl Lifecycle {
             })?;
         let paths = paths_for_record(&current);
         if current.enabled {
+            check_mutable_directories(&paths, &previous_verified.manifest, None)?;
             authorize_enabled_capabilities(&self.root, &current, &previous_verified.manifest)?;
         }
         validate_mutable_paths(&self.root, &paths)?;
@@ -1625,11 +1675,14 @@ impl Lifecycle {
                 let verified = self.verify_record(current)?;
                 validate_mutable_paths(&self.root, &expected_paths)?;
                 validate_manager_config(&self.root, &expected_paths.config, false)?;
-                prepare_mutable_directories(&expected_paths, &verified.manifest, &journal)?;
+                check_mutable_directories(&expected_paths, &verified.manifest, Some(&journal))?;
                 self.validate_committed_config(current)?;
+                // Retry the parent barrier if the previous unlink succeeded
+                // but its sync did not. Never retire the journal before it.
+                sync_directory(&expected_paths.config)?;
                 if artifact_exists(&journal.config_backup)? {
                     validate_recovery_artifact(&journal.config_backup, true)?;
-                    remove_path(&journal.config_backup)?;
+                    remove_durable(&journal.config_backup)?;
                 }
             } else {
                 return Err(AppError::InvalidField {
@@ -1637,8 +1690,8 @@ impl Lifecycle {
                     reason: "registry changed during install".into(),
                 });
             }
-            remove_path(&expected_paths.config.join(".generated.staging"))?;
-            remove_path(&path)?;
+            remove_durable(&expected_paths.config.join(".generated.staging"))?;
+            remove_durable(&path)?;
             changed = true;
         }
         Ok(changed)
@@ -1834,6 +1887,7 @@ impl Lifecycle {
         ensure_installed(current)?;
         if enabled {
             let verified = self.validate_committed_config(current)?;
+            check_mutable_directories(&paths_for_record(current), &verified.manifest, None)?;
             authorize_enabled_capabilities(&self.root, current, &verified.manifest)?;
         }
         current.enabled = enabled;
@@ -2054,7 +2108,7 @@ fn stage_service_config(
     config_path: &Path,
     units: &[(String, String)],
 ) -> Result<PathBuf, AppError> {
-    fs::create_dir_all(config_path).map_err(|source| AppError::io(config_path, source))?;
+    validate_recovery_artifact(config_path, true)?;
     let staged = config_path.join(".generated.staging");
     remove_path(&staged)?;
     create_private_directory(&staged)?;
@@ -2170,7 +2224,7 @@ fn write_health_diagnostics(
     stderr: &str,
 ) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
+        validate_recovery_artifact(parent, true)?;
     }
     write_durable(path, health_diagnostics(status, stdout, stderr).as_bytes())
 }
@@ -2572,6 +2626,77 @@ fn create_environment_file(config: &Path) -> Result<(), AppError> {
 }
 
 #[cfg(unix)]
+fn validate_service_groups(
+    primary: u32,
+    explicit: Option<u32>,
+    groups: &[u32],
+) -> Result<(), AppError> {
+    if primary == 0
+        || explicit.is_some_and(|gid| gid != primary)
+        || groups.is_empty()
+        || groups.iter().any(|gid| *gid != primary)
+    {
+        return Err(config_error(
+            "a service needs a non-root primary group and no additional memberships",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn group_id(name: &str) -> Result<u32, AppError> {
+    if let Ok(gid) = name.parse::<u32>() {
+        return Ok(gid);
+    }
+    let name = std::ffi::CString::new(name).map_err(|_| config_error("invalid group"))?;
+    let mut storage = vec![0u8; 16384];
+    let mut group = std::mem::MaybeUninit::<libc::group>::uninit();
+    let mut result = std::ptr::null_mut();
+    // NSS writes into the caller-owned group and storage until this call returns.
+    let status = unsafe {
+        libc::getgrnam_r(
+            name.as_ptr(),
+            group.as_mut_ptr(),
+            storage.as_mut_ptr().cast(),
+            storage.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return Err(config_error("unknown service group"));
+    }
+    Ok(unsafe { group.assume_init() }.gr_gid)
+}
+
+#[cfg(unix)]
+fn account_groups(user: &std::ffi::CStr, primary: u32) -> Result<Vec<u32>, AppError> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        // Darwin uses signed int for gids in getgrouplist. Reject overflow,
+        // lookup errors and truncated results rather than trusting a subset.
+        let mut groups = [0; 64];
+        let mut count = groups.len() as libc::c_int;
+        let primary = primary
+            .try_into()
+            .map_err(|_| config_error("invalid primary group"))?;
+        let result =
+            unsafe { libc::getgrouplist(user.as_ptr(), primary, groups.as_mut_ptr(), &mut count) };
+        if result < 0 || count <= 0 || count as usize > groups.len() {
+            return Err(config_error("cannot determine all service groups"));
+        }
+        Ok(groups[..count as usize]
+            .iter()
+            .map(|&gid| gid as u32)
+            .collect())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (user, primary);
+        Err(config_error("cannot check service groups on this platform"))
+    }
+}
+
+#[cfg(unix)]
 fn service_owner(manifest: &crate::manifest::AppManifest) -> Result<(u32, u32), AppError> {
     let service_user = manifest.services.first().and_then(|service| {
         service
@@ -2609,13 +2734,26 @@ fn service_owner(manifest: &crate::manifest::AppManifest) -> Result<(u32, u32), 
             "service identity must differ from the manager and root",
         ));
     }
+    let groups = account_groups(&user, passwd.pw_gid)?;
+    for service in &manifest.services {
+        let explicit = service
+            .properties
+            .get("group")
+            .or_else(|| service.properties.get("Group"))
+            .and_then(|value| value.as_string())
+            .map(group_id)
+            .transpose()?;
+        validate_service_groups(passwd.pw_gid, explicit, &groups)?;
+    }
     Ok((passwd.pw_uid, passwd.pw_gid))
 }
 
-fn prepare_mutable_directories(
+// Install and committed replay may repair metadata only under their durable
+// journal. Doctor and enable compare the identical policy without mutation.
+fn check_mutable_directories(
     paths: &AppPaths,
     manifest: &crate::manifest::AppManifest,
-    journal: &InstallJournal,
+    repair: Option<&InstallJournal>,
 ) -> Result<(), AppError> {
     #[cfg(unix)]
     let owner = service_owner(manifest)?;
@@ -2624,14 +2762,16 @@ fn prepare_mutable_directories(
         return Err(config_error("service ownership is unavailable"));
     }
     for (key, path) in mutable_directories(paths) {
-        let mut expected = DirectoryMetadata::capture(path)?;
+        let actual = DirectoryMetadata::capture(path)?;
+        let mut expected = actual.clone();
         #[cfg(unix)]
         {
-            if let Some(saved) = journal
-                .original_metadata
-                .get(key)
-                .or_else(|| journal.created_metadata.get(key))
-            {
+            if let Some(saved) = repair.and_then(|journal| {
+                journal
+                    .original_metadata
+                    .get(key)
+                    .or_else(|| journal.created_metadata.get(key))
+            }) {
                 if (saved.dev, saved.ino) != (expected.dev, expected.ino) {
                     return Err(config_error(
                         "refusing to change a replaced application directory",
@@ -2642,8 +2782,11 @@ fn prepare_mutable_directories(
             // owns config, generated units and EnvironmentFile throughout.
             if key != "config" {
                 (expected.uid, expected.gid) = owner;
-            } else if expected.uid != unsafe { libc::geteuid() } {
-                return Err(config_error("config directory is not manager-owned"));
+            } else {
+                if actual.uid != unsafe { libc::geteuid() } {
+                    return Err(config_error("config directory is not manager-owned"));
+                }
+                expected.gid = unsafe { libc::getegid() };
             }
             expected.mode = 0o700;
         }
@@ -2651,7 +2794,14 @@ fn prepare_mutable_directories(
         {
             expected.readonly = false;
         }
-        expected.restore(path)?;
+        if repair.is_some() {
+            expected.restore(path)?;
+        } else if expected != actual {
+            return Err(AppError::InvalidField {
+                field: format!("{key}_path"),
+                reason: "unexpected application directory owner, group or mode".into(),
+            });
+        }
     }
     Ok(())
 }
@@ -2918,6 +3068,39 @@ mod tests {
         )
         .unwrap();
         (root, input)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_cleanup_reports_parent_sync_failure_after_removing_the_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _) = source_bundle();
+        let config = root.join("config");
+        let backup = config.join(".generated.previous");
+        fs::create_dir_all(&backup).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o300)).unwrap();
+        let can_open = fs::File::open(&config).is_ok();
+        let result = remove_durable(&backup);
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!backup.exists());
+        if can_open {
+            result.unwrap();
+        } else {
+            assert!(matches!(result,Err(AppError::Io{path,..}) if path == config));
+        }
+        remove_path(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_groups_must_be_nonzero_and_isolated() {
+        assert!(validate_service_groups(0, None, &[0]).is_err());
+        assert!(validate_service_groups(501, Some(0), &[501]).is_err());
+        assert!(validate_service_groups(501, Some(502), &[501]).is_err());
+        assert!(validate_service_groups(501, None, &[501, 0]).is_err());
+        assert!(validate_service_groups(501, None, &[501, 42]).is_err());
+        validate_service_groups(501, Some(501), &[501]).unwrap();
+        validate_service_groups(501, None, &[501, 501]).unwrap();
     }
 
     #[cfg(unix)]

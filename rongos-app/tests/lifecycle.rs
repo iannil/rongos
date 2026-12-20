@@ -1560,3 +1560,118 @@ fn committed_install_rechecks_private_modes_and_keeps_journal_on_unsafe_env() {
     make_writable(&root);
     cleanup(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn doctor_reports_directory_mode_drift_without_repairing_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = root("doctor-modes");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle
+        .register(&bundle(&root, "1.0.0", Some("bundle_integrity")))
+        .unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    for dir in [
+        &record.data_path,
+        &record.config_path,
+        &record.cache_path,
+        &record.log_path,
+        &record.runtime_path,
+    ] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(
+            lifecycle.doctor(&record.app_id).is_err(),
+            "{}",
+            dir.display()
+        );
+        assert_eq!(fs::metadata(dir).unwrap().mode() & 0o7777, 0o750);
+        assert!(!record.log_path.join("health-1.0.0.log").exists());
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    lifecycle.doctor(&record.app_id).unwrap();
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_install_only_removes_new_empty_shared_ancestors() {
+    let root = root("creation-ancestors");
+    let lifecycle = Lifecycle::new(&root);
+    let input = bundle(&root, "1.0.0", None);
+    add_manifest_fields(
+        &input,
+        r#"<key>RongOSServices</key><array><dict><key>Name</key><string>worker</string><key>User</key><string>unprovisioned-rongos-fixture</string></dict></array>"#,
+    );
+    let record = lifecycle.register(&input).unwrap();
+    fs::create_dir_all(root.join("var/cache")).unwrap();
+    assert!(lifecycle.install(&record.app_id).is_err());
+    assert!(root.join("var/cache").is_dir());
+    assert!(lifecycle.registry_path().is_file());
+    for dir in ["etc", "run", "var/cache/rongos", "var/log"] {
+        assert!(!root.join(dir).exists(), "{dir}");
+    }
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[test]
+fn replay_prunes_partially_created_empty_ancestors_but_keeps_shared_ones() {
+    let root = root("ancestor-crash");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    let journal = root.join(format!(
+        "Applications/.rongos-transactions/install-{}.json",
+        record.app_id
+    ));
+    fs::create_dir_all(root.join("etc/rongos/apps")).unwrap();
+    fs::create_dir_all(root.join("var/log/rongos/apps")).unwrap();
+    fs::write(root.join("etc/rongos/keep"), b"shared").unwrap();
+    fs::write(&journal,serde_json::json!({
+        "record":&record,"phase":"prepared","config_path":record.config_path.join(".generated"),
+        "config_backup":record.config_path.join(".generated.previous"),"config_had_previous":false,
+        "created_paths":["parent:etc","parent:etc/rongos","parent:etc/rongos/apps","parent:var/log","parent:var/log/rongos","parent:var/log/rongos/apps","config","log"]
+    }).to_string()).unwrap();
+    assert_eq!(lifecycle.record(&record.app_id).unwrap(), record);
+    assert!(!root.join("var/log").exists());
+    assert!(!root.join("etc/rongos/apps").exists());
+    assert_eq!(fs::read(root.join("etc/rongos/keep")).unwrap(), b"shared");
+    assert!(!journal.exists());
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn install_stops_before_registry_commit_on_intermediate_directory_sync_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = root("ancestor-sync");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    let parent = root.join("var/cache");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+    let can_open = fs::File::open(&parent).is_ok();
+    let result = lifecycle.install(&record.app_id);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    if can_open {
+        result.unwrap();
+    } else {
+        assert!(matches!(result, Err(rongos_app::AppError::Io {path, ..}) if path == parent));
+        let registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
+        assert_eq!(registry.apps[&record.app_id], record);
+        let journal = root.join(format!(
+            "Applications/.rongos-transactions/install-{}.json",
+            record.app_id
+        ));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert!(saved["created_metadata"]["parent:var/cache/rongos"].is_object());
+        lifecycle.list().unwrap();
+        assert!(!journal.exists());
+        assert!(!parent.join("rongos").exists());
+        assert!(parent.is_dir());
+    }
+    make_writable(&root);
+    cleanup(&root);
+}

@@ -65,6 +65,15 @@ impl ServiceUnit {
             validate_command_token("service.arguments", argument)?;
         }
 
+        if service.properties.keys().any(|key| {
+            key.replace(['_', '-'], "")
+                .eq_ignore_ascii_case("SupplementaryGroups")
+        }) {
+            return Err(AppError::InvalidField {
+                field: "service.group".into(),
+                reason: "services cannot request additional group memberships".into(),
+            });
+        }
         let user = property_string(service, &["user", "User"])?
             .unwrap_or_else(|| "rongos-agent".to_string());
         if is_root_user(&user) {
@@ -153,6 +162,9 @@ impl ServiceUnit {
         if let Some(group) = group {
             unit.push_str(&format!("Group={group}\n"));
         }
+        // Reset inherited unit declarations. The lifecycle also validates the
+        // account database: this directive alone does not clear NSS groups.
+        unit.push_str("SupplementaryGroups=\n");
         for root in masked {
             unit.push_str(&format!("TemporaryFileSystem={}:ro\n", root.display()));
         }
@@ -289,7 +301,7 @@ fn is_shell_interpreter(name: &str) -> bool {
 }
 
 fn is_root_user(value: &str) -> bool {
-    value.eq_ignore_ascii_case("root") || value.trim().parse::<u64>().ok() == Some(0)
+    value.trim().eq_ignore_ascii_case("root") || value.trim().parse::<u64>().ok() == Some(0)
 }
 
 fn validate_value(field: &str, value: &str) -> Result<(), AppError> {

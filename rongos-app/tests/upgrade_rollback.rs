@@ -705,21 +705,27 @@ fn doctor_rejects_missing_extra_and_altered_generated_units_before_health() {
     let next = bundle(&root, "2.0.0", Some("service_declared"));
     add_manifest_fields(
         &next,
-        r#"<key>RongOSServices</key><array><dict><key>Name</key><string>worker</string><key>Executable</key><string>app</string></dict></array>"#,
+        r#"<key>RongOSServices</key><array><dict><key>Name</key><string>worker</string><key>Executable</key><string>app</string><key>User</key><string>absent-rongos-doctor-fixture</string></dict></array>"#,
     );
     lifecycle.upgrade(&next).unwrap();
-    lifecycle.doctor(&record.app_id).unwrap();
+    // This disabled upgrade intentionally has no provisioned service identity.
+    // Unit validation must fail before the account lookup, not because of it.
+    let check = || lifecycle.doctor(&record.app_id).unwrap_err();
     let health = record.log_path.join("health-2.0.0.log");
     fs::remove_file(&health).unwrap();
     let dir = record.config_path.join(".generated");
     let unit = dir.join("worker.service");
     let bytes = fs::read(&unit).unwrap();
     fs::write(&unit, vec![b'x'; bytes.len()]).unwrap();
-    assert!(lifecycle.doctor(&record.app_id).is_err());
+    assert!(
+        matches!(check(), rongos_app::AppError::InvalidField {field, ..} if field == "generated_config")
+    );
     fs::remove_file(&unit).unwrap();
-    assert!(lifecycle.doctor(&record.app_id).is_err());
+    assert!(
+        matches!(check(), rongos_app::AppError::InvalidField {field, ..} if field == "generated_config")
+    );
     fs::remove_dir(&dir).unwrap();
-    assert!(lifecycle.doctor(&record.app_id).is_err());
+    assert!(matches!(check(), rongos_app::AppError::Io {path, ..} if path == dir));
     fs::create_dir(&dir).unwrap();
     fs::write(&unit, bytes).unwrap();
     #[cfg(unix)]
@@ -727,17 +733,26 @@ fn doctor_rejects_missing_extra_and_altered_generated_units_before_health() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&unit, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(lifecycle.doctor(&record.app_id).is_err());
+        assert!(
+            matches!(check(), rongos_app::AppError::InvalidField {field, ..} if field == "service_config")
+        );
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&unit, fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(lifecycle.doctor(&record.app_id).is_err());
+        assert!(
+            matches!(check(), rongos_app::AppError::InvalidField {field, ..} if field == "service_config")
+        );
         fs::set_permissions(&unit, fs::Permissions::from_mode(0o600)).unwrap();
     }
     fs::write(dir.join("extra.service"), b"unexpected").unwrap();
-    assert!(lifecycle.doctor(&record.app_id).is_err());
+    assert!(
+        matches!(check(), rongos_app::AppError::InvalidField {field, ..} if field == "generated_config")
+    );
     assert!(!health.exists());
     fs::remove_file(dir.join("extra.service")).unwrap();
-    lifecycle.doctor(&record.app_id).unwrap();
+    assert!(
+        matches!(check(), rongos_app::AppError::InvalidField {field,reason} if field == "service_config" && reason.contains("not provisioned"))
+    );
+    assert!(!health.exists());
     make_writable(&root);
     fs::remove_dir_all(root).unwrap();
 }

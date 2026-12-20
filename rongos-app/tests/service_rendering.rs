@@ -287,3 +287,15 @@ fn shared_roots_are_masked_without_inaccessible_bind_ancestors() {
         )));
     }
 }
+
+#[test]
+fn service_cannot_request_extra_group_memberships() {
+    let app = manifest_with_capabilities(&[]);
+    let paths = AppPaths::for_id(Path::new("/"), &app.id).unwrap();
+    for key in ["SupplementaryGroups", "supplementary_groups"] {
+        let worker = service(&[(key, Value::String("wheel".into()))]);
+        assert!(ServiceUnit::render(&app, &worker, &paths).is_err());
+    }
+    let unit = ServiceUnit::render(&app, &service(&[]), &paths).unwrap();
+    assert!(unit.lines().any(|line| line == "SupplementaryGroups="));
+}
