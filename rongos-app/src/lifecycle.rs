@@ -736,22 +736,33 @@ impl Lifecycle {
         })?;
         write_durable(&journal, &record_bytes)?;
         sync_directory(&self.root.join("Applications"))?;
+        self.finish_removal(record, transaction)
+    }
+
+    fn finish_removal(&self, record: AppRecord, transaction: PathBuf) -> Result<(), AppError> {
+        let app_id = record.app_id.as_str();
+        let journal = transaction.join("record.json");
+        let paths = paths_for_record(&record);
+        let versions = self.version_root(app_id);
         let movable = removal_artifacts(&paths, &versions);
         let mut moved = Vec::new();
         for (name, source) in movable {
             if artifact_exists(source)? {
-                if name == "bundle" {
-                    make_tree_writable(source)?;
-                }
                 let destination = transaction.join(name);
-                if let Err(error) =
-                    fs::rename(source, &destination).map_err(|error| AppError::io(source, error))
-                {
-                    let restore_error = restore_moved(&moved).err();
-                    if restore_error.is_none() {
-                        let _ = remove_path(&transaction);
+                if name == "bundle" {
+                    // Only the directory itself needs write access to change parents.
+                    allow_bundle_move(source)?;
+                }
+                if let Err(error) = fs::rename(source, &destination) {
+                    // This source is not in `moved` yet. If resealing fails,
+                    // leave the journal intact for the next recovery attempt.
+                    if name == "bundle" {
+                        make_tree_read_only(source)?;
+                        verify_installed_modes(source)?;
                     }
-                    return Err(restore_error.unwrap_or(error));
+                    restore_moved(&moved)?;
+                    remove_path(&transaction)?;
+                    return Err(AppError::io(source, error));
                 }
                 moved.push((source.to_path_buf(), destination));
                 let moved_names: Vec<String> = moved
@@ -903,14 +914,14 @@ impl Lifecycle {
         if let Some(reason) = failure {
             let details = health_diagnostics(Some(1), "", &reason);
             let diagnostics = paths.log.join(format!("upgrade-{version}.log"));
-            // The private marker doubles as a diagnostic if both log paths fail.
-            let quarantine = write_durable(&marker, details.as_bytes());
-            let diagnostics = match write_durable(&diagnostics, details.as_bytes()) {
-                Ok(()) => diagnostics,
-                Err(_) => {
-                    quarantine?;
-                    marker
-                }
+            // Publish the final diagnostic to the provisional marker first.
+            // A failed upgrade log must not turn a health failure into an I/O
+            // error when the private marker already contains the details.
+            let updated = write_durable(&marker, details.as_bytes());
+            let diagnostics = match (updated, write_durable(&diagnostics, details.as_bytes())) {
+                (_, Ok(())) => diagnostics,
+                (Ok(()), Err(_)) => marker,
+                (Err(error), Err(_)) => return Err(error),
             };
             return Err(AppError::HealthCheckFailed {
                 app_id,
@@ -2060,15 +2071,10 @@ fn health_diagnostics(status: Option<i32>, stdout: &str, stderr: &str) -> String
 }
 
 fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
-    let sequence = NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_file_name(format!(
-        ".{}.tmp-{}-{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("journal"),
-        std::process::id(),
-        sequence
-    ));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("journal");
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -2076,9 +2082,17 @@ fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(&temp)
-        .map_err(|source| AppError::io(&temp, source))?;
+    // Exclusive creation applies only to the sibling temporary file. A
+    // pre-existing diagnostic marker is replaced atomically, never truncated.
+    let (temp, mut file) = loop {
+        let sequence = NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".{name}.tmp-{}-{sequence}", std::process::id()));
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(AppError::io(temp, error)),
+        }
+    };
     let result = (|| {
         file.write_all(bytes)
             .map_err(|source| AppError::io(&temp, source))?;
@@ -2135,7 +2149,8 @@ fn committed_digest(path: &Path, bundle: &VerifiedBundle) -> Result<Option<Strin
     Ok((marker_bytes == digest.as_bytes()).then_some(digest))
 }
 
-fn move_bundle(from: &Path, to: &Path) -> Result<(), AppError> {
+fn allow_bundle_move(from: &Path) -> Result<(), AppError> {
+    validate_recovery_artifact(from, true)?;
     // A directory move across parents may require permission to update `..`.
     #[cfg(unix)]
     {
@@ -2143,6 +2158,11 @@ fn move_bundle(from: &Path, to: &Path) -> Result<(), AppError> {
         fs::set_permissions(from, fs::Permissions::from_mode(0o755))
             .map_err(|e| AppError::io(from, e))?;
     }
+    Ok(())
+}
+
+fn move_bundle(from: &Path, to: &Path) -> Result<(), AppError> {
+    allow_bundle_move(from)?;
     if let Err(error) = fs::rename(from, to) {
         make_tree_read_only(from)?;
         return Err(AppError::io(from, error));
@@ -2340,9 +2360,10 @@ fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
                 ),
             });
         }
-        fs::rename(destination, source).map_err(|error| AppError::io(source, error))?;
         if destination.file_name().is_some_and(|name| name == "bundle") {
-            make_tree_read_only(source)?;
+            move_bundle(destination, source)?;
+        } else {
+            fs::rename(destination, source).map_err(|error| AppError::io(source, error))?;
         }
         sync_directory(source.parent().expect("managed artifact has a parent"))?;
         sync_directory(
@@ -2627,8 +2648,7 @@ fn host_architecture() -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn changed_source_between_verification_and_copy_is_rejected() {
+    fn source_bundle() -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "rongos-copy-{}-{}",
             std::process::id(),
@@ -2658,6 +2678,110 @@ mod tests {
         <key>RongOSCapabilities</key><array/></dict></plist>"#,
         )
         .unwrap();
+        (root, input)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_rename_failure_reseals_the_bundle_before_journal_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, input) = source_bundle();
+        let lifecycle = Lifecycle::with_host_arch(&root, "aarch64");
+        let record = lifecycle.register(&input).unwrap();
+        let transaction = root.join("Applications/.org.example.copy.removing");
+        fs::create_dir(&transaction).unwrap();
+        let journal = transaction.join("record.json");
+        write_durable(&journal, b"pre_commit").unwrap();
+        // A non-directory target forces rename(2) to fail even as root.
+        fs::write(transaction.join("bundle"), b"block rename").unwrap();
+        let result = lifecycle.finish_removal(record.clone(), transaction);
+        assert!(matches!(result, Err(AppError::Io { .. })));
+        // Inspect before any invocation can run recovery.
+        for (name, expected) in [
+            ("", 0o555),
+            ("Contents", 0o555),
+            ("Contents/MacOS/app", 0o555),
+            ("Contents/Info.plist", 0o444),
+        ] {
+            assert_eq!(
+                fs::metadata(record.bundle_path.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                expected,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            AppRegistry::load(&lifecycle.registry_path()).unwrap().apps[&record.app_id],
+            record
+        );
+        remove_path(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_reseal_failure_keeps_transaction_for_retry() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (root, input) = source_bundle();
+        let lifecycle = Lifecycle::with_host_arch(&root, "aarch64");
+        let record = lifecycle.register(&input).unwrap();
+        let transaction = root.join("Applications/.org.example.copy.removing");
+        fs::create_dir(&transaction).unwrap();
+        let journal = transaction.join("record.json");
+        write_durable(
+            &journal,
+            &serde_json::to_vec(&RemovalJournal {
+                record: record.clone(),
+                phase: "pre_commit".into(),
+                moved: Some(Vec::new()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let blocker = transaction.join("bundle");
+        fs::write(&blocker, b"block rename").unwrap();
+        let unsafe_leaf = record.bundle_path.join("dangling");
+        fs::set_permissions(&record.bundle_path, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(root.join("missing"), &unsafe_leaf).unwrap();
+        assert!(lifecycle
+            .finish_removal(record.clone(), transaction.clone())
+            .is_err());
+        assert!(journal.is_file() && blocker.is_file());
+        fs::set_permissions(&record.bundle_path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(unsafe_leaf).unwrap();
+        fs::remove_file(blocker).unwrap();
+        lifecycle.verify(&record.app_id).unwrap();
+        assert!(!transaction.exists());
+        remove_path(&root).unwrap();
+    }
+
+    #[test]
+    fn health_marker_update_survives_a_stale_temporary_file() {
+        let (root, _) = source_bundle();
+        let marker = root.join("stage.failed");
+        write_durable(&marker, b"incomplete").unwrap();
+        let previous = root.join("previous");
+        fs::hard_link(&marker, &previous).unwrap();
+        // Simulate stale files left by a process whose PID was reused.
+        let sequence = NEXT_JOURNAL_ID.load(Ordering::Relaxed);
+        for id in sequence..sequence + 32 {
+            fs::write(
+                root.join(format!(".stage.failed.tmp-{}-{id}", std::process::id())),
+                b"other",
+            )
+            .unwrap();
+        }
+        write_durable(&marker, b"final diagnostic").unwrap();
+        assert_eq!(fs::read(previous).unwrap(), b"incomplete");
+        assert_eq!(fs::read(marker).unwrap(), b"final diagnostic");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changed_source_between_verification_and_copy_is_rejected() {
+        let (root, input) = source_bundle();
         let resource = input.join("Contents/plugin");
         fs::write(&resource, b"original").unwrap();
         let lifecycle = Lifecycle::with_host_arch(&root, "aarch64");

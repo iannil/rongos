@@ -832,3 +832,37 @@ fn existing_version_archive_and_markers_survive_rejected_upgrade() {
     make_writable(&root);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn failed_health_uses_final_marker_when_upgrade_log_is_unwritable() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let before = lifecycle.record(&record.app_id).unwrap();
+    fs::create_dir(record.log_path.join("upgrade-2.0.0.log")).unwrap();
+    let result = lifecycle.upgrade(&bundle(&root, "2.0.0", Some("service_declared")));
+    let Err(rongos_app::AppError::HealthCheckFailed {
+        app_id,
+        version,
+        diagnostics,
+    }) = result
+    else {
+        panic!("missing health diagnostic: {result:?}");
+    };
+    assert_eq!((app_id, version), (record.app_id.clone(), "2.0.0".into()));
+    let versions = root
+        .join("Applications/.rongos-versions")
+        .join(&record.app_id);
+    assert_eq!(diagnostics.parent(), Some(versions.as_path()));
+    assert_eq!(diagnostics.extension().unwrap(), "failed");
+    assert!(diagnostics.with_extension("app").is_dir());
+    assert_eq!(
+        fs::read_to_string(&diagnostics).unwrap(),
+        "exit_status=1\nstdout=\nstderr=no declared service\n"
+    );
+    assert_eq!(lifecycle.record(&record.app_id).unwrap(), before);
+    assert_eq!(fs::read_dir(versions).unwrap().count(), 2);
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
