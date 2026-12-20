@@ -1,7 +1,7 @@
 use crate::bundle::normalize_architecture;
 use crate::error::AppError;
 use crate::manifest::validate_version;
-use crate::paths::validate_app_id;
+use crate::paths::{read_single_link_file, single_link_leaf, validate_app_id};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(not(unix))]
@@ -64,15 +64,11 @@ impl AppRegistry {
     pub fn load(path: &Path) -> Result<Self, AppError> {
         validate_registry_location(path)?;
         let root = registry_root(path);
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    apps: BTreeMap::new(),
-                    root: Some(root),
-                })
-            }
-            Err(source) => return Err(AppError::io(path, source)),
+        let Some(bytes) = read_single_link_file(path, "registry_path", |_| Ok(()))? else {
+            return Ok(Self {
+                apps: BTreeMap::new(),
+                root: Some(root),
+            });
         };
         let mut registry =
             serde_json::from_slice::<Self>(&bytes).map_err(|source| AppError::RegistryParse {
@@ -122,10 +118,8 @@ impl AppRegistry {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), AppError> {
-        validate_registry_location(path)?;
-        if path.exists() {
-            Self::load(path)?;
-        }
+        // Load also validates the leaf, even if it is a dangling symlink.
+        Self::load(path)?;
         let root = registry_root(path);
         validate_registry(&self.apps, Some(&root))?;
         let bytes =
@@ -230,6 +224,15 @@ fn validate_record(record: &AppRecord, root: Option<&Path>) -> Result<(), AppErr
 }
 
 fn validate_registry_location(path: &Path) -> Result<(), AppError> {
+    if path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(AppError::InvalidField {
+            field: "registry_path".into(),
+            reason: "parent directory traversal is not allowed".into(),
+        });
+    }
     let root = registry_root(path);
     let mut current = path.parent();
     while let Some(directory) = current {
@@ -314,6 +317,8 @@ fn write_and_rename(temp_path: &Path, path: &Path, bytes: &[u8]) -> Result<(), A
     file.sync_all()
         .map_err(|source| AppError::io(temp_path, source))?;
     drop(file);
+    validate_registry_location(path)?;
+    single_link_leaf(path, "registry_path")?;
     fs::rename(temp_path, path).map_err(|source| AppError::io(path, source))?;
     sync_registry_parent(path)
 }

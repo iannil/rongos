@@ -350,3 +350,66 @@ fn registry_reports_directory_sync_failure_after_publishing_new_contents() {
     }
     remove(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn registry_rejects_live_and_dangling_leaf_symlinks_before_load_or_save() {
+    use std::os::unix::fs::symlink;
+    let root = test_root();
+    let path = root.join("var/lib/rongos/apps/registry.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let outside = root.join("outside.json");
+    for present in [false, true] {
+        if present {
+            fs::write(&outside, br#"{"apps":{}}"#).unwrap();
+        }
+        symlink(&outside, &path).unwrap();
+        assert!(AppRegistry::load(&path).is_err());
+        assert!(AppRegistry::default().save_atomic(&path).is_err());
+        assert_eq!(fs::read_link(&path).unwrap(), outside);
+        assert_eq!(outside.exists(), present);
+        if present {
+            assert_eq!(fs::read(&outside).unwrap(), br#"{"apps":{}}"#);
+        }
+        fs::remove_file(&path).unwrap();
+    }
+    remove(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn registry_refuses_hardlinked_and_non_regular_leaves_without_replacement() {
+    use std::os::unix::fs::MetadataExt;
+    let root = test_root();
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("registry.json");
+    let alias = root.join("alias");
+    fs::write(&alias, br#"{"apps":{}}"#).unwrap();
+    fs::hard_link(&alias, &path).unwrap();
+    assert!(AppRegistry::load(&path).is_err());
+    assert!(AppRegistry::default().save_atomic(&path).is_err());
+    assert_eq!(fs::metadata(&alias).unwrap().nlink(), 2);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(AppRegistry::load(&path).is_err());
+    assert!(AppRegistry::default().save_atomic(&path).is_err());
+    assert!(path.is_dir());
+    remove(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn registry_fifo_is_rejected_without_reading_or_replacing_it() {
+    use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
+    let root = test_root();
+    fs::create_dir(&root).unwrap();
+    let path = root.join("registry.json");
+    let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(
+        matches!(AppRegistry::load(&path),Err(rongos_app::AppError::InvalidField {field,..}) if field == "registry_path")
+    );
+    assert!(AppRegistry::default().save_atomic(&path).is_err());
+    assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+    remove(&root);
+}

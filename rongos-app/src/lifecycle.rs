@@ -1996,26 +1996,49 @@ fn load_approvals(
     root: &Path,
     app_id: &str,
 ) -> Result<std::collections::BTreeSet<String>, AppError> {
-    let path = root
-        .join("etc/rongos/app-approvals")
-        .join(format!("{app_id}.json"));
-    validate_real_path_ancestors(root, &path)?;
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(AppError::InvalidField {
-                field: "approval_path".to_string(),
-                reason: "approval record must be a regular non-symlink file".to_string(),
-            });
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(error) => return Err(AppError::io(&path, error)),
+    crate::paths::validate_app_id(app_id)?;
+    let mut directory = root.to_owned();
+    let invalid = || AppError::InvalidField {
+        field: "approval_path".into(),
+        reason: "approval policy requires trusted directories and a manager-owned 0600 file".into(),
+    };
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, app_id);
+        return Err(invalid());
     }
-    match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|source| AppError::RegistryParse { path, source }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-        Err(error) => Err(AppError::io(&path, error)),
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let manager = unsafe { libc::geteuid() };
+        // Walk from the configured boundary, before accessing any child through it.
+        for component in ["", "etc", "rongos", "app-approvals"] {
+            if !component.is_empty() {
+                directory.push(component);
+            }
+            let metadata = match fs::symlink_metadata(&directory) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+                Err(e) => return Err(AppError::io(&directory, e)),
+            };
+            let owner_ok =
+                metadata.uid() == manager || (component != "app-approvals" && metadata.uid() == 0);
+            if !metadata.is_dir() || !owner_ok || metadata.mode() & 0o022 != 0 {
+                return Err(invalid());
+            }
+        }
+        let path = directory.join(format!("{app_id}.json"));
+        let bytes = crate::paths::read_single_link_file(&path, "approval_path", |metadata| {
+            if metadata.uid() != manager || metadata.mode() & 0o7777 != 0o600 {
+                return Err(invalid());
+            }
+            Ok(())
+        })?;
+        match bytes {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|source| AppError::RegistryParse { path, source }),
+            None => Ok(Default::default()),
+        }
     }
 }
 

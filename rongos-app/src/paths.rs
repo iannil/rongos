@@ -1,5 +1,69 @@
 use crate::error::AppError;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+// A dangling symlink is not a missing file. Check the leaf before opening it
+// (in particular, never block on a FIFO) and check the opened inode as well.
+pub(crate) fn single_link_leaf(path: &Path, field: &str) -> Result<Option<fs::Metadata>, AppError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(AppError::io(path, e)),
+    };
+    check_regular_file(&metadata, field)?;
+    Ok(Some(metadata))
+}
+
+fn check_regular_file(metadata: &fs::Metadata, field: &str) -> Result<(), AppError> {
+    #[cfg(unix)]
+    let single_link = std::os::unix::fs::MetadataExt::nlink(metadata) == 1;
+    #[cfg(not(unix))]
+    let single_link = true;
+    if !metadata.is_file() || !single_link {
+        return Err(AppError::InvalidField {
+            field: field.into(),
+            reason: "expected a regular file with exactly one link".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn read_single_link_file(
+    path: &Path,
+    field: &str,
+    validate: impl Fn(&fs::Metadata) -> Result<(), AppError>,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let Some(before) = single_link_leaf(path, field)? else {
+        return Ok(None);
+    };
+    validate(&before)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).map_err(|e| AppError::io(path, e))?;
+    let opened = file.metadata().map_err(|e| AppError::io(path, e))?;
+    check_regular_file(&opened, field)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
+            return Err(AppError::InvalidField {
+                field: field.into(),
+                reason: "file changed during validation".into(),
+            });
+        }
+    }
+    validate(&opened)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| AppError::io(path, e))?;
+    Ok(Some(bytes))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppPaths {

@@ -1675,3 +1675,82 @@ fn install_stops_before_registry_commit_on_intermediate_directory_sync_failure()
     make_writable(&root);
     cleanup(&root);
 }
+
+#[cfg(unix)]
+fn approval_fixture() -> (PathBuf, Lifecycle, rongos_app::AppRecord, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = root("approval-trust");
+    let source = bundle(&root, "1.0.0", None);
+    add_manifest_fields(
+        &source,
+        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>network.external</string><key>authorization</key><string>admin_approval</string></dict></array>"#,
+    );
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&source).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let dir = root.join("etc/rongos/app-approvals");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join(format!("{}.json", record.app_id));
+    fs::write(&path, br#"["network.external"]"#).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    (root, lifecycle, record, path)
+}
+
+#[cfg(unix)]
+#[test]
+fn only_private_single_link_approval_files_can_enable_an_app() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let (root, lifecycle, record, path) = approval_fixture();
+    let before = fs::read(lifecycle.registry_path()).unwrap();
+    for mode in [0o644, 0o660, 0o666, 0o700, 0o400] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(lifecycle.enable(&record.app_id).is_err(), "mode {mode:o}");
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let alias = root.join("other.json");
+    fs::hard_link(&path, &alias).unwrap();
+    assert!(lifecycle.enable(&record.app_id).is_err());
+    fs::remove_file(&path).unwrap();
+    symlink(&alias, &path).unwrap();
+    assert!(lifecycle.enable(&record.app_id).is_err());
+    fs::remove_file(&path).unwrap();
+    fs::rename(alias, &path).unwrap();
+    assert_eq!(fs::read(lifecycle.registry_path()).unwrap(), before);
+    lifecycle.enable(&record.app_id).unwrap();
+    assert!(lifecycle.record(&record.app_id).unwrap().enabled);
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn approval_ancestors_must_be_real_and_not_group_or_world_writable() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let (root, lifecycle, record, path) = approval_fixture();
+    let approvals = path.parent().unwrap();
+    for dir in [
+        &root,
+        &root.join("etc"),
+        &root.join("etc/rongos"),
+        approvals,
+    ] {
+        let original = fs::metadata(dir).unwrap().permissions();
+        for mode in [0o770, 0o707] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+            let result = lifecycle.enable(&record.app_id);
+            fs::set_permissions(dir, original.clone()).unwrap();
+            assert!(result.is_err(), "{dir:?} mode {mode:o}");
+        }
+    }
+    let elsewhere = root.join("elsewhere");
+    fs::rename(approvals, &elsewhere).unwrap();
+    symlink(&elsewhere, approvals).unwrap();
+    assert!(lifecycle.enable(&record.app_id).is_err());
+    assert!(!lifecycle.record(&record.app_id).unwrap().enabled);
+    fs::remove_file(approvals).unwrap();
+    fs::rename(elsewhere, approvals).unwrap();
+    lifecycle.enable(&record.app_id).unwrap();
+    make_writable(&root);
+    cleanup(&root);
+}
