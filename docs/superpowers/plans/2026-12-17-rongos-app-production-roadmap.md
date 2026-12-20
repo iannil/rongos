@@ -230,3 +230,8 @@ flowchart LR
 - 仅当 **P1–P6 全部勾选项均有可复现日志与命令输出存档** 时，才允许打应用层首个生产版本 Tag（如 `v1.0.0`）；任一门禁未过，一律保持未发布状态。
 - 截至 2026-12-17，仓库内没有 P1–P5 任何门禁的日志存档，应用层代码未提交，CI 未运行过这些代码。
 - 截至 2026-12-17 复核：仓库内有 8 份 `make test-cargo` 容器日志（非特权 x86_64），没有 P1–P5 各门禁的专项存档；应用层代码已提交到本地 `master`，未推送，CI 仍未运行过这些代码。
+- 截至 2026-12-20 推进记录：
+  - `factoryd` 已修复无 `/etc/group` 的最小 initramfs 下 `lookup_gid("root")` 返回空导致 Tool Proxy 不可用的问题（`05cbd11`），且 `rongos-factoryd.service` / `rongos-gateway.service` / `rongos-llama.service` 已补齐 systemd 沙箱加固（`2b0e542` / `eed4272`）。
+  - `.github/workflows/ci.yml` 双架构均已显式构建 `factory-toolbus`（`05cbd11`）。
+  - 特权 `arm64` Linux 容器实测（`task-445`）：`factory-core` 54/54 + `assembler_hardening` 10/10、`factoryd` H1–H3（`h1_crash_recovery` 6/6、`h1_persistence_fail_stop` 18/18、`h2_tool_call_outside_lock` 8/8、`h2_tool_call_real_process` 1/1、`h3_connection_limits` 4/4）全绿。
+  - `p2_deep_gate_sandbox_restart` 配真实本地 `Qwen3-8B`（`--jinja --reasoning off`，`task-462`）实测通过真实沙箱隔离（`netns`、`ifaces=["lo"]`、`seccomp=2`、`no_new_privs=1`）与阶段 1→2 推理（`tokens_in=522 tokens_out=110`）；阶段 2 因本地 CPU 推理首 token > 5s 超过 `SIGUSR1` 宽限期退化为 `Suspended { deep: false }`，完整 `deep=1` 跨 `agentd` 重启需更快上游（云端 API 或 GPU）再跑绿。
