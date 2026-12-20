@@ -1160,7 +1160,10 @@ mod tests {
 
     /// 跑一笔 aid=1 的 LlmCall(余额 1000),返回 (响应, meta, 账本里记下的上游)。
     fn run_route(cfg: &Config, remote: &ExtFn, local: &ExtFn) -> (GatewayResponse, CallMeta, Option<String>) {
-        let d = tmp_dir("route");
+        // 每次调用一个独立的临时目录:两个测试并行时共用 /tmp/gw-route-<pid> 会互相删掉对方的 agents/1,
+        // 身份反查失败返回 EPERM,表现为随机红。
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let d = tmp_dir(&format!("route-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let agents = d.join("agents");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(agents.join("1"), "aid=1\nparent=0\nname=x\nstate=Running\npid=3001\n").unwrap();
