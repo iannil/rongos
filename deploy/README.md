@@ -75,6 +75,8 @@ sudo systemctl enable --now rongos-agentd rongos-gateway rongos-toolsvc rongos-f
 
     rongos-model: 警告:网关读的是 {gw},本工具写的是 {mine};这次改动不会生效(网关认 RONGOS_LLM_ENV_FILE,本工具认 RONGOS_GATEWAY_ENV)
 
+带 `--no-signal` 时不打这行警告（那时本工具本来就不通知网关；装机脚本写目标盘的 `gateway.env` 用的就是它）。
+
 默认安装下两者一致：用户态没有东西会创建 `/var/lib/rongos/gateway.env`；镜像里 `rongos-model` 的 `--gateway-env` 由装机脚本传。
 
 ### 热重载与 pid
@@ -88,7 +90,7 @@ sudo systemctl enable --now rongos-agentd rongos-gateway rongos-toolsvc rongos-f
 ### 可观测
 
 - 指标新增 `rongos_gateway_local_first_total` 与 `rongos_gateway_local_only_total`（`local-first` / `local-only` 路由的调用计数）；原有的 `rongos_gateway_fallback_local_total` 保留。
-- 审计日志每条记录多一个 `upstream` 字段（`remote` / `local` / `none`）：`none` 表示这次调用没有成功用到任何上游——配额拒绝、鉴权拒绝、无可用上游，或上游调用失败（试过的两边都没成功）。账本同样记上游（只记成功结算的调用，`remote` / `local`），token 记账不变，本地也记 token。
+- 审计日志每条记录多一个 `upstream` 字段（`remote` / `local` / `none`）：`none` 表示这次调用没有成功用到任何上游——配额拒绝、鉴权拒绝、无可用上游，或上游调用失败（试过的两边都没成功）。账本同样记上游（只记结算的调用：成功的，或已取消但已经产生了 token 的；`remote` / `local`），token 记账不变，本地也记 token。
 - 网关在 stderr 打固定行：`gateway: route=<r> local=<url|none> local_model=<id|none>`（启动与每次重载后各一次）、`gateway: fallback remote->local aid=<n> reason=<…>`、`gateway: llm done aid=<n> upstream=<remote|local> route=<r>`。
 - 升级后要让新的 `llama-server` 生效：`sudo systemctl restart rongos-llama`。
 

@@ -368,7 +368,11 @@ impl Ctx<'_> {
     }
 
     /// 写完 gateway.env 之后、发 SIGHUP 之前:网关读的不是同一个文件时打一行警告。
+    /// `--no-signal` 时本工具本来就不通知网关,这时不打这条警告。
     fn warn_env_mismatch(&mut self) {
+        if self.no_signal {
+            return;
+        }
         gatewayenv::warn_if_gateway_reads_another_file(
             &self.paths.gateway_env,
             &self.paths.gateway_pid_file,
@@ -1110,5 +1114,75 @@ mod tests {
 
         std::fs::remove_dir_all(&d).ok();
         std::fs::remove_dir_all(&e).ok();
+    }
+
+    // 下面两个用例要读 /proc/<pid>/environ,宿主是 macOS 时没有 /proc,所以只在 Linux 上跑。
+    /// 起一个 environ 里带 `RONGOS_LLM_ENV_FILE=<other>` 的 `sleep 30`,把它的 pid 写进
+    /// `pid_file`,并等 /proc/<pid>/environ 换成 exec 之后的样子(否则读到的还是父进程的)。
+    #[cfg(target_os = "linux")]
+    fn gateway_reading_other_env_file(other: &str, pid_file: &Path) -> std::process::Child {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.env("RONGOS_LLM_ENV_FILE", other);
+        let child = cmd.spawn().expect("起 sleep 30");
+        std::fs::write(pid_file, format!("{}\n", child.id())).unwrap();
+        let needle = format!("RONGOS_LLM_ENV_FILE={other}");
+        for _ in 0..300 {
+            if let Ok(bytes) = std::fs::read(format!("/proc/{}/environ", child.id())) {
+                if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                    return child;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("子进程 {} 的 environ 里一直没出现 {needle}", child.id());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_signal_never_warns_about_the_gateway_env_file() {
+        let d = tmp("nosignal");
+        let other = d.join("other.env");
+        std::fs::write(&other, "A=1\n").unwrap();
+        let mut child = gateway_reading_other_env_file(other.to_str().unwrap(), &d.join("gateway.pid"));
+
+        // --no-signal:本工具本来就不通知网关,不该打「网关读的是别的文件」。
+        let mut out = Vec::new();
+        let mut c = ctx(&d, manifest(vec![]), &mut out);
+        c.route(&args(&["local-only"])).unwrap();
+        drop(c);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("rongos-model: route=local-only"), "{text}");
+        assert!(!text.contains("警告:网关读的是"), "{text}");
+
+        let _ = child.kill();
+        let _ = child.wait();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_no_signal_the_warning_precedes_the_sighup() {
+        let d = tmp("nosignal-off");
+        let other = d.join("other.env");
+        std::fs::write(&other, "A=1\n").unwrap();
+        let mut child = gateway_reading_other_env_file(other.to_str().unwrap(), &d.join("gateway.pid"));
+
+        // 对照:不带 --no-signal 时警告在发 SIGHUP 之前打,所以即使信号发不出去也已经在输出里。
+        let mut out = Vec::new();
+        let mut c = Ctx { paths: paths(&d), manifest: manifest(vec![]), no_signal: false, out: &mut out };
+        let err = c.route(&args(&["local-only"])).unwrap_err();
+        assert!(matches!(err, CliError::NoGateway(_)), "sleep 不是网关,发信号会失败");
+        assert_eq!(err.exit_code(), 5);
+        drop(c);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("警告:网关读的是"), "{text}");
+        assert!(text.contains(other.to_str().unwrap()), "{text}");
+        assert!(text.contains(d.join("gateway.env").to_str().unwrap()), "{text}");
+
+        let _ = child.kill();
+        let _ = child.wait();
+        std::fs::remove_dir_all(&d).ok();
     }
 }
