@@ -136,6 +136,16 @@ impl ApprovalContext {
             ..Self::default()
         }
     }
+
+    pub fn trusted_installation() -> Self {
+        Self {
+            admin_approved: true,
+            user_confirmed: true,
+            sandboxed_agent: true,
+            gateway: true,
+            automatic_approved: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]

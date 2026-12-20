@@ -66,20 +66,26 @@ impl AppManifest {
         let id = required_string(dictionary, "CFBundleIdentifier")?;
         let name = required_string(dictionary, "CFBundleName")?;
         let version = dictionary
-            .get("CFBundleShortVersionString")
-            .or_else(|| dictionary.get("CFBundleVersion"))
+            .get("CFBundleVersion")
+            .or_else(|| dictionary.get("CFBundleShortVersionString"))
             .and_then(Value::as_string)
             .ok_or_else(|| AppError::MissingField {
-                field: "CFBundleShortVersionString".to_string(),
+                field: "CFBundleVersion".to_string(),
             })?
             .to_string();
         let package_type = required_string(dictionary, "CFBundlePackageType")?;
-        if package_type != "APPL" {
+        if package_type != "APPL" && package_type != "RAPP" {
             return Err(AppError::UnsupportedPackageType {
                 actual: package_type,
             });
         }
-        let main_executable = required_string(dictionary, "CFBundleExecutable")?;
+        let main_executable = dictionary
+            .get("RongOSMainExecutable")
+            .and_then(Value::as_string)
+            .ok_or_else(|| AppError::MissingField {
+                field: "RongOSMainExecutable".to_string(),
+            })?
+            .to_string();
         RelativePath::parse("CFBundleExecutable", &main_executable)?;
         let architectures = parse_architectures(dictionary)?;
         let capabilities = parse_capabilities(dictionary)?;
@@ -236,7 +242,15 @@ fn parse_services(dictionary: &Dictionary) -> Result<Vec<AppService>, AppError> 
                 field: "RongOSServices".to_string(),
                 expected: "array of dictionaries",
             })?;
-        let name = required_string(properties, "name")?;
+        let name = properties
+            .get("Name")
+            .or_else(|| properties.get("name"))
+            .and_then(Value::as_string)
+            .ok_or_else(|| AppError::MissingField {
+                field: "RongOSServices.Name".to_string(),
+            })?
+            .to_string();
+        validate_service_name(&name)?;
         if !names.insert(name.clone()) {
             return Err(AppError::Duplicate {
                 kind: "service",
@@ -255,6 +269,24 @@ fn parse_services(dictionary: &Dictionary) -> Result<Vec<AppService>, AppError> 
         });
     }
     Ok(services)
+}
+
+fn validate_service_name(name: &str) -> Result<(), AppError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        return Err(AppError::UnsafePath {
+            field: "RongOSServices.Name".to_string(),
+            path: name.to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn forbidden_hook(value: &Dictionary) -> Option<String> {

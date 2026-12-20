@@ -38,6 +38,7 @@ fn valid_plist(extra: &str) -> String {
 <key>CFBundleShortVersionString</key><string>1.2.3</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>app</string>
+<key>RongOSMainExecutable</key><string>Contents/MacOS/app</string>
 <key>RongOSArchitectures</key><array><string>x86_64</string><string>aarch64</string></array>
 {capabilities}
 {extra}
@@ -117,7 +118,10 @@ fn rejects_unsupported_package_type() {
 fn rejects_unsafe_executable_paths() {
     let root = temp_bundle(
         "unsafe.app",
-        &valid_plist("").replace("<string>app</string>", "<string>../escape</string>"),
+        &valid_plist("").replace(
+            "<key>RongOSMainExecutable</key><string>Contents/MacOS/app</string>",
+            "<key>RongOSMainExecutable</key><string>../escape</string>",
+        ),
         b"app",
     );
     let error = Bundle::open(&root).unwrap_err();
@@ -197,6 +201,20 @@ fn reports_content_digest_mismatches_with_relative_path_and_values() {
             && expected == "0000000000000000000000000000000000000000000000000000000000000000"
             && actual == "a172cedcae47474b615c54d510a5d84a8dea3032e958587430b413538be3f333")
     );
+    remove(&root);
+}
+
+#[test]
+fn rejects_service_names_that_could_escape_config_directory() {
+    let root = temp_bundle(
+        "unsafe-service-name.app",
+        &valid_plist(
+            r#"<key>RongOSServices</key><array><dict><key>Name</key><string>../worker</string></dict></array>"#,
+        ),
+        b"app",
+    );
+    let error = Bundle::open(&root).unwrap_err();
+    assert!(matches!(error, AppError::UnsafePath { field, .. } if field == "RongOSServices.Name"));
     remove(&root);
 }
 

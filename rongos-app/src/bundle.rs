@@ -45,8 +45,12 @@ impl Bundle {
     }
 
     pub fn executable_path(&self) -> Result<PathBuf, AppError> {
-        let relative = RelativePath::parse("CFBundleExecutable", &self.manifest.main_executable)?;
-        let relative = Path::new("Contents/MacOS").join(relative.as_path());
+        let declared = RelativePath::parse("RongOSMainExecutable", &self.manifest.main_executable)?;
+        let relative = if declared.as_path().starts_with("Contents") {
+            declared.into_path_buf()
+        } else {
+            Path::new("Contents/MacOS").join(declared.as_path())
+        };
         let path = ensure_inside(
             &self.root,
             &RelativePath::parse("executable", &relative.to_string_lossy())?,
@@ -76,6 +80,12 @@ impl Bundle {
             &executable,
             self.manifest.content_digest.as_ref(),
         )?;
+        if let Some(signature) = &self.manifest.signature {
+            let actual = digest_file(&executable)?;
+            if signature != &format!("sha256:{actual}") {
+                return Err(AppError::InvalidSignature);
+            }
+        }
         Ok(VerifiedBundle {
             root: self.root.clone(),
             manifest: self.manifest.clone(),

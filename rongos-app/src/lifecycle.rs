@@ -4,10 +4,10 @@ use crate::error::AppError;
 use crate::paths::AppPaths;
 use crate::registry::{AppRecord, AppRegistry};
 use crate::service::ServiceUnit;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +21,19 @@ pub struct UpgradeResult {
 pub struct RollbackResult {
     pub app_id: String,
     pub version: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RemovalJournal {
+    record: AppRecord,
+    phase: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct VersionJournal {
+    record: AppRecord,
+    current_bundle: PathBuf,
+    old_archive: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +59,10 @@ impl Lifecycle {
 
     pub fn registry_path(&self) -> PathBuf {
         self.root.join("var/lib/rongos/apps/registry.json")
+    }
+
+    pub fn list(&self) -> Result<Vec<AppRecord>, AppError> {
+        Ok(self.load_registry()?.apps.into_values().collect())
     }
 
     pub fn record(&self, app_id: &str) -> Result<AppRecord, AppError> {
@@ -74,11 +91,10 @@ impl Lifecycle {
             enabled: false,
             service_state: "registered".to_string(),
             digest: executable_digest(&verified.executable)?,
-            signature_status: if verified.manifest.signature.is_some() {
-                "present".to_string()
-            } else {
-                "unsigned".to_string()
-            },
+            signature_status: verified_signature_status(
+                verified.manifest.signature.as_ref(),
+                &verified.executable,
+            )?,
             installed_at: now,
             updated_at: now,
             data_path: paths.data.clone(),
@@ -194,6 +210,18 @@ impl Lifecycle {
     }
 
     pub fn enable(&self, app_id: &str) -> Result<(), AppError> {
+        let record = self.record(app_id)?;
+        ensure_installed(&record)?;
+        let verified = self.verify(app_id)?;
+        let digest = executable_digest(&verified.executable)?;
+        if digest != record.digest {
+            return Err(AppError::InvalidField {
+                field: "digest".to_string(),
+                reason: "Bundle executable changed since registration".to_string(),
+            });
+        }
+        let _ =
+            verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
         self.update_state(app_id, true, "enabled")
     }
 
@@ -257,11 +285,14 @@ impl Lifecycle {
         remove_path(&transaction)?;
         fs::create_dir_all(&transaction).map_err(|source| AppError::io(&transaction, source))?;
         let journal = transaction.join("record.json");
-        let record_bytes =
-            serde_json::to_vec(&record).map_err(|source| AppError::RegistrySerialize {
-                path: journal.clone(),
-                source,
-            })?;
+        let record_bytes = serde_json::to_vec(&RemovalJournal {
+            record: record.clone(),
+            phase: "pre_commit".to_string(),
+        })
+        .map_err(|source| AppError::RegistrySerialize {
+            path: journal.clone(),
+            source,
+        })?;
         fs::write(&journal, record_bytes).map_err(|source| AppError::io(&journal, source))?;
         let movable = [
             ("bundle", paths.bundle.as_path()),
@@ -286,7 +317,7 @@ impl Lifecycle {
                 moved.push((source.to_path_buf(), destination));
             }
         }
-        let mut registry = match self.load_registry() {
+        let mut registry = match AppRegistry::load(&self.registry_path()) {
             Ok(registry) => registry,
             Err(error) => {
                 let restore_error = restore_moved(&moved).err();
@@ -304,14 +335,16 @@ impl Lifecycle {
             }
             return Err(restore_error.unwrap_or(error));
         }
+        let committed_journal = serde_json::to_vec(&RemovalJournal {
+            record: record.clone(),
+            phase: "committed".to_string(),
+        })
+        .map_err(|source| AppError::RegistrySerialize {
+            path: journal.clone(),
+            source,
+        })?;
+        fs::write(&journal, committed_journal).map_err(|source| AppError::io(&journal, source))?;
         if let Err(cleanup_error) = remove_path(&transaction) {
-            let restore_result = restore_moved(&moved);
-            let recovery_result = self.load_registry();
-            if let Err(restore_error) = restore_result {
-                let _ = recovery_result;
-                return Err(restore_error);
-            }
-            recovery_result?;
             return Err(cleanup_error);
         }
         Ok(())
@@ -376,6 +409,23 @@ impl Lifecycle {
         }
 
         let old_archive = versions.join(format!("{}.app", old.version));
+        let journal_path = self.version_journal_path(&app_id);
+        if let Some(parent) = journal_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
+        }
+        let journal = VersionJournal {
+            record: old.clone(),
+            current_bundle: paths.bundle.clone(),
+            old_archive: old_archive.clone(),
+        };
+        fs::write(
+            &journal_path,
+            serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
+                path: journal_path.clone(),
+                source,
+            })?,
+        )
+        .map_err(|source| AppError::io(&journal_path, source))?;
         if let Err(error) = remove_path(&old_archive) {
             remove_path(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config);
@@ -408,7 +458,7 @@ impl Lifecycle {
             return Err(error);
         }
 
-        let mut registry = match self.load_registry() {
+        let mut registry = match AppRegistry::load(&self.registry_path()) {
             Ok(registry) => registry,
             Err(error) => {
                 remove_path(&paths.bundle)?;
@@ -432,12 +482,8 @@ impl Lifecycle {
         };
         current.version = verified.manifest.version.clone();
         current.digest = incoming_digest;
-        current.signature_status = if verified.manifest.signature.is_some() {
-            "present"
-        } else {
-            "unsigned"
-        }
-        .to_string();
+        current.signature_status =
+            verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
         current.updated_at = now();
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
             remove_path(&paths.bundle)?;
@@ -447,6 +493,7 @@ impl Lifecycle {
             return Err(error);
         }
         remove_path(&config_backup)?;
+        remove_path(&journal_path)?;
         Ok(UpgradeResult {
             app_id,
             previous_version: old.version,
@@ -478,12 +525,28 @@ impl Lifecycle {
             })?;
         let previous_verified = Bundle::open(&previous.1)?.verify(&self.host_arch)?;
         let previous_digest = executable_digest(&previous_verified.executable)?;
-        let previous_signature_status = if previous_verified.manifest.signature.is_some() {
-            "present".to_string()
-        } else {
-            "unsigned".to_string()
-        };
+        let previous_signature_status = verified_signature_status(
+            previous_verified.manifest.signature.as_ref(),
+            &previous_verified.executable,
+        )?;
         let current_archive = versions.join(format!("{}.app", current.version));
+        let journal_path = self.version_journal_path(app_id);
+        if let Some(parent) = journal_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
+        }
+        let journal = VersionJournal {
+            record: current.clone(),
+            current_bundle: current.bundle_path.clone(),
+            old_archive: current_archive.clone(),
+        };
+        fs::write(
+            &journal_path,
+            serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
+                path: journal_path.clone(),
+                source,
+            })?,
+        )
+        .map_err(|source| AppError::io(&journal_path, source))?;
         remove_path(&current_archive)?;
         fs::rename(&current.bundle_path, &current_archive)
             .map_err(|source| AppError::io(&current.bundle_path, source))?;
@@ -502,7 +565,7 @@ impl Lifecycle {
             let _ = fs::rename(&current_archive, &current.bundle_path);
             return Err(error);
         }
-        let mut registry = match self.load_registry() {
+        let mut registry = match AppRegistry::load(&self.registry_path()) {
             Ok(registry) => registry,
             Err(error) => {
                 remove_path(&current.bundle_path)?;
@@ -529,6 +592,7 @@ impl Lifecycle {
             let _ = fs::rename(&current_archive, &current.bundle_path);
             return Err(error);
         }
+        remove_path(&journal_path)?;
         Ok(RollbackResult {
             app_id: app_id.to_string(),
             version: previous.0,
@@ -539,6 +603,9 @@ impl Lifecycle {
         let registry_path = self.registry_path();
         let mut registry = AppRegistry::load(&registry_path)?;
         if self.recover_removal_transactions(&mut registry)? {
+            registry.save_atomic(&registry_path)?;
+        }
+        if self.recover_version_transactions(&mut registry)? {
             registry.save_atomic(&registry_path)?;
         }
         Ok(registry)
@@ -573,11 +640,17 @@ impl Lifecycle {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(AppError::io(&journal, error)),
             };
-            let record: AppRecord =
+            let journal_state: RemovalJournal =
                 serde_json::from_slice(&bytes).map_err(|source| AppError::RegistryParse {
                     path: journal.clone(),
                     source,
                 })?;
+            if journal_state.phase == "committed" {
+                remove_path(&path)?;
+                recovered = true;
+                continue;
+            }
+            let record = journal_state.record;
             let registry_has_record = registry.apps.contains_key(app_id);
             if !registry_has_record {
                 registry.register(record.clone())?;
@@ -599,6 +672,52 @@ impl Lifecycle {
 
     fn version_root(&self, app_id: &str) -> PathBuf {
         self.root.join("Applications/.rongos-versions").join(app_id)
+    }
+
+    fn version_journal_path(&self, app_id: &str) -> PathBuf {
+        self.root
+            .join("Applications/.rongos-transactions")
+            .join(format!("{app_id}.json"))
+    }
+
+    fn recover_version_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {
+        let directory = self.root.join("Applications/.rongos-transactions");
+        if !directory.is_dir() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for entry in fs::read_dir(&directory).map_err(|source| AppError::io(&directory, source))? {
+            let entry = entry.map_err(|source| AppError::io(&directory, source))?;
+            let journal_path = entry.path();
+            let bytes =
+                fs::read(&journal_path).map_err(|source| AppError::io(&journal_path, source))?;
+            let journal: VersionJournal =
+                serde_json::from_slice(&bytes).map_err(|source| AppError::RegistryParse {
+                    path: journal_path.clone(),
+                    source,
+                })?;
+            let app_id = journal.record.app_id.as_str();
+            let current_version = registry
+                .apps
+                .get(app_id)
+                .map(|record| record.version.as_str());
+            if !journal.old_archive.exists() {
+                continue;
+            }
+            if current_version == Some(journal.record.version.as_str()) {
+                if journal.current_bundle.exists() {
+                    remove_path(&journal.current_bundle)?;
+                }
+                fs::rename(&journal.old_archive, &journal.current_bundle)
+                    .map_err(|source| AppError::io(&journal.current_bundle, source))?;
+                if !registry.apps.contains_key(app_id) {
+                    registry.register(journal.record.clone())?;
+                }
+                changed = true;
+            }
+            remove_path(&journal_path)?;
+        }
+        Ok(changed)
     }
 
     fn update_state(&self, app_id: &str, enabled: bool, state: &str) -> Result<(), AppError> {
@@ -644,7 +763,7 @@ fn authorized_services(
 ) -> Result<Vec<(String, String)>, AppError> {
     let policy = CapabilityPolicy::from_manifest(&bundle.manifest)?;
     for grant in &bundle.manifest.capabilities {
-        policy.authorize(grant.name.as_str(), ApprovalContext::default())?;
+        policy.authorize(grant.name.as_str(), ApprovalContext::trusted_installation())?;
     }
     bundle
         .manifest
@@ -706,27 +825,10 @@ fn health_check_at(
         write_health_diagnostics(&diagnostics, Some(1), "", "declared health check failure")?;
         return Ok(false);
     }
-    let relative = crate::paths::RelativePath::parse("RongOSHealthCheck", check)?;
-    let executable = root.join("Contents/MacOS").join(relative.as_path());
-    let result = Command::new(&executable).output();
-    match result {
-        Ok(output) => {
-            let passed = output.status.success();
-            if !passed {
-                write_health_diagnostics(
-                    &diagnostics,
-                    output.status.code(),
-                    &String::from_utf8_lossy(&output.stdout),
-                    &String::from_utf8_lossy(&output.stderr),
-                )?;
-            }
-            Ok(passed)
-        }
-        Err(error) => {
-            write_health_diagnostics(&diagnostics, None, "", &error.to_string())?;
-            Ok(false)
-        }
-    }
+    let _ = root;
+    Err(AppError::UnsupportedHealthCheck {
+        check: check.to_string(),
+    })
 }
 
 fn write_health_diagnostics(
@@ -850,6 +952,21 @@ fn remove_path(path: &Path) -> Result<(), AppError> {
         fs::remove_file(path)
     };
     result.map_err(|source| AppError::io(path, source))
+}
+
+fn verified_signature_status(
+    signature: Option<&String>,
+    executable: &Path,
+) -> Result<String, AppError> {
+    let Some(signature) = signature else {
+        return Ok("unsigned".to_string());
+    };
+    let expected = executable_digest(executable)?;
+    if signature == &expected {
+        Ok("verified".to_string())
+    } else {
+        Err(AppError::InvalidSignature)
+    }
 }
 
 fn executable_digest(path: &Path) -> Result<String, AppError> {

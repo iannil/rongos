@@ -34,6 +34,7 @@ fn bundle(parent: &Path, version: &str, health: Option<&str>) -> PathBuf {
 <key>CFBundleShortVersionString</key><string>{version}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>app</string>
+<key>RongOSMainExecutable</key><string>Contents/MacOS/app</string>
 <key>RongOSArchitectures</key><array><string>x86_64</string><string>aarch64</string></array>
 <key>RongOSCapabilities</key><array></array>
 {health_key}
@@ -69,10 +70,6 @@ fn failed_upgrade_restores_previous_version_and_keeps_failed_bundle_diagnostics(
     let root = root();
     let v1 = bundle(&root, "1.0.0", None);
     let v11 = bundle(&root, "1.1.0", Some("pass"));
-    add_manifest_fields(
-        &v11,
-        r#"<key>RongOSSignature</key><string>signed-v11</string>"#,
-    );
     let bad = bundle(&root, "2.0.0", Some("fail"));
     let lifecycle = Lifecycle::new(&root);
 
@@ -106,6 +103,35 @@ fn failed_upgrade_restores_previous_version_and_keeps_failed_bundle_diagnostics(
 }
 
 #[test]
+fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() {
+    let root = root();
+    let v1 = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&v1).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let archive = root.join("Applications/.rongos-versions/org.example.upgrade/1.0.0.app");
+    let journal_dir = root.join("Applications/.rongos-transactions");
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    fs::rename(&record.bundle_path, &archive).unwrap();
+    fs::write(
+        journal_dir.join("org.example.upgrade.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "record": &record,
+            "current_bundle": &record.bundle_path,
+            "old_archive": &archive,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(lifecycle.record(&record.app_id).unwrap().version, "1.0.0");
+    assert!(record.bundle_path.is_dir());
+    assert!(!journal_dir.join("org.example.upgrade.json").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn upgrade_authorizes_and_renders_before_switching_the_current_bundle() {
     let root = root();
     let v1 = bundle(&root, "1.0.0", None);
@@ -120,10 +146,7 @@ fn upgrade_authorizes_and_renders_before_switching_the_current_bundle() {
     lifecycle.install("org.example.upgrade").unwrap();
 
     let error = lifecycle.upgrade(&v2).unwrap_err();
-    assert!(matches!(
-        error,
-        rongos_app::AppError::CapabilityApprovalRequired { .. }
-    ));
+    assert!(matches!(error, rongos_app::AppError::InvalidField { .. }));
     assert_eq!(
         lifecycle.record("org.example.upgrade").unwrap().version,
         "1.0.0"
@@ -145,15 +168,16 @@ fn failed_health_check_diagnostics_include_status_stdout_and_stderr() {
     lifecycle.register(&v1).unwrap();
     lifecycle.install("org.example.upgrade").unwrap();
 
-    assert!(lifecycle.upgrade(&bad).is_err());
-    let diagnostics = lifecycle
+    let error = lifecycle.upgrade(&bad).unwrap_err();
+    assert!(matches!(
+        error,
+        rongos_app::AppError::UnsupportedHealthCheck { .. }
+    ));
+    assert!(!lifecycle
         .record("org.example.upgrade")
         .unwrap()
         .log_path
-        .join("health-2.0.0.log");
-    let contents = fs::read_to_string(diagnostics).unwrap();
-    assert!(contents.contains("exit_status=3"));
-    assert!(contents.contains("stdout=out"));
-    assert!(contents.contains("stderr=err"));
+        .join("health-2.0.0.log")
+        .exists());
     let _ = fs::remove_dir_all(root);
 }

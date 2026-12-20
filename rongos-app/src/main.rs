@@ -49,15 +49,30 @@ fn run(args: Vec<String>) -> i32 {
     }
     let command = positional[0].as_str();
     let expected_args = match command {
+        "list" => 0,
         "register" | "verify" | "install" | "enable" | "disable" | "launch" | "stop" | "remove"
-        | "upgrade" | "rollback" => 1,
+        | "upgrade" | "rollback" | "info" | "doctor" => 1,
         _ => return usage_error(jsonl, "unknown command"),
     };
     if positional.len() != expected_args + 1 {
         return usage_error(jsonl, "the command requires exactly one argument");
     }
-    let argument = &positional[1];
+    let argument = positional.get(1).map(String::as_str).unwrap_or("");
     let lifecycle = Lifecycle::new(&root);
+    if command == "list" {
+        return match lifecycle.list() {
+            Ok(records) => {
+                for record in records {
+                    emit(jsonl, &record.app_id, &record.version, "list", "ok", None);
+                }
+                0
+            }
+            Err(error) => {
+                emit(jsonl, "", "", "list", "error", Some(error_code(&error)));
+                1
+            }
+        };
+    }
     let known_context = match command {
         "register" | "upgrade" => Bundle::open(&PathBuf::from(argument)).ok().map(|bundle| {
             (
@@ -115,6 +130,12 @@ fn run(args: Vec<String>) -> i32 {
                 .rollback(argument)
                 .map(|result| (result.app_id, result.version))
         }),
+        "info" => lifecycle
+            .record(argument)
+            .map(|record| (record.app_id, record.version)),
+        "doctor" => lifecycle
+            .verify(argument)
+            .map(|bundle| (bundle.manifest.id, bundle.manifest.version)),
         _ => unreachable!(),
     };
     match result {
@@ -185,6 +206,8 @@ fn error_code(error: &AppError) -> &'static str {
         AppError::HealthCheckFailed { .. } => "health_check_failed",
         AppError::NoRollbackVersion { .. } => "no_rollback_version",
         AppError::SupervisorUnavailable { .. } => "supervisor_unavailable",
+        AppError::UnsupportedHealthCheck { .. } => "unsupported_health_check",
+        AppError::InvalidSignature => "invalid_signature",
         AppError::CapabilityApprovalRequired { .. } => "capability_approval_required",
         AppError::Duplicate { .. } => "duplicate",
         AppError::UnsupportedHostArchitecture { .. } => "unsupported_host_architecture",
@@ -202,8 +225,8 @@ fn print_help() {
     println!();
     println!("Commands:");
     for command in [
-        "register", "verify", "install", "enable", "disable", "launch", "stop", "remove",
-        "upgrade", "rollback",
+        "list", "info", "register", "verify", "install", "enable", "disable", "launch", "stop",
+        "remove", "upgrade", "rollback", "doctor",
     ] {
         println!("  {command:<10} Bundle path or App ID");
     }

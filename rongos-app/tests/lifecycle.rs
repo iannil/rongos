@@ -34,6 +34,7 @@ fn bundle(parent: &Path, version: &str, health: Option<&str>) -> PathBuf {
 <key>CFBundleShortVersionString</key><string>{version}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>app</string>
+<key>RongOSMainExecutable</key><string>Contents/MacOS/app</string>
 <key>RongOSArchitectures</key><array><string>x86_64</string><string>aarch64</string></array>
 <key>RongOSCapabilities</key><array></array>
 {health_key}
@@ -90,6 +91,34 @@ fn lifecycle_keeps_install_separate_from_enable_and_preserves_data_on_remove() {
 }
 
 #[test]
+fn enable_reverifies_the_bundle_before_changing_state() {
+    let root = root("enable-verify");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    fs::write(record.bundle_path.join("Contents/MacOS/app"), b"tampered").unwrap();
+
+    assert!(lifecycle.enable(&record.app_id).is_err());
+    assert!(!lifecycle.record(&record.app_id).unwrap().enabled);
+    cleanup(&root);
+}
+
+#[test]
+fn trusted_installation_context_allows_declared_automatic_capability() {
+    let root = root("trusted-capability");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    add_manifest_fields(
+        &bundle_path,
+        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>network.gateway</string><key>authorization</key><string>gateway_only</string></dict><dict><key>name</key><string>filesystem.read</string><key>authorization</key><string>automatic</string></dict></array>"#,
+    );
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    assert!(lifecycle.install(&record.app_id).is_ok());
+    cleanup(&root);
+}
+
+#[test]
 fn launch_returns_unsupported_without_marking_the_app_running() {
     let root = root("supervisor");
     let bundle_path = bundle(&root, "1.0.0", None);
@@ -129,7 +158,7 @@ fn failed_reinstall_preserves_existing_mutable_directories() {
     }
     add_manifest_fields(
         &stored.bundle_path,
-        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>network.external</string><key>authorization</key><string>required</string></dict></array>"#,
+        r#"<key>RongOSServices</key><array><dict><key>Name</key><string>../unsafe</string></dict></array>"#,
     );
 
     assert!(lifecycle.install(&record.app_id).is_err());
@@ -222,7 +251,7 @@ fn journal_recovery_restores_moved_paths_and_registry_on_later_invocation() {
     fs::create_dir_all(&transaction).unwrap();
     fs::write(
         transaction.join("record.json"),
-        serde_json::to_vec(&record).unwrap(),
+        serde_json::to_vec(&serde_json::json!({"record": &record, "phase": "pre_commit"})).unwrap(),
     )
     .unwrap();
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
@@ -250,7 +279,7 @@ fn journal_recovery_restores_paths_when_registry_still_contains_the_app() {
     fs::create_dir_all(&transaction).unwrap();
     fs::write(
         transaction.join("record.json"),
-        serde_json::to_vec(&record).unwrap(),
+        serde_json::to_vec(&serde_json::json!({"record": &record, "phase": "pre_commit"})).unwrap(),
     )
     .unwrap();
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
@@ -258,6 +287,35 @@ fn journal_recovery_restores_paths_when_registry_still_contains_the_app() {
     let recovered = lifecycle.record(&record.app_id).unwrap();
     assert_eq!(recovered.app_id, record.app_id);
     assert!(record.bundle_path.is_dir());
+    assert!(!transaction.exists());
+    cleanup(&root);
+}
+
+#[test]
+fn committed_removal_journal_is_not_resurrected() {
+    let root = root("journal-committed");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let transaction = root
+        .join("Applications")
+        .join(format!(".{}.removing", record.app_id));
+    fs::create_dir_all(&transaction).unwrap();
+    fs::write(
+        transaction.join("record.json"),
+        serde_json::to_vec(&serde_json::json!({"record": &record, "phase": "committed"})).unwrap(),
+    )
+    .unwrap();
+    fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
+    let mut registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
+    registry.apps.remove(&record.app_id);
+    registry.save_atomic(&lifecycle.registry_path()).unwrap();
+
+    assert!(matches!(
+        lifecycle.record(&record.app_id),
+        Err(rongos_app::AppError::UnknownApp { .. })
+    ));
     assert!(!transaction.exists());
     cleanup(&root);
 }
@@ -275,7 +333,7 @@ fn recovery_keeps_the_journal_and_reports_restore_conflicts() {
     fs::create_dir_all(&transaction).unwrap();
     fs::write(
         transaction.join("record.json"),
-        serde_json::to_vec(&record).unwrap(),
+        serde_json::to_vec(&serde_json::json!({"record": &record, "phase": "pre_commit"})).unwrap(),
     )
     .unwrap();
     fs::create_dir_all(transaction.join("bundle/Contents/MacOS")).unwrap();
@@ -338,6 +396,37 @@ fn cli_rejects_missing_arguments_without_creating_registry_state() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(!root.join("var/lib/rongos/apps/registry.json").exists());
+    cleanup(&root);
+}
+
+#[test]
+fn cli_list_info_and_doctor_have_deterministic_jsonl_events() {
+    let root = root("cli-inspect");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let binary =
+        std::env::var_os("CARGO_BIN_EXE_rongos-app").expect("cargo exposes the app binary");
+    for command in ["list", "info", "doctor"] {
+        let mut args = vec![
+            "--jsonl".to_string(),
+            "--root".to_string(),
+            root.to_str().unwrap().to_string(),
+            command.to_string(),
+        ];
+        if command != "list" {
+            args.push(record.app_id.clone());
+        }
+        let output = std::process::Command::new(&binary)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{command}");
+        let event = String::from_utf8(output.stdout).unwrap();
+        assert!(event.contains(&format!("\"app_id\":\"{}\"", record.app_id)));
+        assert!(event.contains("\"status\":\"ok\""));
+    }
     cleanup(&root);
 }
 
