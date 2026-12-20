@@ -54,8 +54,9 @@ impl ServiceUnit {
                 reason: "shell interpreters are not allowed".to_string(),
             });
         }
+        let bundle_mount = paths.runtime.join("bundle");
         let executable_path = Bundle::declared_executable_path(
-            &paths.bundle,
+            &bundle_mount,
             &executable.as_path().to_string_lossy(),
         )?;
 
@@ -141,7 +142,7 @@ impl ServiceUnit {
             unit.push_str(&format!("Group={group}\n"));
         }
         unit.push_str(&format!(
-            "EnvironmentFile=-{}/service.env\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nInaccessiblePaths=/etc/rongos/apps /var/lib/rongos/apps /var/cache/rongos/apps /var/log/rongos/apps /run/rongos/apps /etc/rongos/secrets /var/lib/rongos/ledger /var/log/rongos/audit\nBindPaths={} {} {} {} {}\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
+            "EnvironmentFile=-{}/service.env\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nInaccessiblePaths=/Applications /etc/rongos/apps /var/lib/rongos/apps /var/cache/rongos/apps /var/log/rongos/apps /run/rongos/apps /etc/rongos/secrets /var/lib/rongos/ledger /var/log/rongos/audit\nBindPaths={} {} {} {} {}\nBindReadOnlyPaths={}:{}\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
             paths.config.display(),
             paths.log.display(),
             paths.runtime.display(),
@@ -151,6 +152,8 @@ impl ServiceUnit {
             paths.log.display(),
             paths.runtime.display(),
             paths.bundle.display(),
+            bundle_mount.display(),
+            bundle_mount.display(),
         ));
 
         if gateway_only {

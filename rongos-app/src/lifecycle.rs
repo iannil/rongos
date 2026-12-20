@@ -229,11 +229,22 @@ impl Lifecycle {
         validate_mutable_paths(&self.root, &paths)?;
         let mutable_paths = [
             paths.data.clone(),
+            paths.config.clone(),
             paths.cache.clone(),
             paths.log.clone(),
             paths.runtime.clone(),
         ];
         let created = create_directories(&mutable_paths)?;
+        if let Err(error) = prepare_mutable_directories(&[
+            paths.data.clone(),
+            paths.config.clone(),
+            paths.cache.clone(),
+            paths.log.clone(),
+            paths.runtime.clone(),
+        ]) {
+            cleanup_new_directories(&created);
+            return Err(error);
+        }
         let service_units = match authorized_services(&verified, &paths) {
             Ok(units) => units,
             Err(error) => {
@@ -1623,6 +1634,28 @@ fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
     Ok(())
 }
 
+fn prepare_mutable_directories(paths: &[PathBuf]) -> Result<(), AppError> {
+    for path in paths {
+        let metadata = fs::symlink_metadata(path).map_err(|source| AppError::io(path, source))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(AppError::InvalidField {
+                field: "mutable_path".to_string(),
+                reason: "mutable application path must be a real directory".to_string(),
+            });
+        }
+        let mut permissions = metadata.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(0o700);
+        }
+        #[cfg(not(unix))]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions).map_err(|source| AppError::io(path, source))?;
+    }
+    Ok(())
+}
+
 fn make_tree_writable(root: &Path) -> Result<(), AppError> {
     let metadata = fs::symlink_metadata(root).map_err(|source| AppError::io(root, source))?;
     if metadata.file_type().is_symlink() {
@@ -1635,7 +1668,13 @@ fn make_tree_writable(root: &Path) -> Result<(), AppError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(if metadata.is_dir() { 0o755 } else { 0o644 });
+        permissions.set_mode(if metadata.is_dir() {
+            0o755
+        } else if permissions.mode() & 0o111 != 0 {
+            0o755
+        } else {
+            0o644
+        });
     }
     #[cfg(not(unix))]
     permissions.set_readonly(false);
@@ -1660,7 +1699,13 @@ fn make_tree_read_only(root: &Path) -> Result<(), AppError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(if metadata.is_dir() { 0o755 } else { 0o444 });
+        permissions.set_mode(if metadata.is_dir() {
+            0o755
+        } else if permissions.mode() & 0o111 != 0 {
+            0o555
+        } else {
+            0o444
+        });
     }
     #[cfg(not(unix))]
     permissions.set_readonly(true);

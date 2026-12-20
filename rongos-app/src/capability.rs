@@ -165,6 +165,17 @@ impl CapabilityPolicy {
                 capability: capability.to_string(),
             });
         };
+        if level == CapabilityAuthorization::ReadOnly
+            && matches!(
+                capability,
+                "deployment.apply" | "workspace.write" | "artifact.publish"
+            )
+        {
+            return Err(AppError::CapabilityApprovalRequired {
+                capability: capability.to_string(),
+                level: "read_only".to_string(),
+            });
+        }
         let authorized = if capability == "network.external" {
             approval.admin_approved
         } else if capability == "network.gateway" {
