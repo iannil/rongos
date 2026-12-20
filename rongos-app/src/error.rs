@@ -54,6 +54,20 @@ pub enum AppError {
     },
     #[error("invalid content digest for {path}: {digest}")]
     InvalidDigest { path: String, digest: String },
+    #[error("registry parse error at {path}: {source}")]
+    RegistryParse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("application {app_id} is not registered")]
+    UnknownApp { app_id: String },
+    #[error("registry serialization error at {path}: {source}")]
+    RegistrySerialize {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
 }
 
 impl AppError {

@@ -1,6 +1,48 @@
 use crate::error::AppError;
 use std::path::{Component, Path, PathBuf};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppPaths {
+    pub bundle: PathBuf,
+    pub data: PathBuf,
+    pub config: PathBuf,
+    pub cache: PathBuf,
+    pub log: PathBuf,
+    pub runtime: PathBuf,
+}
+
+impl AppPaths {
+    pub fn for_id(root: &Path, app_id: &str) -> Result<Self, AppError> {
+        validate_app_id(app_id)?;
+        Ok(Self {
+            bundle: root.join("Applications").join(format!("{app_id}.app")),
+            data: root.join("var/lib/rongos/apps").join(app_id),
+            config: root.join("etc/rongos/apps").join(app_id),
+            cache: root.join("var/cache/rongos/apps").join(app_id),
+            log: root.join("var/log/rongos/apps").join(app_id),
+            runtime: root.join("run/rongos/apps").join(app_id),
+        })
+    }
+}
+
+pub(crate) fn validate_app_id(app_id: &str) -> Result<(), AppError> {
+    if app_id.is_empty()
+        || app_id == "."
+        || app_id == ".."
+        || app_id.starts_with('.')
+        || app_id.ends_with('.')
+        || app_id.chars().any(|character| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_'))
+        })
+    {
+        return Err(AppError::UnsafePath {
+            field: "app_id".to_string(),
+            path: app_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RelativePath(PathBuf);
 
