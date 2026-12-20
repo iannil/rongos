@@ -125,6 +125,11 @@ pub fn resolve_model_alias(spec: &str, name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
+/// 解析 Embedding 上游地址（`RONGOS_EMBEDDING_UPSTREAM` 优先于 env 文件，未配置返回 `None`）。
+pub fn resolve_embedding_upstream(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    nonempty(env("RONGOS_EMBEDDING_UPSTREAM")).or_else(|| nonempty(file.get("RONGOS_EMBEDDING_UPSTREAM")))
+}
+
 /// 装配一份 Config。`env` 只读进程环境;`file` 是 env 文件的内容(没有文件就传 `FileConfig::default()`)。
 pub fn load_from(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Config {
     // 路由三键:文件里有就用文件,没有才看环境变量(L2-10)
@@ -334,5 +339,16 @@ mod tests {
         assert_eq!(c.model, "glm-4.5");
         assert_eq!(resolve_model_alias("glm=glm-4.5,kimi=kimi-k2", "kimi"), "kimi-k2");
         assert_eq!(resolve_model_alias("glm=glm-4.5", "deepseek-chat"), "deepseek-chat");
+    }
+
+    #[test]
+    fn embedding_upstream_prefers_env_over_file() {
+        let file = FileConfig::parse("RONGOS_EMBEDDING_UPSTREAM=http://file-emb/v1/embeddings\n");
+        assert_eq!(resolve_embedding_upstream(&file, &env_of(&[])).as_deref(), Some("http://file-emb/v1/embeddings"));
+        assert_eq!(
+            resolve_embedding_upstream(&file, &env_of(&[("RONGOS_EMBEDDING_UPSTREAM", "http://env-emb/v1/embeddings")])).as_deref(),
+            Some("http://env-emb/v1/embeddings")
+        );
+        assert_eq!(resolve_embedding_upstream(&FileConfig::default(), &env_of(&[])), None);
     }
 }

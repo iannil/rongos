@@ -876,6 +876,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     /// 校验 `Bearer <令牌>`。失败时落一条审计并返回原因。
+    pub fn snapshot_assets(&self) -> Vec<AssetRecord> {
+        self.assets.assets.values().cloned().collect()
+    }
+
     pub fn authenticate_http(
         &mut self,
         authorization: Option<&str>,

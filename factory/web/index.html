@@ -119,6 +119,21 @@
       <table><thead><tr><th>资产ID</th><th>类型</th><th>版本</th><th>产线</th><th>状态</th></tr></thead><tbody id="tb-assets"></tbody></table>
     </div>
   </section>
+  <section class="grid2">
+    <div class="card">
+      <h2>合规与脱敏检查（GJB438C / GJB5000B / SBOM）</h2>
+      <div class="form-row">
+        <input id="cp-text" placeholder="输入待扫描文本（检测 API Key/私钥/手机号/身份证）" style="flex:1" />
+        <button onclick="runDesensitize()">脱敏扫描</button>
+        <button class="secondary" onclick="loadSbom()">导出 SBOM</button>
+      </div>
+      <pre id="cp-out">输入文本点击“脱敏扫描”，或点击“导出 SBOM”生成 rongos-sbom-v1 物料清单。</pre>
+    </div>
+    <div class="card">
+      <h2>需求侧三专家协同（req-governance / doc / planner）</h2>
+      <table><thead><tr><th>角色</th><th>主责阶段</th><th>允许槽位</th><th>职责焦点</th></tr></thead><tbody id="tb-spec"></tbody></table>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -170,6 +185,19 @@ async function refreshAll() {
     `<tr><td>${esc(a.id)}</td><td>${esc(a.kind)}</td><td>${esc(a.version)}</td><td>${esc(a.source_line)}</td><td><span class="badge ${a.shared_verified ? 'ok' : 'warn'}">${a.shared_verified ? '已晋升' : '待验证'}</span></td></tr>`
   ).join('');
   await refreshModels();
+  const spc = await api('/api/v1/req-specialists');
+  document.getElementById('tb-spec').innerHTML = (spc.specialists || []).map(p =>
+    `<tr><td>${esc(p.label)}</td><td>pm</td><td>${esc((p.allowed_slots || []).join(', '))}</td><td>${esc(p.system_focus)}</td></tr>`
+  ).join('');
+}
+async function runDesensitize() {
+  const text = document.getElementById('cp-text').value;
+  const res = await api('/api/v1/compliance/desensitize', 'POST', { text });
+  document.getElementById('cp-out').textContent = JSON.stringify(res, null, 2);
+}
+async function loadSbom() {
+  const res = await api('/api/v1/sbom');
+  document.getElementById('cp-out').textContent = JSON.stringify(res, null, 2);
 }
 async function refreshModels() {
   const m = await api('/api/v1/models/status');

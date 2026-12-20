@@ -294,6 +294,36 @@ where
                         exit_if_halted(&svc);
                         return;
                     }
+                    ("GET", "/api/v1/sbom") => {
+                        let assets = {
+                            let mut g = svc.lock().unwrap();
+                            if let Err(msg) = g.authenticate_http(authorization.as_deref()) {
+                                let halted = g.is_halted();
+                                drop(g);
+                                let err_body = serde_json::json!({ "error": msg }).to_string();
+                                write_http(
+                                    &mut s,
+                                    if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
+                                    "application/json",
+                                    &err_body,
+                                );
+                                exit_if_halted(&svc);
+                                return;
+                            }
+                            g.snapshot_assets()
+                        };
+                        match factory_core::ontology::build_sbom("factory", &assets) {
+                            Ok(doc) => {
+                                let payload = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into());
+                                write_http(&mut s, "200 OK", "application/json", &payload);
+                            }
+                            Err(msg) => {
+                                let err_body = serde_json::json!({ "Err": { "code": abi::EINVAL, "message": msg } }).to_string();
+                                write_http(&mut s, "400 Bad Request", "application/json", &err_body);
+                            }
+                        }
+                        return;
+                    }
                     ("GET", "/api/v1/req-specialists") => {
                         if let Err(msg) = svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
                             let halted = svc.lock().unwrap().is_halted();
