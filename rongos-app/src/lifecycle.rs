@@ -942,23 +942,21 @@ impl Lifecycle {
                 .apps
                 .get(app_id)
                 .map(|record| record.version.as_str());
-            if !journal.old_archive.exists() {
-                if journal.phase == "config_switched"
-                    && current_version == Some(journal.record.version.as_str())
-                {
+            if current_version == Some(journal.record.version.as_str()) {
+                if !journal.old_archive.exists() {
                     if journal.config_backup.exists() {
                         if journal.config_path.exists() {
                             remove_path(&journal.config_path)?;
                         }
                         fs::rename(&journal.config_backup, &journal.config_path)
                             .map_err(|source| AppError::io(&journal.config_path, source))?;
+                    } else if !journal.config_had_previous && journal.config_path.exists() {
+                        remove_path(&journal.config_path)?;
                     }
                     remove_path(&journal_path)?;
                     changed = true;
+                    continue;
                 }
-                continue;
-            }
-            if current_version == Some(journal.record.version.as_str()) {
                 if journal.config_backup != PathBuf::new() && journal.config_backup.exists() {
                     if journal.config_path.exists() {
                         remove_path(&journal.config_path)?;

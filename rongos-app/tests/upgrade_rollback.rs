@@ -177,6 +177,39 @@ fn enabled_upgrade_requires_external_capability_approval_before_staging() {
 }
 
 #[test]
+fn pre_mutation_journal_without_archive_restores_new_config_when_no_previous_config_exists() {
+    let root = root();
+    let v1 = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&v1).unwrap();
+    lifecycle.install("org.example.upgrade").unwrap();
+    let config = record.config_path.clone();
+    fs::remove_dir_all(&config).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("new.conf"), b"new").unwrap();
+    let journal_dir = root.join("Applications/.rongos-transactions");
+    fs::create_dir_all(&journal_dir).unwrap();
+    fs::write(
+        journal_dir.join("version-org.example.upgrade.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "record": &record,
+            "phase": "pre_mutation",
+            "current_bundle": &record.bundle_path,
+            "old_archive": root.join("missing-old.app"),
+            "config_path": &config,
+            "config_backup": config.with_file_name(".missing-backup"),
+            "config_had_previous": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    lifecycle.record(&record.app_id).unwrap();
+    assert!(!config.exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn upgrade_authorizes_and_renders_before_switching_the_current_bundle() {
     let root = root();
     let v1 = bundle(&root, "1.0.0", None);

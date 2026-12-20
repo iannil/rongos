@@ -216,7 +216,12 @@ fn parse_capabilities(dictionary: &Dictionary) -> Result<Vec<CapabilityGrant>, A
     let mut names = BTreeSet::new();
     for value in values {
         let (name, authorization) = match value {
-            Value::String(name) => (name.clone(), CapabilityAuthorization::Required),
+            Value::String(name) => {
+                return Err(AppError::InvalidField {
+                    field: "RongOSCapabilities".to_string(),
+                    reason: format!("capability {name} requires an explicit authorization object"),
+                });
+            }
             Value::Dictionary(properties) => {
                 let name = required_string(properties, "name")?;
                 let authorization = required_string(properties, "authorization")?;

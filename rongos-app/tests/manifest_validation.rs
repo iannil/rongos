@@ -261,6 +261,20 @@ fn rejects_application_services_with_install_hooks() {
 }
 
 #[test]
+fn rejects_bare_capability_strings_without_explicit_authorization() {
+    let root = temp_bundle(
+        "bare-capability.app",
+        &valid_plist(
+            "<key>RongOSCapabilities</key><array><string>filesystem.read</string></array>",
+        ),
+        b"app",
+    );
+    let error = Bundle::open(&root).unwrap_err();
+    assert!(matches!(error, AppError::InvalidField { field, .. } if field == "RongOSCapabilities"));
+    remove(&root);
+}
+
+#[test]
 fn rejects_unknown_capability_authorization_levels() {
     let root = temp_bundle(
         "unknown-auth.app",
