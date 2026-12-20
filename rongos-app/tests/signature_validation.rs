@@ -36,7 +36,7 @@ fn bundle() -> PathBuf {
 #[test]
 fn arbitrary_signature_is_rejected_instead_of_recorded_as_signed() {
     let root = bundle();
-    let error = Bundle::open(&root).unwrap().verify("x86_64").unwrap_err();
+    let error = Bundle::open(&root).unwrap_err();
     assert!(matches!(error, AppError::InvalidSignature));
     let _ = fs::remove_dir_all(root);
 }

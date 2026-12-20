@@ -42,7 +42,15 @@ fn bundle(parent: &Path, version: &str, health: Option<&str>) -> PathBuf {
 </dict></plist>"#
     );
     fs::write(path.join("Contents/Info.plist"), plist).unwrap();
-    fs::write(path.join("Contents/MacOS/app"), version.as_bytes()).unwrap();
+    let executable = path.join("Contents/MacOS/app");
+    fs::write(&executable, version.as_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable, permissions).unwrap();
+    }
     path
 }
 

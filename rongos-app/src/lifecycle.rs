@@ -908,7 +908,13 @@ impl Lifecycle {
             }
             if artifact_exists(&journal.target_bundle)? {
                 validate_recovery_artifact(&journal.target_bundle, true)?;
-                registry.register(journal.record)?;
+                let record = revalidate_registration_bundle(
+                    &journal.target_bundle,
+                    &journal.record,
+                    &self.host_arch,
+                )?;
+                make_tree_read_only(&journal.target_bundle)?;
+                registry.register(record)?;
                 registry.save_atomic(&self.registry_path())?;
                 remove_path(&path)?;
                 changed = true;
@@ -916,7 +922,14 @@ impl Lifecycle {
                 validate_recovery_artifact(&journal.staged_bundle, true)?;
                 fs::rename(&journal.staged_bundle, &journal.target_bundle)
                     .map_err(|source| AppError::io(&journal.target_bundle, source))?;
-                registry.register(journal.record)?;
+                validate_recovery_artifact(&journal.target_bundle, true)?;
+                let record = revalidate_registration_bundle(
+                    &journal.target_bundle,
+                    &journal.record,
+                    &self.host_arch,
+                )?;
+                make_tree_read_only(&journal.target_bundle)?;
+                registry.register(record)?;
                 registry.save_atomic(&self.registry_path())?;
                 remove_path(&path)?;
                 changed = true;
@@ -1811,6 +1824,28 @@ fn make_tree_read_only(root: &Path) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+fn revalidate_registration_bundle(
+    path: &Path,
+    journal_record: &AppRecord,
+    host_arch: &str,
+) -> Result<AppRecord, AppError> {
+    let verified = Bundle::open(path)?.verify(host_arch)?;
+    let digest = executable_digest(&verified.executable)?;
+    let signature_status =
+        verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
+    if verified.manifest.id != journal_record.app_id
+        || verified.manifest.version != journal_record.version
+        || digest != journal_record.digest
+        || signature_status != journal_record.signature_status
+    {
+        return Err(AppError::InvalidField {
+            field: "registration_journal".to_string(),
+            reason: "recovered Bundle does not match journal metadata".to_string(),
+        });
+    }
+    Ok(journal_record.clone())
 }
 
 fn artifact_exists(path: &Path) -> Result<bool, AppError> {

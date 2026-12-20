@@ -49,6 +49,7 @@ impl Bundle {
             });
         }
         let manifest = AppManifest::from_plist(&resolved_manifest)?;
+        validate_bundle_tree(&root)?;
         let bundle = Self { root, manifest };
         bundle.executable_path()?;
         Ok(bundle)
@@ -90,8 +91,19 @@ impl Bundle {
     pub fn resolve_executable_path(root: &Path, declared: &str) -> Result<PathBuf, AppError> {
         let root = fs::canonicalize(root).map_err(|source| AppError::io(root, source))?;
         let path = Self::declared_executable_path(&root, declared)?;
-        if !path.is_file() {
+        let metadata = fs::symlink_metadata(&path).map_err(|source| AppError::io(&path, source))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(AppError::MissingExecutable { path });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return Err(AppError::InvalidField {
+                    field: "RongOSMainExecutable".to_string(),
+                    reason: "executable must have an execute bit".to_string(),
+                });
+            }
         }
         let resolved = fs::canonicalize(&path).map_err(|source| AppError::io(&path, source))?;
         if !resolved.starts_with(&root) {

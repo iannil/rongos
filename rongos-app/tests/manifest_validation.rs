@@ -19,7 +19,15 @@ fn temp_bundle(name: &str, plist: &str, executable: &[u8]) -> PathBuf {
     ));
     fs::create_dir_all(root.join("Contents/MacOS")).unwrap();
     fs::write(root.join("Contents/Info.plist"), plist).unwrap();
-    fs::write(root.join("Contents/MacOS/app"), executable).unwrap();
+    let executable_path = root.join("Contents/MacOS/app");
+    fs::write(&executable_path, executable).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&executable_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable_path, permissions).unwrap();
+    }
     root
 }
 

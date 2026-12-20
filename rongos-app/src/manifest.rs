@@ -110,7 +110,7 @@ impl AppManifest {
             health_check: parse_health_check(dictionary.get("RongOSHealthCheck"))?,
             default_quota: parse_quota(dictionary.get("RongOSDefaultQuota"))?,
             content_digest: parse_content_digest(dictionary.get("RongOSContentDigest"))?,
-            signature: optional_string(dictionary, "RongOSSignature")?,
+            signature: parse_signature(dictionary.get("RongOSSignature"))?,
         })
     }
 }
@@ -329,6 +329,13 @@ fn forbidden_hook_value(value: &Value) -> Option<String> {
         Value::Array(values) => values.iter().find_map(forbidden_hook_value),
         _ => None,
     }
+}
+
+fn parse_signature(value: Option<&Value>) -> Result<Option<String>, AppError> {
+    if value.is_some() {
+        return Err(AppError::InvalidSignature);
+    }
+    Ok(None)
 }
 
 fn parse_health_check(value: Option<&Value>) -> Result<Option<String>, AppError> {

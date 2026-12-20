@@ -42,7 +42,15 @@ fn bundle(parent: &Path, version: &str, health: Option<&str>) -> PathBuf {
 </dict></plist>"#
     );
     fs::write(path.join("Contents/Info.plist"), plist).unwrap();
-    fs::write(path.join("Contents/MacOS/app"), b"app").unwrap();
+    let executable = path.join("Contents/MacOS/app");
+    fs::write(&executable, b"app").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable, permissions).unwrap();
+    }
     path
 }
 
@@ -56,7 +64,13 @@ fn make_writable(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(if metadata.is_dir() { 0o755 } else { 0o644 });
+        permissions.set_mode(if metadata.is_dir() {
+            0o755
+        } else if permissions.mode() & 0o111 != 0 {
+            0o755
+        } else {
+            0o644
+        });
     }
     fs::set_permissions(path, permissions).unwrap();
     if metadata.is_dir() {
