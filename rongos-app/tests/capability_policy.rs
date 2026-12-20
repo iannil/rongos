@@ -149,7 +149,10 @@ fn read_only_grants_deny_mutating_and_execution_capabilities() {
             CapabilityAuthorization::ReadOnly,
         )]))
         .unwrap();
-        assert!(policy.authorize(name, ApprovalContext::default()).is_err(), "{name}");
+        assert!(
+            policy.authorize(name, ApprovalContext::default()).is_err(),
+            "{name}"
+        );
     }
 }
 

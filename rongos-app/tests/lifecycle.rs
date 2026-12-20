@@ -99,8 +99,17 @@ fn lifecycle_keeps_install_separate_from_enable_and_preserves_data_on_remove() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for path in [&stored.data_path, &stored.config_path, &stored.cache_path, &stored.log_path, &stored.runtime_path] {
-            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o700);
+        for path in [
+            &stored.data_path,
+            &stored.config_path,
+            &stored.cache_path,
+            &stored.log_path,
+            &stored.runtime_path,
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
         }
     }
     fs::write(stored.data_path.join("state.json"), b"keep").unwrap();

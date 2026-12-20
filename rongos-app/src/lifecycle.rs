@@ -320,7 +320,13 @@ impl Lifecycle {
             })?,
         )?;
         prepare_mutable_directories(
-            &[paths.data.clone(), paths.config.clone(), paths.cache.clone(), paths.log.clone(), paths.runtime.clone()],
+            &[
+                paths.data.clone(),
+                paths.config.clone(),
+                paths.cache.clone(),
+                paths.log.clone(),
+                paths.runtime.clone(),
+            ],
             &verified.manifest,
         )?;
         let mut registry = AppRegistry::load(&self.registry_path())?;
@@ -1328,6 +1334,26 @@ fn authorized_services(
     paths: &AppPaths,
 ) -> Result<Vec<(String, String)>, AppError> {
     validate_declared_capabilities(&bundle.manifest)?;
+    let identities: std::collections::BTreeSet<_> = bundle
+        .manifest
+        .services
+        .iter()
+        .map(|service| {
+            service
+                .properties
+                .get("user")
+                .or_else(|| service.properties.get("User"))
+                .and_then(|value| value.as_string())
+                .unwrap_or("rongos-agent")
+                .to_string()
+        })
+        .collect();
+    if identities.len() > 1 {
+        return Err(AppError::InvalidField {
+            field: "RongOSServices.User".to_string(),
+            reason: "multiple service identities require per-service data roots".to_string(),
+        });
+    }
     bundle
         .manifest
         .services
@@ -1388,18 +1414,27 @@ fn health_check_at(
         return Ok(true);
     };
     let normalized = check.trim().to_ascii_lowercase();
-    if matches!(normalized.as_str(), "pass" | "true" | "ok") {
-        return Ok(true);
-    }
     let diagnostics = log_dir.join(format!("health-{version}.log"));
-    if matches!(normalized.as_str(), "fail" | "false") {
-        write_health_diagnostics(&diagnostics, Some(1), "", "declared health check failure")?;
-        return Ok(false);
+    match normalized.as_str() {
+        "bundle_integrity" => {
+            let bundle = Bundle::open(root)?;
+            bundle.verify(host_architecture().as_str())?;
+            write_health_diagnostics(&diagnostics, Some(0), "", "bundle integrity verified")?;
+            Ok(true)
+        }
+        "service_declared" => {
+            if manifest.services.is_empty() {
+                write_health_diagnostics(&diagnostics, Some(1), "", "no declared service")?;
+                Ok(false)
+            } else {
+                write_health_diagnostics(&diagnostics, Some(0), "", "declared services verified")?;
+                Ok(true)
+            }
+        }
+        _ => Err(AppError::UnsupportedHealthCheck {
+            check: check.to_string(),
+        }),
     }
-    let _ = root;
-    Err(AppError::UnsupportedHealthCheck {
-        check: check.to_string(),
-    })
 }
 
 fn write_health_diagnostics(
