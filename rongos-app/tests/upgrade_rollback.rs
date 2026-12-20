@@ -140,13 +140,13 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
     let journal_dir = root.join("Applications/.rongos-transactions");
     fs::create_dir_all(archive.parent().unwrap()).unwrap();
     fs::create_dir_all(&journal_dir).unwrap();
-    fs::write(record.config_path.join("old.conf"), b"old").unwrap();
-    let config_backup = record
-        .config_path
-        .with_file_name(".org.example.upgrade.config.previous");
-    fs::rename(&record.config_path, &config_backup).unwrap();
-    fs::create_dir_all(&record.config_path).unwrap();
-    fs::write(record.config_path.join("new.conf"), b"new").unwrap();
+    let generated = record.config_path.join(".generated");
+    fs::create_dir_all(&generated).unwrap();
+    fs::write(generated.join("old.conf"), b"old").unwrap();
+    let config_backup = record.config_path.join(".generated.previous");
+    fs::rename(&generated, &config_backup).unwrap();
+    fs::create_dir_all(&generated).unwrap();
+    fs::write(generated.join("new.conf"), b"new").unwrap();
     make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, &archive).unwrap();
     fs::write(
@@ -155,7 +155,7 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
             "record": &record,
             "current_bundle": &record.bundle_path,
             "old_archive": &archive,
-            "config_path": &record.config_path,
+            "config_path": &generated,
             "config_backup": &config_backup,
             "config_had_previous": true,
         }))
@@ -166,10 +166,10 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
     assert_eq!(lifecycle.record(&record.app_id).unwrap().version, "1.0.0");
     assert!(record.bundle_path.is_dir());
     assert_eq!(
-        fs::read(record.config_path.join("old.conf")).unwrap(),
+        fs::read(record.config_path.join(".generated/old.conf")).unwrap(),
         b"old"
     );
-    assert!(!record.config_path.join("new.conf").exists());
+    assert!(!record.config_path.join(".generated/new.conf").exists());
     assert!(!journal_dir
         .join("version-org.example.upgrade.json")
         .exists());
@@ -213,7 +213,9 @@ fn pre_mutation_journal_without_archive_restores_new_config_when_no_previous_con
     let config = record.config_path.clone();
     fs::remove_dir_all(&config).unwrap();
     fs::create_dir_all(&config).unwrap();
-    fs::write(config.join("new.conf"), b"new").unwrap();
+    let generated = config.join(".generated");
+    fs::create_dir_all(&generated).unwrap();
+    fs::write(generated.join("new.conf"), b"new").unwrap();
     let journal_dir = root.join("Applications/.rongos-transactions");
     fs::create_dir_all(&journal_dir).unwrap();
     fs::write(
@@ -223,8 +225,8 @@ fn pre_mutation_journal_without_archive_restores_new_config_when_no_previous_con
             "phase": "pre_mutation",
             "current_bundle": &record.bundle_path,
             "old_archive": root.join("Applications/.rongos-versions/org.example.upgrade/1.0.0.app"),
-            "config_path": &config,
-            "config_backup": config.with_file_name(".org.example.upgrade.config.previous"),
+            "config_path": &generated,
+            "config_backup": config.join(".generated.previous"),
             "config_had_previous": false,
         }))
         .unwrap(),
@@ -232,7 +234,7 @@ fn pre_mutation_journal_without_archive_restores_new_config_when_no_previous_con
     .unwrap();
 
     lifecycle.record(&record.app_id).unwrap();
-    assert!(!config.exists());
+    assert!(!generated.exists());
     let _ = fs::remove_dir_all(root);
 }
 

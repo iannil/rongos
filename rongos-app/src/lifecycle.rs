@@ -263,11 +263,10 @@ impl Lifecycle {
                     return Err(error);
                 }
             };
-        let config_backup = paths
-            .config
-            .with_file_name(format!(".{}.config.previous", record.app_id));
+        let generated_config = paths.config.join(".generated");
+        let config_backup = paths.config.join(".generated.previous");
         remove_path(&config_backup)?;
-        let had_config = paths.config.exists();
+        let had_config = generated_config.exists();
         let journal_path = self
             .root
             .join("Applications/.rongos-transactions")
@@ -277,7 +276,7 @@ impl Lifecycle {
         }
         let mut install_journal = InstallJournal {
             record: record.clone(),
-            config_path: paths.config.clone(),
+            config_path: generated_config.clone(),
             config_backup: config_backup.clone(),
             config_had_previous: had_config,
             phase: "prepared".to_string(),
@@ -289,7 +288,7 @@ impl Lifecycle {
             })?;
         write_durable(&journal_path, &journal_bytes)?;
         if had_config {
-            fs::rename(&paths.config, &config_backup)
+            fs::rename(&generated_config, &config_backup)
                 .map_err(|source| AppError::io(&paths.config, source))?;
         }
         install_journal.phase = "backup_created".to_string();
@@ -302,7 +301,7 @@ impl Lifecycle {
                 }
             })?,
         )?;
-        if let Err(error) = fs::rename(&staged_config, &paths.config)
+        if let Err(error) = fs::rename(&staged_config, &generated_config)
             .map_err(|source| AppError::io(&paths.config, source))
         {
             restore_config(&paths.config, &config_backup, had_config)?;
@@ -501,11 +500,10 @@ impl Lifecycle {
         let versions = self.version_root(&app_id);
         validate_transaction_roots(&self.root, &versions)?;
         fs::create_dir_all(&versions).map_err(|source| AppError::io(&versions, source))?;
-        let config_backup = paths
-            .config
-            .with_file_name(format!(".{}.config.previous", app_id));
+        let generated_config = paths.config.join(".generated");
+        let config_backup = paths.config.join(".generated.previous");
         remove_path(&config_backup)?;
-        let had_config = paths.config.exists();
+        let had_config = generated_config.exists();
         let old_archive = versions.join(format!("{}.app", old.version));
         let journal_path = self.version_journal_path(&app_id);
         if let Some(parent) = journal_path.parent() {
@@ -516,7 +514,7 @@ impl Lifecycle {
             phase: "pre_archive".to_string(),
             current_bundle: paths.bundle.clone(),
             old_archive: old_archive.clone(),
-            config_path: paths.config.clone(),
+            config_path: generated_config.clone(),
             config_backup: config_backup.clone(),
             config_had_previous: had_config,
         };
@@ -589,10 +587,10 @@ impl Lifecycle {
 
         let staged_config = stage_service_config(&paths.config, &app_id, &service_units)?;
         if had_config {
-            fs::rename(&paths.config, &config_backup)
+            fs::rename(&generated_config, &config_backup)
                 .map_err(|source| AppError::io(&paths.config, source))?;
         }
-        if let Err(error) = fs::rename(&staged_config, &paths.config)
+        if let Err(error) = fs::rename(&staged_config, &generated_config)
             .map_err(|source| AppError::io(&paths.config, source))
         {
             restore_config(&paths.config, &config_backup, had_config)?;
@@ -750,12 +748,11 @@ impl Lifecycle {
         }
         validate_mutable_paths(&self.root, &paths)?;
         let service_units = authorized_services(&previous_verified, &paths)?;
+        let generated_config = paths.config.join(".generated");
         let staged_config = stage_service_config(&paths.config, app_id, &service_units)?;
-        let config_backup = paths
-            .config
-            .with_file_name(format!(".{app_id}.config.previous"));
+        let config_backup = paths.config.join(".generated.previous");
         remove_path(&config_backup)?;
-        let had_config = paths.config.exists();
+        let had_config = generated_config.exists();
         let current_archive = versions.join(format!("{}.app", current.version));
         let journal_path = self.version_journal_path(app_id);
         if let Some(parent) = journal_path.parent() {
@@ -766,7 +763,7 @@ impl Lifecycle {
             phase: "pre_mutation".to_string(),
             current_bundle: current.bundle_path.clone(),
             old_archive: current_archive.clone(),
-            config_path: paths.config.clone(),
+            config_path: generated_config.clone(),
             config_backup: config_backup.clone(),
             config_had_previous: had_config,
         };
@@ -777,10 +774,10 @@ impl Lifecycle {
             })?;
         write_durable(&journal_path, &journal_bytes)?;
         if had_config {
-            fs::rename(&paths.config, &config_backup)
+            fs::rename(&generated_config, &config_backup)
                 .map_err(|source| AppError::io(&paths.config, source))?;
         }
-        if let Err(error) = fs::rename(&staged_config, &paths.config)
+        if let Err(error) = fs::rename(&staged_config, &generated_config)
             .map_err(|source| AppError::io(&paths.config, source))
         {
             restore_config(&paths.config, &config_backup, had_config)?;
@@ -1079,15 +1076,13 @@ impl Lifecycle {
                 &self.root,
                 "config_path",
                 &journal.config_path,
-                &expected_paths.config,
+                &expected_paths.config.join(".generated"),
             )?;
             validate_journal_path(
                 &self.root,
                 "config_backup",
                 &journal.config_backup,
-                &expected_paths
-                    .config
-                    .with_file_name(format!(".{}.config.previous", journal.record.app_id)),
+                &expected_paths.config.join(".generated.previous"),
             )?;
             let installed = registry
                 .apps
@@ -1167,15 +1162,13 @@ impl Lifecycle {
                 &self.root,
                 "config_path",
                 &journal.config_path,
-                &expected_paths.config,
+                &expected_paths.config.join(".generated"),
             )?;
             validate_journal_path(
                 &self.root,
                 "config_backup",
                 &journal.config_backup,
-                &expected_paths
-                    .config
-                    .with_file_name(format!(".{}.config.previous", journal.record.app_id)),
+                &expected_paths.config.join(".generated.previous"),
             )?;
             let app_id = journal.record.app_id.as_str();
             let current_version = registry
@@ -1402,14 +1395,11 @@ fn authorized_services(
 
 fn stage_service_config(
     config_path: &Path,
-    app_id: &str,
+    _app_id: &str,
     units: &[(String, String)],
 ) -> Result<PathBuf, AppError> {
-    let parent = config_path
-        .parent()
-        .ok_or_else(|| AppError::io(config_path, std::io::Error::other("missing config parent")))?;
-    fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
-    let staged = parent.join(format!(".{app_id}.config.staging"));
+    fs::create_dir_all(config_path).map_err(|source| AppError::io(config_path, source))?;
+    let staged = config_path.join(".generated.staging");
     remove_path(&staged)?;
     fs::create_dir_all(&staged).map_err(|source| AppError::io(&staged, source))?;
     for (name, unit) in units {

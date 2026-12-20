@@ -384,7 +384,12 @@ fn journal_recovery_restores_moved_paths_and_registry_on_later_invocation() {
     .unwrap();
     make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
-    for (name, path) in [("config", &record.config_path), ("cache", &record.cache_path), ("log", &record.log_path), ("runtime", &record.runtime_path)] {
+    for (name, path) in [
+        ("config", &record.config_path),
+        ("cache", &record.cache_path),
+        ("log", &record.log_path),
+        ("runtime", &record.runtime_path),
+    ] {
         fs::rename(path, transaction.join(name)).unwrap();
     }
     let mut registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
@@ -416,7 +421,12 @@ fn journal_recovery_restores_paths_when_registry_still_contains_the_app() {
     .unwrap();
     make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
-    for (name, path) in [("config", &record.config_path), ("cache", &record.cache_path), ("log", &record.log_path), ("runtime", &record.runtime_path)] {
+    for (name, path) in [
+        ("config", &record.config_path),
+        ("cache", &record.cache_path),
+        ("log", &record.log_path),
+        ("runtime", &record.runtime_path),
+    ] {
         fs::rename(path, transaction.join(name)).unwrap();
     }
 
@@ -445,7 +455,12 @@ fn committed_removal_journal_is_not_resurrected() {
     .unwrap();
     make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
-    for (name, path) in [("config", &record.config_path), ("cache", &record.cache_path), ("log", &record.log_path), ("runtime", &record.runtime_path)] {
+    for (name, path) in [
+        ("config", &record.config_path),
+        ("cache", &record.cache_path),
+        ("log", &record.log_path),
+        ("runtime", &record.runtime_path),
+    ] {
         fs::rename(path, transaction.join(name)).unwrap();
     }
     let mut registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
@@ -525,16 +540,17 @@ fn install_journal_recovers_config_before_registry_switch() {
     let transaction = root.join("Applications/.rongos-transactions");
     fs::create_dir_all(&transaction).unwrap();
     fs::create_dir_all(&record.config_path).unwrap();
-    fs::write(record.config_path.join("new.conf"), b"new").unwrap();
-    let backup = record
-        .config_path
-        .with_file_name(".org.example.lifecycle.config.previous");
-    fs::write(&backup, b"old-config").unwrap();
+    let generated = record.config_path.join(".generated");
+    fs::create_dir_all(&generated).unwrap();
+    fs::write(generated.join("new.conf"), b"new").unwrap();
+    let backup = record.config_path.join(".generated.previous");
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("old.conf"), b"old-config").unwrap();
     fs::write(
         transaction.join("install-org.example.lifecycle.json"),
         serde_json::to_vec(&serde_json::json!({
             "record": &record,
-            "config_path": &record.config_path,
+            "config_path": &generated,
             "config_backup": &backup,
             "config_had_previous": true,
             "phase": "backup_created",
@@ -544,7 +560,7 @@ fn install_journal_recovers_config_before_registry_switch() {
     .unwrap();
 
     lifecycle.record(&record.app_id).unwrap();
-    assert_eq!(fs::read(&record.config_path).unwrap(), b"old-config");
+    assert_eq!(fs::read(record.config_path.join(".generated/old.conf")).unwrap(), b"old-config");
     assert!(!transaction
         .join("install-org.example.lifecycle.json")
         .exists());
