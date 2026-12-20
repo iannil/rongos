@@ -104,11 +104,19 @@ fi
 
 # M10:创建专用低权限系统用户 rongos-agent(供托管 agent 降权运行)
 if ! id -u rongos-agent >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin rongos-agent 2>/dev/null \
-    || adduser -S -D -H -s /sbin/nologin rongos-agent 2>/dev/null || true
+  if ! useradd --system --no-create-home --shell /usr/sbin/nologin rongos-agent; then
+    echo "error: unable to provision system user rongos-agent" >&2
+    exit 1
+  fi
 fi
-AGENT_UID=$(id -u rongos-agent 2>/dev/null || true)
-AGENT_GID=$(id -g rongos-agent 2>/dev/null || true)
+if ! AGENT_UID=$(id -u rongos-agent) || ! AGENT_GID=$(id -g rongos-agent); then
+  echo "error: unable to verify system user rongos-agent" >&2
+  exit 1
+fi
+if [ "$AGENT_UID" -eq 0 ] || [ "$AGENT_GID" -eq 0 ]; then
+  echo "error: system user rongos-agent must have non-zero UID and GID" >&2
+  exit 1
+fi
 
 install -dm750 /etc/rongos /etc/rongos/secrets /var/lib/rongos/agents /var/lib/rongos/gateway
 install -dm755 /var/log/rongos /var/log/rongos/agents /var/lib/rongos/workspaces /var/lib/rongos/models

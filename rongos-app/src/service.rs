@@ -3,7 +3,8 @@ use crate::manifest::{AppManifest, AppService};
 use crate::paths::{AppPaths, RelativePath};
 use std::path::Path;
 
-const GATEWAY_SOCKET: &str = "/run/rongos/gateway.sock";
+const GATEWAY_SOCKET_SOURCE: &str = "/run/rongos/gateway.sock";
+const GATEWAY_SOCKET_DESTINATION: &str = "/run/rongos-app/gateway.sock";
 
 #[derive(Debug, Default)]
 pub struct ServiceUnit;
@@ -82,10 +83,21 @@ impl ServiceUnit {
             exec_start.push_str(&shell_quote(Path::new(argument)));
         }
 
+        let after = if gateway_only {
+            "local-fs.target rongos-gateway.service"
+        } else {
+            "local-fs.target"
+        };
         let mut unit = format!(
-            "[Unit]\nDescription=RongOS application {} service {}\nAfter=local-fs.target\n\n[Service]\nType=simple\n",
+            "[Unit]\nDescription=RongOS application {} service {}\nAfter={after}\n",
             app.id, service.name
         );
+        if gateway_only {
+            unit.push_str(
+                "Requires=rongos-gateway.service\nConditionPathExists=/run/rongos/gateway.sock\n",
+            );
+        }
+        unit.push_str("\n[Service]\nType=simple\n");
         unit.push_str(&format!("User={user}\n"));
         if let Some(group) = group {
             unit.push_str(&format!("Group={group}\n"));
@@ -99,9 +111,9 @@ impl ServiceUnit {
         ));
 
         if gateway_only {
-            unit.push_str(
-                "Environment=RONGOS_GATEWAY_SOCKET=/run/rongos/gateway.sock\nRestrictAddressFamilies=AF_UNIX\nInaccessiblePaths=/run/rongos\nBindReadOnlyPaths=/run/rongos/gateway.sock\n",
-            );
+            unit.push_str(&format!(
+                "RuntimeDirectory=rongos-app\nEnvironment=RONGOS_GATEWAY_SOCKET={GATEWAY_SOCKET_DESTINATION}\nRestrictAddressFamilies=AF_UNIX\nInaccessiblePaths=/run/rongos\nBindReadOnlyPaths={GATEWAY_SOCKET_SOURCE}:{GATEWAY_SOCKET_DESTINATION}\n"
+            ));
         } else {
             unit.push_str("RestrictAddressFamilies=AF_UNIX\n");
         }
