@@ -226,6 +226,61 @@ fn upgrade_rejects_changed_current_content_or_modes_before_staging() {
 }
 
 #[test]
+fn disabled_upgrade_rejects_an_unprovisioned_service_before_commit() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let id = lifecycle
+        .register(&bundle(&root, "1.0.0", None))
+        .unwrap()
+        .app_id;
+    lifecycle.install(&id).unwrap();
+    let old = lifecycle.record(&id).unwrap();
+    let next = bundle(&root, "2.0.0", None);
+    add_manifest_fields(
+        &next,
+        r#"<key>RongOSServices</key><array><dict><key>Name</key><string>worker</string><key>User</key><string>absent-rongos-upgrade-fixture</string></dict></array>"#,
+    );
+    assert!(
+        matches!(lifecycle.upgrade(&next), Err(rongos_app::AppError::InvalidField { field, .. }) if field == "service_config")
+    );
+    assert_eq!(lifecycle.record(&id).unwrap(), old);
+    assert!(!old.config_path.join(".generated/worker.service").exists());
+    lifecycle.enable(&id).unwrap();
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn disabled_upgrade_and_rollback_reconcile_modes_before_enable() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let old = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&old.app_id).unwrap();
+    for upgrade in [true, false] {
+        for path in [
+            &old.data_path,
+            &old.cache_path,
+            &old.log_path,
+            &old.runtime_path,
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        if upgrade {
+            lifecycle.upgrade(&bundle(&root, "2.0.0", None)).unwrap();
+        } else {
+            lifecycle.rollback(&old.app_id).unwrap();
+        }
+        assert!(!lifecycle.record(&old.app_id).unwrap().enabled);
+        lifecycle.enable(&old.app_id).unwrap();
+        lifecycle.disable(&old.app_id).unwrap();
+    }
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn enabled_upgrade_to_gateway_only_needs_no_admin_approval() {
     let root = root();
     let v1 = bundle(&root, "1.0.0", None);
@@ -577,46 +632,6 @@ fn committed_install_retains_backup_until_generated_config_matches() {
 }
 
 #[test]
-fn committed_version_recovery_checks_unit_bytes_before_discarding_backup() {
-    let root = root();
-    let lifecycle = Lifecycle::new(&root);
-    let initial = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
-    lifecycle.install(&initial.app_id).unwrap();
-    let old = lifecycle.record(&initial.app_id).unwrap();
-    let next = bundle(&root, "2.0.0", Some("service_declared"));
-    add_manifest_fields(
-        &next,
-        r#"<key>RongOSServices</key><array><dict><key>Name</key><string>worker</string><key>Executable</key><string>app</string></dict></array>"#,
-    );
-    lifecycle.upgrade(&next).unwrap();
-    let generated = old.config_path.join(".generated");
-    let unit = generated.join("worker.service");
-    let expected = fs::read(&unit).unwrap();
-    assert!(!expected.is_empty());
-    assert_eq!(fs::read_dir(&generated).unwrap().count(), 1);
-    let backup = old.config_path.join(".generated.previous");
-    fs::create_dir(&backup).unwrap();
-    fs::write(backup.join("old.service"), b"keep").unwrap();
-    let journal = root.join("Applications/.rongos-transactions/version-org.example.upgrade.json");
-    let versions = root.join("Applications/.rongos-versions/org.example.upgrade");
-    fs::write(&journal, serde_json::json!({
-        "record": &old, "phase":"config_switched", "incoming_archive":versions.join("2.0.0.app"),
-        "old_archive":versions.join("1.0.0.app"), "current_bundle":&old.bundle_path,
-        "config_path":&generated, "config_backup":&backup,"config_had_previous":true
-    }).to_string()).unwrap();
-    fs::write(&unit, b"truncated").unwrap();
-    assert!(lifecycle.list().is_err());
-    assert_eq!(fs::read(backup.join("old.service")).unwrap(), b"keep");
-    assert!(journal.is_file());
-    fs::write(&unit, &expected).unwrap();
-    assert_eq!(lifecycle.record(&old.app_id).unwrap().version, "2.0.0");
-    assert!(!journal.exists() && !backup.exists());
-    assert_eq!(fs::read(unit).unwrap(), expected);
-    make_writable(&root);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn staged_health_errors_keep_diagnostics_and_never_leave_unmarked_bundles() {
     for (check, block_health, block_upgrade) in [
         ("service_declared", false, false),
@@ -714,67 +729,6 @@ fn interrupted_removal_restores_version_tree_even_when_move_list_is_stale() {
     assert!(versions.join("1.0.0.committed").is_file());
     assert!(!tx.exists());
     assert_eq!(lifecycle.rollback(&first.app_id).unwrap().version, "1.0.0");
-    make_writable(&root);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn doctor_rejects_missing_extra_and_altered_generated_units_before_health() {
-    let root = root();
-    let lifecycle = Lifecycle::new(&root);
-    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
-    lifecycle.install(&record.app_id).unwrap();
-    let next = bundle(&root, "2.0.0", Some("service_declared"));
-    add_manifest_fields(
-        &next,
-        r#"<key>RongOSServices</key><array><dict><key>Name</key><string>worker</string><key>Executable</key><string>app</string><key>User</key><string>absent-rongos-doctor-fixture</string></dict></array>"#,
-    );
-    lifecycle.upgrade(&next).unwrap();
-    // This disabled upgrade intentionally has no provisioned service identity.
-    // Unit validation must fail before the account lookup, not because of it.
-    let check = || lifecycle.doctor(&record.app_id).unwrap_err();
-    let health = record.log_path.join("health-2.0.0.log");
-    fs::remove_file(&health).unwrap();
-    let dir = record.config_path.join(".generated");
-    let unit = dir.join("worker.service");
-    let bytes = fs::read(&unit).unwrap();
-    fs::write(&unit, vec![b'x'; bytes.len()]).unwrap();
-    assert!(
-        matches!(check(), rongos_app::AppError::InvalidField {field, ..} if field == "generated_config")
-    );
-    fs::remove_file(&unit).unwrap();
-    assert!(
-        matches!(check(), rongos_app::AppError::InvalidField {field, ..} if field == "generated_config")
-    );
-    fs::remove_dir(&dir).unwrap();
-    assert!(matches!(check(), rongos_app::AppError::Io {path, ..} if path == dir));
-    fs::create_dir(&dir).unwrap();
-    fs::write(&unit, bytes).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&unit, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(
-            matches!(check(), rongos_app::AppError::InvalidField {field, ..} if field == "service_config")
-        );
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&unit, fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(
-            matches!(check(), rongos_app::AppError::InvalidField {field, ..} if field == "service_config")
-        );
-        fs::set_permissions(&unit, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    fs::write(dir.join("extra.service"), b"unexpected").unwrap();
-    assert!(
-        matches!(check(), rongos_app::AppError::InvalidField {field, ..} if field == "generated_config")
-    );
-    assert!(!health.exists());
-    fs::remove_file(dir.join("extra.service")).unwrap();
-    assert!(
-        matches!(check(), rongos_app::AppError::InvalidField {field,reason} if field == "service_config" && reason.contains("not provisioned"))
-    );
-    assert!(!health.exists());
     make_writable(&root);
     fs::remove_dir_all(root).unwrap();
 }

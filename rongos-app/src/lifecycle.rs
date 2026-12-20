@@ -49,6 +49,9 @@ struct VersionJournal {
     config_path: PathBuf,
     config_backup: PathBuf,
     config_had_previous: bool,
+    // Older transactions did not change directory ownership.
+    #[serde(default)]
+    original_metadata: Option<std::collections::BTreeMap<String, DirectoryMetadata>>,
 }
 
 impl VersionJournal {
@@ -115,6 +118,16 @@ fn mutable_directories(paths: &AppPaths) -> [(&'static str, &Path); 5] {
         ("log", &paths.log),
         ("runtime", &paths.runtime),
     ]
+}
+
+fn version_directory_snapshot(
+    paths: &AppPaths,
+) -> Result<std::collections::BTreeMap<String, DirectoryMetadata>, AppError> {
+    mutable_directories(paths)
+        .into_iter()
+        .filter(|(key, _)| *key != "config")
+        .map(|(key, path)| Ok((key.to_owned(), DirectoryMetadata::capture(path)?)))
+        .collect()
 }
 
 // Derive journal keys from the managed layout, never deletion paths from the
@@ -435,6 +448,8 @@ impl Transaction {
 pub struct Lifecycle {
     root: PathBuf,
     host_arch: String,
+    #[cfg(unix)]
+    resolve_owner: fn(&crate::manifest::AppManifest) -> Result<(u32, u32), AppError>,
 }
 
 impl Lifecycle {
@@ -442,6 +457,8 @@ impl Lifecycle {
         Self {
             root: root.as_ref().to_path_buf(),
             host_arch: host_architecture(),
+            #[cfg(unix)]
+            resolve_owner: service_owner,
         }
     }
 
@@ -449,6 +466,8 @@ impl Lifecycle {
         Self {
             root: root.as_ref().to_path_buf(),
             host_arch: normalize_architecture(&host_arch.into()).to_owned(),
+            #[cfg(unix)]
+            resolve_owner: service_owner,
         }
     }
 
@@ -725,7 +744,11 @@ impl Lifecycle {
             rename_config(&staged, &generated_config)?;
             validate_generated_units(&generated_config, &service_units)?;
             journal.persist(&journal_path, "config_switched")?;
-            check_mutable_directories(&paths, &verified.manifest, Some(&journal))?;
+            self.check_mutable_directories(
+                &paths,
+                &verified.manifest,
+                DirectoryAction::Install(&journal),
+            )?;
             if journal.create_environment {
                 create_environment_file(&paths.config)?;
             }
@@ -777,7 +800,11 @@ impl Lifecycle {
             });
         }
         let verified = self.validate_committed_config(&record)?;
-        check_mutable_directories(&paths_for_record(&record), &verified.manifest, None)?;
+        self.check_mutable_directories(
+            &paths_for_record(&record),
+            &verified.manifest,
+            DirectoryAction::Verify,
+        )?;
         let manifest = &verified.manifest;
         authorize_enabled_capabilities(&self.root, &record, manifest)?;
         let policy = CapabilityPolicy::from_manifest(manifest)?;
@@ -817,7 +844,7 @@ impl Lifecycle {
         let paths = paths_for_record(&record);
         validate_mutable_paths(&self.root, &paths)?;
         let verified = self.validate_committed_config(&record)?;
-        check_mutable_directories(&paths, &verified.manifest, None)?;
+        self.check_mutable_directories(&paths, &verified.manifest, DirectoryAction::Verify)?;
         let passed = health_check_at(
             &record.bundle_path,
             &verified.manifest,
@@ -998,11 +1025,12 @@ impl Lifecycle {
         validate_mutable_paths(&self.root, &paths)?;
         authorized_services(&active, &paths)?;
         if old.enabled {
-            check_mutable_directories(&paths, &verified.manifest, None)?;
             authorize_enabled_capabilities(&self.root, &old, &verified.manifest)?;
         }
         let input_digest = verified_bundle_digest(&verified)?;
         let service_units = authorized_services(&verified, &paths)?;
+        #[cfg(unix)]
+        (self.resolve_owner)(&verified.manifest)?;
         let versions = self.version_root(&app_id);
         validate_transaction_roots(&self.root, &versions)?;
         fs::create_dir_all(&versions).map_err(|e| AppError::io(&versions, e))?;
@@ -1093,10 +1121,13 @@ impl Lifecycle {
         let app_id = &old.app_id;
         let paths = paths_for_record(old);
         validate_manager_config(&self.root, &paths.config, true)?;
+        validate_mutable_paths(&self.root, &paths)?;
+        let original_metadata = version_directory_snapshot(&paths)?;
         let journal_path = self.version_journal_path(app_id);
         let mut journal = VersionJournal {
             record: old.clone(),
             phase: "pre_archive".into(),
+            original_metadata: Some(original_metadata),
             current_bundle: paths.bundle.clone(),
             old_archive: self
                 .version_root(app_id)
@@ -1164,7 +1195,12 @@ impl Lifecycle {
             current.architecture = self.host_arch.clone();
             current.signature_status = "unsigned".into();
             current.updated_at = now();
-            self.verify_record(&current)?;
+            let selected = self.verify_record(&current)?;
+            self.check_mutable_directories(
+                &paths,
+                &selected.manifest,
+                DirectoryAction::Version(&journal),
+            )?;
             registry.apps.insert(app_id.clone(), current);
             registry.save_atomic(&self.registry_path())
         })();
@@ -1233,11 +1269,12 @@ impl Lifecycle {
             })?;
         let paths = paths_for_record(&current);
         if current.enabled {
-            check_mutable_directories(&paths, &previous_verified.manifest, None)?;
             authorize_enabled_capabilities(&self.root, &current, &previous_verified.manifest)?;
         }
         validate_mutable_paths(&self.root, &paths)?;
         let service_units = authorized_services(&previous_verified, &paths)?;
+        #[cfg(unix)]
+        (self.resolve_owner)(&previous_verified.manifest)?;
         self.switch_version(
             &current,
             &previous_path,
@@ -1699,7 +1736,11 @@ impl Lifecycle {
                 let verified = self.verify_record(current)?;
                 validate_mutable_paths(&self.root, &expected_paths)?;
                 validate_manager_config(&self.root, &expected_paths.config, false)?;
-                check_mutable_directories(&expected_paths, &verified.manifest, Some(&journal))?;
+                self.check_mutable_directories(
+                    &expected_paths,
+                    &verified.manifest,
+                    DirectoryAction::Install(&journal),
+                )?;
                 self.validate_committed_config(current)?;
                 // Retry the parent barrier if the previous unlink succeeded
                 // but its sync did not. Never retire the journal before it.
@@ -1813,6 +1854,8 @@ impl Lifecycle {
             .get(id)
             .ok_or_else(|| AppError::UnknownApp { app_id: id.clone() })?;
         let versions = self.version_root(id);
+        let paths = AppPaths::for_id(&self.root, id)?;
+        validate_mutable_paths(&self.root, &paths)?;
         if let Some(archive) = &journal.incoming_archive {
             let version = archive
                 .file_stem()
@@ -1878,9 +1921,24 @@ impl Lifecycle {
                 &journal.config_backup,
                 journal.config_had_previous,
             )?;
+            if let Some(original) = &journal.original_metadata {
+                for (key, path) in mutable_directories(&paths) {
+                    if key != "config" {
+                        original
+                            .get(key)
+                            .ok_or_else(|| config_error("incomplete version directory snapshot"))?
+                            .restore(path)?;
+                    }
+                }
+            }
         } else {
             crate::registry::sync_registry_parent(&self.registry_path())?;
-            self.validate_committed_config(current)?;
+            let selected = self.validate_committed_config(current)?;
+            self.check_mutable_directories(
+                &paths,
+                &selected.manifest,
+                DirectoryAction::Version(journal),
+            )?;
             // Publish proof of prior activation only after the registry commits.
             revalidate_registration_bundle(&journal.old_archive, old, &self.host_arch)?;
             commit_archive(&journal.old_archive, &old.digest)?;
@@ -1911,7 +1969,11 @@ impl Lifecycle {
         ensure_installed(current)?;
         if enabled {
             let verified = self.validate_committed_config(current)?;
-            check_mutable_directories(&paths_for_record(current), &verified.manifest, None)?;
+            self.check_mutable_directories(
+                &paths_for_record(current),
+                &verified.manifest,
+                DirectoryAction::Verify,
+            )?;
             authorize_enabled_capabilities(&self.root, current, &verified.manifest)?;
         }
         current.enabled = enabled;
@@ -2786,64 +2848,89 @@ fn service_owner(manifest: &crate::manifest::AppManifest) -> Result<(u32, u32), 
     Ok((passwd.pw_uid, passwd.pw_gid))
 }
 
-// Install and committed replay may repair metadata only under their durable
-// journal. Doctor and enable compare the identical policy without mutation.
-fn check_mutable_directories(
-    paths: &AppPaths,
-    manifest: &crate::manifest::AppManifest,
-    repair: Option<&InstallJournal>,
-) -> Result<(), AppError> {
-    #[cfg(unix)]
-    let owner = service_owner(manifest)?;
-    #[cfg(not(unix))]
-    if !manifest.services.is_empty() {
-        return Err(config_error("service ownership is unavailable"));
-    }
-    #[cfg(unix)]
-    let manager = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
-    let mut targets = Vec::new();
-    for (key, path) in mutable_directories(paths) {
-        let actual = DirectoryMetadata::capture(path)?;
+enum DirectoryAction<'a> {
+    Verify,
+    Install(&'a InstallJournal),
+    Version(&'a VersionJournal),
+}
+
+impl Lifecycle {
+    // Only a durable journal authorizes mutations. Doctor and enable only verify.
+    fn check_mutable_directories(
+        &self,
+        paths: &AppPaths,
+        manifest: &crate::manifest::AppManifest,
+        action: DirectoryAction<'_>,
+    ) -> Result<(), AppError> {
         #[cfg(unix)]
-        let expected = {
-            if let Some(saved) = repair.and_then(|journal| {
-                journal
-                    .original_metadata
-                    .get(key)
-                    .or_else(|| journal.created_metadata.get(key))
-            }) {
-                if (saved.dev, saved.ino) != (actual.dev, actual.ino) {
-                    return Err(config_error(
-                        "refusing to change a replaced application directory",
-                    ));
-                }
-            }
-            actual.installed(key, owner, manager)?
-        };
+        let owner = (self.resolve_owner)(manifest)?;
         #[cfg(not(unix))]
-        let expected = {
-            let mut target = actual;
-            target.readonly = false;
-            target
-        };
-        targets.push((key, path, expected));
-    }
-    if repair.is_some() {
-        for (_, path, expected) in &targets {
-            expected.restore(path)?;
+        if !manifest.services.is_empty() {
+            return Err(config_error("service ownership is unavailable"));
         }
-    }
-    // Recheck the entire set after the last mutation, before publishing the
-    // registry or retiring a committed journal. Doctor only runs this check.
-    for (key, path, expected) in targets {
-        if DirectoryMetadata::capture(path)? != expected {
-            return Err(AppError::InvalidField {
-                field: format!("{key}_path"),
-                reason: "unexpected application directory owner, group or mode".into(),
-            });
+        #[cfg(unix)]
+        let manager = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+        let mut targets = Vec::new();
+        for (key, path) in mutable_directories(paths) {
+            let actual = DirectoryMetadata::capture(path)?;
+            #[cfg(unix)]
+            let expected = {
+                let snapshot = match action {
+                    DirectoryAction::Install(journal) => journal
+                        .original_metadata
+                        .get(key)
+                        .or_else(|| journal.created_metadata.get(key)),
+                    DirectoryAction::Version(journal) if key != "config" => journal
+                        .original_metadata
+                        .as_ref()
+                        .map(|original| {
+                            original.get(key).ok_or_else(|| {
+                                config_error("incomplete version directory snapshot")
+                            })
+                        })
+                        .transpose()?,
+                    _ => None,
+                };
+                if let Some(saved) = snapshot {
+                    if (saved.dev, saved.ino) != (actual.dev, actual.ino) {
+                        return Err(config_error(
+                            "refusing to change a replaced application directory",
+                        ));
+                    }
+                }
+                actual.installed(key, owner, manager)?
+            };
+            #[cfg(not(unix))]
+            let expected = {
+                let mut target = actual;
+                target.readonly = false;
+                target
+            };
+            targets.push((key, path, expected));
         }
+        for (key, path, expected) in &targets {
+            match action {
+                DirectoryAction::Install(_) => expected.restore(path)?,
+                DirectoryAction::Version(journal)
+                    if *key != "config" && journal.original_metadata.is_some() =>
+                {
+                    expected.restore(path)?
+                }
+                _ => {}
+            }
+        }
+        // Recheck the entire set after the last mutation, before publishing the
+        // registry or retiring a committed journal. Doctor only runs this check.
+        for (key, path, expected) in targets {
+            if DirectoryMetadata::capture(path)? != expected {
+                return Err(AppError::InvalidField {
+                    field: format!("{key}_path"),
+                    reason: "unexpected application directory owner, group or mode".into(),
+                });
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn make_tree_writable(root: &Path) -> Result<(), AppError> {
@@ -3108,6 +3195,216 @@ mod tests {
         )
         .unwrap();
         (root, input)
+    }
+
+    #[cfg(unix)]
+    fn service_transition() -> (PathBuf, Lifecycle, AppRecord, PathBuf) {
+        let (root, input) = source_bundle();
+        let mut lifecycle = Lifecycle::with_host_arch(&root, "aarch64");
+        // Exercise filesystem and journal operations without requiring host NSS
+        // entries. A privileged runner can also exercise a real UID/GID change.
+        lifecycle.resolve_owner = |manifest| {
+            if manifest.services.is_empty() {
+                return service_owner(manifest);
+            }
+            let uid = unsafe { libc::geteuid() };
+            if uid == 0 {
+                return Ok((701, 702));
+            }
+            // An unprivileged process can chgrp to one of its own groups.
+            let gid = unsafe { libc::getegid() };
+            let mut groups = [0; 64];
+            let count = unsafe { libc::getgroups(groups.len() as _, groups.as_mut_ptr()) };
+            let alternate = groups[..count.max(0) as usize]
+                .iter()
+                .copied()
+                .find(|&group| group != 0 && group != gid);
+            Ok((uid, alternate.unwrap_or(gid)))
+        };
+        let id = lifecycle.register(&input).unwrap().app_id;
+        lifecycle.install(&id).unwrap();
+        let old = lifecycle.record(&id).unwrap();
+        let info = input.join("Contents/Info.plist");
+        let xml = fs::read_to_string(&info).unwrap().replace("1.0.0", "2.0.0");
+        fs::write(
+            &info,
+            xml.replace(
+                "</dict>",
+                r#"
+            <key>RongOSHealthCheck</key><string>service_declared</string>
+            <key>RongOSServices</key><array><dict><key>Name</key><string>worker</string>
+            <key>Executable</key><string>app</string></dict></array></dict>"#,
+            ),
+        )
+        .unwrap();
+        (root, lifecycle, old, input)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disabled_service_transitions_can_enable_in_both_directions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, lifecycle, old, next) = service_transition();
+        for (version, service) in [("2.0.0", true), ("3.0.0", false), ("2.0.0", true)] {
+            fs::set_permissions(&old.data_path, fs::Permissions::from_mode(0o750)).unwrap();
+            if version == "3.0.0" {
+                let info = next.join("Contents/Info.plist");
+                let xml = fs::read_to_string(&info).unwrap();
+                let plain = xml
+                    .split("<key>RongOSHealthCheck")
+                    .next()
+                    .unwrap()
+                    .replace("2.0.0", version);
+                fs::write(info, format!("{plain}</dict></plist>")).unwrap();
+                lifecycle.upgrade(&next).unwrap();
+            } else if lifecycle.record(&old.app_id).unwrap().version == "1.0.0" {
+                lifecycle.upgrade(&next).unwrap();
+            } else {
+                lifecycle.rollback(&old.app_id).unwrap();
+            }
+            let current = lifecycle.record(&old.app_id).unwrap();
+            assert_eq!(current.version, version);
+            assert!(!current.enabled);
+            assert_eq!(
+                old.config_path.join(".generated/worker.service").exists(),
+                service
+            );
+            lifecycle.enable(&old.app_id).unwrap();
+            lifecycle.doctor(&old.app_id).unwrap();
+            lifecycle.disable(&old.app_id).unwrap();
+        }
+        lifecycle.rollback(&old.app_id).unwrap();
+        assert_eq!(lifecycle.record(&old.app_id).unwrap().version, "3.0.0");
+        lifecycle.enable(&old.app_id).unwrap();
+        remove_path(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_version_restores_metadata_and_rejects_a_replaced_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, lifecycle, old, next) = service_transition();
+        let paths = paths_for_record(&old);
+        fs::set_permissions(&paths.data, fs::Permissions::from_mode(0o750)).unwrap();
+        let original = version_directory_snapshot(&paths).unwrap();
+        let journal_path = lifecycle.version_journal_path(&old.app_id);
+        let mut journal = VersionJournal {
+            record: old.clone(),
+            phase: String::new(),
+            current_bundle: paths.bundle.clone(),
+            old_archive: lifecycle.version_root(&old.app_id).join("1.0.0.app"),
+            incoming_archive: None,
+            config_path: paths.config.join(".generated"),
+            config_backup: paths.config.join(".generated.previous"),
+            config_had_previous: true,
+            original_metadata: Some(original.clone()),
+        };
+        journal.persist(&journal_path, "config_switched").unwrap();
+        let selected = lifecycle.verify_path(&next).unwrap();
+        lifecycle
+            .check_mutable_directories(
+                &paths,
+                &selected.manifest,
+                DirectoryAction::Version(&journal),
+            )
+            .unwrap();
+        assert_ne!(version_directory_snapshot(&paths).unwrap(), original);
+        let saved = root.join("saved-data");
+        fs::rename(&paths.data, &saved).unwrap();
+        fs::create_dir(&paths.data).unwrap();
+        assert!(lifecycle.list().is_err());
+        assert!(journal_path.exists());
+        fs::remove_dir(&paths.data).unwrap();
+        fs::rename(saved, &paths.data).unwrap();
+        assert_eq!(lifecycle.record(&old.app_id).unwrap(), old);
+        assert_eq!(version_directory_snapshot(&paths).unwrap(), original);
+        assert!(!journal_path.exists());
+        remove_path(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn committed_version_recovery_checks_unit_bytes_before_discarding_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, lifecycle, old, next) = service_transition();
+        let original = version_directory_snapshot(&paths_for_record(&old)).unwrap();
+        lifecycle.upgrade(&next).unwrap();
+        fs::set_permissions(&old.cache_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let generated = old.config_path.join(".generated");
+        let unit = generated.join("worker.service");
+        let expected = fs::read(&unit).unwrap();
+        assert!(!expected.is_empty());
+        assert_eq!(fs::read_dir(&generated).unwrap().count(), 1);
+        let backup = old.config_path.join(".generated.previous");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("old.service"), b"keep").unwrap();
+        let journal = root.join("Applications/.rongos-transactions/version-org.example.copy.json");
+        let versions = root.join("Applications/.rongos-versions/org.example.copy");
+        fs::write(&journal, serde_json::json!({
+            "original_metadata": original,
+            "record": &old, "phase":"config_switched", "incoming_archive":versions.join("2.0.0.app"),
+            "old_archive":versions.join("1.0.0.app"), "current_bundle":&old.bundle_path,
+            "config_path":&generated, "config_backup":&backup,"config_had_previous":true
+        }).to_string()).unwrap();
+        fs::write(&unit, b"truncated").unwrap();
+        assert!(lifecycle.list().is_err());
+        assert_eq!(fs::read(backup.join("old.service")).unwrap(), b"keep");
+        assert!(journal.is_file());
+        fs::write(&unit, &expected).unwrap();
+        assert_eq!(lifecycle.record(&old.app_id).unwrap().version, "2.0.0");
+        assert!(!journal.exists() && !backup.exists());
+        assert_eq!(fs::read(unit).unwrap(), expected);
+        lifecycle.enable(&old.app_id).unwrap();
+        remove_path(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_rejects_missing_extra_and_altered_generated_units_before_health() {
+        let (root, lifecycle, record, next) = service_transition();
+        lifecycle.upgrade(&next).unwrap();
+        let check = || lifecycle.doctor(&record.app_id).unwrap_err();
+        let health = record.log_path.join("health-2.0.0.log");
+        fs::remove_file(&health).unwrap();
+        let dir = record.config_path.join(".generated");
+        let unit = dir.join("worker.service");
+        let bytes = fs::read(&unit).unwrap();
+        fs::write(&unit, vec![b'x'; bytes.len()]).unwrap();
+        assert!(
+            matches!(check(), AppError::InvalidField {field, ..} if field == "generated_config")
+        );
+        fs::remove_file(&unit).unwrap();
+        assert!(
+            matches!(check(), AppError::InvalidField {field, ..} if field == "generated_config")
+        );
+        fs::remove_dir(&dir).unwrap();
+        assert!(matches!(check(), AppError::Io {path, ..} if path == dir));
+        fs::create_dir(&dir).unwrap();
+        fs::write(&unit, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&unit, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(
+                matches!(check(), AppError::InvalidField {field, ..} if field == "service_config")
+            );
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&unit, fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(
+                matches!(check(), AppError::InvalidField {field, ..} if field == "service_config")
+            );
+            fs::set_permissions(&unit, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        fs::write(dir.join("extra.service"), b"unexpected").unwrap();
+        assert!(
+            matches!(check(), AppError::InvalidField {field, ..} if field == "generated_config")
+        );
+        assert!(!health.exists());
+        fs::remove_file(dir.join("extra.service")).unwrap();
+        lifecycle.doctor(&record.app_id).unwrap();
+        assert!(health.exists());
+        remove_path(&root).unwrap();
     }
 
     #[cfg(unix)]
