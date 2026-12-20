@@ -98,6 +98,27 @@
       <table><thead><tr><th>工单ID</th><th>空间</th><th>标题</th><th>状态</th></tr></thead><tbody id="tb-tickets"></tbody></table>
     </div>
   </section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>Agent Manager · 模型供给与路由设置（线 3）</h2>
+      <div class="form-row">
+        <select id="md-route">
+          <option value="remote-first">remote-first（外网优先，故障回落本地）</option>
+          <option value="remote-only">remote-only（仅外网）</option>
+          <option value="local-first">local-first（本地优先，故障回落外网）</option>
+          <option value="local-only">local-only（仅本地）</option>
+        </select>
+        <button onclick="setModelRoute()">切换路由</button>
+        <button class="secondary" onclick="refreshModels()">刷新状态</button>
+      </div>
+      <pre id="md-out">点击“刷新大盘”查看本地槽位、路由、外网状态与硬件余量（不回显密钥）。</pre>
+    </div>
+    <div class="card">
+      <h2>共享资源库（构件 / 工具 / 代码 / 知识库 / 数据集）</h2>
+      <table><thead><tr><th>资产ID</th><th>类型</th><th>版本</th><th>产线</th><th>状态</th></tr></thead><tbody id="tb-assets"></tbody></table>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -144,6 +165,23 @@ async function refreshAll() {
   document.getElementById('tb-tickets').innerHTML = (tk.Tickets || []).map(k =>
     `<tr><td>${esc(k.id)}</td><td>${esc(k.space_id)}</td><td>${esc(k.title)}</td><td>${esc(JSON.stringify(k.status))}</td></tr>`
   ).join('');
+  const as = await api('/api/v1/assets');
+  document.getElementById('tb-assets').innerHTML = (as.Assets || []).map(a =>
+    `<tr><td>${esc(a.id)}</td><td>${esc(a.kind)}</td><td>${esc(a.version)}</td><td>${esc(a.source_line)}</td><td><span class="badge ${a.shared_verified ? 'ok' : 'warn'}">${a.shared_verified ? '已晋升' : '待验证'}</span></td></tr>`
+  ).join('');
+  await refreshModels();
+}
+async function refreshModels() {
+  const m = await api('/api/v1/models/status');
+  const lines = [...(m.status_lines || []), ...(m.list_lines || [])];
+  document.getElementById('md-out').textContent = lines.length ? lines.join('\n') : JSON.stringify(m, null, 2);
+}
+async function setModelRoute() {
+  const route = document.getElementById('md-route').value;
+  const res = await api('/api/v1/models/route', 'POST', { route });
+  if (res.Err) alert('失败: ' + res.Err.message);
+  else alert('已请求切换路由为 ' + route + ' (exit=' + res.exit_code + ')');
+  await refreshModels();
 }
 async function createSpace() {
   const res = await api('/api/v1/spaces', 'POST', {

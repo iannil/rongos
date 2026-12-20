@@ -18,6 +18,60 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PORTAL_HTML: &str = include_str!("../../web/index.html");
+const VALID_MODEL_ROUTES: &[&str] = &["remote-first", "remote-only", "local-first", "local-only"];
+
+/// 解析并白名单校验模型路由设置请求体（绝不透传任意命令行参数）。
+fn parse_model_route(body: &str) -> Result<&'static str, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("模型路由 JSON 非法: {e}"))?;
+    let route = v["route"]
+        .as_str()
+        .ok_or_else(|| "缺少字符串字段 route".to_string())?;
+    VALID_MODEL_ROUTES
+        .iter()
+        .copied()
+        .find(|r| *r == route)
+        .ok_or_else(|| format!("非法路由 {route:?}（仅允许 remote-first/remote-only/local-first/local-only）"))
+}
+
+fn rongos_model_bin() -> String {
+    std::env::var("RONGOS_MODEL_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/bin/rongos-model".into())
+}
+
+/// 读 `rongos-model status` 与 `list`（不读密钥文件内容，绝不回显明文密钥）。
+fn query_models_status() -> serde_json::Value {
+    let bin = rongos_model_bin();
+    let run = |arg: &str| {
+        std::process::Command::new(&bin)
+            .arg(arg)
+            .output()
+            .map(|o| {
+                (
+                    o.status.success(),
+                    String::from_utf8_lossy(&o.stdout).trim().to_string(),
+                    String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                )
+            })
+            .map_err(|e| e.to_string())
+    };
+    match (run("status"), run("list")) {
+        (Ok((ok_s, status, err_s)), Ok((ok_l, list, err_l))) => serde_json::json!({
+            "available": ok_s && ok_l,
+            "status_lines": status.lines().collect::<Vec<_>>(),
+            "list_lines": list.lines().collect::<Vec<_>>(),
+            "stderr": format!("{err_s} {err_l}").trim(),
+        }),
+        (Err(e), _) | (_, Err(e)) => serde_json::json!({
+            "available": false,
+            "status_lines": [],
+            "list_lines": [],
+            "error": format!("无法调用 {bin}: {e}"),
+        }),
+    }
+}
 
 /// 请求头字节上限。超过即拒绝，不再读下去。
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -240,6 +294,86 @@ where
                         exit_if_halted(&svc);
                         return;
                     }
+                    ("GET", "/api/v1/models/status") => {
+                        let auth_res = svc.lock().unwrap().authenticate_http(authorization.as_deref());
+                        if let Err(msg) = auth_res {
+                            let halted = svc.lock().unwrap().is_halted();
+                            let err_body = serde_json::json!({ "error": msg }).to_string();
+                            write_http(
+                                &mut s,
+                                if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
+                                "application/json",
+                                &err_body,
+                            );
+                            exit_if_halted(&svc);
+                            return;
+                        }
+                        let payload = serde_json::to_string_pretty(&query_models_status()).unwrap_or_else(|_| "{}".into());
+                        write_http(&mut s, "200 OK", "application/json", &payload);
+                        return;
+                    }
+                    ("POST", "/api/v1/models/route") => {
+                        let role = match svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                            Ok((_actor, role)) => role,
+                            Err(msg) => {
+                                let halted = svc.lock().unwrap().is_halted();
+                                let err_body = serde_json::json!({ "error": msg }).to_string();
+                                write_http(
+                                    &mut s,
+                                    if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
+                                    "application/json",
+                                    &err_body,
+                                );
+                                exit_if_halted(&svc);
+                                return;
+                            }
+                        };
+                        if role != factory_core::governance::ActorRole::Admin {
+                            write_http(
+                                &mut s,
+                                "403 Forbidden",
+                                "application/json",
+                                "{\"Err\":{\"code\":1,\"message\":\"仅 Admin 可修改模型路由\"}}",
+                            );
+                            return;
+                        }
+                        let route = match parse_model_route(&body) {
+                            Ok(r) => r,
+                            Err(msg) => {
+                                let err_body = serde_json::json!({ "Err": { "code": abi::EINVAL, "message": msg } }).to_string();
+                                write_http(&mut s, "400 Bad Request", "application/json", &err_body);
+                                return;
+                            }
+                        };
+                        let bin = rongos_model_bin();
+                        match std::process::Command::new(&bin).args(["route", route]).output() {
+                            Ok(o) => {
+                                let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                                let code = o.status.code().unwrap_or(-1);
+                                let ok = o.status.success() || code == 5;
+                                let payload = serde_json::json!({
+                                    "ok": ok,
+                                    "route": route,
+                                    "exit_code": code,
+                                    "stdout": stdout,
+                                    "stderr": stderr,
+                                })
+                                .to_string();
+                                write_http(
+                                    &mut s,
+                                    if ok { "200 OK" } else { "500 Internal Server Error" },
+                                    "application/json",
+                                    &payload,
+                                );
+                            }
+                            Err(e) => {
+                                let err_body = serde_json::json!({ "Err": { "code": abi::EIO, "message": format!("无法调用 {bin}: {e}") } }).to_string();
+                                write_http(&mut s, "503 Service Unavailable", "application/json", &err_body);
+                            }
+                        }
+                        return;
+                    }
                     _ => {}
                 }
 
@@ -327,10 +461,25 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback, parse_budget_request, read_http, status_for_resp, ReadError, PORTAL_HTML};
+    use super::{is_loopback, parse_budget_request, parse_model_route, read_http, status_for_resp, ReadError, PORTAL_HTML};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn model_route_is_strictly_allowlisted() {
+        for r in ["remote-first", "remote-only", "local-first", "local-only"] {
+            assert_eq!(parse_model_route(&format!(r#"{{"route":"{r}"}}"#)).unwrap(), r);
+        }
+        for bad in [
+            r#"{"route":"local-only;id"}"#,
+            r#"{"route":"auto"}"#,
+            r#"{}"#,
+            r#"not-json"#,
+        ] {
+            assert!(parse_model_route(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn loopback_addresses_are_recognised() {
