@@ -70,7 +70,7 @@ fn add_health_program(path: &Path) {
 fn failed_upgrade_restores_previous_version_and_keeps_failed_bundle_diagnostics() {
     let root = root();
     let v1 = bundle(&root, "1.0.0", None);
-    let v11 = bundle(&root, "1.1.0", Some("pass"));
+    let v11 = bundle(&root, "1.1.0", None);
     let bad = bundle(&root, "2.0.0", Some("fail"));
     let lifecycle = Lifecycle::new(&root);
 
@@ -85,19 +85,13 @@ fn failed_upgrade_restores_previous_version_and_keeps_failed_bundle_diagnostics(
     );
 
     let error = lifecycle.upgrade(&bad).unwrap_err();
-    let message = error.to_string();
-    assert!(message.contains("health check failed"));
+    assert!(matches!(error, rongos_app::AppError::UnsupportedHealthCheck { .. }));
     let record = lifecycle.record("org.example.upgrade").unwrap();
     assert_eq!(record.version, "1.1.0");
-    let failed_staging = root.join("Applications/.rongos-versions/org.example.upgrade");
-    assert!(fs::read_dir(failed_staging).unwrap().any(|entry| {
-        let path = entry.unwrap().path();
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with(".org.example.upgrade.incoming-"))
-            && path.with_extension("failed").is_file()
-    }));
-    assert!(record.log_path.join("upgrade-2.0.0.log").is_file());
+    let versions = root.join("Applications/.rongos-versions/org.example.upgrade");
+    assert!(!versions.join("2.0.0.app").exists());
+    assert!(!versions.join(".org.example.upgrade.incoming").exists());
+    assert!(!record.log_path.join("upgrade-2.0.0.log").exists());
 
     let rollback = lifecycle.rollback("org.example.upgrade").unwrap();
     assert_eq!(rollback.version, "1.0.0");

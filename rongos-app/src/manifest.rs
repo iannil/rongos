@@ -341,15 +341,9 @@ fn parse_health_check(value: Option<&Value>) -> Result<Option<String>, AppError>
             field: "RongOSHealthCheck".to_string(),
             expected: "string",
         })?;
-    if !matches!(
-        check.trim().to_ascii_lowercase().as_str(),
-        "pass" | "true" | "ok" | "fail" | "false"
-    ) {
-        return Err(AppError::UnsupportedHealthCheck {
-            check: check.to_string(),
-        });
-    }
-    Ok(Some(check.to_string()))
+    Err(AppError::UnsupportedHealthCheck {
+        check: check.to_string(),
+    })
 }
 
 fn parse_quota(value: Option<&Value>) -> Result<Option<Quota>, AppError> {

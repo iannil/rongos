@@ -683,7 +683,7 @@ impl Lifecycle {
         }
         let (previous_version, previous_path, previous_verified) = candidates
             .into_iter()
-            .max_by(|left, right| left.0.cmp(&right.0))
+            .max_by(|left, right| compare_versions(&left.0, &right.0))
             .ok_or_else(|| AppError::NoRollbackVersion {
                 app_id: app_id.to_string(),
             })?;
@@ -1673,6 +1673,18 @@ fn executable_digest(path: &Path) -> Result<String, AppError> {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     ))
+}
+
+fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_parts: Vec<u64> = left
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect();
+    let right_parts: Vec<u64> = right
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect();
+    left_parts.cmp(&right_parts)
 }
 
 fn now() -> u64 {
