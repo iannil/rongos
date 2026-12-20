@@ -1,4 +1,4 @@
-use crate::bundle::{Bundle, VerifiedBundle};
+use crate::bundle::{architecture_matches, normalize_architecture, Bundle, VerifiedBundle};
 use crate::capability::{
     ApprovalContext, CapabilityAuthorization, CapabilityName, CapabilityPolicy,
 };
@@ -86,7 +86,7 @@ impl Lifecycle {
     pub fn with_host_arch(root: impl AsRef<Path>, host_arch: impl Into<String>) -> Self {
         Self {
             root: root.as_ref().to_path_buf(),
-            host_arch: host_arch.into(),
+            host_arch: normalize_architecture(&host_arch.into()).to_owned(),
         }
     }
 
@@ -222,11 +222,7 @@ impl Lifecycle {
             verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
         if verified.manifest.id != record.app_id
             || verified.manifest.version != record.version
-            || !verified
-                .manifest
-                .architectures
-                .iter()
-                .any(|arch| arch == &record.architecture)
+            || !architecture_matches(&verified.manifest.architectures, &record.architecture)
             || digest != record.digest
             || signature != record.signature_status
         {
@@ -326,6 +322,7 @@ impl Lifecycle {
             .map_err(|source| AppError::io(&paths.config, source))
         {
             restore_config(&generated_config, &config_backup, had_config)?;
+            remove_path(&journal_path)?;
             cleanup_new_directories(&created);
             return Err(error);
         }
@@ -361,6 +358,7 @@ impl Lifecycle {
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
             remove_generated_config(&paths.config)?;
             restore_config(&generated_config, &config_backup, had_config)?;
+            remove_path(&journal_path)?;
             cleanup_new_directories(&created);
             return Err(error);
         }
@@ -431,6 +429,7 @@ impl Lifecycle {
             &verified.manifest,
             &record.log_path,
             &record.version,
+            &self.host_arch,
         )?;
         if passed {
             Ok(())
@@ -461,8 +460,8 @@ impl Lifecycle {
             .root
             .join("Applications")
             .join(format!(".{app_id}.removing"));
-        remove_path(&transaction)?;
-        fs::create_dir_all(&transaction).map_err(|source| AppError::io(&transaction, source))?;
+        // An existing transaction may still own artifacts even if its journal is missing.
+        fs::create_dir(&transaction).map_err(|source| AppError::io(&transaction, source))?;
         let journal = transaction.join("record.json");
         let record_bytes = serde_json::to_vec(&RemovalJournal {
             record: record.clone(),
@@ -645,6 +644,7 @@ impl Lifecycle {
             &verified.manifest,
             &paths.log,
             &verified.manifest.version,
+            &self.host_arch,
         );
         let health_passed = match health_result {
             Ok(passed) => passed,
@@ -1104,11 +1104,11 @@ impl Lifecycle {
                 });
             }
             let journal = path.join("record.json");
-            let bytes = match fs::read(&journal) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(AppError::io(&journal, error)),
-            };
+            if !artifact_exists(&journal)? {
+                continue;
+            }
+            validate_recovery_artifact(&journal, false)?;
+            let bytes = fs::read(&journal).map_err(|error| AppError::io(&journal, error))?;
             let journal_state: RemovalJournal =
                 serde_json::from_slice(&bytes).map_err(|source| AppError::RegistryParse {
                     path: journal.clone(),
@@ -1119,6 +1119,12 @@ impl Lifecycle {
                 return Err(AppError::InvalidField {
                     field: "removal_transaction".to_string(),
                     reason: "journal App ID does not match transaction directory".to_string(),
+                });
+            }
+            if !matches!(journal_state.phase.as_str(), "committed" | "pre_commit") {
+                return Err(AppError::InvalidField {
+                    field: "removal_transaction".into(),
+                    reason: "unknown removal phase".into(),
                 });
             }
             if journal_state.phase == "committed" {
@@ -1158,33 +1164,59 @@ impl Lifecycle {
                 registry.register(record.clone())?;
                 registry.save_atomic(&self.registry_path())?;
             }
-            let all_moved = [
-                ("bundle", record.bundle_path.clone(), path.join("bundle")),
-                ("config", record.config_path.clone(), path.join("config")),
-                ("cache", record.cache_path.clone(), path.join("cache")),
-                ("log", record.log_path.clone(), path.join("log")),
-                ("runtime", record.runtime_path.clone(), path.join("runtime")),
-            ];
-            if journal_state.moved.is_none() {
-                for (_, _, destination) in &all_moved {
-                    if artifact_exists(destination)? {
-                        validate_recovery_artifact(destination, true)?;
-                    }
+            // A crash can leave record.json one rename behind. The actual leaves
+            // are authoritative, including when moved is empty or absent.
+            let mut moved = Vec::new();
+            for (name, original) in [
+                ("bundle", expected_paths.bundle),
+                ("config", expected_paths.config),
+                ("cache", expected_paths.cache),
+                ("log", expected_paths.log),
+                ("runtime", expected_paths.runtime),
+            ] {
+                let staged = path.join(name);
+                if artifact_exists(&staged)? {
+                    validate_recovery_artifact(&staged, true)?;
+                    moved.push((original, staged));
                 }
             }
-            let moved: Vec<_> = all_moved
-                .into_iter()
-                .filter(|(name, _, _)| {
-                    journal_state
-                        .moved
-                        .as_ref()
-                        .map_or(true, |moved| moved.iter().any(|item| item == name))
-                })
-                .map(|(_, source, destination)| (source, destination))
-                .collect();
             restore_moved(&moved)?;
-            registry.save_atomic(&self.registry_path())?;
-            remove_path(&path)?;
+            if artifact_exists(&record.bundle_path)? {
+                validate_recovery_artifact(&record.bundle_path, true)?;
+                make_tree_read_only(&record.bundle_path)?;
+            }
+            // Never recursively discard a pre-commit transaction. Confirm it
+            // contains no remaining artifacts before consuming the journal.
+            for entry in fs::read_dir(&path).map_err(|error| AppError::io(&path, error))? {
+                let entry = entry.map_err(|error| AppError::io(&path, error))?;
+                if entry.path() == journal {
+                    continue;
+                }
+                let name = entry.file_name();
+                let temp = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(".record.json.tmp-"))
+                    .and_then(|suffix| suffix.split_once('-'))
+                    .is_some_and(|(pid, seq)| {
+                        pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()
+                    });
+                if temp
+                    && entry
+                        .file_type()
+                        .map_err(|error| AppError::io(entry.path(), error))?
+                        .is_file()
+                {
+                    fs::remove_file(entry.path())
+                        .map_err(|error| AppError::io(entry.path(), error))?;
+                } else {
+                    return Err(AppError::InvalidField {
+                        field: "removal_transaction".into(),
+                        reason: "unrestored transaction artifact".into(),
+                    });
+                }
+            }
+            fs::remove_file(&journal).map_err(|error| AppError::io(&journal, error))?;
+            fs::remove_dir(&path).map_err(|error| AppError::io(&path, error))?;
             recovered = true;
         }
         Ok(recovered)
@@ -1227,21 +1259,46 @@ impl Lifecycle {
                 &journal.config_backup,
                 &expected_paths.config.join(".generated.previous"),
             )?;
+            if !matches!(
+                journal.phase.as_str(),
+                "prepared" | "backup_created" | "config_switched"
+            ) {
+                return Err(AppError::InvalidField {
+                    field: "install_journal".into(),
+                    reason: "unknown install phase".into(),
+                });
+            }
             let installed = registry
                 .apps
                 .get(&journal.record.app_id)
                 .is_some_and(|record| record.service_state == "installed");
+            let backup_exists = artifact_exists(&journal.config_backup)?;
+            let generated_exists = artifact_exists(&journal.config_path)?;
+            if backup_exists {
+                validate_recovery_artifact(&journal.config_backup, true)?;
+            }
+            if generated_exists {
+                validate_recovery_artifact(&journal.config_path, true)?;
+            }
             if installed {
-                if artifact_exists(&journal.config_backup)? {
-                    validate_recovery_artifact(&journal.config_backup, true)?;
-                }
                 remove_path(&journal.config_backup)?;
-            } else if journal.phase != "prepared" || journal.config_backup.exists() {
-                restore_config(
-                    &journal.config_path,
-                    &journal.config_backup,
-                    journal.config_had_previous,
-                )?;
+            } else {
+                // In prepared, the original can still be in place, or the
+                // backup rename may have landed just before the phase write.
+                let untouched = journal.phase == "prepared" && !backup_exists && generated_exists;
+                if journal.config_had_previous && !backup_exists && !untouched {
+                    return Err(AppError::InvalidField {
+                        field: "install_journal".into(),
+                        reason: "config backup is missing during recovery".into(),
+                    });
+                }
+                if backup_exists || journal.phase != "prepared" {
+                    restore_config(
+                        &journal.config_path,
+                        &journal.config_backup,
+                        journal.config_had_previous,
+                    )?;
+                }
             }
             registry.save_atomic(&self.registry_path())?;
             remove_path(&path)?;
@@ -1556,7 +1613,7 @@ fn stage_service_config(
 }
 
 fn restore_config(config: &Path, backup: &Path, had_config: bool) -> Result<(), AppError> {
-    if artifact_exists(config)? && !artifact_exists(backup)? {
+    if had_config && artifact_exists(config)? && !artifact_exists(backup)? {
         return Ok(());
     }
     if had_config {
@@ -1575,6 +1632,7 @@ fn health_check_at(
     manifest: &crate::manifest::AppManifest,
     log_dir: &Path,
     version: &str,
+    host_arch: &str,
 ) -> Result<bool, AppError> {
     let Some(check) = manifest.health_check.as_deref() else {
         return Ok(true);
@@ -1584,7 +1642,7 @@ fn health_check_at(
     match normalized.as_str() {
         "bundle_integrity" => {
             let bundle = Bundle::open(root)?;
-            bundle.verify(host_architecture().as_str())?;
+            bundle.verify(host_arch)?;
             write_health_diagnostics(&diagnostics, Some(0), "", "bundle integrity verified")?;
             Ok(true)
         }
@@ -1991,6 +2049,10 @@ fn revalidate_registration_bundle(
         verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
     if verified.manifest.id != journal_record.app_id
         || verified.manifest.version != journal_record.version
+        || !architecture_matches(
+            &verified.manifest.architectures,
+            &journal_record.architecture,
+        )
         || digest != journal_record.digest
         || signature_status != journal_record.signature_status
     {
@@ -2105,9 +2167,5 @@ fn now() -> u64 {
 }
 
 fn host_architecture() -> String {
-    match std::env::consts::ARCH {
-        "x86_64" => "x86_64".to_string(),
-        "aarch64" => "aarch64".to_string(),
-        other => other.to_string(),
-    }
+    normalize_architecture(std::env::consts::ARCH).to_owned()
 }

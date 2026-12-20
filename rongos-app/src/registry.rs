@@ -1,3 +1,4 @@
+use crate::bundle::normalize_architecture;
 use crate::error::AppError;
 use crate::manifest::validate_version;
 use crate::paths::validate_app_id;
@@ -18,6 +19,10 @@ pub struct AppRecord {
     pub app_id: String,
     pub bundle_path: PathBuf,
     pub version: String,
+    #[serde(
+        serialize_with = "serialize_architecture",
+        deserialize_with = "deserialize_architecture"
+    )]
     pub architecture: String,
     pub enabled: bool,
     pub service_state: String,
@@ -33,6 +38,19 @@ pub struct AppRecord {
     pub log_path: PathBuf,
     #[serde(default)]
     pub runtime_path: PathBuf,
+}
+
+fn serialize_architecture<S: serde::Serializer>(
+    arch: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(normalize_architecture(arch))
+}
+
+fn deserialize_architecture<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(normalize_architecture(&String::deserialize(deserializer)?).to_owned())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,8 +85,9 @@ impl AppRegistry {
         Ok(registry)
     }
 
-    pub fn register(&mut self, record: AppRecord) -> Result<(), AppError> {
+    pub fn register(&mut self, mut record: AppRecord) -> Result<(), AppError> {
         validate_record(&record, self.root.as_deref())?;
+        record.architecture = normalize_architecture(&record.architecture).to_owned();
         if self.apps.contains_key(&record.app_id) {
             return Err(AppError::Duplicate {
                 kind: "app",

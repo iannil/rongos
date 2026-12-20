@@ -215,19 +215,19 @@ fn validate_bundle_tree(root: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-fn architecture_matches(architectures: &[String], host_arch: &str) -> bool {
-    let host_arch = match host_arch {
+pub(crate) fn normalize_architecture(arch: &str) -> &str {
+    match arch {
         "amd64" => "x86_64",
         "arm64" => "aarch64",
         other => other,
-    };
-    architectures.iter().any(|architecture| {
-        let architecture = match architecture.as_str() {
-            "arm64" => "aarch64",
-            other => other,
-        };
-        architecture == host_arch
-    })
+    }
+}
+
+pub(crate) fn architecture_matches(architectures: &[String], host_arch: &str) -> bool {
+    let host = normalize_architecture(host_arch);
+    architectures
+        .iter()
+        .any(|arch| normalize_architecture(arch) == host)
 }
 
 fn verify_digests(

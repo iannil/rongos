@@ -532,6 +532,210 @@ fn remove_restores_the_bundle_when_registry_commit_cannot_load() {
 }
 
 #[test]
+fn removal_reconciles_empty_and_stale_lists_with_actual_moves() {
+    for moved in [vec![], vec!["bundle"]] {
+        let root = root("partial-moves");
+        let lifecycle = Lifecycle::new(&root);
+        let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+        lifecycle.install(&record.app_id).unwrap();
+        let record = lifecycle.record(&record.app_id).unwrap();
+        let tx = root.join(format!("Applications/.{}.removing", record.app_id));
+        fs::create_dir(&tx).unwrap();
+        fs::write(
+            tx.join("record.json"),
+            serde_json::json!({
+                "record": &record, "phase": "pre_commit", "moved": moved
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(record.config_path.join("service.env"), b"preserve").unwrap();
+        make_writable(&record.bundle_path);
+        fs::rename(&record.bundle_path, tx.join("bundle")).unwrap();
+        fs::rename(&record.config_path, tx.join("config")).unwrap();
+        // Crash while writing the next journal snapshot, before atomic rename.
+        fs::write(tx.join(".record.json.tmp-123-4"), b"{").unwrap();
+        fs::remove_dir(&record.runtime_path).unwrap();
+        for _ in 0..2 {
+            lifecycle.verify(&record.app_id).unwrap();
+            assert_eq!(
+                fs::read(record.config_path.join("service.env")).unwrap(),
+                b"preserve"
+            );
+            assert!(!record.runtime_path.exists());
+            assert!(!tx.exists());
+        }
+        make_writable(&record.bundle_path);
+        cleanup(&root);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_removal_list_cannot_discard_a_dangling_leaf() {
+    let root = root("dangling-move");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    let tx = root.join(format!("Applications/.{}.removing", record.app_id));
+    fs::create_dir(&tx).unwrap();
+    let journal = tx.join("record.json");
+    fs::write(
+        &journal,
+        serde_json::json!({
+            "record": &record, "phase": "pre_commit", "moved": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(root.join("missing"), tx.join("cache")).unwrap();
+    assert!(lifecycle.list().is_err());
+    assert!(journal.is_file());
+    assert!(tx.join("cache").is_symlink());
+    make_writable(&record.bundle_path);
+    cleanup(&root);
+}
+
+#[test]
+fn removal_cannot_overwrite_stranded_artifacts_without_a_journal() {
+    let root = root("stranded");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    let tx = root.join(format!("Applications/.{}.removing", record.app_id));
+    fs::create_dir_all(tx.join("config")).unwrap();
+    let admin = tx.join("config/service.env");
+    fs::write(&admin, b"preserve").unwrap();
+    assert!(lifecycle.remove(&record.app_id).is_err());
+    assert_eq!(fs::read(admin).unwrap(), b"preserve");
+    assert!(record.bundle_path.is_dir());
+    make_writable(&record.bundle_path);
+    cleanup(&root);
+}
+
+#[test]
+fn interrupted_first_install_only_removes_new_generated_files() {
+    let root = root("first-install");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    let generated = record.config_path.join(".generated");
+    fs::create_dir_all(&generated).unwrap();
+    fs::write(generated.join("new.service"), b"new").unwrap();
+    let admin = record.config_path.join("service.env");
+    fs::write(&admin, b"preserve").unwrap();
+    let journal = root.join(format!(
+        "Applications/.rongos-transactions/install-{}.json",
+        record.app_id
+    ));
+    fs::write(&journal, serde_json::json!({
+        "record": &record, "phase": "config_switched", "config_path": &generated,
+        "config_backup": record.config_path.join(".generated.previous"), "config_had_previous": false
+    }).to_string()).unwrap();
+    assert_eq!(lifecycle.record(&record.app_id).unwrap(), record);
+    assert!(!generated.exists());
+    assert_eq!(fs::read(admin).unwrap(), b"preserve");
+    assert!(!journal.exists());
+    make_writable(&record.bundle_path);
+    cleanup(&root);
+}
+
+#[test]
+fn install_recovery_retains_missing_backup_journal_and_retries() {
+    let root = root("missing-backup");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    let generated = record.config_path.join(".generated");
+    let backup = record.config_path.join(".generated.previous");
+    fs::create_dir_all(&generated).unwrap();
+    fs::write(generated.join("new.service"), b"new").unwrap();
+    let journal = root.join(format!(
+        "Applications/.rongos-transactions/install-{}.json",
+        record.app_id
+    ));
+    fs::write(
+        &journal,
+        serde_json::json!({
+            "record": &record, "phase": "config_switched", "config_path": &generated,
+            "config_backup": &backup, "config_had_previous": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(lifecycle.list().is_err());
+    assert!(journal.is_file());
+    assert!(generated.join("new.service").is_file());
+    fs::create_dir(&backup).unwrap();
+    fs::write(backup.join("old.service"), b"old").unwrap();
+    lifecycle.list().unwrap();
+    assert_eq!(fs::read(generated.join("old.service")).unwrap(), b"old");
+    assert!(!journal.exists());
+    make_writable(&record.bundle_path);
+    cleanup(&root);
+}
+
+#[test]
+fn arm64_only_bundle_binds_to_aarch64_and_round_trips() {
+    let root = root("arch-alias");
+    let path = bundle(&root, "1.0.0", Some("bundle_integrity"));
+    let info = path.join("Contents/Info.plist");
+    let plist = fs::read_to_string(&info).unwrap();
+    fs::write(
+        info,
+        plist.replace(
+            "<string>x86_64</string><string>aarch64</string>",
+            "<string>arm64</string>",
+        ),
+    )
+    .unwrap();
+    let lifecycle = Lifecycle::with_host_arch(&root, "aarch64");
+    let record = lifecycle.register(&path).unwrap();
+    assert_eq!(record.architecture, "aarch64");
+    lifecycle.install(&record.app_id).unwrap();
+    lifecycle.enable(&record.app_id).unwrap();
+    Lifecycle::with_host_arch(&root, "arm64")
+        .doctor(&record.app_id)
+        .unwrap();
+    let registry = lifecycle.registry_path();
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    legacy["apps"][&record.app_id]["architecture"] = "arm64".into();
+    fs::write(&registry, legacy.to_string()).unwrap();
+    lifecycle.verify(&record.app_id).unwrap();
+    lifecycle.disable(&record.app_id).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(registry).unwrap()).unwrap();
+    assert_eq!(saved["apps"][&record.app_id]["architecture"], "aarch64");
+    make_writable(&record.bundle_path);
+    cleanup(&root);
+}
+
+#[test]
+fn prepared_install_recovers_backup_moved_before_phase_update() {
+    let root = root("prepared-backup");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    let generated = record.config_path.join(".generated");
+    let backup = record.config_path.join(".generated.previous");
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("old.service"), b"old").unwrap();
+    let journal = root.join(format!(
+        "Applications/.rongos-transactions/install-{}.json",
+        record.app_id
+    ));
+    fs::write(
+        &journal,
+        serde_json::json!({
+            "record": &record, "phase": "prepared", "config_path": &generated,
+            "config_backup": &backup, "config_had_previous": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    lifecycle.list().unwrap();
+    assert_eq!(fs::read(generated.join("old.service")).unwrap(), b"old");
+    assert!(!journal.exists());
+    make_writable(&record.bundle_path);
+    cleanup(&root);
+}
+
+#[test]
 fn install_journal_recovers_config_before_registry_switch() {
     let root = root("install-journal");
     let bundle_path = bundle(&root, "1.0.0", None);
