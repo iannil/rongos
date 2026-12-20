@@ -195,9 +195,9 @@ fn pre_mutation_journal_without_archive_restores_new_config_when_no_previous_con
             "record": &record,
             "phase": "pre_mutation",
             "current_bundle": &record.bundle_path,
-            "old_archive": root.join("missing-old.app"),
+            "old_archive": root.join("Applications/.rongos-versions/org.example.upgrade/1.0.0.app"),
             "config_path": &config,
-            "config_backup": config.with_file_name(".missing-backup"),
+            "config_backup": config.with_file_name(".org.example.upgrade.config.previous"),
             "config_had_previous": false,
         }))
         .unwrap(),

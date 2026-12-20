@@ -482,6 +482,48 @@ fn install_journal_recovers_config_before_registry_switch() {
     cleanup(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_transaction_root_is_rejected_before_registry_io() {
+    use std::os::unix::fs::symlink;
+    let root = root("transaction-root-symlink");
+    fs::create_dir_all(root.join("Applications")).unwrap();
+    let outside = root.join("outside-transactions");
+    fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, root.join("Applications/.rongos-transactions")).unwrap();
+    let lifecycle = Lifecycle::new(&root);
+    assert!(
+        matches!(lifecycle.list(), Err(rongos_app::AppError::InvalidField { field, .. }) if field == "transaction_root")
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn tampered_register_journal_path_is_rejected_and_retained() {
+    let root = root("tampered-journal");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    let journal_dir = root.join("Applications/.rongos-transactions");
+    fs::create_dir_all(&journal_dir).unwrap();
+    let journal = journal_dir.join(format!("register-{}.json", record.app_id));
+    fs::write(
+        &journal,
+        serde_json::to_vec(&serde_json::json!({
+            "record": &record,
+            "staged_bundle": root.join("outside.app"),
+            "target_bundle": &record.bundle_path,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(lifecycle.list(), Err(rongos_app::AppError::InvalidField { field, .. }) if field == "staged_bundle")
+    );
+    assert!(journal.exists());
+    cleanup(&root);
+}
+
 #[test]
 fn install_is_transactional_when_app_is_unknown() {
     let root = root("unknown");

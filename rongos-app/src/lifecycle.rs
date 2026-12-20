@@ -736,6 +736,10 @@ impl Lifecycle {
     }
 
     fn load_registry(&self) -> Result<AppRegistry, AppError> {
+        validate_transaction_roots(
+            &self.root,
+            &self.root.join("Applications/.rongos-transactions"),
+        )?;
         let registry_path = self.registry_path();
         let mut registry = AppRegistry::load(&registry_path)?;
         if self.recover_registration_transactions(&mut registry)? {
@@ -779,6 +783,19 @@ impl Lifecycle {
                     source,
                 })?;
             crate::manifest::validate_version(&journal.record.version)?;
+            let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
+            validate_journal_path(
+                "staged_bundle",
+                &journal.staged_bundle,
+                &expected_paths
+                    .bundle
+                    .with_file_name(format!(".{}.app.registering", journal.record.app_id)),
+            )?;
+            validate_journal_path(
+                "target_bundle",
+                &journal.target_bundle,
+                &expected_paths.bundle,
+            )?;
             if registry.apps.contains_key(&journal.record.app_id) {
                 remove_path(&path)?;
                 continue;
@@ -842,6 +859,29 @@ impl Lifecycle {
             }
             let record = journal_state.record;
             crate::manifest::validate_version(&record.version)?;
+            let expected_paths = AppPaths::for_id(&self.root, &record.app_id)?;
+            for (field, actual, expected) in [
+                ("bundle_path", &record.bundle_path, &expected_paths.bundle),
+                ("data_path", &record.data_path, &expected_paths.data),
+                ("config_path", &record.config_path, &expected_paths.config),
+                ("cache_path", &record.cache_path, &expected_paths.cache),
+                ("log_path", &record.log_path, &expected_paths.log),
+                (
+                    "runtime_path",
+                    &record.runtime_path,
+                    &expected_paths.runtime,
+                ),
+            ] {
+                validate_journal_path(field, actual, expected)?;
+            }
+            validate_journal_path(
+                "removal_transaction",
+                &path,
+                &self
+                    .root
+                    .join("Applications")
+                    .join(format!(".{}.removing", record.app_id)),
+            )?;
             let registry_has_record = registry.apps.contains_key(app_id);
             if !registry_has_record {
                 registry.register(record.clone())?;
@@ -884,6 +924,15 @@ impl Lifecycle {
                     source,
                 })?;
             crate::manifest::validate_version(&journal.record.version)?;
+            let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
+            validate_journal_path("config_path", &journal.config_path, &expected_paths.config)?;
+            validate_journal_path(
+                "config_backup",
+                &journal.config_backup,
+                &expected_paths
+                    .config
+                    .with_file_name(format!(".{}.config.previous", journal.record.app_id)),
+            )?;
             let installed = registry
                 .apps
                 .get(&journal.record.app_id)
@@ -937,6 +986,24 @@ impl Lifecycle {
                     source,
                 })?;
             crate::manifest::validate_version(&journal.record.version)?;
+            let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
+            let expected_archive = self
+                .version_root(&journal.record.app_id)
+                .join(format!("{}.app", journal.record.version));
+            validate_journal_path(
+                "current_bundle",
+                &journal.current_bundle,
+                &expected_paths.bundle,
+            )?;
+            validate_journal_path("old_archive", &journal.old_archive, &expected_archive)?;
+            validate_journal_path("config_path", &journal.config_path, &expected_paths.config)?;
+            validate_journal_path(
+                "config_backup",
+                &journal.config_backup,
+                &expected_paths
+                    .config
+                    .with_file_name(format!(".{}.config.previous", journal.record.app_id)),
+            )?;
             let app_id = journal.record.app_id.as_str();
             let current_version = registry
                 .apps
@@ -1251,6 +1318,19 @@ fn validate_mutable_paths(root: &Path, paths: &AppPaths) -> Result<(), AppError>
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(AppError::io(path, error)),
         }
+    }
+    Ok(())
+}
+
+fn validate_journal_path(field: &str, actual: &Path, expected: &Path) -> Result<(), AppError> {
+    if actual != expected {
+        return Err(AppError::InvalidField {
+            field: field.to_string(),
+            reason: format!(
+                "journal path {:?} does not match expected {:?}",
+                actual, expected
+            ),
+        });
     }
     Ok(())
 }
