@@ -299,6 +299,7 @@ impl Lifecycle {
             return Err(error);
         }
         if let Err(cleanup_error) = remove_path(&transaction) {
+            restore_moved(&moved);
             let mut recovery = self.load_registry()?;
             if !recovery.apps.contains_key(app_id) {
                 recovery.register(record.clone())?;
@@ -528,7 +529,68 @@ impl Lifecycle {
     }
 
     fn load_registry(&self) -> Result<AppRegistry, AppError> {
-        AppRegistry::load(&self.registry_path())
+        let registry_path = self.registry_path();
+        let mut registry = AppRegistry::load(&registry_path)?;
+        if self.recover_removal_transactions(&mut registry)? {
+            registry.save_atomic(&registry_path)?;
+        }
+        Ok(registry)
+    }
+
+    fn recover_removal_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {
+        let applications = self.root.join("Applications");
+        if !applications.is_dir() {
+            return Ok(false);
+        }
+        let mut recovered = false;
+        for entry in
+            fs::read_dir(&applications).map_err(|source| AppError::io(&applications, source))?
+        {
+            let entry = entry.map_err(|source| AppError::io(&applications, source))?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(app_id) = name
+                .strip_prefix('.')
+                .and_then(|name| name.strip_suffix(".removing"))
+            else {
+                continue;
+            };
+            let journal = path.join("record.json");
+            let bytes = match fs::read(&journal) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(AppError::io(&journal, error)),
+            };
+            let record: AppRecord =
+                serde_json::from_slice(&bytes).map_err(|source| AppError::RegistryParse {
+                    path: journal.clone(),
+                    source,
+                })?;
+            if registry.apps.contains_key(app_id) {
+                continue;
+            }
+            for (destination, source) in [
+                (path.join("bundle"), record.bundle_path.clone()),
+                (path.join("config"), record.config_path.clone()),
+                (path.join("cache"), record.cache_path.clone()),
+                (path.join("log"), record.log_path.clone()),
+                (path.join("runtime"), record.runtime_path.clone()),
+            ] {
+                if destination.exists() && !source.exists() {
+                    fs::rename(&destination, &source)
+                        .map_err(|error| AppError::io(&source, error))?;
+                }
+            }
+            registry.register(record)?;
+            remove_path(&path)?;
+            recovered = true;
+        }
+        Ok(recovered)
     }
 
     fn version_root(&self, app_id: &str) -> PathBuf {

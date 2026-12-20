@@ -210,6 +210,34 @@ fn existing_mutable_symlinks_are_rejected() {
 }
 
 #[test]
+fn journal_recovery_restores_moved_paths_and_registry_on_later_invocation() {
+    let root = root("journal-recovery");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let transaction = root
+        .join("Applications")
+        .join(format!(".{}.removing", record.app_id));
+    fs::create_dir_all(&transaction).unwrap();
+    fs::write(
+        transaction.join("record.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
+    let mut registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
+    registry.apps.remove(&record.app_id);
+    registry.save_atomic(&lifecycle.registry_path()).unwrap();
+
+    let recovered = lifecycle.record(&record.app_id).unwrap();
+    assert_eq!(recovered.app_id, record.app_id);
+    assert!(record.bundle_path.is_dir());
+    assert!(!transaction.exists());
+    cleanup(&root);
+}
+
+#[test]
 fn remove_restores_the_bundle_when_registry_commit_cannot_load() {
     let root = root("remove-recovery");
     let bundle_path = bundle(&root, "1.0.0", None);
