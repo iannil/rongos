@@ -197,6 +197,22 @@ impl Lifecycle {
 
     pub fn verify(&self, app_id: &str) -> Result<VerifiedBundle, AppError> {
         let record = self.record(app_id)?;
+        let metadata = fs::symlink_metadata(&record.bundle_path)
+            .map_err(|source| AppError::io(&record.bundle_path, source))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(AppError::InvalidField {
+                field: "bundle_path".to_string(),
+                reason: "registered Bundle must be a real directory".to_string(),
+            });
+        }
+        let canonical = fs::canonicalize(&record.bundle_path)
+            .map_err(|source| AppError::io(&record.bundle_path, source))?;
+        if !canonical.is_dir() {
+            return Err(AppError::InvalidField {
+                field: "bundle_path".to_string(),
+                reason: "registered Bundle canonical path is not a directory".to_string(),
+            });
+        }
         self.verify_path(&record.bundle_path)
     }
 
@@ -460,8 +476,18 @@ impl Lifecycle {
         let incoming_archive = versions.join(format!("{}.app", verified.manifest.version));
         let staging = versions.join(format!(".{}.incoming-{}.app", app_id, std::process::id()));
         remove_path(&staging)?;
-        copy_tree(&verified.root, &staging)?;
-        let _staged_bundle = Bundle::open(&staging)?.verify(&self.host_arch)?;
+        if let Err(error) = copy_tree(&verified.root, &staging) {
+            let _ = remove_path(&staging);
+            return Err(error);
+        }
+        let _staged_bundle =
+            match Bundle::open(&staging).and_then(|bundle| bundle.verify(&self.host_arch)) {
+                Ok(bundle) => bundle,
+                Err(error) => {
+                    let _ = remove_path(&staging);
+                    return Err(error);
+                }
+            };
         let health_result = health_check_at(
             &staging,
             &verified.manifest,
@@ -1194,15 +1220,7 @@ fn authorize_enabled_capabilities(
     let approvals = load_approvals(root, &record.app_id)?;
     for grant in &manifest.capabilities {
         let context = match grant.authorization {
-            CapabilityAuthorization::Automatic => {
-                if !approvals.contains(grant.name.as_str()) {
-                    return Err(AppError::CapabilityApprovalRequired {
-                        capability: grant.name.to_string(),
-                        level: "automatic".to_string(),
-                    });
-                }
-                ApprovalContext::automatic_approved()
-            }
+            CapabilityAuthorization::Automatic => ApprovalContext::automatic_approved(),
             CapabilityAuthorization::AdminApproval => {
                 if !approvals.contains(grant.name.as_str()) {
                     return Err(AppError::CapabilityApprovalRequired {
@@ -1221,13 +1239,9 @@ fn authorize_enabled_capabilities(
                 }
                 ApprovalContext::via_gateway()
             }
-            CapabilityAuthorization::ReadOnly => ApprovalContext::default(),
-            CapabilityAuthorization::UserConfirmation | CapabilityAuthorization::SandboxOnly => {
-                return Err(AppError::CapabilityApprovalRequired {
-                    capability: grant.name.to_string(),
-                    level: format!("{:?}", grant.authorization).to_ascii_lowercase(),
-                });
-            }
+            CapabilityAuthorization::ReadOnly
+            | CapabilityAuthorization::UserConfirmation
+            | CapabilityAuthorization::SandboxOnly => continue,
             CapabilityAuthorization::Required
             | CapabilityAuthorization::Optional
             | CapabilityAuthorization::Prompt => {

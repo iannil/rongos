@@ -141,7 +141,7 @@ impl ServiceUnit {
             unit.push_str(&format!("Group={group}\n"));
         }
         unit.push_str(&format!(
-            "EnvironmentFile=-{}/service.env\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
+            "EnvironmentFile=-{}/service.env\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nInaccessiblePaths=/etc/rongos/secrets /var/lib/rongos/ledger /var/log/rongos/audit /var/lib/rongos/apps/*\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
             paths.config.display(),
             paths.log.display(),
             paths.runtime.display(),
@@ -256,6 +256,7 @@ fn validate_command_token(field: &str, value: &str) -> Result<(), AppError> {
                     | '"'
                     | '\\'
                     | '#'
+                    | '%'
                     | '\n'
                     | '\r'
             )
@@ -278,7 +279,11 @@ fn is_root_user(value: &str) -> bool {
 }
 
 fn validate_value(field: &str, value: &str) -> Result<(), AppError> {
-    if value.is_empty() || value.chars().any(char::is_control) {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|character| character.is_control() || character == '%')
+    {
         return Err(AppError::InvalidField {
             field: field.to_string(),
             reason: "value must be non-empty and contain no control characters".to_string(),

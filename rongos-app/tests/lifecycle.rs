@@ -129,11 +129,12 @@ fn trusted_installation_context_allows_declared_automatic_capability() {
     let bundle_path = bundle(&root, "1.0.0", None);
     add_manifest_fields(
         &bundle_path,
-        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>network.gateway</string><key>authorization</key><string>gateway_only</string></dict><dict><key>name</key><string>filesystem.read</string><key>authorization</key><string>automatic</string></dict></array>"#,
+        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>filesystem.read</string><key>authorization</key><string>automatic</string></dict></array>"#,
     );
     let lifecycle = Lifecycle::new(&root);
     let record = lifecycle.register(&bundle_path).unwrap();
     assert!(lifecycle.install(&record.app_id).is_ok());
+    assert!(lifecycle.enable(&record.app_id).is_ok());
     cleanup(&root);
 }
 

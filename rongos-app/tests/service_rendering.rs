@@ -72,6 +72,7 @@ fn renders_a_hardened_service_with_explicit_application_paths() {
     assert!(unit.contains("NoNewPrivileges=yes"));
     assert!(unit.contains("PrivateTmp=yes"));
     assert!(unit.contains("ProtectSystem=strict"));
+    assert!(unit.contains("InaccessiblePaths=/etc/rongos/secrets"));
     assert!(unit.contains(&format!("ReadOnlyPaths={}", paths.bundle.display())));
     let writable_paths = unit
         .lines()
@@ -133,6 +134,17 @@ fn gateway_capability_exposes_only_the_gateway_socket() {
         .unwrap();
     assert!(!writable_paths.contains(&paths.runtime.display().to_string()));
     assert!(!unit.contains("RONGOS_EXTERNAL_NETWORK"));
+}
+
+#[test]
+fn rejects_systemd_specifiers_in_bundle_fields() {
+    let app = manifest_with_capabilities(&[]);
+    let paths = AppPaths::for_id(Path::new("/srv/rongos"), &app.id).unwrap();
+    let service = service(&[(
+        "arguments",
+        Value::Array(vec![Value::String("%n".to_string())]),
+    )]);
+    assert!(ServiceUnit::render(&app, &service, &paths).is_err());
 }
 
 #[test]
