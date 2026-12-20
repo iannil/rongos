@@ -23,7 +23,29 @@ if [ "${1:-}" = "--uninstall" ]; then
   rm -f /etc/systemd/system/rongos-agentd.service /etc/systemd/system/rongos-gateway.service /etc/systemd/system/rongos-llama.service
   systemctl daemon-reload >/dev/null 2>&1 || true
   rm -f "$PREFIX/rongos-agentd" "$PREFIX/rongos-gateway" "$PREFIX/agsh" "$PREFIX/rongos-mock-upstream"
-  rm -f /usr/bin/rongos-model /usr/lib/rongos/llama-server
+  STATE=/var/lib/rongos/install-host.files
+  # 属于 deb/rpm 包的文件一律不碰(混装时卸载脚本不该拆包管理器的文件)
+  pkg_owns() {
+    command -v dpkg >/dev/null 2>&1 && dpkg -S "$1" >/dev/null 2>&1 && return 0
+    command -v rpm  >/dev/null 2>&1 && rpm  -qf "$1" >/dev/null 2>&1 && return 0
+    return 1
+  }
+  if [ -f "$STATE" ]; then
+    # 只删自己装过的模型供给文件
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      if pkg_owns "$f"; then echo "保留 $f(属于 deb/rpm 包)"; continue; fi
+      rm -f "$f"
+    done < "$STATE"
+    rm -f "$STATE"
+  else
+    # 旧安装没有记录:两个路径按老办法删,但不碰属于 deb/rpm 包的
+    for f in /usr/bin/rongos-model /usr/lib/rongos/llama-server; do
+      if pkg_owns "$f"; then echo "保留 $f(属于 deb/rpm 包)"; continue; fi
+      rm -f "$f"
+    done
+  fi
+  rmdir /usr/lib/rongos 2>/dev/null || true
   rm -rf /opt/rongos/agents
   echo "rongos 已卸载。/etc/rongos(密钥与配置)与 /var/lib/rongos(数据,含模型)保留,需要时请手工删除。"
   exit 0
@@ -90,6 +112,15 @@ AGENT_GID=$(id -g rongos-agent 2>/dev/null || true)
 
 install -dm750 /etc/rongos /etc/rongos/secrets /var/lib/rongos/agents /var/lib/rongos/gateway
 install -dm755 /var/log/rongos /var/log/rongos/agents /var/lib/rongos/workspaces /var/lib/rongos/models
+# 线 2(T7-4):记下这次安装自己装过的模型供给文件,卸载时只删它们。
+# 跳过模型供给时:已有记录保留不动(之前的安装装的,仍归它删);没有记录就写一个空记录,
+# 表示「这个脚本跑过,模型供给一件都没装」——卸载据此一个都不删。
+# 没有任何记录只可能是修复前的旧安装,卸载按老办法处理。
+if [ "$HAVE_MODEL_SUPPLY" -eq 1 ]; then
+  printf '%s\n' /usr/bin/rongos-model /usr/lib/rongos/llama-server > /var/lib/rongos/install-host.files
+elif [ ! -f /var/lib/rongos/install-host.files ]; then
+  : > /var/lib/rongos/install-host.files
+fi
 if [ -n "$AGENT_UID" ] && [ -n "$AGENT_GID" ]; then
   chown "$AGENT_UID:$AGENT_GID" /var/lib/rongos/workspaces
 fi

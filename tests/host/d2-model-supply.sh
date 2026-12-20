@@ -49,5 +49,7 @@ grep -qF "rongos-model: resume from 1048576" "$LOG" || fail "半截 .part 没有
 grep -qE "gateway: llm done aid=[0-9]+ upstream=local route=remote-first" "$LOG" \
   || fail "无 key + 出厂上游 + 已装模型时 remote-first 应直接走本地"
 grep -qF "远端鉴权失败" "$LOG" && fail "无 key 时不应打远端(拿到 401)"
+grep -qF "rongos: rongos-model serve 退出" "$LOG" || fail "没看到 init.sh 的 serve 重启行"
+[ "$(grep -c 'rongos: llama-server ready' "$LOG")" -ge 2 ] || fail "serve 重启后系统槽没有再次就绪"
 grep -qF "TEST-RESULT pass model_supply" "$LOG" || fail "场景没通过"
 echo "PASS D2-1b model_supply (下载 → 校验 → 落盘 → 激活 → local-only 推理;三条负向)"

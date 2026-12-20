@@ -214,6 +214,8 @@ $entries"
   done
 
   # 7. 线 2:门禁用的 mock-openai-upstream 不得进任何产物(镜像按字节 grep;deb / rpm / tarball 已在上面按条目名拦过)
+  # 盲区:字节 grep 对裸 img / initramfs 有效,但看不进 qcow2 的压缩簇与 OVA 里 tar 包着的 VMDK;
+  # 那两类靠 collect() 的正向守卫(build*/fs 暂存树 + initramfs 条目清单)与构建配方不暂存 mock 来保证。
   for f in $ALL; do
     case "$f" in *.deb|*.rpm|*.tar.gz) continue ;; esac
     if LC_ALL=C grep -qa 'mock-openai-upstream' "$DIST/$f"; then fail "$f 里含 mock-openai-upstream"; fi
@@ -230,6 +232,16 @@ collect() {
     echo "error: $k 存在(宿主 ANTHROPIC_API_KEY 被打进了镜像),拒绝汇总;请删掉它与 build*/initramfs.cpio.gz(以及依赖它们的内核/镜像产物),在不带 ANTHROPIC_API_KEY 的环境下重跑 make release-1.0" >&2
     exit 1
   done
+  # 线 2(T7-6):门禁用的 mock-openai-upstream 不得进任何镜像暂存树——check() 的字节 grep 看不进
+  # qcow2 的压缩簇与 OVA 里 tar 包着的 VMDK,所以在汇总前按文件名正向拦一次。
+  for d in build*/fs; do
+    [ -d "$d" ] || continue
+    hit=$(find "$d" -name '*mock-openai-upstream*' -print -quit 2>/dev/null || true)
+    if [ -n "$hit" ]; then
+      echo "error: $hit 出现在镜像暂存树里,严禁打包发布" >&2
+      exit 1
+    fi
+  done
   for f in build*/initramfs.cpio.gz; do
     [ -f "$f" ] || continue
     list="$(mktemp "${TMPDIR:-/tmp}/rongos-initramfs.XXXXXX")"
@@ -241,6 +253,11 @@ collect() {
     if grep -q '\.anthropic_key' "$list"; then
       rm -f "$list"
       echo "error: $f 内含 .anthropic_key,严禁打包发布" >&2
+      exit 1
+    fi
+    if grep -q 'mock-openai-upstream' "$list"; then
+      rm -f "$list"
+      echo "error: $f 内含 mock-openai-upstream,严禁打包发布" >&2
       exit 1
     fi
     rm -f "$list"

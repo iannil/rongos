@@ -267,8 +267,21 @@ cmd_install() {
     if [ "$disk_mib" -lt "$2" ]; then printf '磁盘不足（差 %s MiB）\n' "$(( $2 - disk_mib ))"; return 0; fi
     printf '可装\n'
   }
-  s8=$(tier_label 16384 8192)
-  s30=$(tier_label 32768 20480)
+  # 门槛来自 rongos-model 的清单(机器可读输出),不再写死;取不到就只列「跳过」
+  tiers=$(rongos-model tiers 2>/dev/null || true)
+  tier_field() { printf '%s\n' "$tiers" | awk -F '\t' -v id="$1" -v col="$2" '$1==id {print $col; exit}'; }
+  r8=$(tier_field 8b 3); d8=$(tier_field 8b 4); r30=$(tier_field 30b 3); d30=$(tier_field 30b 4)
+  tiers_ok=1
+  for v in "$r8" "$d8" "$r30" "$d30"; do
+    case "$v" in ''|*[!0-9]*) tiers_ok=0 ;; esac
+  done
+  if [ "$readable" -eq 1 ] && [ "$tiers_ok" -ne 1 ]; then
+    echo "  读不到 rongos-model 的档位门槛(rongos-model tiers),本步只列「跳过」"
+    s8="无法判定"; s30="无法判定"
+  else
+    # readable≠1 时 tier_label 直接回「无法判定」,与现状一致
+    s8=$(tier_label "$r8" "$d8"); s30=$(tier_label "$r30" "$d30")
+  fi
   n=0; default_idx=""; skip_idx=""
   if [ "$readable" -eq 1 ] && { [ "$s8" = "可装" ] || [ "$s30" = "可装" ]; }; then
     n=1; echo "  1) 8b  $s8"

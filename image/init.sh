@@ -160,9 +160,16 @@ if [ -n "$MODEL_DEVID" ] && [ -f /models/model.gguf ]; then
   echo "rongos: model-disk ready (dev=$MODEL_DEVID)"
   ifconfig lo up
   # 线 2:两个推理槽位交给 rongos-model serve 托管(规格 §4.5);就绪文件在 /run/rongos/models/。
+  # 终审 M-6:serve 退出后 5 秒重启,免得两个槽位无人托管到下次开机。
   mkdir -p /run/rongos/models /var/log/rongos
   export RONGOS_MODEL_ROOT=/models
-  RONGOS_MODEL_ROOT=/models /usr/bin/rongos-model serve &
+  (
+    while :; do
+      RONGOS_MODEL_ROOT=/models /usr/bin/rongos-model serve
+      echo "rongos: rongos-model serve 退出($?),5 秒后重启"
+      sleep 5
+    done
+  ) &
   i=0
   while [ $i -lt 240 ]; do
     [ -f /run/rongos/models/system.ready ] && break

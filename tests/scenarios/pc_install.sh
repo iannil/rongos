@@ -47,6 +47,45 @@ if [ ! -f /var/lib/rongos/install-info ]; then
   printf '%s\n' "$inst" | grep -q '^\[6/9\] 可选的大模型$' || fail "装机日志缺第 6 步: $inst"
   [ "$(printf '%s\n' "$inst" | grep -c '^\[[1-9]/9\] ')" = 9 ] || fail "装机应是 9 步: $inst"
   printf '%s\n' "$inst" | grep -q '已选「跳过」:什么都不做' || fail "缺省应是跳过: $inst"
+  # 线 2 M-5:第 6 步的门槛来自 rongos-model tiers,不是写死的数字(门槛漂移就红)。
+  # 门禁虚拟机只有 1 GiB 内存,8b 一定装不下,菜单只列「跳过」,8b 的标签只在
+  # 「--yes --model 8b」的「本次不下载」提示里出现;所以再装一次把它逼出来(不会下载)。
+  t8=$(/usr/bin/rongos-model tiers 2>/dev/null | awk -F '\t' '$1=="8b"{print $3}')
+  d8=$(/usr/bin/rongos-model tiers 2>/dev/null | awk -F '\t' '$1=="8b"{print $4}')
+  t30=$(/usr/bin/rongos-model tiers 2>/dev/null | awk -F '\t' '$1=="30b"{print $3}')
+  d30=$(/usr/bin/rongos-model tiers 2>/dev/null | awk -F '\t' '$1=="30b"{print $4}')
+  [ -n "$t8" ] || fail "rongos-model tiers 没给出 8b 的内存门槛"
+  [ -n "$d8" ] || fail "rongos-model tiers 没给出 8b 的磁盘门槛"
+  mem=$(awk '/^MemTotal:/{printf "%d", $2/1024; exit}' /proc/meminfo)
+  disk=$(printf '%s\n' "$inst" | sed -n 's/^  总内存 [0-9][0-9]* MiB,目标 DATA 可用 \([0-9][0-9]*\) MiB$/\1/p')
+  [ -n "$disk" ] || fail "装机日志里读不到目标 DATA 的可用空间: $inst"
+  # 四个门槛读不全(清单里缺了某一档)时,第 6 步必须只列「跳过」并把标签打成「无法判定」
+  tiers_full=1
+  for v in "$t8" "$d8" "$t30" "$d30"; do
+    case "$v" in ''|*[!0-9]*) tiers_full=0 ;; esac
+  done
+  if [ "$tiers_full" -ne 1 ]; then
+    printf '%s\n' "$inst" | grep -qF '读不到 rongos-model 的档位门槛(rongos-model tiers),本步只列「跳过」' \
+      || fail "档位读不全时第 6 步应只列「跳过」并提示读不到门槛: $inst"
+    want8="无法判定"
+  elif [ "$mem" -lt "$t8" ]; then
+    want8="内存不足（差 $((t8 - mem)) MiB）"
+  elif [ "$disk" -lt "$d8" ]; then
+    want8="磁盘不足（差 $((d8 - disk)) MiB）"
+  else
+    want8="可装"
+  fi
+  if [ "$want8" = "可装" ]; then
+    printf '%s\n' "$inst" | grep -qF "1) 8b  $want8" || fail "第 6 步 8b 的标签与 tiers 不一致(应为 $want8): $inst"
+  else
+    # 目标盘刚装完,带着 rongos 分区名会被启动盘判定当成第二块 rongos 盘;先抹掉分区名再装
+    sgdisk --zap-all /dev/nvme1n1 >/dev/null 2>&1 || fail "清掉已装目标盘的分区名失败"
+    blockdev --rereadpt /dev/nvme1n1 >/dev/null 2>&1 || true
+    inst8=$(/usr/bin/rongos-install install /dev/nvme1n1 --yes --model 8b 2>&1) || fail "带 --model 8b 的安装失败: $inst8"
+    printf '%s\n' "$inst8"
+    printf '%s\n' "$inst8" | grep -qF "8b $want8" || fail "第 6 步 8b 的标签与 tiers 不一致(应为 $want8): $inst8"
+    printf '%s\n' "$inst8" | grep -qF '本次不下载' || fail "8b 不可装时不应下载: $inst8"
+  fi
   mkdir -p /mnt
   mount -t vfat /dev/nvme0n1p1 /mnt || fail "live ESP 挂载失败"
   [ ! -e /mnt/rongos/llm_key ] || fail "live ESP 仍有明文密钥"

@@ -107,6 +107,14 @@ ok "安装后未自动启动"
 [ -x /usr/lib/rongos/llama-server ] || fail "缺 /usr/lib/rongos/llama-server"
 [ -d /var/lib/rongos/models ] || fail "缺模型目录 /var/lib/rongos/models"
 ok "rongos-llama 随包启用并运行,模型供给三件已落盘"
+# 线 2 T7-4:tar 格的模型供给三件是 install-host.sh 自己装的,安装时记下装过哪些文件
+if [ "$KIND" = tar ]; then
+  [ -f /var/lib/rongos/install-host.files ] || fail "tar 安装没写状态文件 /var/lib/rongos/install-host.files"
+  grep -qxF '/usr/bin/rongos-model' /var/lib/rongos/install-host.files \
+    || fail "状态文件里没有 /usr/bin/rongos-model: $(cat /var/lib/rongos/install-host.files)"
+  grep -qxF '/usr/lib/rongos/llama-server' /var/lib/rongos/install-host.files \
+    || fail "状态文件里没有 /usr/lib/rongos/llama-server: $(cat /var/lib/rongos/install-host.files)"
+fi
 
 # 2. 放密钥与数据标记,启动,验服务与控制面
 echo "rongos-test-key-not-a-secret" > /etc/rongos/secrets/llm_key
@@ -145,6 +153,11 @@ done
 [ -f /etc/rongos/secrets/llm_key ] || fail "密钥被删"
 [ -f /var/lib/rongos/workspaces/d1-3-marker ] || fail "数据被删"
 ok "卸载后服务停、文件删、密钥与数据保留"
+# 线 2 T7-4:tar 格卸载消费掉状态文件;两个模型供给文件删掉后 /usr/lib/rongos 空了,应被 rmdir
+if [ "$KIND" = tar ]; then
+  [ ! -e /var/lib/rongos/install-host.files ] || fail "卸载后状态文件还在"
+  [ ! -d /usr/lib/rongos ] || fail "卸载后 /usr/lib/rongos 应被 rmdir(已空)"
+fi
 
 # 5. 重装:数据还在,服务能再起
 install_pkgs || fail "重装失败"
@@ -182,4 +195,50 @@ for PKG in rongos rongos-factory; do
 done
 wait_active || fail "负例三之后服务不再 active"
 ok "负例三:错架构的包被安装前检查拒绝,已装状态不变"
+
+# 负例五:混装时 install-host.sh 的卸载不拆 deb/rpm 包的文件。
+# deb/rpm 格从没跑过 install-host.sh 的安装,所以没有记录 → 走「旧安装退化」规则 → 属于包就保留。
+# 这是格的最后一步:会停掉单元、删 /opt/rongos/agents,之后不再断言。
+if [ "$KIND" = deb ] || [ "$KIND" = rpm ]; then
+  rm -rf /tmp/mixed && mkdir -p /tmp/mixed
+  tar -xzf "/dist/rongos-${VERSION}-linux-${ARCH}.tar.gz" -C /tmp/mixed || fail "负例五:解包取 install-host.sh 失败"
+  out=$( cd "/tmp/mixed/rongos-${VERSION}-linux-${ARCH}" && ./deploy/install-host.sh --uninstall 2>&1 ) || fail "负例五:卸载失败: $out"
+  [ -x /usr/bin/rongos-model ] || fail "负例五:卸载删掉了属于包的 /usr/bin/rongos-model: $out"
+  [ -x /usr/lib/rongos/llama-server ] || fail "负例五:卸载删掉了属于包的 /usr/lib/rongos/llama-server: $out"
+  printf '%s\n' "$out" | grep -qF '保留 /usr/bin/rongos-model(属于 deb/rpm 包)' || fail "负例五:没有保留提示: $out"
+  printf '%s\n' "$out" | grep -qF '保留 /usr/lib/rongos/llama-server(属于 deb/rpm 包)' || fail "负例五:没有保留提示: $out"
+  ok "负例五:混装时卸载不拆 deb/rpm 包的文件"
+fi
+
+# 负例四:安装时跳过了模型供给三件 → 留下空记录 → 卸载一个都不删。
+if [ "$KIND" = tar ]; then
+  remove_pkgs || fail "负例四前的卸载失败"
+  rm -rf /tmp/nomodel && mkdir -p /tmp/nomodel
+  for b in agentd gateway agsh; do cp "/tmp/tb/rongos-${VERSION}-linux-${ARCH}/bin/$b" /tmp/nomodel/ || fail "负例四:拷 $b 失败"; done
+  ( cd "/tmp/tb/rongos-${VERSION}-linux-${ARCH}" && ./deploy/install-host.sh /tmp/nomodel ) || fail "负例四:不含模型供给的安装失败"
+  [ -f /var/lib/rongos/install-host.files ] || fail "负例四:跳过模型供给的安装没留下空记录"
+  [ ! -s /var/lib/rongos/install-host.files ] || fail "负例四:空记录里不该有路径: $(cat /var/lib/rongos/install-host.files)"
+  printf 'sentinel\n' > /usr/bin/rongos-model || fail "负例四:放哨兵文件失败"
+  mkdir -p /usr/lib/rongos
+  printf 'sentinel\n' > /usr/lib/rongos/llama-server || fail "负例四:放哨兵文件失败"
+  ( cd "/tmp/tb/rongos-${VERSION}-linux-${ARCH}" && ./deploy/install-host.sh --uninstall ) || fail "负例四:卸载失败"
+  [ "$(cat /usr/bin/rongos-model 2>/dev/null || true)" = sentinel ] || fail "负例四:卸载删了不是它装的 /usr/bin/rongos-model"
+  [ "$(cat /usr/lib/rongos/llama-server 2>/dev/null || true)" = sentinel ] || fail "负例四:卸载删了不是它装的 /usr/lib/rongos/llama-server"
+  [ ! -e /var/lib/rongos/install-host.files ] || fail "负例四:卸载后空记录应被消费掉"
+  [ -d /usr/lib/rongos ] || fail "负例四:卸载删掉了非空的 /usr/lib/rongos"
+  ok "负例四:跳过安装留下空记录,卸载一个都不删"
+fi
+
+# 负例六:没有任何记录(修复前的旧安装)→ 卸载按老办法删掉不属于 deb/rpm 包的。
+if [ "$KIND" = tar ]; then
+  [ ! -e /var/lib/rongos/install-host.files ] || fail "负例六:此时不该有记录"
+  printf 'sentinel\n' > /usr/bin/rongos-model || fail "负例六:放哨兵文件失败"
+  mkdir -p /usr/lib/rongos
+  printf 'sentinel\n' > /usr/lib/rongos/llama-server || fail "负例六:放哨兵文件失败"
+  ( cd "/tmp/tb/rongos-${VERSION}-linux-${ARCH}" && ./deploy/install-host.sh --uninstall ) || fail "负例六:卸载失败"
+  [ ! -e /usr/bin/rongos-model ] || fail "负例六:没有记录时卸载应按老办法删掉 /usr/bin/rongos-model"
+  [ ! -e /usr/lib/rongos/llama-server ] || fail "负例六:没有记录时卸载应按老办法删掉 /usr/lib/rongos/llama-server"
+  [ ! -d /usr/lib/rongos ] || fail "负例六:两个文件都删掉后 /usr/lib/rongos 应被 rmdir"
+  ok "负例六:没有记录时按老办法删掉不属于 deb/rpm 包的"
+fi
 echo "D1-3 PASS $KIND $ARCH"

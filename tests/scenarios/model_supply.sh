@@ -4,6 +4,7 @@
 # ② 负向一:已装时用 --force 喂满长的错文件 → 退出码 4、.part 被删、目录不变
 # ②b 负向二:喂一个明显短于清单的文件 → 退出码 4、.part 保留(续传用)、正式文件不动
 # ③ 负向三:预置半截 .part → 续传成功并打印 resume from <N>
+# ⑤ 终审 M-6:杀掉 serve → init.sh 的重启循环 5 秒后拉起新 serve → 两个槽位重新就绪 → llm-demo 再跑一次
 # 「[tokens] output= 大于 0」与「网关日志有 upstream=local route=local-only」在串口上,
 # 由宿主侧 tests/host/d2-model-supply.sh 核对(镜像里读不到串口)。
 # test 档是 19 MB 的 stories 模型,只给门禁用;回复文本无意义,只看退出码与 token 数。
@@ -95,4 +96,39 @@ aid=$(printf '%s\n' "$out" | sed -n 's/.*spawned aid=\([0-9][0-9]*\).*/\1/p' | h
 w=$(agsh -c "agent wait $aid" 2>&1); echo "$w"
 echo "$w" | grep -q "code=0" || fail "无 key 时 remote-first 应走本地并 exit 0: $w"
 mv "$KEY.off" "$KEY"
+
+# ⑤ 终审 M-6:serve 被杀后由 init.sh 的重启循环拉起,两个槽位重新就绪
+out=$("$RM" route local-only 2>&1); rc=$?
+echo "$out"
+case $rc in 0|5) ;; *) fail "route local-only 退出码 $rc: $out" ;; esac
+sleep 2
+old=$(pidof rongos-model 2>/dev/null | awk '{print $1}')
+[ -n "$old" ] || fail "找不到 rongos-model serve 进程"
+old_sys=$(cat "$RUN/system.pid" 2>/dev/null || true)
+old_task=$(cat "$RUN/task.pid" 2>/dev/null || true)
+kill "$old"
+i=0; new=""
+while [ "$i" -lt 60 ]; do
+  new=$(pidof rongos-model 2>/dev/null | awk '{print $1}')
+  [ -n "$new" ] && [ "$new" != "$old" ] && break
+  i=$((i+1)); sleep 1
+done
+[ -n "$new" ] && [ "$new" != "$old" ] || fail "serve 被杀后 60 秒内没有重启"
+echo "rongos-model: serve respawned pid=$new"
+i=0
+while [ "$i" -lt 600 ]; do
+  cur_sys=$(cat "$RUN/system.pid" 2>/dev/null || true)
+  cur_task=$(cat "$RUN/task.pid" 2>/dev/null || true)
+  if [ -n "$cur_sys" ] && [ "$cur_sys" != "$old_sys" ] && [ -f "$RUN/system.ready" ] \
+     && [ -n "$cur_task" ] && [ "$cur_task" != "$old_task" ] && [ -f "$RUN/task.ready" ]; then
+    break
+  fi
+  i=$((i+1)); sleep 1
+done
+[ "$i" -lt 600 ] || fail "serve 重启后 600 秒内两个槽位没重新就绪(system.pid=$cur_sys task.pid=$cur_task)"
+out=$(agsh -c "agent spawn /agents/llm-demo -- hello" 2>&1); echo "$out"
+aid=$(printf '%s\n' "$out" | sed -n 's/.*spawned aid=\([0-9][0-9]*\).*/\1/p' | head -1)
+[ -n "$aid" ] || fail "重启后 spawn 失败: $out"
+w=$(agsh -c "agent wait $aid" 2>&1); echo "$w"
+echo "$w" | grep -q "code=0" || fail "重启后 llm-demo 应 exit 0: $w"
 echo "TEST-RESULT pass model_supply"
