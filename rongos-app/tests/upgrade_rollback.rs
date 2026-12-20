@@ -89,9 +89,14 @@ fn failed_upgrade_restores_previous_version_and_keeps_failed_bundle_diagnostics(
     assert!(message.contains("health check failed"));
     let record = lifecycle.record("org.example.upgrade").unwrap();
     assert_eq!(record.version, "1.1.0");
-    assert!(root
-        .join("Applications/.rongos-versions/org.example.upgrade/2.0.0.app")
-        .is_dir());
+    let failed_staging = root.join("Applications/.rongos-versions/org.example.upgrade");
+    assert!(fs::read_dir(failed_staging).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".org.example.upgrade.incoming-"))
+            && path.with_extension("failed").is_file()
+    }));
     assert!(record.log_path.join("upgrade-2.0.0.log").is_file());
 
     let rollback = lifecycle.rollback("org.example.upgrade").unwrap();
