@@ -540,10 +540,21 @@ mod tests {
         bin
     }
 
-    /// 拉起一个跑 300 秒的假 llama-server(只是 `sleep` 的拷贝):不绑端口、不碰网络。
-    fn helper(dir: &Path, name: &str) -> std::process::Child {
-        let child = std::process::Command::new(sleep_copy(dir, name))
-            .arg("300")
+    #[test]
+    fn sleep_helper_main() {
+        let Ok(name) = std::env::var("RONGOS_SLEEP_COMM") else { return };
+        #[cfg(target_os = "linux")]
+        std::fs::write(format!("/proc/{}/comm", std::process::id()), &name).unwrap();
+        let _ = name;
+        std::thread::sleep(Duration::from_secs(300));
+    }
+
+    /// 拉起一个跑 300 秒、/proc/<pid>/comm 为 name 的假进程:不依赖 /bin/sleep,
+    /// 避免 Ubuntu 等发行版把 multicall coreutils 拷成别的名字后因 argv[0] 未知立即退出。
+    fn helper(_dir: &Path, name: &str) -> std::process::Child {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "serve::tests::sleep_helper_main"])
+            .env("RONGOS_SLEEP_COMM", name)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -779,7 +790,8 @@ mod tests {
         std::fs::write(p.task_ready(), "8b\n").unwrap();
 
         let _sup = Supervisor::new(p.clone(), FakeSpawner::default(), FakeHealth::default());
-        assert!(live.try_wait().unwrap().is_some(), "活着的 llama-server 必须先被终止");
+        let live_status = live.try_wait().unwrap().expect("活着的 llama-server 必须先被终止");
+        assert!(live_status.code().is_none(), "活着的 llama-server 应被信号终止,实际退出状态: {live_status}");
         assert!(other.try_wait().unwrap().is_none(), "进程名不是 llama-server 的一个信号都不该收到");
         for f in [p.system_ready(), p.task_ready(), p.system_pid(), p.task_pid()] {
             assert!(!f.exists(), "{} 该被清掉", f.display());
