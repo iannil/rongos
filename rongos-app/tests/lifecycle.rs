@@ -560,7 +560,10 @@ fn install_journal_recovers_config_before_registry_switch() {
     .unwrap();
 
     lifecycle.record(&record.app_id).unwrap();
-    assert_eq!(fs::read(record.config_path.join(".generated/old.conf")).unwrap(), b"old-config");
+    assert_eq!(
+        fs::read(record.config_path.join(".generated/old.conf")).unwrap(),
+        b"old-config"
+    );
     assert!(!transaction
         .join("install-org.example.lifecycle.json")
         .exists());
