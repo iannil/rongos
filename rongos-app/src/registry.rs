@@ -26,8 +26,11 @@ pub struct AppRecord {
     pub updated_at: u64,
     pub data_path: PathBuf,
     pub config_path: PathBuf,
+    #[serde(default)]
     pub cache_path: PathBuf,
+    #[serde(default)]
     pub log_path: PathBuf,
+    #[serde(default)]
     pub runtime_path: PathBuf,
 }
 
@@ -57,6 +60,7 @@ impl AppRegistry {
                 source,
             })?;
         registry.root = Some(root.clone());
+        migrate_missing_paths(&mut registry.apps, &root)?;
         validate_registry(&registry.apps, Some(&root))?;
         Ok(registry)
     }
@@ -113,6 +117,25 @@ impl AppRegistry {
         }
         result
     }
+}
+
+fn migrate_missing_paths(
+    apps: &mut BTreeMap<String, AppRecord>,
+    root: &Path,
+) -> Result<(), AppError> {
+    for (app_id, record) in apps {
+        let expected = crate::paths::AppPaths::for_id(root, app_id)?;
+        if record.cache_path.as_os_str().is_empty() {
+            record.cache_path = expected.cache;
+        }
+        if record.log_path.as_os_str().is_empty() {
+            record.log_path = expected.log;
+        }
+        if record.runtime_path.as_os_str().is_empty() {
+            record.runtime_path = expected.runtime;
+        }
+    }
+    Ok(())
 }
 
 fn validate_registry(

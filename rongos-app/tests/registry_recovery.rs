@@ -202,6 +202,36 @@ fn loading_rejects_record_paths_outside_the_derived_layout() {
 }
 
 #[test]
+fn loads_prior_registry_shape_and_derives_missing_mutable_paths() {
+    let root = test_root();
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("registry.json");
+    let prior_registry = format!(
+        r#"{{"apps":{{"org.rongos.factory":{{"app_id":"org.rongos.factory","bundle_path":"{}/Applications/org.rongos.factory.app","version":"1.0.0","architecture":"aarch64","enabled":false,"service_state":"unregistered","digest":"sha256:abc123","signature_status":"unsigned","installed_at":1700000000,"updated_at":1700000000,"data_path":"{}/var/lib/rongos/apps/org.rongos.factory","config_path":"{}/etc/rongos/apps/org.rongos.factory"}}}}}}"#,
+        root.display(),
+        root.display(),
+        root.display()
+    );
+    fs::write(&path, prior_registry).unwrap();
+
+    let registry = AppRegistry::load(&path).unwrap();
+    let app = &registry.apps["org.rongos.factory"];
+    assert_eq!(
+        app.cache_path,
+        root.join("var/cache/rongos/apps/org.rongos.factory")
+    );
+    assert_eq!(
+        app.log_path,
+        root.join("var/log/rongos/apps/org.rongos.factory")
+    );
+    assert_eq!(
+        app.runtime_path,
+        root.join("run/rongos/apps/org.rongos.factory")
+    );
+    remove(&root);
+}
+
+#[test]
 fn enabled_state_and_current_version_persist() {
     let root = test_root();
     fs::create_dir_all(&root).unwrap();
