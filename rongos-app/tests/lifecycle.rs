@@ -735,6 +735,141 @@ fn prepared_install_recovers_backup_moved_before_phase_update() {
     cleanup(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_install_does_not_chmod_preexisting_directories() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = root("install-owner-failure");
+    let path = bundle(&root, "1.0.0", None);
+    add_manifest_fields(
+        &path,
+        r#"<key>RongOSServices</key><array><dict><key>Name</key><string>worker</string><key>User</key><string>nonexistent-rongos-fixture-user</string></dict></array>"#,
+    );
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&path).unwrap();
+    let paths = [
+        &record.data_path,
+        &record.config_path,
+        &record.cache_path,
+        &record.log_path,
+        &record.runtime_path,
+    ];
+    let snapshot = || {
+        paths.map(|path| {
+            let metadata = fs::metadata(path).unwrap();
+            (metadata.uid(), metadata.gid(), metadata.mode())
+        })
+    };
+    for path in paths {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    let before = snapshot();
+    fs::write(record.config_path.join("service.env"), b"keep").unwrap();
+    assert!(lifecycle.install(&record.app_id).is_err());
+    assert_eq!(snapshot(), before);
+    assert_eq!(lifecycle.record(&record.app_id).unwrap(), record);
+    assert_eq!(
+        fs::read(record.config_path.join("service.env")).unwrap(),
+        b"keep"
+    );
+    make_writable(&record.bundle_path);
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn reinstall_commit_failure_undoes_mode_changes_and_restores_previous_units() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = root("reinstall-commit");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let registry_path = lifecycle.registry_path();
+    let mut registry = rongos_app::AppRegistry::load(&registry_path).unwrap();
+    // Force failure preparing the new registry record after directory setup.
+    registry.apps.get_mut(&record.app_id).unwrap().updated_at = u64::MAX;
+    registry.save_atomic(&registry_path).unwrap();
+    let before = fs::read(&registry_path).unwrap();
+    fs::set_permissions(&record.log_path, fs::Permissions::from_mode(0o750)).unwrap();
+    let old = record.config_path.join(".generated/old.service");
+    fs::write(&old, b"previous").unwrap();
+    assert!(
+        matches!(lifecycle.install(&record.app_id), Err(rongos_app::AppError::InvalidField {field, ..}) if field == "updated_at")
+    );
+    assert_eq!(
+        fs::metadata(&record.log_path).unwrap().mode() & 0o7777,
+        0o750
+    );
+    assert_eq!(fs::read(&registry_path).unwrap(), before);
+    assert_eq!(fs::read(old).unwrap(), b"previous");
+    assert_eq!(
+        fs::read_dir(root.join("Applications/.rongos-transactions"))
+            .unwrap()
+            .count(),
+        0
+    );
+    make_writable(&record.bundle_path);
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_reinstall_restores_original_directory_metadata_and_generated_units() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = root("metadata-recovery");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let record = lifecycle.record(&record.app_id).unwrap();
+    let metadata = fs::metadata(&record.data_path).unwrap();
+    let generated = record.config_path.join(".generated");
+    let backup = record.config_path.join(".generated.previous");
+    fs::rename(&generated, &backup).unwrap();
+    fs::write(backup.join("old.service"), b"old").unwrap();
+    fs::create_dir(&generated).unwrap();
+    let journal = root.join(format!(
+        "Applications/.rongos-transactions/install-{}.json",
+        record.app_id
+    ));
+    fs::write(
+        &journal,
+        serde_json::json!({
+            "record": &record, "phase": "config_switched", "config_path": &generated,
+            "config_backup": &backup, "config_had_previous": true,
+            "original_metadata": {"data": {"uid":metadata.uid(), "gid":metadata.gid(), "mode":0o751,
+                "dev":metadata.dev(), "ino":metadata.ino()}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&record.data_path, fs::Permissions::from_mode(0o700)).unwrap();
+    // A retry after config restoration must never chmod a replacement inode.
+    let original = root.join("original-data");
+    fs::rename(&record.data_path, &original).unwrap();
+    fs::create_dir(&record.data_path).unwrap();
+    fs::set_permissions(&record.data_path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(lifecycle.list().is_err());
+    assert!(journal.is_file());
+    assert_eq!(
+        fs::metadata(&record.data_path).unwrap().mode() & 0o7777,
+        0o700
+    );
+    fs::remove_dir(&record.data_path).unwrap();
+    fs::rename(original, &record.data_path).unwrap();
+    assert_eq!(lifecycle.record(&record.app_id).unwrap(), record);
+    let restored = fs::metadata(&record.data_path).unwrap();
+    assert_eq!(restored.mode() & 0o7777, 0o751);
+    assert_eq!(
+        (restored.uid(), restored.gid()),
+        (metadata.uid(), metadata.gid())
+    );
+    assert_eq!(fs::read(generated.join("old.service")).unwrap(), b"old");
+    assert!(!journal.exists());
+    make_writable(&record.bundle_path);
+    cleanup(&root);
+}
+
 #[test]
 fn install_journal_recovers_config_before_registry_switch() {
     let root = root("install-journal");

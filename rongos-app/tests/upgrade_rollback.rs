@@ -176,6 +176,55 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
     let _ = fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
+#[test]
+fn upgrade_rejects_changed_current_content_or_modes_before_staging() {
+    use std::os::unix::fs::PermissionsExt;
+    for target in [
+        "Contents/Info.plist",
+        "Contents/Resources/plugin",
+        "Contents/MacOS/app",
+        "Contents/Resources",
+    ] {
+        let root = root();
+        let v1 = bundle(&root, "1.0.0", None);
+        fs::create_dir(v1.join("Contents/Resources")).unwrap();
+        fs::write(v1.join("Contents/Resources/plugin"), b"original").unwrap();
+        let v2 = bundle(&root, "2.0.0", None);
+        let lifecycle = Lifecycle::new(&root);
+        let record = lifecycle.register(&v1).unwrap();
+        lifecycle.install(&record.app_id).unwrap();
+        let registry = fs::read(lifecycle.registry_path()).unwrap();
+        let entry = record.bundle_path.join(target);
+        let original = fs::metadata(&entry).unwrap().permissions();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
+        if target.ends_with("plist") || target.ends_with("plugin") {
+            let content = fs::read_to_string(&entry).unwrap();
+            fs::write(
+                &entry,
+                content
+                    .replace("Example", "Changed")
+                    .replace("original", "changed"),
+            )
+            .unwrap();
+            fs::set_permissions(&entry, original).unwrap();
+        }
+        let mode = fs::metadata(&entry).unwrap().permissions().mode();
+        assert!(lifecycle.upgrade(&v2).is_err(), "{target}");
+        assert_eq!(fs::metadata(entry).unwrap().permissions().mode(), mode);
+        assert_eq!(fs::read(lifecycle.registry_path()).unwrap(), registry);
+        assert!(!root.join("Applications/.rongos-versions").exists());
+        assert_eq!(
+            fs::read_dir(root.join("Applications/.rongos-transactions"))
+                .unwrap()
+                .count(),
+            0
+        );
+        make_writable(&record.bundle_path);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[test]
 fn enabled_upgrade_requires_external_capability_approval_before_staging() {
     let root = root();

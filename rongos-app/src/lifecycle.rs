@@ -67,6 +67,144 @@ struct InstallJournal {
     config_backup: PathBuf,
     config_had_previous: bool,
     phase: String,
+    #[serde(default)]
+    original_metadata: std::collections::BTreeMap<String, DirectoryMetadata>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DirectoryMetadata {
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(unix)]
+    gid: u32,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    readonly: bool,
+}
+
+fn mutable_directories(paths: &AppPaths) -> [(&'static str, &Path); 5] {
+    [
+        ("data", &paths.data),
+        ("config", &paths.config),
+        ("cache", &paths.cache),
+        ("log", &paths.log),
+        ("runtime", &paths.runtime),
+    ]
+}
+
+impl DirectoryMetadata {
+    fn capture(path: &Path) -> Result<Self, AppError> {
+        let metadata = fs::symlink_metadata(path).map_err(|e| AppError::io(path, e))?;
+        if !metadata.is_dir() {
+            return Err(AppError::NotDirectory(path.to_owned()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+                mode: metadata.mode() & 0o7777,
+                dev: metadata.dev() as u64,
+                ino: metadata.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {
+            readonly: metadata.permissions().readonly(),
+        })
+    }
+
+    fn restore(&self, path: &Path) -> Result<(), AppError> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)
+                .map_err(|e| AppError::io(path, e))?;
+            let metadata = dir.metadata().map_err(|e| AppError::io(path, e))?;
+            if self.dev != metadata.dev() as u64 || self.ino != metadata.ino() || self.mode > 0o7777
+            {
+                return Err(AppError::InvalidField {
+                    field: "install_journal".into(),
+                    reason: "invalid directory metadata or replaced directory".into(),
+                });
+            }
+            let owner_changed = (metadata.uid(), metadata.gid()) != (self.uid, self.gid);
+            // The open directory pins the same inode for both operations. chown may clear setgid.
+            if owner_changed && unsafe { libc::fchown(dir.as_raw_fd(), self.uid, self.gid) } != 0 {
+                return Err(AppError::io(path, std::io::Error::last_os_error()));
+            }
+            if owner_changed || metadata.mode() & 0o7777 != self.mode {
+                dir.set_permissions(fs::Permissions::from_mode(self.mode))
+                    .map_err(|e| AppError::io(path, e))?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut permissions = fs::symlink_metadata(path)
+                .map_err(|e| AppError::io(path, e))?
+                .permissions();
+            permissions.set_readonly(self.readonly);
+            fs::set_permissions(path, permissions).map_err(|e| AppError::io(path, e))?;
+        }
+        Ok(())
+    }
+}
+
+impl InstallJournal {
+    fn persist(&mut self, path: &Path, phase: &str) -> Result<(), AppError> {
+        self.phase = phase.into();
+        let bytes = serde_json::to_vec(self).map_err(|source| AppError::RegistrySerialize {
+            path: path.into(),
+            source,
+        })?;
+        write_durable(path, &bytes)
+    }
+
+    fn undo(&mut self, root: &Path, paths: &AppPaths, journal_path: &Path) -> Result<(), AppError> {
+        validate_mutable_paths(root, paths)?;
+        let backup = artifact_exists(&self.config_backup)?;
+        let generated = artifact_exists(&self.config_path)?;
+        if backup {
+            validate_recovery_artifact(&self.config_backup, true)?;
+        }
+        if generated {
+            validate_recovery_artifact(&self.config_path, true)?;
+        }
+        if self.config_had_previous
+            && !backup
+            && !(generated && matches!(self.phase.as_str(), "prepared" | "restoring"))
+        {
+            return Err(AppError::InvalidField {
+                field: "install_journal".into(),
+                reason: "config backup is missing during recovery".into(),
+            });
+        }
+        if backup || self.phase != "prepared" {
+            self.persist(journal_path, "restoring")?;
+            restore_config(
+                &self.config_path,
+                &self.config_backup,
+                self.config_had_previous,
+            )?;
+        }
+        // Derive all targets locally. A journal key is never interpreted as a path.
+        for (key, path) in mutable_directories(paths) {
+            if let Some(saved) = self.original_metadata.get(key) {
+                saved.restore(path)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -200,22 +338,13 @@ impl Lifecycle {
 
     pub fn verify(&self, app_id: &str) -> Result<VerifiedBundle, AppError> {
         let record = self.record(app_id)?;
-        let metadata = fs::symlink_metadata(&record.bundle_path)
-            .map_err(|source| AppError::io(&record.bundle_path, source))?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(AppError::InvalidField {
-                field: "bundle_path".to_string(),
-                reason: "registered Bundle must be a real directory".to_string(),
-            });
-        }
-        let canonical = fs::canonicalize(&record.bundle_path)
-            .map_err(|source| AppError::io(&record.bundle_path, source))?;
-        if !canonical.is_dir() {
-            return Err(AppError::InvalidField {
-                field: "bundle_path".to_string(),
-                reason: "registered Bundle canonical path is not a directory".to_string(),
-            });
-        }
+        self.verify_record(&record)
+    }
+
+    fn verify_record(&self, record: &AppRecord) -> Result<VerifiedBundle, AppError> {
+        validate_real_path_ancestors(&self.root, &record.bundle_path)?;
+        validate_recovery_artifact(&record.bundle_path, true)?;
+        verify_installed_modes(&record.bundle_path)?;
         let verified = self.verify_path(&record.bundle_path)?;
         let digest = verified_bundle_digest(&verified)?;
         let signature =
@@ -236,7 +365,7 @@ impl Lifecycle {
 
     pub fn install(&self, app_id: &str) -> Result<(), AppError> {
         let record = self.record(app_id)?;
-        let verified = self.verify(app_id)?;
+        let verified = self.verify_record(&record)?;
         if record.service_state == "removed" {
             return Err(AppError::NotInstalled {
                 app_id: app_id.to_string(),
@@ -244,120 +373,81 @@ impl Lifecycle {
         }
         let paths = paths_for_record(&record);
         validate_mutable_paths(&self.root, &paths)?;
-        let mutable_paths = [
-            paths.data.clone(),
-            paths.config.clone(),
-            paths.cache.clone(),
-            paths.log.clone(),
-            paths.runtime.clone(),
-        ];
-        let created = create_directories(&mutable_paths)?;
-        if let Err(error) = prepare_mutable_directories(
-            &[
-                paths.data.clone(),
-                paths.config.clone(),
-                paths.cache.clone(),
-                paths.log.clone(),
-                paths.runtime.clone(),
-            ],
-            &verified.manifest,
-        ) {
-            cleanup_new_directories(&created);
-            return Err(error);
+        let service_units = authorized_services(&verified, &paths)?;
+        let mut original_metadata = std::collections::BTreeMap::new();
+        for (key, path) in mutable_directories(&paths) {
+            if artifact_exists(path)? {
+                original_metadata.insert(key.to_owned(), DirectoryMetadata::capture(path)?);
+            }
         }
-        let service_units = match authorized_services(&verified, &paths) {
-            Ok(units) => units,
+        let generated_config = paths.config.join(".generated");
+        let config_backup = paths.config.join(".generated.previous");
+        let had_config = artifact_exists(&generated_config)?;
+        if had_config {
+            validate_recovery_artifact(&generated_config, true)?;
+        }
+        if artifact_exists(&config_backup)? {
+            return Err(AppError::InvalidField {
+                field: "config_backup".into(),
+                reason: "unclaimed generated config backup".into(),
+            });
+        }
+        let directory = self.root.join("Applications/.rongos-transactions");
+        fs::create_dir_all(&directory).map_err(|e| AppError::io(&directory, e))?;
+        let journal_path = directory.join(format!("install-{app_id}.json"));
+        let mut journal = InstallJournal {
+            record,
+            config_path: generated_config.clone(),
+            config_backup: config_backup.clone(),
+            config_had_previous: had_config,
+            phase: String::new(),
+            original_metadata,
+        };
+        let mutable_paths = mutable_directories(&paths).map(|(_, path)| path.to_owned());
+        let created = create_directories(&mutable_paths)?;
+        let staged = match stage_service_config(&paths.config, app_id, &service_units) {
+            Ok(staged) => staged,
             Err(error) => {
                 cleanup_new_directories(&created);
                 return Err(error);
             }
         };
-        let staged_config =
-            match stage_service_config(&paths.config, &record.app_id, &service_units) {
-                Ok(path) => path,
-                Err(error) => {
-                    cleanup_new_directories(&created);
-                    return Err(error);
-                }
-            };
-        let generated_config = paths.config.join(".generated");
-        let config_backup = paths.config.join(".generated.previous");
-        remove_path(&config_backup)?;
-        let had_config = generated_config.exists();
-        let journal_path = self
-            .root
-            .join("Applications/.rongos-transactions")
-            .join(format!("install-{}.json", record.app_id));
-        if let Some(parent) = journal_path.parent() {
-            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
-        }
-        let mut install_journal = InstallJournal {
-            record: record.clone(),
-            config_path: generated_config.clone(),
-            config_backup: config_backup.clone(),
-            config_had_previous: had_config,
-            phase: "prepared".to_string(),
-        };
-        let journal_bytes =
-            serde_json::to_vec(&install_journal).map_err(|source| AppError::RegistrySerialize {
-                path: journal_path.clone(),
-                source,
-            })?;
-        write_durable(&journal_path, &journal_bytes)?;
-        if had_config {
-            fs::rename(&generated_config, &config_backup)
-                .map_err(|source| AppError::io(&paths.config, source))?;
-        }
-        install_journal.phase = "backup_created".to_string();
-        write_durable(
-            &journal_path,
-            &serde_json::to_vec(&install_journal).map_err(|source| {
-                AppError::RegistrySerialize {
-                    path: journal_path.clone(),
-                    source,
-                }
-            })?,
-        )?;
-        if let Err(error) = fs::rename(&staged_config, &generated_config)
-            .map_err(|source| AppError::io(&paths.config, source))
-        {
-            restore_config(&generated_config, &config_backup, had_config)?;
-            remove_path(&journal_path)?;
+        if let Err(error) = journal.persist(&journal_path, "prepared") {
+            remove_path(&staged)?;
             cleanup_new_directories(&created);
             return Err(error);
         }
-        install_journal.phase = "config_switched".to_string();
-        write_durable(
-            &journal_path,
-            &serde_json::to_vec(&install_journal).map_err(|source| {
-                AppError::RegistrySerialize {
-                    path: journal_path.clone(),
-                    source,
-                }
-            })?,
-        )?;
-        prepare_mutable_directories(
-            &[
-                paths.data.clone(),
-                paths.config.clone(),
-                paths.cache.clone(),
-                paths.log.clone(),
-                paths.runtime.clone(),
-            ],
-            &verified.manifest,
-        )?;
-        let mut registry = AppRegistry::load(&self.registry_path())?;
-        let current = registry
-            .apps
-            .get_mut(app_id)
-            .ok_or_else(|| AppError::UnknownApp {
-                app_id: app_id.to_string(),
-            })?;
-        current.service_state = "installed".to_string();
-        current.updated_at = now();
-        if let Err(error) = registry.save_atomic(&self.registry_path()) {
-            remove_generated_config(&paths.config)?;
-            restore_config(&generated_config, &config_backup, had_config)?;
+        let result = (|| {
+            let mut registry = AppRegistry::load(&self.registry_path())?;
+            let current = registry
+                .apps
+                .get_mut(app_id)
+                .ok_or_else(|| AppError::UnknownApp {
+                    app_id: app_id.to_owned(),
+                })?;
+            if had_config {
+                fs::rename(&generated_config, &config_backup)
+                    .map_err(|e| AppError::io(&generated_config, e))?;
+            }
+            journal.persist(&journal_path, "backup_created")?;
+            fs::rename(&staged, &generated_config)
+                .map_err(|e| AppError::io(&generated_config, e))?;
+            journal.persist(&journal_path, "config_switched")?;
+            prepare_mutable_directories(&mutable_paths, &verified.manifest)?;
+            current.service_state = "installed".into();
+            // Even a same-second reinstall must produce a distinguishable commit.
+            current.updated_at =
+                now().max(journal.record.updated_at.checked_add(1).ok_or_else(|| {
+                    AppError::InvalidField {
+                        field: "updated_at".into(),
+                        reason: "install timestamp overflow".into(),
+                    }
+                })?);
+            registry.save_atomic(&self.registry_path())
+        })();
+        if let Err(error) = result {
+            journal.undo(&self.root, &paths, &journal_path)?;
+            remove_path(&staged)?;
             remove_path(&journal_path)?;
             cleanup_new_directories(&created);
             return Err(error);
@@ -581,6 +671,7 @@ impl Lifecycle {
         let app_id = verified.manifest.id.clone();
         let old = self.record(&app_id)?;
         ensure_installed(&old)?;
+        let active = self.verify_record(&old)?;
         if old.version == verified.manifest.version {
             return Err(AppError::InvalidField {
                 field: "CFBundleVersion".to_string(),
@@ -589,6 +680,7 @@ impl Lifecycle {
         }
         let paths = paths_for_record(&old);
         validate_mutable_paths(&self.root, &paths)?;
+        authorized_services(&active, &paths)?;
         if old.enabled {
             authorize_enabled_capabilities(&self.root, &old, &verified.manifest)?;
         }
@@ -1238,15 +1330,22 @@ impl Lifecycle {
             {
                 continue;
             }
+            validate_recovery_artifact(&path, false)?;
             let bytes = fs::read(&path).map_err(|source| AppError::io(&path, source))?;
-            let journal: InstallJournal =
+            let mut journal: InstallJournal =
                 serde_json::from_slice(&bytes).map_err(|source| AppError::RegistryParse {
                     path: path.clone(),
                     source,
                 })?;
             crate::manifest::validate_version(&journal.record.version)?;
-            validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
             let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
+            validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
+            validate_journal_path(
+                &self.root,
+                "install_journal",
+                &path,
+                &directory.join(format!("install-{}.json", journal.record.app_id)),
+            )?;
             validate_journal_path(
                 &self.root,
                 "config_path",
@@ -1261,46 +1360,37 @@ impl Lifecycle {
             )?;
             if !matches!(
                 journal.phase.as_str(),
-                "prepared" | "backup_created" | "config_switched"
+                "prepared" | "backup_created" | "config_switched" | "restoring"
             ) {
                 return Err(AppError::InvalidField {
                     field: "install_journal".into(),
                     reason: "unknown install phase".into(),
                 });
             }
-            let installed = registry
-                .apps
-                .get(&journal.record.app_id)
-                .is_some_and(|record| record.service_state == "installed");
-            let backup_exists = artifact_exists(&journal.config_backup)?;
-            let generated_exists = artifact_exists(&journal.config_path)?;
-            if backup_exists {
-                validate_recovery_artifact(&journal.config_backup, true)?;
-            }
-            if generated_exists {
-                validate_recovery_artifact(&journal.config_path, true)?;
-            }
-            if installed {
-                remove_path(&journal.config_backup)?;
+            let current =
+                registry
+                    .apps
+                    .get(&journal.record.app_id)
+                    .ok_or_else(|| AppError::UnknownApp {
+                        app_id: journal.record.app_id.clone(),
+                    })?;
+            if current == &journal.record {
+                journal.undo(&self.root, &expected_paths, &path)?;
+            } else if current.service_state == "installed"
+                && current.version == journal.record.version
+                && current.digest == journal.record.digest
+            {
+                if artifact_exists(&journal.config_backup)? {
+                    validate_recovery_artifact(&journal.config_backup, true)?;
+                    remove_path(&journal.config_backup)?;
+                }
             } else {
-                // In prepared, the original can still be in place, or the
-                // backup rename may have landed just before the phase write.
-                let untouched = journal.phase == "prepared" && !backup_exists && generated_exists;
-                if journal.config_had_previous && !backup_exists && !untouched {
-                    return Err(AppError::InvalidField {
-                        field: "install_journal".into(),
-                        reason: "config backup is missing during recovery".into(),
-                    });
-                }
-                if backup_exists || journal.phase != "prepared" {
-                    restore_config(
-                        &journal.config_path,
-                        &journal.config_backup,
-                        journal.config_had_previous,
-                    )?;
-                }
+                return Err(AppError::InvalidField {
+                    field: "install_journal".into(),
+                    reason: "registry changed during install".into(),
+                });
             }
-            registry.save_atomic(&self.registry_path())?;
+            remove_path(&expected_paths.config.join(".generated.staging"))?;
             remove_path(&path)?;
             changed = true;
         }
@@ -1704,7 +1794,14 @@ fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
             .map_err(|source| AppError::io(&temp, source))?;
         file.sync_all()
             .map_err(|source| AppError::io(&temp, source))?;
-        fs::rename(&temp, path).map_err(|source| AppError::io(path, source))
+        fs::rename(&temp, path).map_err(|source| AppError::io(path, source))?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| AppError::io(parent, e))?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -2002,6 +2099,32 @@ fn make_tree_writable(root: &Path) -> Result<(), AppError> {
     if metadata.is_dir() {
         for entry in fs::read_dir(root).map_err(|source| AppError::io(root, source))? {
             make_tree_writable(&entry.map_err(|source| AppError::io(root, source))?.path())?;
+        }
+    }
+    Ok(())
+}
+
+// Source Bundles may be writable. Installed copies must retain normalized modes.
+fn verify_installed_modes(path: &Path) -> Result<(), AppError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| AppError::io(path, error))?;
+    #[cfg(unix)]
+    let valid = {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o7777;
+        (metadata.is_dir() && mode == 0o555)
+            || (metadata.is_file() && matches!(mode, 0o444 | 0o555))
+    };
+    #[cfg(not(unix))]
+    let valid = (metadata.is_dir() || metadata.is_file()) && metadata.permissions().readonly();
+    if !valid {
+        return Err(AppError::InvalidField {
+            field: "bundle_mode".into(),
+            reason: "installed Bundle has unexpected permissions or file type".into(),
+        });
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path).map_err(|error| AppError::io(path, error))? {
+            verify_installed_modes(&entry.map_err(|error| AppError::io(path, error))?.path())?;
         }
     }
     Ok(())
