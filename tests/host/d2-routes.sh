@@ -31,11 +31,13 @@ cleanup() { kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null |
 trap cleanup EXIT
 i=0
 while [ "$i" -lt 60 ]; do
-  curl -fsS "$MOCK_CTL/count" >/dev/null 2>&1 && break
+  # T7-1:应答的必须是本门禁自己起的 mock(/count 带 pid=<本进程 pid>);
+  # 端口上残留的旧 mock 或并发的另一个门禁应答不算就绪。
+  if curl -fsS "$MOCK_CTL/count" 2>/dev/null | grep -q "pid=$MOCK_PID"; then break; fi
   kill -0 "$MOCK_PID" 2>/dev/null || fail "mock 起来就退了: $(cat "$MOCK_LOG")"
   i=$((i+1)); sleep 1
 done
-[ "$i" -lt 60 ] || fail "mock 控制端口 60 秒内没应答"
+[ "$i" -lt 60 ] || fail "mock 控制端口 60 秒内没应答,或应答的不是本门禁起的 mock(pid=$MOCK_PID)"
 curl -fsS "$MOCK_CTL/control/reset" >/dev/null || fail "mock 计数清零失败"
 
 # 3. 测试镜像:外网四键写进 ESP 的 gateway.env 种子;不写 RONGOS_LLM_ROUTE,路由由镜像里的 rongos-model 逐步写入。

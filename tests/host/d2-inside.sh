@@ -24,6 +24,7 @@ dpkg -i "/dist/rongos_${VERSION}_${DEB_ARCH}.deb" || fail "装 deb 失败"
 [ -x /usr/bin/rongos-model ] || fail "缺 /usr/bin/rongos-model"
 [ -x /usr/lib/rongos/llama-server ] || fail "缺 /usr/lib/rongos/llama-server"
 [ -d /var/lib/rongos/models ] || fail "缺模型目录 /var/lib/rongos/models"
+id -u rongos-agent >/dev/null 2>&1 || fail "rongos-agent 用户不存在(postinst 没建)"
 su -s /bin/sh rongos-agent -c 'touch /var/log/rongos/models/.d2-probe && rm -f /var/log/rongos/models/.d2-probe' \
   || fail "rongos-agent 写不了 /var/log/rongos/models(rongos-llama 的日志目录,裁定 P-9)"
 ok "底座包装上,rongos-llama 随包启用并运行"

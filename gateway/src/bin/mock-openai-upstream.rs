@@ -6,7 +6,7 @@
 //!            POST /v1/deny/chat/completions   → 401
 //!            其它路径                         → 404
 //!   控制端口 = 主端口 + 1
-//!            GET /count          → chat=<n> deny=<n>\n
+//!            GET /count          → chat=<n> deny=<n> pid=<本进程 pid>\n
 //!            GET /control/down   → 关掉主监听(模拟外网不可用)
 //!            GET /control/up     → 重新监听
 //!            GET /control/reset  → 计数清零
@@ -183,10 +183,13 @@ fn handle_ctl(s: &mut TcpStream, buf: &mut [u8]) -> Ctl {
     let path = first.split_whitespace().nth(1).unwrap_or("");
     match path {
         "/count" => {
+            // T7-1:带上本进程 pid,宿主门禁的就绪探针靠它确认应答的是本门禁自己起的 mock
+            // (端口上残留的旧 mock 或并发的另一个门禁应答不算就绪)。
             let body = format!(
-                "chat={} deny={}\n",
+                "chat={} deny={} pid={}\n",
                 CHAT.load(Ordering::Relaxed),
-                DENY.load(Ordering::Relaxed)
+                DENY.load(Ordering::Relaxed),
+                std::process::id()
             );
             write_response(s, "200 OK", "text/plain", &body);
             Ctl::None

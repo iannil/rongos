@@ -17,7 +17,8 @@ RM="${RONGOS_TEST_MODEL_BIN:-/usr/bin/rongos-model}"
 # 写完 gateway.env 给网关发 SIGHUP 后,重载是异步的:等一下再发请求,免得请求还走旧配置。
 RELOAD_WAIT="${RONGOS_TEST_RELOAD_WAIT:-2}"
 
-# mock 的计数:一行 "chat=<n> deny=<n>"。控制口经 QEMU 用户网单次读,偶发读空时重试(每次隔 1 秒,共 5 次);
+# mock 的计数:一行 "chat=<n> deny=<n> pid=<n>"(pid = 应答的那个 mock 进程,宿主门禁靠它认自己的 mock)。
+# 控制口经 QEMU 用户网单次读,偶发读空时重试(每次隔 1 秒,共 5 次);
 # 始终读不到就返回空串——调用方按「读不到」判失败,不把空串当 0 算增量。
 # -T 65:单次调用最多等 65 秒(略大于 mock 的 60 秒读超时),免得 mock 卡住时这里无限等下去。
 rc_counts() {
@@ -68,6 +69,8 @@ route_checks() {
   RC_FAILED=0
   c=$(rc_counts "$RC_CTL_URL")
   [ -n "$c" ] || { echo "route_checks: 控制地址没应答: $RC_CTL_URL/count"; return 1; }
+  # T7-1:开头先把计数清零,不再依赖「mock 是新起的」;下面各步都按 before / after 的增量判。
+  rc_ctl "$RC_CTL_URL" reset || { echo "route_checks: 控制地址 reset 没应答: $RC_CTL_URL/control/reset"; return 1; }
 
   # <名字> <路由> <期望 agent 成功 ok|失败 fail> <期望 chat 增量> <期望 deny 增量>
   rc_step() {

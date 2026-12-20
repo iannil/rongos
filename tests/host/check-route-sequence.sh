@@ -61,6 +61,8 @@ block reload
 expect_one "route 之后应打印新的路由行" "gateway: route=remote-only local=http://127.0.0.1:8902/v1/chat/completions local_model=test"
 
 count=$(curl -fsS "$CTL/count" || true)
+# T7-1:mock 的 /count 末尾带 pid=<n>(就绪探针靠它认自己的 mock),比较前去掉。
+count=${count%% pid=*}
 [ "$count" = "chat=2 deny=1" ] || bad "mock 最终计数是 ${count:-无应答},应为 chat=2 deny=1"
 
 [ "$FAILED" = 0 ] || exit 1
