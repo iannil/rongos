@@ -432,7 +432,10 @@ impl Lifecycle {
         ];
         let mut moved = Vec::new();
         for (name, source) in movable {
-            if source.exists() {
+            if artifact_exists(source)? {
+                if name == "bundle" {
+                    make_tree_writable(source)?;
+                }
                 let destination = transaction.join(name);
                 if let Err(error) =
                     fs::rename(source, &destination).map_err(|error| AppError::io(source, error))
@@ -601,6 +604,7 @@ impl Lifecycle {
             write_marker(&incoming_archive)?;
             return Err(error);
         }
+        make_tree_writable(&paths.bundle)?;
         if let Err(error) = fs::rename(&paths.bundle, &old_archive)
             .map_err(|source| AppError::io(&paths.bundle, source))
         {
@@ -1791,7 +1795,7 @@ fn make_tree_read_only(root: &Path) -> Result<(), AppError> {
     {
         use std::os::unix::fs::PermissionsExt;
         permissions.set_mode(if metadata.is_dir() {
-            0o755
+            0o555
         } else if permissions.mode() & 0o111 != 0 {
             0o555
         } else {

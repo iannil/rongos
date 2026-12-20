@@ -20,6 +20,10 @@ pub struct VerifiedBundle {
 
 impl Bundle {
     pub fn open(path: &Path) -> Result<Self, AppError> {
+        let metadata = fs::symlink_metadata(path).map_err(|source| AppError::io(path, source))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(AppError::InvalidBundleExtension(path.to_path_buf()));
+        }
         let root = fs::canonicalize(path).map_err(|source| AppError::io(path, source))?;
         let metadata = fs::metadata(&root).map_err(|source| AppError::io(&root, source))?;
         if !metadata.is_dir() {

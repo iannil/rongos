@@ -165,7 +165,7 @@ impl CapabilityPolicy {
                 capability: capability.to_string(),
             });
         };
-        if level == CapabilityAuthorization::ReadOnly && is_mutating_or_sensitive(capability) {
+        if level == CapabilityAuthorization::ReadOnly && !is_explicit_read_only(capability) {
             return Err(AppError::CapabilityApprovalRequired {
                 capability: capability.to_string(),
                 level: "read_only".to_string(),
@@ -207,26 +207,11 @@ impl CapabilityPolicy {
     }
 }
 
-fn is_mutating_or_sensitive(capability: &str) -> bool {
+fn is_explicit_read_only(capability: &str) -> bool {
     matches!(
         capability,
-        "agent.spawn"
-            | "agent.observe"
-            | "model.chat"
-            | "model.embedding"
-            | "tool.proxy"
-            | "workspace.write"
-            | "artifact.publish"
-            | "deployment.plan"
-            | "deployment.apply"
-            | "network.gateway"
-            | "network.external"
-    ) || [
-        "delete", "remove", "create", "update", "write", "apply", "publish", "spawn", "exec",
-        "network",
-    ]
-    .iter()
-    .any(|suffix| capability == *suffix || capability.ends_with(&format!(".{suffix}")))
+        "filesystem.read" | "workspace.read" | "artifact.read" | "shared.assets.read"
+    )
 }
 
 fn authorization_name(authorization: CapabilityAuthorization) -> &'static str {

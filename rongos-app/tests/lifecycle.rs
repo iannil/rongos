@@ -118,6 +118,7 @@ fn lifecycle_keeps_install_separate_from_enable_and_preserves_data_on_remove() {
     assert!(lifecycle.record(&record.app_id).unwrap().enabled);
     lifecycle.disable(&record.app_id).unwrap();
     assert!(!lifecycle.record(&record.app_id).unwrap().enabled);
+    make_writable(&record.bundle_path);
     lifecycle.remove(&record.app_id).unwrap();
     assert!(stored.data_path.join("state.json").is_file());
     assert!(lifecycle.record(&record.app_id).is_err());
@@ -367,6 +368,7 @@ fn journal_recovery_restores_moved_paths_and_registry_on_later_invocation() {
         serde_json::to_vec(&serde_json::json!({"record": &record, "phase": "pre_commit"})).unwrap(),
     )
     .unwrap();
+    make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
     let mut registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
     registry.apps.remove(&record.app_id);
@@ -395,6 +397,7 @@ fn journal_recovery_restores_paths_when_registry_still_contains_the_app() {
         serde_json::to_vec(&serde_json::json!({"record": &record, "phase": "pre_commit"})).unwrap(),
     )
     .unwrap();
+    make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
 
     let recovered = lifecycle.record(&record.app_id).unwrap();
@@ -420,6 +423,7 @@ fn committed_removal_journal_is_not_resurrected() {
         serde_json::to_vec(&serde_json::json!({"record": &record, "phase": "committed"})).unwrap(),
     )
     .unwrap();
+    make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, transaction.join("bundle")).unwrap();
     let mut registry = rongos_app::AppRegistry::load(&lifecycle.registry_path()).unwrap();
     registry.apps.remove(&record.app_id);
