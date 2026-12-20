@@ -783,8 +783,10 @@ impl Lifecycle {
                     source,
                 })?;
             crate::manifest::validate_version(&journal.record.version)?;
+            validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
             let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
             validate_journal_path(
+                &self.root,
                 "staged_bundle",
                 &journal.staged_bundle,
                 &expected_paths
@@ -792,6 +794,7 @@ impl Lifecycle {
                     .with_file_name(format!(".{}.app.registering", journal.record.app_id)),
             )?;
             validate_journal_path(
+                &self.root,
                 "target_bundle",
                 &journal.target_bundle,
                 &expected_paths.bundle,
@@ -828,8 +831,13 @@ impl Lifecycle {
         {
             let entry = entry.map_err(|source| AppError::io(&applications, source))?;
             let path = entry.path();
-            if !path.is_dir() {
-                continue;
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|source| AppError::io(&path, source))?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(AppError::InvalidField {
+                    field: "removal_transaction".to_string(),
+                    reason: "removal transaction must be a real directory".to_string(),
+                });
             }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
@@ -851,6 +859,13 @@ impl Lifecycle {
                     path: journal.clone(),
                     source,
                 })?;
+            crate::manifest::validate_version(&journal_state.record.version)?;
+            if journal_state.record.app_id != app_id {
+                return Err(AppError::InvalidField {
+                    field: "removal_transaction".to_string(),
+                    reason: "journal App ID does not match transaction directory".to_string(),
+                });
+            }
             if journal_state.phase == "committed" {
                 registry.apps.remove(app_id);
                 remove_path(&path)?;
@@ -858,7 +873,6 @@ impl Lifecycle {
                 continue;
             }
             let record = journal_state.record;
-            crate::manifest::validate_version(&record.version)?;
             let expected_paths = AppPaths::for_id(&self.root, &record.app_id)?;
             for (field, actual, expected) in [
                 ("bundle_path", &record.bundle_path, &expected_paths.bundle),
@@ -872,9 +886,10 @@ impl Lifecycle {
                     &expected_paths.runtime,
                 ),
             ] {
-                validate_journal_path(field, actual, expected)?;
+                validate_journal_path(&self.root, field, actual, expected)?;
             }
             validate_journal_path(
+                &self.root,
                 "removal_transaction",
                 &path,
                 &self
@@ -924,9 +939,16 @@ impl Lifecycle {
                     source,
                 })?;
             crate::manifest::validate_version(&journal.record.version)?;
+            validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
             let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
-            validate_journal_path("config_path", &journal.config_path, &expected_paths.config)?;
             validate_journal_path(
+                &self.root,
+                "config_path",
+                &journal.config_path,
+                &expected_paths.config,
+            )?;
+            validate_journal_path(
+                &self.root,
                 "config_backup",
                 &journal.config_backup,
                 &expected_paths
@@ -986,18 +1008,31 @@ impl Lifecycle {
                     source,
                 })?;
             crate::manifest::validate_version(&journal.record.version)?;
+            validate_transaction_roots(&self.root, &self.version_root(&journal.record.app_id))?;
             let expected_paths = AppPaths::for_id(&self.root, &journal.record.app_id)?;
             let expected_archive = self
                 .version_root(&journal.record.app_id)
                 .join(format!("{}.app", journal.record.version));
             validate_journal_path(
+                &self.root,
                 "current_bundle",
                 &journal.current_bundle,
                 &expected_paths.bundle,
             )?;
-            validate_journal_path("old_archive", &journal.old_archive, &expected_archive)?;
-            validate_journal_path("config_path", &journal.config_path, &expected_paths.config)?;
             validate_journal_path(
+                &self.root,
+                "old_archive",
+                &journal.old_archive,
+                &expected_archive,
+            )?;
+            validate_journal_path(
+                &self.root,
+                "config_path",
+                &journal.config_path,
+                &expected_paths.config,
+            )?;
+            validate_journal_path(
+                &self.root,
                 "config_backup",
                 &journal.config_backup,
                 &expected_paths
@@ -1322,7 +1357,14 @@ fn validate_mutable_paths(root: &Path, paths: &AppPaths) -> Result<(), AppError>
     Ok(())
 }
 
-fn validate_journal_path(field: &str, actual: &Path, expected: &Path) -> Result<(), AppError> {
+fn validate_journal_path(
+    root: &Path,
+    field: &str,
+    actual: &Path,
+    expected: &Path,
+) -> Result<(), AppError> {
+    validate_real_path_ancestors(root, actual)?;
+    validate_real_path_ancestors(root, expected)?;
     if actual != expected {
         return Err(AppError::InvalidField {
             field: field.to_string(),
@@ -1331,6 +1373,28 @@ fn validate_journal_path(field: &str, actual: &Path, expected: &Path) -> Result<
                 actual, expected
             ),
         });
+    }
+    Ok(())
+}
+
+fn validate_real_path_ancestors(root: &Path, path: &Path) -> Result<(), AppError> {
+    let mut current = path.parent();
+    while let Some(directory) = current {
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(AppError::InvalidField {
+                    field: "journal_path".to_string(),
+                    reason: "journal path must have real directory ancestors".to_string(),
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(AppError::io(directory, error)),
+        }
+        if directory == root {
+            break;
+        }
+        current = directory.parent();
     }
     Ok(())
 }
