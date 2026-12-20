@@ -105,6 +105,7 @@ impl Bundle {
                 architecture: host_arch.to_string(),
             });
         }
+        validate_bundle_tree(&self.root)?;
         let executable = self.executable_path()?;
         verify_digests(
             &self.root,
@@ -120,6 +121,24 @@ impl Bundle {
             executable,
         })
     }
+}
+
+fn validate_bundle_tree(root: &Path) -> Result<(), AppError> {
+    for entry in fs::read_dir(root).map_err(|source| AppError::io(root, source))? {
+        let entry = entry.map_err(|source| AppError::io(root, source))?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|source| AppError::io(&path, source))?;
+        if metadata.file_type().is_symlink() {
+            return Err(AppError::UnsafePath {
+                field: "Bundle".to_string(),
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+        if metadata.is_dir() {
+            validate_bundle_tree(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn architecture_matches(architectures: &[String], host_arch: &str) -> bool {

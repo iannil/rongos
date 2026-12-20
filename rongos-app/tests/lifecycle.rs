@@ -50,7 +50,24 @@ fn cleanup(path: &Path) {
     let _ = fs::remove_dir_all(path);
 }
 
+fn make_writable(path: &Path) {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(if metadata.is_dir() { 0o755 } else { 0o644 });
+    }
+    fs::set_permissions(path, permissions).unwrap();
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            make_writable(&entry.unwrap().path());
+        }
+    }
+}
+
 fn add_manifest_fields(path: &Path, fields: &str) {
+    make_writable(path);
     let info = path.join("Contents/Info.plist");
     let contents = fs::read_to_string(&info).unwrap();
     fs::write(
@@ -98,6 +115,7 @@ fn enable_reverifies_the_bundle_before_changing_state() {
     let lifecycle = Lifecycle::new(&root);
     let record = lifecycle.register(&bundle_path).unwrap();
     lifecycle.install(&record.app_id).unwrap();
+    make_writable(&record.bundle_path);
     fs::write(record.bundle_path.join("Contents/MacOS/app"), b"tampered").unwrap();
 
     assert!(lifecycle.enable(&record.app_id).is_err());

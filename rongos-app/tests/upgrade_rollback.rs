@@ -85,7 +85,10 @@ fn failed_upgrade_restores_previous_version_and_keeps_failed_bundle_diagnostics(
     );
 
     let error = lifecycle.upgrade(&bad).unwrap_err();
-    assert!(matches!(error, rongos_app::AppError::UnsupportedHealthCheck { .. }));
+    assert!(matches!(
+        error,
+        rongos_app::AppError::UnsupportedHealthCheck { .. }
+    ));
     let record = lifecycle.record("org.example.upgrade").unwrap();
     assert_eq!(record.version, "1.1.0");
     let versions = root.join("Applications/.rongos-versions/org.example.upgrade");

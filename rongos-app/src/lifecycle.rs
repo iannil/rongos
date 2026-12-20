@@ -178,6 +178,7 @@ impl Lifecycle {
             remove_path(&register_journal)?;
             return Err(error);
         }
+        make_tree_read_only(&paths.bundle)?;
         let registry_path = self.registry_path();
         if let Some(parent) = registry_path.parent() {
             fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
@@ -488,6 +489,7 @@ impl Lifecycle {
                     return Err(error);
                 }
             };
+        make_tree_read_only(&staging)?;
         let health_result = health_check_at(
             &staging,
             &verified.manifest,
@@ -660,6 +662,13 @@ impl Lifecycle {
         for entry in fs::read_dir(&versions).map_err(|source| AppError::io(&versions, source))? {
             let entry = entry.map_err(|source| AppError::io(&versions, source))?;
             let path = entry.path();
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => metadata,
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(AppError::io(&path, error)),
+            };
+            let _ = metadata;
             if path.extension().and_then(|ext| ext.to_str()) != Some("app")
                 || artifact_exists(&path.with_extension("failed"))?
             {
@@ -1274,6 +1283,18 @@ fn load_approvals(
     let path = root
         .join("etc/rongos/app-approvals")
         .join(format!("{app_id}.json"));
+    validate_real_path_ancestors(root, &path)?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(AppError::InvalidField {
+                field: "approval_path".to_string(),
+                reason: "approval record must be a regular non-symlink file".to_string(),
+            });
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(AppError::io(&path, error)),
+    }
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|source| AppError::RegistryParse { path, source }),
@@ -1602,6 +1623,56 @@ fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
     Ok(())
 }
 
+fn make_tree_writable(root: &Path) -> Result<(), AppError> {
+    let metadata = fs::symlink_metadata(root).map_err(|source| AppError::io(root, source))?;
+    if metadata.file_type().is_symlink() {
+        return Err(AppError::UnsafePath {
+            field: "Bundle".to_string(),
+            path: root.to_string_lossy().into_owned(),
+        });
+    }
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(if metadata.is_dir() { 0o755 } else { 0o644 });
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(false);
+    fs::set_permissions(root, permissions).map_err(|source| AppError::io(root, source))?;
+    if metadata.is_dir() {
+        for entry in fs::read_dir(root).map_err(|source| AppError::io(root, source))? {
+            make_tree_writable(&entry.map_err(|source| AppError::io(root, source))?.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn make_tree_read_only(root: &Path) -> Result<(), AppError> {
+    let metadata = fs::symlink_metadata(root).map_err(|source| AppError::io(root, source))?;
+    if metadata.file_type().is_symlink() {
+        return Err(AppError::UnsafePath {
+            field: "Bundle".to_string(),
+            path: root.to_string_lossy().into_owned(),
+        });
+    }
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(if metadata.is_dir() { 0o755 } else { 0o444 });
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(true);
+    fs::set_permissions(root, permissions).map_err(|source| AppError::io(root, source))?;
+    if metadata.is_dir() {
+        for entry in fs::read_dir(root).map_err(|source| AppError::io(root, source))? {
+            make_tree_read_only(&entry.map_err(|source| AppError::io(root, source))?.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn artifact_exists(path: &Path) -> Result<bool, AppError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -1641,10 +1712,11 @@ fn validate_recovery_artifact(path: &Path, directory: bool) -> Result<(), AppErr
 }
 
 fn remove_path(path: &Path) -> Result<(), AppError> {
-    if !path.exists() {
+    if !artifact_exists(path)? {
         return Ok(());
     }
     let result = if path.is_dir() {
+        make_tree_writable(path)?;
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
