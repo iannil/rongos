@@ -46,6 +46,22 @@ fn bundle(parent: &Path, version: &str, health: Option<&str>) -> PathBuf {
     path
 }
 
+fn make_writable(path: &Path) {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(if metadata.is_dir() { 0o755 } else { 0o644 });
+    }
+    fs::set_permissions(path, permissions).unwrap();
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            make_writable(&entry.unwrap().path());
+        }
+    }
+}
+
 fn add_manifest_fields(path: &Path, fields: &str) {
     let info = path.join("Contents/Info.plist");
     let contents = fs::read_to_string(&info).unwrap();
@@ -123,6 +139,7 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
     fs::rename(&record.config_path, &config_backup).unwrap();
     fs::create_dir_all(&record.config_path).unwrap();
     fs::write(record.config_path.join("new.conf"), b"new").unwrap();
+    make_writable(&record.bundle_path);
     fs::rename(&record.bundle_path, &archive).unwrap();
     fs::write(
         journal_dir.join("version-org.example.upgrade.json"),
