@@ -107,7 +107,7 @@ impl AppManifest {
             skills: optional_strings(dictionary, "RongOSSkills")?,
             rules: optional_strings(dictionary, "RongOSRules")?,
             config_schema: optional_string(dictionary, "RongOSConfigSchema")?,
-            health_check: optional_string(dictionary, "RongOSHealthCheck")?,
+            health_check: parse_health_check(dictionary.get("RongOSHealthCheck"))?,
             default_quota: parse_quota(dictionary.get("RongOSDefaultQuota"))?,
             content_digest: parse_content_digest(dictionary.get("RongOSContentDigest"))?,
             signature: optional_string(dictionary, "RongOSSignature")?,
@@ -329,6 +329,27 @@ fn forbidden_hook_value(value: &Value) -> Option<String> {
         Value::Array(values) => values.iter().find_map(forbidden_hook_value),
         _ => None,
     }
+}
+
+fn parse_health_check(value: Option<&Value>) -> Result<Option<String>, AppError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let check = value
+        .as_string()
+        .ok_or_else(|| AppError::InvalidFieldType {
+            field: "RongOSHealthCheck".to_string(),
+            expected: "string",
+        })?;
+    if !matches!(
+        check.trim().to_ascii_lowercase().as_str(),
+        "pass" | "true" | "ok" | "fail" | "false"
+    ) {
+        return Err(AppError::UnsupportedHealthCheck {
+            check: check.to_string(),
+        });
+    }
+    Ok(Some(check.to_string()))
 }
 
 fn parse_quota(value: Option<&Value>) -> Result<Option<Quota>, AppError> {

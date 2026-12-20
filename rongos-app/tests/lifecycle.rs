@@ -134,6 +134,12 @@ fn trusted_installation_context_allows_declared_automatic_capability() {
     let lifecycle = Lifecycle::new(&root);
     let record = lifecycle.register(&bundle_path).unwrap();
     assert!(lifecycle.install(&record.app_id).is_ok());
+    fs::create_dir_all(root.join("etc/rongos/app-approvals")).unwrap();
+    fs::write(
+        root.join("etc/rongos/app-approvals").join(format!("{}.json", record.app_id)),
+        serde_json::to_vec(&vec!["filesystem.read"]).unwrap(),
+    )
+    .unwrap();
     assert!(lifecycle.enable(&record.app_id).is_ok());
     cleanup(&root);
 }

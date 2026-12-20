@@ -1220,7 +1220,15 @@ fn authorize_enabled_capabilities(
     let approvals = load_approvals(root, &record.app_id)?;
     for grant in &manifest.capabilities {
         let context = match grant.authorization {
-            CapabilityAuthorization::Automatic => ApprovalContext::automatic_approved(),
+            CapabilityAuthorization::Automatic => {
+                if !approvals.contains(grant.name.as_str()) {
+                    return Err(AppError::CapabilityApprovalRequired {
+                        capability: grant.name.to_string(),
+                        level: "automatic".to_string(),
+                    });
+                }
+                ApprovalContext::automatic_approved()
+            }
             CapabilityAuthorization::AdminApproval => {
                 if !approvals.contains(grant.name.as_str()) {
                     return Err(AppError::CapabilityApprovalRequired {
@@ -1239,9 +1247,13 @@ fn authorize_enabled_capabilities(
                 }
                 ApprovalContext::via_gateway()
             }
-            CapabilityAuthorization::ReadOnly
-            | CapabilityAuthorization::UserConfirmation
-            | CapabilityAuthorization::SandboxOnly => continue,
+            CapabilityAuthorization::ReadOnly => ApprovalContext::default(),
+            CapabilityAuthorization::UserConfirmation | CapabilityAuthorization::SandboxOnly => {
+                return Err(AppError::CapabilityApprovalRequired {
+                    capability: grant.name.to_string(),
+                    level: format!("{:?}", grant.authorization).to_ascii_lowercase(),
+                });
+            }
             CapabilityAuthorization::Required
             | CapabilityAuthorization::Optional
             | CapabilityAuthorization::Prompt => {

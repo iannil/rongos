@@ -127,7 +127,7 @@ fn gateway_capability_exposes_only_the_gateway_socket() {
     )));
     assert!(!unit.contains("BindReadOnlyPaths=/run/rongos/gateway.sock\n"));
     assert!(!unit.contains("/run/rongos-app/gateway.sock"));
-    assert!(!unit.contains("BindPaths="));
+    assert!(unit.contains(&format!("BindPaths={}", paths.data.display())));
     let writable_paths = unit
         .lines()
         .find(|line| line.starts_with("ReadWritePaths="))
