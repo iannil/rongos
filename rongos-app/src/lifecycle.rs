@@ -33,6 +33,8 @@ pub struct RollbackResult {
 struct RemovalJournal {
     record: AppRecord,
     phase: String,
+    #[serde(default)]
+    moved: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -394,6 +396,21 @@ impl Lifecycle {
         })
     }
 
+    pub fn doctor(&self, app_id: &str) -> Result<(), AppError> {
+        let record = self.record(app_id)?;
+        let bundle = Bundle::open(&record.bundle_path)?;
+        let passed = health_check_at(&record.bundle_path, bundle.manifest(), &record.log_path, &record.version)?;
+        if passed {
+            Ok(())
+        } else {
+            Err(AppError::HealthCheckFailed {
+                app_id: app_id.to_string(),
+                version: record.version.clone(),
+                diagnostics: record.log_path.join(format!("health-{}.log", record.version)),
+            })
+        }
+    }
+
     pub fn stop(&self, app_id: &str) -> Result<(), AppError> {
         let record = self.record(app_id)?;
         ensure_installed(&record)?;
@@ -416,6 +433,7 @@ impl Lifecycle {
         let record_bytes = serde_json::to_vec(&RemovalJournal {
             record: record.clone(),
             phase: "pre_commit".to_string(),
+            moved: Vec::new(),
         })
         .map_err(|source| AppError::RegistrySerialize {
             path: journal.clone(),
@@ -448,6 +466,19 @@ impl Lifecycle {
                 moved.push((source.to_path_buf(), destination));
             }
         }
+        let moved_names: Vec<String> = moved
+            .iter()
+            .filter_map(|(_, destination)| destination.file_name().and_then(|name| name.to_str()).map(str::to_string))
+            .collect();
+        write_durable(
+            &journal,
+            &serde_json::to_vec(&RemovalJournal {
+                record: record.clone(),
+                phase: "pre_commit".to_string(),
+                moved: moved_names.clone(),
+            })
+            .map_err(|source| AppError::RegistrySerialize { path: journal.clone(), source })?,
+        )?;
         let mut registry = match AppRegistry::load(&self.registry_path()) {
             Ok(registry) => registry,
             Err(error) => {
@@ -462,6 +493,7 @@ impl Lifecycle {
         let committed_journal = serde_json::to_vec(&RemovalJournal {
             record: record.clone(),
             phase: "committed".to_string(),
+            moved: moved_names,
         })
         .map_err(|source| AppError::RegistrySerialize {
             path: journal.clone(),
@@ -1032,13 +1064,18 @@ impl Lifecycle {
                 registry.register(record.clone())?;
                 registry.save_atomic(&self.registry_path())?;
             }
-            let moved = [
-                (record.bundle_path.clone(), path.join("bundle")),
-                (record.config_path.clone(), path.join("config")),
-                (record.cache_path.clone(), path.join("cache")),
-                (record.log_path.clone(), path.join("log")),
-                (record.runtime_path.clone(), path.join("runtime")),
+            let all_moved = [
+                ("bundle", record.bundle_path.clone(), path.join("bundle")),
+                ("config", record.config_path.clone(), path.join("config")),
+                ("cache", record.cache_path.clone(), path.join("cache")),
+                ("log", record.log_path.clone(), path.join("log")),
+                ("runtime", record.runtime_path.clone(), path.join("runtime")),
             ];
+            let moved: Vec<_> = all_moved
+                .into_iter()
+                .filter(|(name, _, _)| journal_state.moved.is_empty() || journal_state.moved.iter().any(|moved| moved == name))
+                .map(|(_, source, destination)| (source, destination))
+                .collect();
             restore_moved(&moved)?;
             registry.save_atomic(&self.registry_path())?;
             remove_path(&path)?;
