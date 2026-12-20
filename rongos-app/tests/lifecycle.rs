@@ -138,6 +138,27 @@ fn trusted_installation_context_allows_declared_automatic_capability() {
 }
 
 #[test]
+fn stop_returns_unsupported_without_mutating_state() {
+    let root = root("stop-supervisor");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    lifecycle.enable(&record.app_id).unwrap();
+    let before = lifecycle.record(&record.app_id).unwrap();
+    let error = lifecycle.stop(&record.app_id).unwrap_err();
+    assert!(matches!(
+        error,
+        rongos_app::AppError::SupervisorUnavailable { .. }
+    ));
+    assert_eq!(
+        lifecycle.record(&record.app_id).unwrap().service_state,
+        before.service_state
+    );
+    cleanup(&root);
+}
+
+#[test]
 fn launch_returns_unsupported_without_marking_the_app_running() {
     let root = root("supervisor");
     let bundle_path = bundle(&root, "1.0.0", None);
@@ -227,6 +248,21 @@ fn symlinked_existing_path_ancestors_are_rejected() {
 
     let error = lifecycle.register(&bundle_path).unwrap_err();
     assert!(matches!(error, rongos_app::AppError::InvalidField { .. }));
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn bundle_copy_rejects_special_files() {
+    use std::ffi::CString;
+    let root = root("special-file");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let fifo = bundle_path.join("Contents/Resources.fifo");
+    std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+    let fifo_c = CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let lifecycle = Lifecycle::new(&root);
+    assert!(lifecycle.register(&bundle_path).is_err());
     cleanup(&root);
 }
 

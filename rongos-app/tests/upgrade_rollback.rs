@@ -123,7 +123,7 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
     fs::write(record.config_path.join("new.conf"), b"new").unwrap();
     fs::rename(&record.bundle_path, &archive).unwrap();
     fs::write(
-        journal_dir.join("org.example.upgrade.json"),
+        journal_dir.join("version-org.example.upgrade.json"),
         serde_json::to_vec(&serde_json::json!({
             "record": &record,
             "current_bundle": &record.bundle_path,
@@ -143,7 +143,7 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
         b"old"
     );
     assert!(!record.config_path.join("new.conf").exists());
-    assert!(!journal_dir.join("org.example.upgrade.json").exists());
+    assert!(!journal_dir.join("version-org.example.upgrade.json").exists());
     let _ = fs::remove_dir_all(root);
 }
 

@@ -75,6 +75,12 @@ impl ServiceUnit {
         validate_value("service.user", &user)?;
         let group = property_string(service, &["group", "Group"])?;
         if let Some(group) = &group {
+            if is_root_user(group) {
+                return Err(AppError::InvalidField {
+                    field: "service.group".to_string(),
+                    reason: "application services may not run with root group".to_string(),
+                });
+            }
             validate_value("service.group", group)?;
         }
 

@@ -322,21 +322,9 @@ impl Lifecycle {
     pub fn stop(&self, app_id: &str) -> Result<(), AppError> {
         let record = self.record(app_id)?;
         ensure_installed(&record)?;
-        let mut registry = self.load_registry()?;
-        let current = registry
-            .apps
-            .get_mut(app_id)
-            .ok_or_else(|| AppError::UnknownApp {
-                app_id: app_id.to_string(),
-            })?;
-        current.service_state = if current.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        }
-        .to_string();
-        current.updated_at = now();
-        registry.save_atomic(&self.registry_path())
+        Err(AppError::SupervisorUnavailable {
+            app_id: app_id.to_string(),
+        })
     }
 
     pub fn remove(&self, app_id: &str) -> Result<(), AppError> {
@@ -423,6 +411,7 @@ impl Lifecycle {
         let service_units = authorized_services(&verified, &paths)?;
         let _ = create_directories(std::slice::from_ref(&paths.log))?;
         let versions = self.version_root(&app_id);
+        validate_transaction_roots(&self.root, &versions)?;
         fs::create_dir_all(&versions).map_err(|source| AppError::io(&versions, source))?;
         let incoming_archive = versions.join(format!("{}.app", verified.manifest.version));
         remove_path(&incoming_archive)?;
@@ -452,23 +441,11 @@ impl Lifecycle {
             });
         }
 
-        let staged_config = stage_service_config(&paths.config, &app_id, &service_units)?;
         let config_backup = paths
             .config
             .with_file_name(format!(".{}.config.previous", app_id));
         remove_path(&config_backup)?;
         let had_config = paths.config.exists();
-        if had_config {
-            fs::rename(&paths.config, &config_backup)
-                .map_err(|source| AppError::io(&paths.config, source))?;
-        }
-        if let Err(error) = fs::rename(&staged_config, &paths.config)
-            .map_err(|source| AppError::io(&paths.config, source))
-        {
-            restore_config(&paths.config, &config_backup, had_config)?;
-            return Err(error);
-        }
-
         let old_archive = versions.join(format!("{}.app", old.version));
         let journal_path = self.version_journal_path(&app_id);
         if let Some(parent) = journal_path.parent() {
@@ -488,6 +465,17 @@ impl Lifecycle {
                 source,
             })?;
         write_durable(&journal_path, &journal_bytes)?;
+        let staged_config = stage_service_config(&paths.config, &app_id, &service_units)?;
+        if had_config {
+            fs::rename(&paths.config, &config_backup)
+                .map_err(|source| AppError::io(&paths.config, source))?;
+        }
+        if let Err(error) = fs::rename(&staged_config, &paths.config)
+            .map_err(|source| AppError::io(&paths.config, source))
+        {
+            restore_config(&paths.config, &config_backup, had_config)?;
+            return Err(error);
+        }
         if let Err(error) = remove_path(&old_archive) {
             remove_path(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config)?;
@@ -567,6 +555,7 @@ impl Lifecycle {
         let current = self.record(app_id)?;
         ensure_installed(&current)?;
         let versions = self.version_root(app_id);
+        validate_transaction_roots(&self.root, &versions)?;
         if !versions.is_dir() {
             return Err(AppError::NoRollbackVersion {
                 app_id: app_id.to_string(),
@@ -812,7 +801,7 @@ impl Lifecycle {
     fn version_journal_path(&self, app_id: &str) -> PathBuf {
         self.root
             .join("Applications/.rongos-transactions")
-            .join(format!("{app_id}.json"))
+            .join(format!("version-{app_id}.json"))
     }
 
     fn recover_version_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {
@@ -827,7 +816,7 @@ impl Lifecycle {
             if journal_path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("install-"))
+                .is_none_or(|name| !name.starts_with("version-") || !name.ends_with(".json"))
             {
                 continue;
             }
@@ -1145,6 +1134,34 @@ fn validate_mutable_paths(root: &Path, paths: &AppPaths) -> Result<(), AppError>
     Ok(())
 }
 
+fn validate_transaction_roots(root: &Path, versions: &Path) -> Result<(), AppError> {
+    for path in [
+        root.join("Applications"),
+        root.join("Applications/.rongos-transactions"),
+        versions.to_path_buf(),
+    ] {
+        let mut current = Some(path.as_path());
+        while let Some(directory) = current {
+            match fs::symlink_metadata(directory) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                    return Err(AppError::InvalidField {
+                        field: "transaction_root".to_string(),
+                        reason: "transaction path must contain only real directories".to_string(),
+                    });
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(AppError::io(directory, error)),
+            }
+            if directory == root {
+                break;
+            }
+            current = directory.parent();
+        }
+    }
+    Ok(())
+}
+
 fn validate_existing_directory(field: &str, path: &Path) -> Result<(), AppError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
@@ -1195,11 +1212,16 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), AppError> {
             let entry = entry.map_err(|error| AppError::io(source, error))?;
             copy_tree(&entry.path(), &destination.join(entry.file_name()))?;
         }
-    } else {
+    } else if metadata.is_file() {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|error| AppError::io(parent, error))?;
         }
         fs::copy(source, destination).map_err(|error| AppError::io(destination, error))?;
+    } else {
+        return Err(AppError::InvalidField {
+            field: "bundle".to_string(),
+            reason: "Bundle contains a non-regular special file".to_string(),
+        });
     }
     Ok(())
 }

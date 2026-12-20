@@ -155,6 +155,16 @@ fn rejects_shell_metacharacters_in_executable_and_arguments() {
 }
 
 #[test]
+fn rejects_root_and_shell_interpreter_groups() {
+    let app = manifest_with_capabilities(&[]);
+    let paths = AppPaths::for_id(Path::new("/srv/rongos"), &app.id).unwrap();
+    let root_group = service(&[("group", Value::String("root".to_string()))]);
+    assert!(ServiceUnit::render(&app, &root_group, &paths).is_err());
+    let numeric_group = service(&[("group", Value::String("0".to_string()))]);
+    assert!(ServiceUnit::render(&app, &numeric_group, &paths).is_err());
+}
+
+#[test]
 fn rejects_root_and_shell_interpreter_services() {
     let app = manifest_with_capabilities(&[]);
     let paths = AppPaths::for_id(Path::new("/srv/rongos"), &app.id).unwrap();

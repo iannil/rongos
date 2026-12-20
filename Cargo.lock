@@ -458,6 +458,7 @@ dependencies = [
 name = "rongos-app"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "plist",
  "serde",
  "serde_json",
