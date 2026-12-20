@@ -45,24 +45,29 @@ impl Bundle {
     }
 
     pub fn executable_path(&self) -> Result<PathBuf, AppError> {
-        let declared = RelativePath::parse("RongOSMainExecutable", &self.manifest.main_executable)?;
+        Self::resolve_executable_path(&self.root, &self.manifest.main_executable)
+    }
+
+    pub fn resolve_executable_path(root: &Path, declared: &str) -> Result<PathBuf, AppError> {
+        let declared = RelativePath::parse("RongOSMainExecutable", declared)?;
         let relative = if declared.as_path().starts_with("Contents") {
-            declared.into_path_buf()
+            declared.as_path().to_path_buf()
         } else {
             Path::new("Contents/MacOS").join(declared.as_path())
         };
+        let root = fs::canonicalize(root).map_err(|source| AppError::io(root, source))?;
         let path = ensure_inside(
-            &self.root,
+            &root,
             &RelativePath::parse("executable", &relative.to_string_lossy())?,
         );
         if !path.is_file() {
             return Err(AppError::MissingExecutable { path });
         }
         let resolved = fs::canonicalize(&path).map_err(|source| AppError::io(&path, source))?;
-        if !resolved.starts_with(&self.root) {
+        if !resolved.starts_with(&root) {
             return Err(AppError::UnsafePath {
-                field: "CFBundleExecutable".to_string(),
-                path: self.manifest.main_executable.clone(),
+                field: "RongOSMainExecutable".to_string(),
+                path: declared.as_path().to_string_lossy().into_owned(),
             });
         }
         Ok(resolved)
@@ -80,11 +85,8 @@ impl Bundle {
             &executable,
             self.manifest.content_digest.as_ref(),
         )?;
-        if let Some(signature) = &self.manifest.signature {
-            let actual = digest_file(&executable)?;
-            if signature != &format!("sha256:{actual}") {
-                return Err(AppError::InvalidSignature);
-            }
+        if self.manifest.signature.is_some() {
+            return Err(AppError::InvalidSignature);
         }
         Ok(VerifiedBundle {
             root: self.root.clone(),

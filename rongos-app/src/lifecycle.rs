@@ -6,7 +6,8 @@ use crate::registry::{AppRecord, AppRegistry};
 use crate::service::ServiceUnit;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,6 +35,17 @@ struct VersionJournal {
     record: AppRecord,
     current_bundle: PathBuf,
     old_archive: PathBuf,
+    config_path: PathBuf,
+    config_backup: PathBuf,
+    config_had_previous: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InstallJournal {
+    record: AppRecord,
+    config_path: PathBuf,
+    config_backup: PathBuf,
+    config_had_previous: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +93,7 @@ impl Lifecycle {
         let verified = bundle.verify(&self.host_arch)?;
         let app_id = verified.manifest.id.clone();
         let paths = AppPaths::for_id(&self.root, &app_id)?;
+        validate_mutable_paths(&self.root, &paths)?;
         let mut registry = self.load_registry()?;
         let now = now();
         let record = AppRecord {
@@ -151,7 +164,7 @@ impl Lifecycle {
             });
         }
         let paths = paths_for_record(&record);
-        validate_mutable_paths(&paths)?;
+        validate_mutable_paths(&self.root, &paths)?;
         let mutable_paths = [
             paths.data.clone(),
             paths.cache.clone(),
@@ -179,6 +192,25 @@ impl Lifecycle {
             .with_file_name(format!(".{}.config.previous", record.app_id));
         remove_path(&config_backup)?;
         let had_config = paths.config.exists();
+        let journal_path = self
+            .root
+            .join("Applications/.rongos-transactions")
+            .join(format!("install-{}.json", record.app_id));
+        if let Some(parent) = journal_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
+        }
+        let install_journal = InstallJournal {
+            record: record.clone(),
+            config_path: paths.config.clone(),
+            config_backup: config_backup.clone(),
+            config_had_previous: had_config,
+        };
+        let journal_bytes =
+            serde_json::to_vec(&install_journal).map_err(|source| AppError::RegistrySerialize {
+                path: journal_path.clone(),
+                source,
+            })?;
+        write_durable(&journal_path, &journal_bytes)?;
         if had_config {
             fs::rename(&paths.config, &config_backup)
                 .map_err(|source| AppError::io(&paths.config, source))?;
@@ -190,7 +222,7 @@ impl Lifecycle {
             cleanup_new_directories(&created);
             return Err(error);
         }
-        let mut registry = self.load_registry()?;
+        let mut registry = AppRegistry::load(&self.registry_path())?;
         let current = registry
             .apps
             .get_mut(app_id)
@@ -206,6 +238,7 @@ impl Lifecycle {
             return Err(error);
         }
         remove_path(&config_backup)?;
+        remove_path(&journal_path)?;
         Ok(())
     }
 
@@ -222,6 +255,7 @@ impl Lifecycle {
         }
         let _ =
             verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
+        authorize_capabilities(&verified.manifest)?;
         self.update_state(app_id, true, "enabled")
     }
 
@@ -277,7 +311,7 @@ impl Lifecycle {
     pub fn remove(&self, app_id: &str) -> Result<(), AppError> {
         let record = self.record(app_id)?;
         let paths = paths_for_record(&record);
-        validate_mutable_paths(&paths)?;
+        validate_mutable_paths(&self.root, &paths)?;
         let transaction = self
             .root
             .join("Applications")
@@ -293,7 +327,7 @@ impl Lifecycle {
             path: journal.clone(),
             source,
         })?;
-        fs::write(&journal, record_bytes).map_err(|source| AppError::io(&journal, source))?;
+        write_durable(&journal, &record_bytes)?;
         let movable = [
             ("bundle", paths.bundle.as_path()),
             ("config", paths.config.as_path()),
@@ -343,7 +377,7 @@ impl Lifecycle {
             path: journal.clone(),
             source,
         })?;
-        fs::write(&journal, committed_journal).map_err(|source| AppError::io(&journal, source))?;
+        write_durable(&journal, &committed_journal)?;
         if let Err(cleanup_error) = remove_path(&transaction) {
             return Err(cleanup_error);
         }
@@ -357,7 +391,7 @@ impl Lifecycle {
         let old = self.record(&app_id)?;
         ensure_installed(&old)?;
         let paths = paths_for_record(&old);
-        validate_mutable_paths(&paths)?;
+        validate_mutable_paths(&self.root, &paths)?;
         let incoming_digest = executable_digest(&verified.executable)?;
         let service_units = authorized_services(&verified, &paths)?;
         let _ = create_directories(std::slice::from_ref(&paths.log))?;
@@ -417,15 +451,16 @@ impl Lifecycle {
             record: old.clone(),
             current_bundle: paths.bundle.clone(),
             old_archive: old_archive.clone(),
+            config_path: paths.config.clone(),
+            config_backup: config_backup.clone(),
+            config_had_previous: had_config,
         };
-        fs::write(
-            &journal_path,
+        let journal_bytes =
             serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
                 path: journal_path.clone(),
                 source,
-            })?,
-        )
-        .map_err(|source| AppError::io(&journal_path, source))?;
+            })?;
+        write_durable(&journal_path, &journal_bytes)?;
         if let Err(error) = remove_path(&old_archive) {
             remove_path(&paths.config)?;
             restore_config(&paths.config, &config_backup, had_config);
@@ -538,15 +573,16 @@ impl Lifecycle {
             record: current.clone(),
             current_bundle: current.bundle_path.clone(),
             old_archive: current_archive.clone(),
+            config_path: current.config_path.clone(),
+            config_backup: PathBuf::new(),
+            config_had_previous: true,
         };
-        fs::write(
-            &journal_path,
+        let journal_bytes =
             serde_json::to_vec(&journal).map_err(|source| AppError::RegistrySerialize {
                 path: journal_path.clone(),
                 source,
-            })?,
-        )
-        .map_err(|source| AppError::io(&journal_path, source))?;
+            })?;
+        write_durable(&journal_path, &journal_bytes)?;
         remove_path(&current_archive)?;
         fs::rename(&current.bundle_path, &current_archive)
             .map_err(|source| AppError::io(&current.bundle_path, source))?;
@@ -606,6 +642,9 @@ impl Lifecycle {
             registry.save_atomic(&registry_path)?;
         }
         if self.recover_version_transactions(&mut registry)? {
+            registry.save_atomic(&registry_path)?;
+        }
+        if self.recover_install_transactions(&mut registry)? {
             registry.save_atomic(&registry_path)?;
         }
         Ok(registry)
@@ -670,6 +709,47 @@ impl Lifecycle {
         Ok(recovered)
     }
 
+    fn recover_install_transactions(&self, registry: &mut AppRegistry) -> Result<bool, AppError> {
+        let directory = self.root.join("Applications/.rongos-transactions");
+        if !directory.is_dir() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for entry in fs::read_dir(&directory).map_err(|source| AppError::io(&directory, source))? {
+            let entry = entry.map_err(|source| AppError::io(&directory, source))?;
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_none_or(|name| !name.starts_with("install-") || !name.ends_with(".json"))
+            {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|source| AppError::io(&path, source))?;
+            let journal: InstallJournal =
+                serde_json::from_slice(&bytes).map_err(|source| AppError::RegistryParse {
+                    path: path.clone(),
+                    source,
+                })?;
+            let installed = registry
+                .apps
+                .get(&journal.record.app_id)
+                .is_some_and(|record| record.service_state == "installed");
+            if installed {
+                remove_path(&journal.config_backup)?;
+            } else {
+                restore_config(
+                    &journal.config_path,
+                    &journal.config_backup,
+                    journal.config_had_previous,
+                );
+            }
+            remove_path(&path)?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     fn version_root(&self, app_id: &str) -> PathBuf {
         self.root.join("Applications/.rongos-versions").join(app_id)
     }
@@ -689,6 +769,13 @@ impl Lifecycle {
         for entry in fs::read_dir(&directory).map_err(|source| AppError::io(&directory, source))? {
             let entry = entry.map_err(|source| AppError::io(&directory, source))?;
             let journal_path = entry.path();
+            if journal_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("install-"))
+            {
+                continue;
+            }
             let bytes =
                 fs::read(&journal_path).map_err(|source| AppError::io(&journal_path, source))?;
             let journal: VersionJournal =
@@ -705,6 +792,15 @@ impl Lifecycle {
                 continue;
             }
             if current_version == Some(journal.record.version.as_str()) {
+                if journal.config_backup != PathBuf::new() && journal.config_backup.exists() {
+                    if journal.config_path.exists() {
+                        remove_path(&journal.config_path)?;
+                    }
+                    fs::rename(&journal.config_backup, &journal.config_path)
+                        .map_err(|source| AppError::io(&journal.config_path, source))?;
+                } else if !journal.config_had_previous && journal.config_path.exists() {
+                    remove_path(&journal.config_path)?;
+                }
                 if journal.current_bundle.exists() {
                     remove_path(&journal.current_bundle)?;
                 }
@@ -757,14 +853,19 @@ fn ensure_installed(record: &AppRecord) -> Result<(), AppError> {
     Ok(())
 }
 
+fn authorize_capabilities(manifest: &crate::manifest::AppManifest) -> Result<(), AppError> {
+    let policy = CapabilityPolicy::from_manifest(manifest)?;
+    for grant in &manifest.capabilities {
+        policy.authorize(grant.name.as_str(), ApprovalContext::trusted_installation())?;
+    }
+    Ok(())
+}
+
 fn authorized_services(
     bundle: &VerifiedBundle,
     paths: &AppPaths,
 ) -> Result<Vec<(String, String)>, AppError> {
-    let policy = CapabilityPolicy::from_manifest(&bundle.manifest)?;
-    for grant in &bundle.manifest.capabilities {
-        policy.authorize(grant.name.as_str(), ApprovalContext::trusted_installation())?;
-    }
+    authorize_capabilities(&bundle.manifest)?;
     bundle
         .manifest
         .services
@@ -772,7 +873,7 @@ fn authorized_services(
         .map(|service| {
             Ok((
                 service.name.clone(),
-                ServiceUnit::render(&bundle.manifest, service, paths)?,
+                ServiceUnit::render_for_bundle(&bundle.manifest, service, paths, &bundle.root)?,
             ))
         })
         .collect()
@@ -849,19 +950,43 @@ fn write_health_diagnostics(
     fs::write(path, contents.as_bytes()).map_err(|source| AppError::io(path, source))
 }
 
+fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)
+        .map_err(|source| AppError::io(path, source))?;
+    file.write_all(bytes)
+        .map_err(|source| AppError::io(path, source))?;
+    file.sync_all().map_err(|source| AppError::io(path, source))
+}
+
 fn write_marker(bundle: &Path) -> Result<(), AppError> {
     let marker = bundle.with_extension("failed");
     fs::write(&marker, b"failed health check").map_err(|source| AppError::io(marker, source))
 }
 
-fn validate_mutable_paths(paths: &AppPaths) -> Result<(), AppError> {
+fn validate_mutable_paths(root: &Path, paths: &AppPaths) -> Result<(), AppError> {
+    for (field, path) in [("root", root)] {
+        validate_existing_directory(field, path)?;
+    }
     for (field, path) in [
+        ("bundle_path", &paths.bundle),
         ("data_path", &paths.data),
         ("config_path", &paths.config),
         ("cache_path", &paths.cache),
         ("log_path", &paths.log),
         ("runtime_path", &paths.runtime),
     ] {
+        let mut ancestor = path.parent();
+        while let Some(directory) = ancestor {
+            if directory == root {
+                break;
+            }
+            validate_existing_directory(field, directory)?;
+            ancestor = directory.parent();
+        }
         match fs::symlink_metadata(path) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -876,6 +1001,20 @@ fn validate_mutable_paths(paths: &AppPaths) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+fn validate_existing_directory(field: &str, path: &Path) -> Result<(), AppError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Err(AppError::InvalidField {
+                field: field.to_string(),
+                reason: "application path ancestor must be a real directory".to_string(),
+            })
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(AppError::io(path, error)),
+    }
 }
 
 fn create_directories(paths: &[PathBuf]) -> Result<Vec<PathBuf>, AppError> {
@@ -958,14 +1097,11 @@ fn verified_signature_status(
     signature: Option<&String>,
     executable: &Path,
 ) -> Result<String, AppError> {
-    let Some(signature) = signature else {
-        return Ok("unsigned".to_string());
-    };
-    let expected = executable_digest(executable)?;
-    if signature == &expected {
-        Ok("verified".to_string())
-    } else {
+    let _ = executable;
+    if signature.is_some() {
         Err(AppError::InvalidSignature)
+    } else {
+        Ok("unsigned".to_string())
     }
 }
 

@@ -13,6 +13,18 @@ struct Event<'a> {
     status: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_state: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature_status: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    health: Option<&'a str>,
 }
 
 fn main() {
@@ -63,7 +75,7 @@ fn run(args: Vec<String>) -> i32 {
         return match lifecycle.list() {
             Ok(records) => {
                 for record in records {
-                    emit(jsonl, &record.app_id, &record.version, "list", "ok", None);
+                    emit_record(jsonl, "list", &record, "registry", "unknown");
                 }
                 0
             }
@@ -140,6 +152,22 @@ fn run(args: Vec<String>) -> i32 {
     };
     match result {
         Ok((app_id, version)) => {
+            if matches!(command, "info" | "doctor") {
+                if let Ok(record) = lifecycle.record(&app_id) {
+                    emit_record(
+                        jsonl,
+                        command,
+                        &record,
+                        if command == "doctor" {
+                            "verified"
+                        } else {
+                            "registry"
+                        },
+                        "unknown",
+                    );
+                    return 0;
+                }
+            }
             emit(jsonl, &app_id, &version, command, "ok", None);
             0
         }
@@ -177,6 +205,12 @@ fn emit(
         operation,
         status,
         error_code,
+        enabled: None,
+        service_state: None,
+        digest: None,
+        signature_status: None,
+        verification: None,
+        health: None,
     };
     if jsonl {
         println!(
@@ -185,6 +219,46 @@ fn emit(
         );
     } else if status == "ok" {
         println!("{operation} {app_id} {version} ok");
+    }
+}
+
+fn emit_record(
+    jsonl: bool,
+    operation: &str,
+    record: &rongos_app::AppRecord,
+    verification: &str,
+    health: &str,
+) {
+    let event = Event {
+        app_id: &record.app_id,
+        version: &record.version,
+        operation,
+        status: "ok",
+        error_code: None,
+        enabled: Some(record.enabled),
+        service_state: Some(&record.service_state),
+        digest: Some(&record.digest),
+        signature_status: Some(&record.signature_status),
+        verification: Some(verification),
+        health: Some(health),
+    };
+    if jsonl {
+        println!(
+            "{}",
+            serde_json::to_string(&event).expect("event serialization cannot fail")
+        );
+    } else {
+        println!(
+            "{operation} {} {} ok enabled={} service_state={} digest={} signature={} verification={} health={}",
+            record.app_id,
+            record.version,
+            record.enabled,
+            record.service_state,
+            record.digest,
+            record.signature_status,
+            verification,
+            health
+        );
     }
 }
 

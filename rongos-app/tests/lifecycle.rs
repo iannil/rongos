@@ -31,6 +31,7 @@ fn bundle(parent: &Path, version: &str, health: Option<&str>) -> PathBuf {
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>org.example.lifecycle</string>
 <key>CFBundleName</key><string>Example</string>
+<key>CFBundleVersion</key><string>{version}</string>
 <key>CFBundleShortVersionString</key><string>{version}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>app</string>
@@ -192,6 +193,22 @@ fn failed_directory_creation_does_not_remove_preexisting_siblings() {
     assert_eq!(fs::read(paths.data.join("sentinel")).unwrap(), b"keep");
     assert!(paths.config.is_dir());
     assert!(paths.cache.is_file());
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_existing_path_ancestors_are_rejected() {
+    use std::os::unix::fs::symlink;
+    let root = root("ancestor-symlink");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, root.join("var")).unwrap();
+    let lifecycle = Lifecycle::new(&root);
+
+    let error = lifecycle.register(&bundle_path).unwrap_err();
+    assert!(matches!(error, rongos_app::AppError::InvalidField { .. }));
     cleanup(&root);
 }
 
@@ -377,6 +394,40 @@ fn remove_restores_the_bundle_when_registry_commit_cannot_load() {
 }
 
 #[test]
+fn install_journal_recovers_config_before_registry_switch() {
+    let root = root("install-journal");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    let transaction = root.join("Applications/.rongos-transactions");
+    fs::create_dir_all(&transaction).unwrap();
+    fs::create_dir_all(&record.config_path).unwrap();
+    fs::write(record.config_path.join("new.conf"), b"new").unwrap();
+    let backup = record
+        .config_path
+        .with_file_name(".org.example.lifecycle.config.previous");
+    fs::write(&backup, b"old-config").unwrap();
+    fs::write(
+        transaction.join("install-org.example.lifecycle.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "record": &record,
+            "config_path": &record.config_path,
+            "config_backup": &backup,
+            "config_had_previous": true,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    lifecycle.record(&record.app_id).unwrap();
+    assert_eq!(fs::read(&record.config_path).unwrap(), b"old-config");
+    assert!(!transaction
+        .join("install-org.example.lifecycle.json")
+        .exists());
+    cleanup(&root);
+}
+
+#[test]
 fn install_is_transactional_when_app_is_unknown() {
     let root = root("unknown");
     let lifecycle = Lifecycle::new(&root);
@@ -426,6 +477,12 @@ fn cli_list_info_and_doctor_have_deterministic_jsonl_events() {
         let event = String::from_utf8(output.stdout).unwrap();
         assert!(event.contains(&format!("\"app_id\":\"{}\"", record.app_id)));
         assert!(event.contains("\"status\":\"ok\""));
+        assert!(event.contains("\"enabled\":false"));
+        assert!(event.contains("\"service_state\":"));
+        assert!(event.contains("\"digest\":\"sha256:"));
+        assert!(event.contains("\"signature_status\":\"unsigned\""));
+        assert!(event.contains("\"verification\":"));
+        assert!(event.contains("\"health\":"));
     }
     cleanup(&root);
 }

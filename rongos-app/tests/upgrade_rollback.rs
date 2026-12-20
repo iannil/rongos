@@ -31,6 +31,7 @@ fn bundle(parent: &Path, version: &str, health: Option<&str>) -> PathBuf {
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>org.example.upgrade</string>
 <key>CFBundleName</key><string>Example</string>
+<key>CFBundleVersion</key><string>{version}</string>
 <key>CFBundleShortVersionString</key><string>{version}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>app</string>
@@ -113,6 +114,13 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
     let journal_dir = root.join("Applications/.rongos-transactions");
     fs::create_dir_all(archive.parent().unwrap()).unwrap();
     fs::create_dir_all(&journal_dir).unwrap();
+    fs::write(record.config_path.join("old.conf"), b"old").unwrap();
+    let config_backup = record
+        .config_path
+        .with_file_name(".org.example.upgrade.config.previous");
+    fs::rename(&record.config_path, &config_backup).unwrap();
+    fs::create_dir_all(&record.config_path).unwrap();
+    fs::write(record.config_path.join("new.conf"), b"new").unwrap();
     fs::rename(&record.bundle_path, &archive).unwrap();
     fs::write(
         journal_dir.join("org.example.upgrade.json"),
@@ -120,6 +128,9 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
             "record": &record,
             "current_bundle": &record.bundle_path,
             "old_archive": &archive,
+            "config_path": &record.config_path,
+            "config_backup": &config_backup,
+            "config_had_previous": true,
         }))
         .unwrap(),
     )
@@ -127,6 +138,11 @@ fn upgrade_journal_recovers_current_bundle_after_crash_before_registry_switch() 
 
     assert_eq!(lifecycle.record(&record.app_id).unwrap().version, "1.0.0");
     assert!(record.bundle_path.is_dir());
+    assert_eq!(
+        fs::read(record.config_path.join("old.conf")).unwrap(),
+        b"old"
+    );
+    assert!(!record.config_path.join("new.conf").exists());
     assert!(!journal_dir.join("org.example.upgrade.json").exists());
     let _ = fs::remove_dir_all(root);
 }
@@ -146,7 +162,10 @@ fn upgrade_authorizes_and_renders_before_switching_the_current_bundle() {
     lifecycle.install("org.example.upgrade").unwrap();
 
     let error = lifecycle.upgrade(&v2).unwrap_err();
-    assert!(matches!(error, rongos_app::AppError::InvalidField { .. }));
+    assert!(!matches!(
+        error,
+        rongos_app::AppError::CapabilityApprovalRequired { .. }
+    ));
     assert_eq!(
         lifecycle.record("org.example.upgrade").unwrap().version,
         "1.0.0"

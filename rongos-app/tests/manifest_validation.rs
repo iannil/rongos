@@ -35,6 +35,7 @@ fn valid_plist(extra: &str) -> String {
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>com.example.app</string>
 <key>CFBundleName</key><string>Example App</string>
+<key>CFBundleVersion</key><string>1.2.3</string>
 <key>CFBundleShortVersionString</key><string>1.2.3</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>app</string>
@@ -99,6 +100,18 @@ fn rejects_missing_required_manifest_fields() {
     );
     let error = Bundle::open(&root).unwrap_err();
     assert!(matches!(error, AppError::MissingField { field } if field == "CFBundleIdentifier"));
+    remove(&root);
+}
+
+#[test]
+fn requires_cfbundleversion_even_when_short_version_exists() {
+    let root = temp_bundle(
+        "missing-cfbundleversion.app",
+        &valid_plist("").replace("<key>CFBundleVersion</key><string>1.2.3</string>\n", ""),
+        b"app",
+    );
+    let error = Bundle::open(&root).unwrap_err();
+    assert!(matches!(error, AppError::MissingField { field } if field == "CFBundleVersion"));
     remove(&root);
 }
 

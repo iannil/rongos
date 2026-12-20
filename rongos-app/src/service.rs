@@ -1,6 +1,8 @@
+use crate::bundle::Bundle;
 use crate::error::AppError;
 use crate::manifest::{AppManifest, AppService};
 use crate::paths::{AppPaths, RelativePath};
+use std::fs;
 use std::path::Path;
 
 const GATEWAY_SOCKET_SOURCE: &str = "/run/rongos/gateway.sock";
@@ -10,6 +12,26 @@ const GATEWAY_SOCKET_DESTINATION: &str = "/run/rongos-app/gateway.sock";
 pub struct ServiceUnit;
 
 impl ServiceUnit {
+    pub fn render_for_bundle(
+        app: &AppManifest,
+        service: &AppService,
+        paths: &AppPaths,
+        bundle_root: &Path,
+    ) -> Result<String, AppError> {
+        let executable = property_string(service, &["executable", "Executable"])?
+            .unwrap_or_else(|| app.main_executable.clone());
+        let resolved = Bundle::resolve_executable_path(bundle_root, &executable)?;
+        let metadata =
+            fs::symlink_metadata(&resolved).map_err(|source| AppError::io(&resolved, source))?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(AppError::InvalidField {
+                field: "service.executable".to_string(),
+                reason: "service executable must be a regular file inside the Bundle".to_string(),
+            });
+        }
+        Self::render(app, service, paths)
+    }
+
     pub fn render(
         app: &AppManifest,
         service: &AppService,
@@ -93,9 +115,7 @@ impl ServiceUnit {
             app.id, service.name
         );
         if gateway_only {
-            unit.push_str(
-                "Requires=rongos-gateway.service\n",
-            );
+            unit.push_str("Requires=rongos-gateway.service\n");
         }
         unit.push_str("\n[Service]\nType=simple\n");
         unit.push_str(&format!("User={user}\n"));

@@ -67,7 +67,6 @@ impl AppManifest {
         let name = required_string(dictionary, "CFBundleName")?;
         let version = dictionary
             .get("CFBundleVersion")
-            .or_else(|| dictionary.get("CFBundleShortVersionString"))
             .and_then(Value::as_string)
             .ok_or_else(|| AppError::MissingField {
                 field: "CFBundleVersion".to_string(),
