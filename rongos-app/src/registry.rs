@@ -2,7 +2,9 @@ use crate::error::AppError;
 use crate::paths::validate_app_id;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,44 +26,43 @@ pub struct AppRecord {
     pub updated_at: u64,
     pub data_path: PathBuf,
     pub config_path: PathBuf,
+    pub cache_path: PathBuf,
+    pub log_path: PathBuf,
+    pub runtime_path: PathBuf,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppRegistry {
     pub apps: BTreeMap<String, AppRecord>,
+    #[serde(skip)]
+    root: Option<PathBuf>,
 }
 
 impl AppRegistry {
     pub fn load(path: &Path) -> Result<Self, AppError> {
+        let root = registry_root(path);
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default())
+                return Ok(Self {
+                    apps: BTreeMap::new(),
+                    root: Some(root),
+                })
             }
             Err(source) => return Err(AppError::io(path, source)),
         };
-        let registry =
+        let mut registry =
             serde_json::from_slice::<Self>(&bytes).map_err(|source| AppError::RegistryParse {
                 path: path.to_path_buf(),
                 source,
             })?;
-        for (app_id, record) in &registry.apps {
-            validate_app_id(app_id)?;
-            if app_id != &record.app_id {
-                return Err(AppError::InvalidField {
-                    field: "app_id".to_string(),
-                    reason: format!(
-                        "registry key {app_id} does not match record id {}",
-                        record.app_id
-                    ),
-                });
-            }
-        }
+        registry.root = Some(root.clone());
+        validate_registry(&registry.apps, Some(&root))?;
         Ok(registry)
     }
 
     pub fn register(&mut self, record: AppRecord) -> Result<(), AppError> {
-        validate_app_id(&record.app_id)?;
+        validate_record(&record, self.root.as_deref())?;
         if self.apps.contains_key(&record.app_id) {
             return Err(AppError::Duplicate {
                 kind: "app",
@@ -98,6 +99,8 @@ impl AppRegistry {
         if path.exists() {
             Self::load(path)?;
         }
+        let root = registry_root(path);
+        validate_registry(&self.apps, Some(&root))?;
         let bytes =
             serde_json::to_vec_pretty(self).map_err(|source| AppError::RegistrySerialize {
                 path: path.to_path_buf(),
@@ -110,6 +113,101 @@ impl AppRegistry {
         }
         result
     }
+}
+
+fn validate_registry(
+    apps: &BTreeMap<String, AppRecord>,
+    root: Option<&Path>,
+) -> Result<(), AppError> {
+    for (app_id, record) in apps {
+        validate_app_id(app_id)?;
+        if app_id != &record.app_id {
+            return Err(AppError::InvalidField {
+                field: "app_id".to_string(),
+                reason: format!(
+                    "registry key {app_id} does not match record id {}",
+                    record.app_id
+                ),
+            });
+        }
+        validate_record(record, root)?;
+    }
+    Ok(())
+}
+
+fn validate_record(record: &AppRecord, root: Option<&Path>) -> Result<(), AppError> {
+    validate_app_id(&record.app_id)?;
+    let inferred_root;
+    let root = match root {
+        Some(root) => root,
+        None => {
+            inferred_root = root_from_suffix(
+                &record.data_path,
+                &Path::new("var/lib/rongos/apps").join(&record.app_id),
+            )
+            .ok_or_else(|| AppError::InvalidField {
+                field: "data_path".to_string(),
+                reason: "path is outside the derived application layout".to_string(),
+            })?;
+            &inferred_root
+        }
+    };
+    let expected = crate::paths::AppPaths::for_id(root, &record.app_id)?;
+    let paths = [
+        ("bundle_path", &record.bundle_path, &expected.bundle),
+        ("data_path", &record.data_path, &expected.data),
+        ("config_path", &record.config_path, &expected.config),
+        ("cache_path", &record.cache_path, &expected.cache),
+        ("log_path", &record.log_path, &expected.log),
+        ("runtime_path", &record.runtime_path, &expected.runtime),
+    ];
+    for (field, actual, expected) in paths {
+        if actual != expected {
+            return Err(AppError::InvalidField {
+                field: field.to_string(),
+                reason: format!("expected {expected:?}, got {actual:?}"),
+            });
+        }
+    }
+    for (index, (_, path, _)) in paths.iter().enumerate() {
+        for (_, other, _) in paths.iter().skip(index + 1) {
+            if path == other {
+                return Err(AppError::InvalidField {
+                    field: "application_paths".to_string(),
+                    reason: "Bundle and mutable paths must be distinct".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn registry_root(path: &Path) -> PathBuf {
+    let standard_suffix = Path::new("var/lib/rongos/apps/registry.json");
+    root_from_suffix(path, standard_suffix)
+        .unwrap_or_else(|| path.parent().unwrap_or_else(|| Path::new("")).to_path_buf())
+}
+
+fn root_from_suffix(path: &Path, suffix: &Path) -> Option<PathBuf> {
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::Prefix(_)
+        )
+    }) || !path.ends_with(suffix)
+    {
+        return None;
+    }
+    let path_components: Vec<_> = path.components().collect();
+    let suffix_components: Vec<_> = suffix.components().collect();
+    if path_components.len() < suffix_components.len() {
+        return None;
+    }
+    let mut root = PathBuf::new();
+    for component in &path_components[..path_components.len() - suffix_components.len()] {
+        root.push(component.as_os_str());
+    }
+    Some(root)
 }
 
 fn temporary_sibling(path: &Path) -> PathBuf {

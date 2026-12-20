@@ -51,16 +51,21 @@ fn derives_separate_bundle_and_mutable_paths_under_the_supplied_root() {
         root.join("etc/rongos/apps/org.rongos.factory")
     );
 
-    let mutable_paths = [
+    let all_paths = [
+        &paths.bundle,
         &paths.data,
         &paths.config,
         &paths.cache,
         &paths.log,
         &paths.runtime,
     ];
-    for path in mutable_paths {
+    for path in all_paths {
         assert_under(&root, path);
-        assert_ne!(path, &paths.bundle);
+    }
+    for (index, path) in all_paths.iter().enumerate() {
+        for other in all_paths.iter().skip(index + 1) {
+            assert_ne!(path, other, "derived paths must be pairwise unique");
+        }
     }
     assert!(
         !root.exists(),

@@ -18,9 +18,13 @@ fn test_root() -> PathBuf {
 }
 
 fn record(app_id: &str) -> AppRecord {
+    record_under(Path::new("/"), app_id)
+}
+
+fn record_under(root: &Path, app_id: &str) -> AppRecord {
     AppRecord {
         app_id: app_id.to_string(),
-        bundle_path: PathBuf::from(format!("/Applications/{app_id}.app")),
+        bundle_path: root.join(format!("Applications/{app_id}.app")),
         version: "1.0.0".to_string(),
         architecture: "aarch64".to_string(),
         enabled: false,
@@ -29,8 +33,11 @@ fn record(app_id: &str) -> AppRecord {
         signature_status: "unsigned".to_string(),
         installed_at: 1_700_000_000,
         updated_at: 1_700_000_000,
-        data_path: PathBuf::from(format!("/var/lib/rongos/apps/{app_id}")),
-        config_path: PathBuf::from(format!("/etc/rongos/apps/{app_id}")),
+        data_path: root.join(format!("var/lib/rongos/apps/{app_id}")),
+        config_path: root.join(format!("etc/rongos/apps/{app_id}")),
+        cache_path: root.join(format!("var/cache/rongos/apps/{app_id}")),
+        log_path: root.join(format!("var/log/rongos/apps/{app_id}")),
+        runtime_path: root.join(format!("run/rongos/apps/{app_id}")),
     }
 }
 
@@ -44,16 +51,14 @@ fn registration_round_trips_through_atomic_json() {
     fs::create_dir_all(&root).unwrap();
     let path = root.join("registry.json");
 
+    let expected = record_under(&root, "org.rongos.factory");
     let mut registry = AppRegistry::load(&path).unwrap();
-    registry.register(record("org.rongos.factory")).unwrap();
+    registry.register(expected.clone()).unwrap();
     registry.save_atomic(&path).unwrap();
 
     let loaded = AppRegistry::load(&path).unwrap();
     assert_eq!(loaded.apps.len(), 1);
-    assert_eq!(
-        loaded.apps["org.rongos.factory"],
-        record("org.rongos.factory")
-    );
+    assert_eq!(loaded.apps["org.rongos.factory"], expected);
     remove(&root);
 }
 
@@ -81,6 +86,47 @@ fn unsafe_app_ids_are_rejected_by_registry_registration() {
 }
 
 #[test]
+fn registration_rejects_each_record_path_outside_the_derived_layout() {
+    let mut invalid_bundle = record("org.rongos.factory");
+    invalid_bundle.bundle_path = PathBuf::from("/outside/org.rongos.factory.app");
+    assert!(AppRegistry::default().register(invalid_bundle).is_err());
+
+    let mut invalid_data = record("org.rongos.factory");
+    invalid_data.data_path = PathBuf::from("/outside/data");
+    assert!(AppRegistry::default().register(invalid_data).is_err());
+
+    let mut invalid_config = record("org.rongos.factory");
+    invalid_config.config_path = PathBuf::from("/outside/config");
+    assert!(AppRegistry::default().register(invalid_config).is_err());
+
+    let mut invalid_cache = record("org.rongos.factory");
+    invalid_cache.cache_path = PathBuf::from("/outside/cache");
+    assert!(AppRegistry::default().register(invalid_cache).is_err());
+
+    let mut invalid_log = record("org.rongos.factory");
+    invalid_log.log_path = PathBuf::from("/outside/log");
+    assert!(AppRegistry::default().register(invalid_log).is_err());
+
+    let mut invalid_runtime = record("org.rongos.factory");
+    invalid_runtime.runtime_path = PathBuf::from("/outside/runtime");
+    assert!(AppRegistry::default().register(invalid_runtime).is_err());
+}
+
+#[test]
+fn registration_uses_the_registry_root_when_loaded_from_a_path() {
+    let root = test_root();
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("registry.json");
+    let mut registry = AppRegistry::load(&path).unwrap();
+
+    assert!(registry.register(record("org.rongos.factory")).is_err());
+    assert!(registry
+        .register(record_under(&root, "org.rongos.factory"))
+        .is_ok());
+    remove(&root);
+}
+
+#[test]
 fn malformed_or_truncated_existing_registry_is_not_replaced_with_empty_state() {
     let root = test_root();
     fs::create_dir_all(&root).unwrap();
@@ -91,6 +137,21 @@ fn malformed_or_truncated_existing_registry_is_not_replaced_with_empty_state() {
 
     assert!(error.to_string().contains("registry"));
     assert_eq!(fs::read(&path).unwrap(), b"{");
+    remove(&root);
+}
+
+#[test]
+fn save_rejects_record_paths_outside_the_registry_root() {
+    let root = test_root();
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("registry.json");
+    let mut invalid = record_under(&root, "org.rongos.factory");
+    invalid.runtime_path = root.join("outside/runtime");
+    let mut registry = AppRegistry::default();
+    registry.apps.insert(invalid.app_id.clone(), invalid);
+
+    assert!(registry.save_atomic(&path).is_err());
+    assert!(!path.exists());
     remove(&root);
 }
 
@@ -117,7 +178,22 @@ fn loading_rejects_registry_entries_with_unsafe_app_ids() {
     let path = root.join("registry.json");
     fs::write(
         &path,
-        br#"{"apps":{"../escape":{"app_id":"../escape","bundle_path":"/Applications/escape.app","version":"1.0.0","architecture":"aarch64","enabled":false,"service_state":"unregistered","digest":"sha256:abc123","signature_status":"unsigned","installed_at":1700000000,"updated_at":1700000000,"data_path":"/var/lib/rongos/apps/../escape","config_path":"/etc/rongos/apps/../escape"}}}"#,
+        br#"{"apps":{"../escape":{"app_id":"../escape","bundle_path":"/Applications/escape.app","version":"1.0.0","architecture":"aarch64","enabled":false,"service_state":"unregistered","digest":"sha256:abc123","signature_status":"unsigned","installed_at":1700000000,"updated_at":1700000000,"data_path":"/var/lib/rongos/apps/../escape","config_path":"/etc/rongos/apps/../escape","cache_path":"/var/cache/rongos/apps/../escape","log_path":"/var/log/rongos/apps/../escape","runtime_path":"/run/rongos/apps/../escape"}}}"#,
+    )
+    .unwrap();
+
+    assert!(AppRegistry::load(&path).is_err());
+    remove(&root);
+}
+
+#[test]
+fn loading_rejects_record_paths_outside_the_derived_layout() {
+    let root = test_root();
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("registry.json");
+    fs::write(
+        &path,
+        br#"{"apps":{"org.rongos.factory":{"app_id":"org.rongos.factory","bundle_path":"/outside/org.rongos.factory.app","version":"1.0.0","architecture":"aarch64","enabled":false,"service_state":"unregistered","digest":"sha256:abc123","signature_status":"unsigned","installed_at":1700000000,"updated_at":1700000000,"data_path":"/var/lib/rongos/apps/org.rongos.factory","config_path":"/etc/rongos/apps/org.rongos.factory","cache_path":"/var/cache/rongos/apps/org.rongos.factory","log_path":"/var/log/rongos/apps/org.rongos.factory","runtime_path":"/run/rongos/apps/org.rongos.factory"}}}"#,
     )
     .unwrap();
 
@@ -130,8 +206,10 @@ fn enabled_state_and_current_version_persist() {
     let root = test_root();
     fs::create_dir_all(&root).unwrap();
     let path = root.join("registry.json");
-    let mut registry = AppRegistry::default();
-    registry.register(record("org.rongos.factory")).unwrap();
+    let mut registry = AppRegistry::load(&path).unwrap();
+    registry
+        .register(record_under(&root, "org.rongos.factory"))
+        .unwrap();
     registry.set_enabled("org.rongos.factory", true).unwrap();
     registry
         .set_current_version("org.rongos.factory", "1.1.0")
@@ -150,8 +228,10 @@ fn failed_atomic_write_leaves_existing_registry_bytes_unchanged() {
     let root = test_root();
     fs::create_dir_all(&root).unwrap();
     let path = root.join("registry.json");
-    let mut registry = AppRegistry::default();
-    registry.register(record("org.rongos.factory")).unwrap();
+    let mut registry = AppRegistry::load(&path).unwrap();
+    registry
+        .register(record_under(&root, "org.rongos.factory"))
+        .unwrap();
     registry.save_atomic(&path).unwrap();
     let old_bytes = fs::read(&path).unwrap();
 
@@ -173,8 +253,10 @@ fn failed_replacement_keeps_the_old_registry_bytes() {
     let root = test_root();
     fs::create_dir_all(&root).unwrap();
     let path = root.join("registry.json");
-    let mut registry = AppRegistry::default();
-    registry.register(record("org.rongos.factory")).unwrap();
+    let mut registry = AppRegistry::load(&path).unwrap();
+    registry
+        .register(record_under(&root, "org.rongos.factory"))
+        .unwrap();
     registry.save_atomic(&path).unwrap();
     let old_bytes = fs::read(&path).unwrap();
 
