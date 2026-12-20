@@ -168,10 +168,11 @@ impl ServiceUnit {
         for root in masked {
             unit.push_str(&format!("TemporaryFileSystem={}:ro\n", root.display()));
         }
+        let config = paths.config.display();
         unit.push_str(&format!(
-            "EnvironmentFile={}/service.env\nEnvironment=RONGOS_CONFIG_DIR={}/config\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nBindPaths={writable_paths}\nBindReadOnlyPaths={}\nBindReadOnlyPaths={}:{}\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
-            paths.config.display(), paths.data.display(), paths.log.display(), paths.runtime.display(),
-            paths.config.display(), paths.bundle.display(), bundle_mount.display(), bundle_mount.display(),
+            "EnvironmentFile={config}/service.env\nEnvironment=RONGOS_CONFIG_DIR={config}\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nBindPaths={writable_paths}\nBindReadOnlyPaths={config}\nBindReadOnlyPaths={}:{}\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
+            paths.log.display(), paths.runtime.display(), paths.bundle.display(),
+            bundle_mount.display(), bundle_mount.display(),
         ));
 
         if gateway_only {

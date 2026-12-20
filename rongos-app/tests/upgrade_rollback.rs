@@ -226,6 +226,28 @@ fn upgrade_rejects_changed_current_content_or_modes_before_staging() {
 }
 
 #[test]
+fn enabled_upgrade_to_gateway_only_needs_no_admin_approval() {
+    let root = root();
+    let v1 = bundle(&root, "1.0.0", None);
+    let v2 = bundle(&root, "1.1.0", None);
+    add_manifest_fields(
+        &v2,
+        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>network.gateway</string><key>authorization</key><string>gateway_only</string></dict></array>"#,
+    );
+    let lifecycle = Lifecycle::new(&root);
+    let id = lifecycle.register(&v1).unwrap().app_id;
+    lifecycle.install(&id).unwrap();
+    lifecycle.enable(&id).unwrap();
+    lifecycle.upgrade(&v2).unwrap();
+    let current = lifecycle.record(&id).unwrap();
+    assert_eq!(current.version, "1.1.0");
+    assert!(current.enabled);
+    assert!(!root.join("etc/rongos/app-approvals").exists());
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn enabled_upgrade_requires_external_capability_approval_before_staging() {
     let root = root();
     let v1 = bundle(&root, "1.0.0", None);

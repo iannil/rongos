@@ -114,8 +114,8 @@ fn renders_a_hardened_service_with_explicit_application_paths() {
         paths.runtime.display()
     )));
     assert!(unit.contains(&format!(
-        "Environment=RONGOS_CONFIG_DIR={}/config",
-        paths.data.display()
+        "Environment=RONGOS_CONFIG_DIR={}\n",
+        paths.config.display()
     )));
     assert!(!writable_paths.contains(&paths.config.display().to_string()));
     assert!(unit.contains("ExecStart="));
@@ -279,8 +279,11 @@ fn shared_roots_are_masked_without_inaccessible_bind_ancestors() {
             writable.contains(&paths.runtime.to_str().unwrap()),
             !gateway
         );
-        assert!(!writable.contains(&paths.config.to_str().unwrap()));
-        assert!(values("BindReadOnlyPaths=").contains(&paths.config.to_str().unwrap()));
+        let config = paths.config.to_str().unwrap();
+        assert_eq!(values("Environment=RONGOS_CONFIG_DIR="), [config]);
+        assert!(!writable.contains(&config));
+        assert!(!values("ReadWritePaths=").contains(&config));
+        assert!(values("BindReadOnlyPaths=").contains(&config));
         assert!(unit.contains(&format!(
             "ExecStart={}/bundle/Contents/MacOS/app",
             paths.runtime.display()

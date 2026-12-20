@@ -173,6 +173,37 @@ fn enable_requires_persisted_admin_approval() {
 }
 
 #[test]
+fn gateway_only_enable_needs_no_approval_but_operations_require_gateway_routing() {
+    use rongos_app::capability::ApprovalContext;
+
+    let root = root("gateway-only");
+    let source = bundle(&root, "1.0.0", None);
+    add_manifest_fields(
+        &source,
+        r#"<key>RongOSCapabilities</key><array><dict><key>name</key><string>network.gateway</string><key>authorization</key><string>gateway_only</string></dict></array>"#,
+    );
+    let lifecycle = Lifecycle::new(&root);
+    let id = lifecycle.register(&source).unwrap().app_id;
+    lifecycle.install(&id).unwrap();
+    lifecycle.enable(&id).unwrap();
+    let approvals = root.join("etc/rongos/app-approvals");
+    assert!(!approvals.exists());
+    assert!(lifecycle
+        .authorize_operation(&id, "network.gateway", ApprovalContext::admin_approved())
+        .is_err());
+    lifecycle
+        .authorize_operation(&id, "network.gateway", ApprovalContext::via_gateway())
+        .unwrap();
+
+    // A malformed admin policy must be irrelevant to gateway-only activation.
+    lifecycle.disable(&id).unwrap();
+    fs::create_dir(&approvals).unwrap();
+    fs::write(approvals.join(format!("{id}.json")), b"invalid").unwrap();
+    lifecycle.enable(&id).unwrap();
+    cleanup(&root);
+}
+
+#[test]
 fn trusted_installation_context_allows_declared_automatic_capability() {
     let root = root("trusted-capability");
     let bundle_path = bundle(&root, "1.0.0", None);

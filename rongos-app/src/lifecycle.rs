@@ -1930,12 +1930,11 @@ fn authorize_enabled_capabilities(
     manifest: &crate::manifest::AppManifest,
 ) -> Result<(), AppError> {
     let policy = CapabilityPolicy::from_manifest(manifest)?;
-    let approvals = if manifest.capabilities.iter().any(|grant| {
-        matches!(
-            grant.authorization,
-            CapabilityAuthorization::AdminApproval | CapabilityAuthorization::GatewayOnly
-        )
-    }) {
+    let approvals = if manifest
+        .capabilities
+        .iter()
+        .any(|grant| grant.authorization == CapabilityAuthorization::AdminApproval)
+    {
         load_approvals(root, &record.app_id)?
     } else {
         Default::default()
@@ -1960,15 +1959,7 @@ fn authorize_enabled_capabilities(
                 }
                 ApprovalContext::admin_approved()
             }
-            CapabilityAuthorization::GatewayOnly => {
-                if !approvals.contains(grant.name.as_str()) {
-                    return Err(AppError::CapabilityApprovalRequired {
-                        capability: grant.name.to_string(),
-                        level: "gateway_only".to_string(),
-                    });
-                }
-                ApprovalContext::via_gateway()
-            }
+            CapabilityAuthorization::GatewayOnly => ApprovalContext::via_gateway(),
             CapabilityAuthorization::ReadOnly => ApprovalContext::default(),
             // The bound manifest persists these requests, not a permanent
             // confirmation or sandbox assertion. Network access is a static
