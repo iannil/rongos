@@ -294,6 +294,118 @@ where
                         exit_if_halted(&svc);
                         return;
                     }
+                    ("GET", "/api/v1/req-specialists") => {
+                        if let Err(msg) = svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                            let halted = svc.lock().unwrap().is_halted();
+                            let err_body = serde_json::json!({ "error": msg }).to_string();
+                            write_http(
+                                &mut s,
+                                if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
+                                "application/json",
+                                &err_body,
+                            );
+                            exit_if_halted(&svc);
+                            return;
+                        }
+                        use factory_core::compliance::{req_specialist_profile, ReqSpecialist};
+                        let profiles = [
+                            req_specialist_profile(ReqSpecialist::Governance),
+                            req_specialist_profile(ReqSpecialist::Doc),
+                            req_specialist_profile(ReqSpecialist::Planner),
+                        ];
+                        let payload = serde_json::to_string_pretty(&serde_json::json!({ "specialists": profiles }))
+                            .unwrap_or_else(|_| "{}".into());
+                        write_http(&mut s, "200 OK", "application/json", &payload);
+                        return;
+                    }
+                    ("POST", "/api/v1/compliance/desensitize") => {
+                        if let Err(msg) = svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                            let halted = svc.lock().unwrap().is_halted();
+                            let err_body = serde_json::json!({ "error": msg }).to_string();
+                            write_http(
+                                &mut s,
+                                if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
+                                "application/json",
+                                &err_body,
+                            );
+                            exit_if_halted(&svc);
+                            return;
+                        }
+                        match serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v["text"].as_str().map(str::to_string))
+                        {
+                            Some(text) => {
+                                let hits = factory_core::compliance::desensitize_check(&text);
+                                let payload = serde_json::to_string_pretty(&serde_json::json!({
+                                    "clean": hits.is_empty(),
+                                    "hits": hits,
+                                }))
+                                .unwrap_or_else(|_| "{}".into());
+                                write_http(&mut s, "200 OK", "application/json", &payload);
+                            }
+                            None => write_http(
+                                &mut s,
+                                "400 Bad Request",
+                                "application/json",
+                                "{\"Err\":{\"code\":22,\"message\":\"缺少字符串字段 text\"}}",
+                            ),
+                        }
+                        return;
+                    }
+                    ("POST", "/api/v1/compliance/gjb438c") => {
+                        if let Err(msg) = svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                            let halted = svc.lock().unwrap().is_halted();
+                            let err_body = serde_json::json!({ "error": msg }).to_string();
+                            write_http(
+                                &mut s,
+                                if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
+                                "application/json",
+                                &err_body,
+                            );
+                            exit_if_halted(&svc);
+                            return;
+                        }
+                        match serde_json::from_str::<factory_core::compliance::SrsInput>(&body) {
+                            Ok(input) => {
+                                let markdown = factory_core::compliance::gjb438c_outline(&input);
+                                let payload = serde_json::to_string_pretty(&serde_json::json!({ "markdown": markdown }))
+                                    .unwrap_or_else(|_| "{}".into());
+                                write_http(&mut s, "200 OK", "application/json", &payload);
+                            }
+                            Err(e) => {
+                                let err_body = serde_json::json!({ "Err": { "code": abi::EINVAL, "message": format!("SrsInput JSON 非法: {e}") } }).to_string();
+                                write_http(&mut s, "400 Bad Request", "application/json", &err_body);
+                            }
+                        }
+                        return;
+                    }
+                    ("POST", "/api/v1/compliance/gjb5000b") => {
+                        if let Err(msg) = svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                            let halted = svc.lock().unwrap().is_halted();
+                            let err_body = serde_json::json!({ "error": msg }).to_string();
+                            write_http(
+                                &mut s,
+                                if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
+                                "application/json",
+                                &err_body,
+                            );
+                            exit_if_halted(&svc);
+                            return;
+                        }
+                        match serde_json::from_str::<factory_core::compliance::Gjb5000bEvidence>(&body) {
+                            Ok(ev) => {
+                                let report = factory_core::compliance::gjb5000b_audit(&ev);
+                                let payload = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
+                                write_http(&mut s, "200 OK", "application/json", &payload);
+                            }
+                            Err(e) => {
+                                let err_body = serde_json::json!({ "Err": { "code": abi::EINVAL, "message": format!("Gjb5000bEvidence JSON 非法: {e}") } }).to_string();
+                                write_http(&mut s, "400 Bad Request", "application/json", &err_body);
+                            }
+                        }
+                        return;
+                    }
                     ("GET", "/api/v1/models/status") => {
                         let auth_res = svc.lock().unwrap().authenticate_http(authorization.as_deref());
                         if let Err(msg) = auth_res {

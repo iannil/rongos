@@ -18,6 +18,7 @@ pub mod governance;
 pub mod ids;
 pub mod lines;
 pub mod metrics;
+pub mod ontology;
 pub mod roles;
 pub mod runtime;
 pub mod space;
