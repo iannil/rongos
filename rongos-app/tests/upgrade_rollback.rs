@@ -457,6 +457,21 @@ fn recovery_completes_commit_markers_only_after_registry_switch() {
         "config_path":active.config_path.join(".generated"),
         "config_backup":active.config_path.join(".generated.previous"), "config_had_previous":true
     }).to_string()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Simulate replay after rename but before the archive directory sync.
+        // No marker may appear if that sync still cannot be performed.
+        let original = fs::metadata(&versions).unwrap().permissions();
+        fs::set_permissions(&versions, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::File::open(&versions).is_err() {
+            assert!(lifecycle.list().is_err());
+            assert!(journal.exists());
+            assert!(!versions.join("1.9.0.committed").exists());
+            assert!(!versions.join("1.10.0.committed").exists());
+        }
+        fs::set_permissions(&versions, original).unwrap();
+    }
     assert_eq!(lifecycle.record(&active.app_id).unwrap(), active);
     assert_eq!(
         fs::read_to_string(versions.join("1.10.0.committed")).unwrap(),

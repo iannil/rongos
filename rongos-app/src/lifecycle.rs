@@ -516,7 +516,7 @@ impl Lifecycle {
             Ok((copy, digest))
         })();
         if result.is_err() {
-            remove_path(staged)?;
+            remove_durable(staged)?;
         }
         result
     }
@@ -869,6 +869,9 @@ impl Lifecycle {
         let versions = self.version_root(&app_id);
         validate_transaction_roots(&self.root, &versions)?;
         fs::create_dir_all(&versions).map_err(|e| AppError::io(&versions, e))?;
+        // The first upgrade may have created both version directory levels.
+        sync_directory(&self.root.join("Applications/.rongos-versions"))?;
+        sync_directory(&self.root.join("Applications"))?;
         let version = verified.manifest.version.clone();
         let archive = versions.join(format!("{version}.app"));
         reject_existing_archive(&archive)?;
@@ -891,7 +894,7 @@ impl Lifecycle {
             &marker,
             b"exit_status=1\nstdout=\nstderr=staged health check incomplete\n",
         ) {
-            remove_path(&staging)?;
+            remove_durable(&staging)?;
             return Err(error);
         }
         let checked = make_tree_read_only(&staging).and_then(|()| {
@@ -930,10 +933,8 @@ impl Lifecycle {
             });
         }
         let result = self.switch_version(&old, &archive, &digest, &service_units, Some(&staging));
-        if artifact_exists(&staging)? {
-            remove_path(&staging)?;
-        }
-        remove_path(&marker)?;
+        remove_durable(&staging)?;
+        remove_durable(&marker)?;
         result?;
         Ok(UpgradeResult {
             app_id,
@@ -1002,7 +1003,7 @@ impl Lifecycle {
         journal.persist(&journal_path, "pre_archive")?;
         let result = (|| {
             if let Some(incoming) = incoming {
-                fs::rename(incoming, archive).map_err(|e| AppError::io(archive, e))?;
+                rename_durable(incoming, archive)?;
                 journal.persist(&journal_path, "archived")?;
             }
             let source = self.verify_path(archive)?;
@@ -1014,10 +1015,10 @@ impl Lifecycle {
             rename_config(&staged_config, &journal.config_path)?;
             validate_generated_units(&journal.config_path, units)?;
             journal.persist(&journal_path, "config_switched")?;
-            remove_path(&journal.old_archive.with_extension("committed"))?;
-            remove_path(&journal.old_archive)?;
+            remove_durable(&journal.old_archive.with_extension("committed"))?;
+            remove_durable(&journal.old_archive)?;
             move_bundle(&paths.bundle, &journal.old_archive)?;
-            fs::rename(&staged, &paths.bundle).map_err(|e| AppError::io(&paths.bundle, e))?;
+            rename_durable(&staged, &paths.bundle)?;
             make_tree_read_only(&paths.bundle)?;
             let mut current = old.clone();
             current.version = copy.manifest.version;
@@ -1699,11 +1700,19 @@ impl Lifecycle {
                 validate_recovery_artifact(path, true)?;
             }
         }
+        // A crash may have occurred after a rename but before its fsync.
+        // Repeat these barriers on replay before confirming the registry,
+        // publishing either marker, or retiring the journal.
+        if artifact_exists(&versions)? {
+            sync_move_parents(&journal.current_bundle, &journal.old_archive)?;
+        } else {
+            sync_directory(&self.root.join("Applications"))?;
+        }
         if current.version == old.version {
             if let Some(archive) = &journal.incoming_archive {
                 if artifact_exists(archive)? {
                     write_marker(archive)?;
-                    remove_path(&archive.with_extension("committed"))?;
+                    remove_durable(&archive.with_extension("committed"))?;
                 }
             }
             // A duplicate of the active version may already exist in the
@@ -1712,7 +1721,7 @@ impl Lifecycle {
                 .is_err()
             {
                 revalidate_registration_bundle(&journal.old_archive, current, &self.host_arch)?;
-                remove_path(&journal.current_bundle)?;
+                remove_durable(&journal.current_bundle)?;
                 move_bundle(&journal.old_archive, &journal.current_bundle)?;
             }
             make_tree_read_only(&journal.current_bundle)?;
@@ -1733,15 +1742,15 @@ impl Lifecycle {
                 revalidate_registration_bundle(archive, current, &self.host_arch)?;
                 commit_archive(archive, &current.digest)?;
             }
-            remove_path(&journal.config_backup)?;
+            remove_durable(&journal.config_backup)?;
         }
-        remove_path(
+        remove_durable(
             &journal
                 .current_bundle
                 .with_file_name(format!(".{id}.activating.app")),
         )?;
-        remove_path(&journal.config_path.with_file_name(".generated.staging"))?;
-        remove_path(journal_path)
+        remove_durable(&journal.config_path.with_file_name(".generated.staging"))?;
+        remove_durable(journal_path)
     }
 
     fn update_state(&self, app_id: &str, enabled: bool, state: &str) -> Result<(), AppError> {
@@ -1920,6 +1929,31 @@ fn authorized_services(
             ))
         })
         .collect()
+}
+
+// A cross-directory rename changes two directory entries. Sync the new
+// name before the old one, and avoid a redundant sync for sibling renames.
+fn sync_move_parents(from: &Path, to: &Path) -> Result<(), AppError> {
+    let destination = to.parent().expect("managed destination has a parent");
+    let source = from.parent().expect("managed source has a parent");
+    sync_directory(destination)?;
+    if source != destination {
+        sync_directory(source)?;
+    }
+    Ok(())
+}
+
+fn rename_durable(from: &Path, to: &Path) -> Result<(), AppError> {
+    fs::rename(from, to).map_err(|e| AppError::io(to, e))?;
+    sync_move_parents(from, to)
+}
+
+fn remove_durable(path: &Path) -> Result<(), AppError> {
+    if artifact_exists(path)? {
+        remove_path(path)?;
+        sync_directory(path.parent().expect("managed artifact has a parent"))?;
+    }
+    Ok(())
 }
 
 fn sync_directory(path: &Path) -> Result<(), AppError> {
@@ -2133,7 +2167,7 @@ fn reject_existing_archive(archive: &Path) -> Result<(), AppError> {
 
 fn commit_archive(path: &Path, digest: &str) -> Result<(), AppError> {
     write_durable(&path.with_extension("committed"), digest.as_bytes())?;
-    remove_path(&path.with_extension("failed"))
+    remove_durable(&path.with_extension("failed"))
 }
 
 fn committed_digest(path: &Path, bundle: &VerifiedBundle) -> Result<Option<String>, AppError> {
@@ -2167,7 +2201,8 @@ fn move_bundle(from: &Path, to: &Path) -> Result<(), AppError> {
         make_tree_read_only(from)?;
         return Err(AppError::io(from, error));
     }
-    make_tree_read_only(to)
+    make_tree_read_only(to)?;
+    sync_move_parents(from, to)
 }
 
 fn validate_mutable_paths(root: &Path, paths: &AppPaths) -> Result<(), AppError> {
@@ -2649,9 +2684,11 @@ mod tests {
     use super::*;
 
     fn source_bundle() -> (PathBuf, PathBuf) {
+        static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
-            "rongos-copy-{}-{}",
+            "rongos-copy-{}-{}-{}",
             std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -2679,6 +2716,57 @@ mod tests {
         )
         .unwrap();
         (root, input)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_removal_and_sibling_rename_report_directory_sync_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, input) = source_bundle();
+        let marker = root.join("old.committed");
+        fs::write(&marker, b"committed").unwrap();
+        let archive = root.join("incoming.app");
+        let original = fs::metadata(&root).unwrap().permissions();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+        let can_open = fs::File::open(&root).is_ok();
+        let removed = remove_durable(&marker);
+        let renamed = rename_durable(&input, &archive);
+        fs::set_permissions(&root, original).unwrap();
+        assert!(archive.is_dir() && !input.exists() && !marker.exists());
+        for result in [removed, renamed] {
+            if can_open {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(AppError::Io { path, .. }) if path == root));
+            }
+        }
+        remove_path(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_directory_bundle_move_syncs_both_parents() {
+        use std::os::unix::fs::PermissionsExt;
+        for block_source in [false, true] {
+            let (root, input) = source_bundle();
+            let versions = root.join("versions");
+            fs::create_dir(&versions).unwrap();
+            let target = versions.join("1.0.0.app");
+            let blocked = if block_source { &root } else { &versions };
+            let original = fs::metadata(blocked).unwrap().permissions();
+            // Search/write allows the rename but not opening this directory for sync.
+            fs::set_permissions(blocked, fs::Permissions::from_mode(0o300)).unwrap();
+            let can_open = fs::File::open(blocked).is_ok();
+            let result = move_bundle(&input, &target);
+            fs::set_permissions(blocked, original).unwrap();
+            assert!(target.is_dir() && !input.exists());
+            if can_open {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(AppError::Io {path, ..}) if path == *blocked));
+            }
+            remove_path(&root).unwrap();
+        }
     }
 
     #[cfg(unix)]

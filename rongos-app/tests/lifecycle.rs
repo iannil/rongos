@@ -666,6 +666,37 @@ fn install_recovery_retains_missing_backup_journal_and_retries() {
 }
 
 #[test]
+fn manifest_architecture_aliases_are_canonical_before_registration() {
+    for (alias, canonical) in [("amd64", "x86_64"), ("arm64", "aarch64")] {
+        let root = root("canonical-arch");
+        let input = bundle(&root, "1.0.0", None);
+        let info = input.join("Contents/Info.plist");
+        let xml = fs::read_to_string(&info).unwrap();
+        fs::write(
+            info,
+            xml.replace(
+                "<string>x86_64</string><string>aarch64</string>",
+                &format!("<string>{alias}</string>"),
+            ),
+        )
+        .unwrap();
+        let lifecycle = Lifecycle::with_host_arch(&root, alias);
+        let copy = lifecycle.verify_path(&input).unwrap();
+        assert_eq!(copy.manifest.architectures, [canonical]);
+        let record = lifecycle.register(&input).unwrap();
+        assert_eq!(record.architecture, canonical);
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(lifecycle.registry_path()).unwrap()).unwrap();
+        assert_eq!(persisted["apps"][&record.app_id]["architecture"], canonical);
+        Lifecycle::with_host_arch(&root, canonical)
+            .verify(&record.app_id)
+            .unwrap();
+        make_writable(&root);
+        cleanup(&root);
+    }
+}
+
+#[test]
 fn arm64_only_bundle_binds_to_aarch64_and_round_trips() {
     let root = root("arch-alias");
     let path = bundle(&root, "1.0.0", Some("bundle_integrity"));

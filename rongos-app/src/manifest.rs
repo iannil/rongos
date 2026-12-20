@@ -191,15 +191,17 @@ fn parse_architectures(dictionary: &Dictionary) -> Result<Vec<String>, AppError>
             field: "RongOSArchitectures".to_string(),
         });
     }
-    let allowed = ["x86_64", "aarch64", "arm64", "loongarch64", "riscv64"];
-    for architecture in &architectures {
-        if !allowed.contains(&architecture.as_str()) {
-            return Err(AppError::UnsupportedArchitecture {
-                architecture: architecture.clone(),
-            });
-        }
-    }
-    Ok(architectures)
+    architectures
+        .into_iter()
+        .map(
+            |architecture| match crate::bundle::normalize_architecture(&architecture) {
+                canonical @ ("x86_64" | "aarch64" | "loongarch64" | "riscv64") => {
+                    Ok(canonical.to_owned())
+                }
+                _ => Err(AppError::UnsupportedArchitecture { architecture }),
+            },
+        )
+        .collect()
 }
 
 fn parse_capabilities(dictionary: &Dictionary) -> Result<Vec<CapabilityGrant>, AppError> {
