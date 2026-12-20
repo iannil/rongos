@@ -24,6 +24,11 @@ fn temp_bundle(name: &str, plist: &str, executable: &[u8]) -> PathBuf {
 }
 
 fn valid_plist(extra: &str) -> String {
+    let capabilities = if extra.contains("RongOSCapabilities") {
+        ""
+    } else {
+        r#"<key>RongOSCapabilities</key><array></array>"#
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,6 +39,7 @@ fn valid_plist(extra: &str) -> String {
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>app</string>
 <key>RongOSArchitectures</key><array><string>x86_64</string><string>aarch64</string></array>
+{capabilities}
 {extra}
 </dict></plist>"#
     )
@@ -116,6 +122,32 @@ fn rejects_unsafe_executable_paths() {
     );
     let error = Bundle::open(&root).unwrap_err();
     assert!(matches!(error, AppError::UnsafePath { .. }));
+    remove(&root);
+}
+
+#[test]
+fn rejects_missing_capabilities_manifest_field() {
+    let root = temp_bundle(
+        "missing-capabilities.app",
+        &valid_plist("").replace("<key>RongOSCapabilities</key><array></array>", ""),
+        b"app",
+    );
+    let error = Bundle::open(&root).unwrap_err();
+    assert!(matches!(error, AppError::MissingField { field } if field == "RongOSCapabilities"));
+    remove(&root);
+}
+
+#[test]
+fn rejects_install_hooks_inside_nested_service_arrays() {
+    let root = temp_bundle(
+        "nested-install-hook.app",
+        &valid_plist(
+            r#"<key>RongOSServices</key><array><dict><key>name</key><string>worker</string><key>metadata</key><array><array><dict><key>postinstall</key><string>/bin/sh</string></dict></array></array></dict></array>"#,
+        ),
+        b"app",
+    );
+    let error = Bundle::open(&root).unwrap_err();
+    assert!(matches!(error, AppError::ForbiddenInstallHook { .. }));
     remove(&root);
 }
 

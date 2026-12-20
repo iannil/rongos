@@ -181,9 +181,11 @@ fn parse_architectures(dictionary: &Dictionary) -> Result<Vec<String>, AppError>
 }
 
 fn parse_capabilities(dictionary: &Dictionary) -> Result<Vec<CapabilityGrant>, AppError> {
-    let Some(value) = dictionary.get("RongOSCapabilities") else {
-        return Ok(Vec::new());
-    };
+    let value = dictionary
+        .get("RongOSCapabilities")
+        .ok_or_else(|| AppError::MissingField {
+            field: "RongOSCapabilities".to_string(),
+        })?;
     let values = value.as_array().ok_or_else(|| AppError::InvalidFieldType {
         field: "RongOSCapabilities".to_string(),
         expected: "array",
@@ -256,7 +258,7 @@ fn parse_services(dictionary: &Dictionary) -> Result<Vec<AppService>, AppError> 
 }
 
 fn forbidden_hook(value: &Dictionary) -> Option<String> {
-    for (key, nested) in value {
+    value.iter().find_map(|(key, nested)| {
         let normalized = key.to_ascii_lowercase();
         if matches!(
             normalized.as_str(),
@@ -264,22 +266,16 @@ fn forbidden_hook(value: &Dictionary) -> Option<String> {
         ) {
             return Some(key.clone());
         }
-        if let Value::Dictionary(dictionary) = nested {
-            if let Some(field) = forbidden_hook(dictionary) {
-                return Some(field);
-            }
-        }
-        if let Value::Array(values) = nested {
-            for nested in values {
-                if let Value::Dictionary(dictionary) = nested {
-                    if let Some(field) = forbidden_hook(dictionary) {
-                        return Some(field);
-                    }
-                }
-            }
-        }
+        forbidden_hook_value(nested)
+    })
+}
+
+fn forbidden_hook_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Dictionary(dictionary) => forbidden_hook(dictionary),
+        Value::Array(values) => values.iter().find_map(forbidden_hook_value),
+        _ => None,
     }
-    None
 }
 
 fn parse_quota(value: Option<&Value>) -> Result<Option<Quota>, AppError> {
