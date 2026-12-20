@@ -110,12 +110,17 @@ fn gateway_capability_exposes_only_the_gateway_socket() {
 
     let unit = ServiceUnit::render(&app, &service, &paths).unwrap();
 
-    assert!(unit.contains("User=rongos-app"));
+    assert!(unit.contains("User=rongos-agent"));
     assert!(unit.contains("Environment=RONGOS_GATEWAY_SOCKET=/run/rongos/gateway.sock"));
     assert!(unit.contains("RestrictAddressFamilies=AF_UNIX"));
     assert!(unit.contains("InaccessiblePaths=/run/rongos"));
     assert!(unit.contains("BindReadOnlyPaths=/run/rongos/gateway.sock"));
-    assert!(unit.contains(&format!("BindPaths={}", paths.runtime.display())));
+    assert!(!unit.contains("BindPaths="));
+    let writable_paths = unit
+        .lines()
+        .find(|line| line.starts_with("ReadWritePaths="))
+        .unwrap();
+    assert!(!writable_paths.contains(&paths.runtime.display().to_string()));
     assert!(!unit.contains("RONGOS_EXTERNAL_NETWORK"));
 }
 
@@ -144,6 +149,8 @@ fn rejects_root_and_shell_interpreter_services() {
     let paths = AppPaths::for_id(Path::new("/srv/rongos"), &app.id).unwrap();
     let root_service = service(&[("user", Value::String("root".to_string()))]);
     assert!(ServiceUnit::render(&app, &root_service, &paths).is_err());
+    let numeric_root_service = service(&[("user", Value::String("0".to_string()))]);
+    assert!(ServiceUnit::render(&app, &numeric_root_service, &paths).is_err());
 
     let shell_service = service(&[
         ("executable", Value::String("sh".to_string())),

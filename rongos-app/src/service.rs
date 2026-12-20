@@ -40,8 +40,8 @@ impl ServiceUnit {
         }
 
         let user = property_string(service, &["user", "User"])?
-            .unwrap_or_else(|| "rongos-app".to_string());
-        if user == "root" {
+            .unwrap_or_else(|| "rongos-agent".to_string());
+        if is_root_user(&user) {
             return Err(AppError::InvalidField {
                 field: "service.user".to_string(),
                 reason: "application services may not run as root".to_string(),
@@ -52,6 +52,29 @@ impl ServiceUnit {
         if let Some(group) = &group {
             validate_value("service.group", group)?;
         }
+
+        let gateway_only = app
+            .capabilities
+            .iter()
+            .any(|grant| grant.name.as_str() == "network.gateway");
+        let writable_paths = if gateway_only {
+            format!(
+                "{} {} {} {}",
+                paths.data.display(),
+                paths.config.display(),
+                paths.cache.display(),
+                paths.log.display()
+            )
+        } else {
+            format!(
+                "{} {} {} {} {}",
+                paths.data.display(),
+                paths.config.display(),
+                paths.cache.display(),
+                paths.log.display(),
+                paths.runtime.display()
+            )
+        };
 
         let mut exec_start = shell_quote(&executable_path);
         for argument in &arguments {
@@ -68,27 +91,17 @@ impl ServiceUnit {
             unit.push_str(&format!("Group={group}\n"));
         }
         unit.push_str(&format!(
-            "EnvironmentFile=-{}/service.env\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nReadOnlyPaths={}\nReadWritePaths={} {} {} {} {}\n",
+            "EnvironmentFile=-{}/service.env\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
             paths.config.display(),
             paths.log.display(),
             paths.runtime.display(),
             paths.bundle.display(),
-            paths.data.display(),
-            paths.config.display(),
-            paths.cache.display(),
-            paths.log.display(),
-            paths.runtime.display(),
         ));
 
-        if app
-            .capabilities
-            .iter()
-            .any(|grant| grant.name.as_str() == "network.gateway")
-        {
-            unit.push_str(&format!(
-                "Environment=RONGOS_GATEWAY_SOCKET={GATEWAY_SOCKET}\nRestrictAddressFamilies=AF_UNIX\nInaccessiblePaths=/run/rongos\nBindReadOnlyPaths={GATEWAY_SOCKET}\nBindPaths={}\n",
-                paths.runtime.display()
-            ));
+        if gateway_only {
+            unit.push_str(
+                "Environment=RONGOS_GATEWAY_SOCKET=/run/rongos/gateway.sock\nRestrictAddressFamilies=AF_UNIX\nInaccessiblePaths=/run/rongos\nBindReadOnlyPaths=/run/rongos/gateway.sock\n",
+            );
         } else {
             unit.push_str("RestrictAddressFamilies=AF_UNIX\n");
         }
@@ -203,6 +216,10 @@ fn validate_command_token(field: &str, value: &str) -> Result<(), AppError> {
 
 fn is_shell_interpreter(name: &str) -> bool {
     matches!(name, "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh")
+}
+
+fn is_root_user(value: &str) -> bool {
+    value.eq_ignore_ascii_case("root") || value.trim().parse::<u64>().ok() == Some(0)
 }
 
 fn validate_value(field: &str, value: &str) -> Result<(), AppError> {
