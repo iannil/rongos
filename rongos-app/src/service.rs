@@ -94,7 +94,7 @@ impl ServiceUnit {
         );
         if gateway_only {
             unit.push_str(
-                "Requires=rongos-gateway.service\nConditionPathExists=/run/rongos/gateway.sock\n",
+                "Requires=rongos-gateway.service\n",
             );
         }
         unit.push_str("\n[Service]\nType=simple\n");
