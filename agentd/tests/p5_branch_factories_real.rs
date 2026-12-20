@@ -201,6 +201,75 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
             assert!(run.contains("app_healthy=edge-iot-hub target=EdgeArm64 ab_rollback=true"), "{run}");
             assert!(out.join("deployment.manifest.json").is_file());
             assert!(!marker.exists(), "宿主不得执行构件脚本");
+
+            // P5 闭环补齐:拼装器本身不执行脚本,改由 agentd 托管的沙箱 Agent 执行 run.sh --healthcheck 并断言 exit 0。
+            let agentd_sock = dir.join("agentd.sock");
+            let agentd_proc = dir.join("proc");
+            let agentd_state = dir.join("runtime.json");
+            let agentd_logs = dir.join("logs");
+            let mut agentd = std::process::Command::new(env!("CARGO_BIN_EXE_agentd"))
+                .env("RONGOS_SOCK", &agentd_sock)
+                .env("RONGOS_PROC_DIR", &agentd_proc)
+                .env("RONGOS_RUNTIME_STATE", &agentd_state)
+                .env("RONGOS_AGENT_LOG_DIR", &agentd_logs)
+                .env("RONGOS_GATEWAY_SOCK", dir.join("no-gw.sock"))
+                .env("RONGOS_SANDBOX", "0")
+                .env("RONGOS_CGROUP", "off")
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .expect("拉起 agentd 执行分厂 B 健康检查");
+            for _ in 0..100 {
+                if std::os::unix::net::UnixStream::connect(&agentd_sock).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let prev_sock = std::env::var_os("RONGOS_SOCK");
+            std::env::set_var("RONGOS_SOCK", &agentd_sock);
+            let bundle = dir.join("branch-b-bundle");
+            std::fs::create_dir_all(&bundle).unwrap();
+            let entry = bundle.join("sh");
+            std::fs::copy("/bin/sh", &entry).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::write(
+                bundle.join("manifest.toml"),
+                "name = \"branch-b-hc\"\nversion = \"1.0.0\"\nentry = \"sh\"\n",
+            )
+            .unwrap();
+            let spec = abi::AgentSpec {
+                bundle_path: bundle.to_string_lossy().into_owned(),
+                args: vec![
+                    out.join("run.sh").to_string_lossy().into_owned(),
+                    "--healthcheck".into(),
+                ],
+                parent: 0,
+                quota: abi::Quota::default(),
+                inherit: false,
+                labels: Default::default(),
+                ro_mounts: vec![],
+                priority: 0,
+            };
+            let aid = librongos::spawn(&spec).expect("spawn branch-b healthcheck agent");
+            let st = librongos::wait(aid).expect("wait branch-b healthcheck agent");
+            let hc_log = std::fs::read_to_string(agentd_logs.join(format!("{aid}.log"))).unwrap_or_default();
+            assert_eq!(st.code, Some(0), "run.sh --healthcheck 应退出 0,实际: {st:?}\nlog:\n{hc_log}");
+            assert!(hc_log.contains("BIZ_SENSOR_OK:--healthcheck"), "缺构件1执行日志: {hc_log}");
+            assert!(hc_log.contains("INTEG_MQTT_OK:--healthcheck"), "缺构件2执行日志: {hc_log}");
+            assert!(
+                hc_log.contains("app_healthy=edge-iot-hub target=EdgeArm64 ab_rollback=true"),
+                "健康检查日志缺预期标记: {hc_log}"
+            );
+            assert!(marker.exists(), "受管 Agent 执行 run.sh --healthcheck 后应写入标记");
+            let _ = agentd.kill();
+            let _ = agentd.wait();
+            if let Some(v) = prev_sock {
+                std::env::set_var("RONGOS_SOCK", v);
+            } else {
+                std::env::remove_var("RONGOS_SOCK");
+            }
         }
         other => panic!("真实构件组装失败: {other:?}"),
     }
