@@ -157,8 +157,8 @@ impl ServiceUnit {
             unit.push_str(&format!("TemporaryFileSystem={}:ro\n", root.display()));
         }
         unit.push_str(&format!(
-            "EnvironmentFile=-{}/service.env\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nBindPaths={writable_paths}\nBindReadOnlyPaths={}\nBindReadOnlyPaths={}:{}\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
-            paths.config.display(), paths.log.display(), paths.runtime.display(),
+            "EnvironmentFile={}/service.env\nEnvironment=RONGOS_CONFIG_DIR={}/config\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nBindPaths={writable_paths}\nBindReadOnlyPaths={}\nBindReadOnlyPaths={}:{}\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
+            paths.config.display(), paths.data.display(), paths.log.display(), paths.runtime.display(),
             paths.config.display(), paths.bundle.display(), bundle_mount.display(), bundle_mount.display(),
         ));
 

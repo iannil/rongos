@@ -102,7 +102,7 @@ fn renders_a_hardened_service_with_explicit_application_paths() {
     assert!(unit.contains(&paths.log.display().to_string()));
     assert!(unit.contains(&paths.runtime.display().to_string()));
     assert!(unit.contains(&format!(
-        "EnvironmentFile=-{}/service.env",
+        "EnvironmentFile={}/service.env",
         paths.config.display()
     )));
     assert!(unit.contains(&format!(
@@ -113,6 +113,11 @@ fn renders_a_hardened_service_with_explicit_application_paths() {
         "Environment=RONGOS_RUNTIME_DIR={}",
         paths.runtime.display()
     )));
+    assert!(unit.contains(&format!(
+        "Environment=RONGOS_CONFIG_DIR={}/config",
+        paths.data.display()
+    )));
+    assert!(!writable_paths.contains(&paths.config.display().to_string()));
     assert!(unit.contains("ExecStart="));
     assert!(unit.contains("Contents/MacOS/worker"));
     assert!(unit.contains("--serve"));

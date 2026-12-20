@@ -87,6 +87,8 @@ struct InstallJournal {
     created_paths: std::collections::BTreeSet<String>,
     #[serde(default)]
     created_metadata: std::collections::BTreeMap<String, DirectoryMetadata>,
+    #[serde(default)]
+    create_environment: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,30 +143,7 @@ impl DirectoryMetadata {
     fn restore(&self, path: &Path) -> Result<(), AppError> {
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-            let dir = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(path)
-                .map_err(|e| AppError::io(path, e))?;
-            let metadata = dir.metadata().map_err(|e| AppError::io(path, e))?;
-            if self.dev != metadata.dev() as u64 || self.ino != metadata.ino() || self.mode > 0o7777
-            {
-                return Err(AppError::InvalidField {
-                    field: "install_journal".into(),
-                    reason: "invalid directory metadata or replaced directory".into(),
-                });
-            }
-            let owner_changed = (metadata.uid(), metadata.gid()) != (self.uid, self.gid);
-            // The open directory pins the same inode for both operations. chown may clear setgid.
-            if owner_changed && unsafe { libc::fchown(dir.as_raw_fd(), self.uid, self.gid) } != 0 {
-                return Err(AppError::io(path, std::io::Error::last_os_error()));
-            }
-            if owner_changed || metadata.mode() & 0o7777 != self.mode {
-                dir.set_permissions(fs::Permissions::from_mode(self.mode))
-                    .map_err(|e| AppError::io(path, e))?;
-            }
+            self.restore_with_sync(path, fs::File::sync_all)
         }
         #[cfg(not(unix))]
         {
@@ -172,7 +151,47 @@ impl DirectoryMetadata {
                 .map_err(|e| AppError::io(path, e))?
                 .permissions();
             permissions.set_readonly(self.readonly);
-            fs::set_permissions(path, permissions).map_err(|e| AppError::io(path, e))?;
+            fs::set_permissions(path, permissions).map_err(|e| AppError::io(path, e))
+        }
+    }
+
+    #[cfg(unix)]
+    fn restore_with_sync(
+        &self,
+        path: &Path,
+        sync: impl FnOnce(&fs::File) -> std::io::Result<()>,
+    ) -> Result<(), AppError> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| AppError::io(path, e))?;
+        let metadata = dir.metadata().map_err(|e| AppError::io(path, e))?;
+        if self.dev != metadata.dev() as u64 || self.ino != metadata.ino() || self.mode > 0o7777 {
+            return Err(AppError::InvalidField {
+                field: "install_journal".into(),
+                reason: "invalid directory metadata or replaced directory".into(),
+            });
+        }
+        let owner_changed = (metadata.uid(), metadata.gid()) != (self.uid, self.gid);
+        // The open directory pins the same inode for both operations. chown may clear setgid.
+        if owner_changed && unsafe { libc::fchown(dir.as_raw_fd(), self.uid, self.gid) } != 0 {
+            return Err(AppError::io(path, std::io::Error::last_os_error()));
+        }
+        if owner_changed || metadata.mode() & 0o7777 != self.mode {
+            dir.set_permissions(fs::Permissions::from_mode(self.mode))
+                .map_err(|e| AppError::io(path, e))?;
+        }
+        // A retry must also sync if a previous chmod succeeded but its sync failed.
+        sync(&dir).map_err(|e| AppError::io(path, e))?;
+        let actual = dir.metadata().map_err(|e| AppError::io(path, e))?;
+        if (actual.uid(), actual.gid(), actual.mode() & 0o7777) != (self.uid, self.gid, self.mode) {
+            return Err(AppError::InvalidField {
+                field: "mutable_path".into(),
+                reason: "directory owner or mode did not persist".into(),
+            });
         }
         Ok(())
     }
@@ -259,6 +278,15 @@ impl InstallJournal {
             )?;
         }
         remove_path(&paths.config.join(".generated.staging"))?;
+        if self.create_environment {
+            let env = paths.config.join("service.env");
+            if artifact_exists(&env)? {
+                let metadata = manager_file(&env)?;
+                if metadata.len() == 0 {
+                    remove_durable(&env)?;
+                }
+            }
+        }
         // Derive all targets locally. A journal key is never interpreted as a path.
         for (key, path) in mutable_directories(paths) {
             if let Some(saved) = self.original_metadata.get(key) {
@@ -565,6 +593,7 @@ impl Lifecycle {
         let paths = paths_for_record(&record);
         validate_mutable_paths(&self.root, &paths)?;
         let service_units = authorized_services(&verified, &paths)?;
+        let create_environment = !validate_manager_config(&self.root, &paths.config, false)?;
         let mut original_metadata = std::collections::BTreeMap::new();
         for (key, path) in mutable_directories(&paths) {
             if artifact_exists(path)? {
@@ -598,9 +627,9 @@ impl Lifecycle {
                 .map(|(key, _)| key.to_owned())
                 .collect(),
             created_metadata: Default::default(),
+            create_environment,
             original_metadata,
         };
-        let mutable_paths = mutable_directories(&paths).map(|(_, path)| path.to_owned());
         // Publish the complete creation plan before even the first mkdir.
         journal.persist(&journal_path, "prepared")?;
         let result = (|| {
@@ -620,7 +649,11 @@ impl Lifecycle {
             rename_config(&staged, &generated_config)?;
             validate_generated_units(&generated_config, &service_units)?;
             journal.persist(&journal_path, "config_switched")?;
-            prepare_mutable_directories(&mutable_paths, &verified.manifest)?;
+            prepare_mutable_directories(&paths, &verified.manifest, &journal)?;
+            if journal.create_environment {
+                create_environment_file(&paths.config)?;
+            }
+            validate_manager_config(&self.root, &paths.config, true)?;
             current.service_state = "installed".into();
             // Even a same-second reinstall must produce a distinguishable commit.
             current.updated_at =
@@ -667,7 +700,7 @@ impl Lifecycle {
                 app_id: app_id.into(),
             });
         }
-        let verified = self.verify_record(&record)?;
+        let verified = self.validate_committed_config(&record)?;
         let manifest = &verified.manifest;
         authorize_enabled_capabilities(&self.root, &record, manifest)?;
         let policy = CapabilityPolicy::from_manifest(manifest)?;
@@ -986,6 +1019,7 @@ impl Lifecycle {
     ) -> Result<(), AppError> {
         let app_id = &old.app_id;
         let paths = paths_for_record(old);
+        validate_manager_config(&self.root, &paths.config, true)?;
         let journal_path = self.version_journal_path(app_id);
         let mut journal = VersionJournal {
             record: old.clone(),
@@ -1510,6 +1544,7 @@ impl Lifecycle {
     fn validate_committed_config(&self, record: &AppRecord) -> Result<VerifiedBundle, AppError> {
         let active = self.verify_record(record)?;
         let paths = paths_for_record(record);
+        validate_manager_config(&self.root, &paths.config, true)?;
         let expected = authorized_services(&active, &paths)?;
         validate_generated_units(&paths.config.join(".generated"), &expected)?;
         Ok(active)
@@ -1587,6 +1622,10 @@ impl Lifecycle {
                 && current.digest == journal.record.digest
             {
                 crate::registry::sync_registry_parent(&self.registry_path())?;
+                let verified = self.verify_record(current)?;
+                validate_mutable_paths(&self.root, &expected_paths)?;
+                validate_manager_config(&self.root, &expected_paths.config, false)?;
+                prepare_mutable_directories(&expected_paths, &verified.manifest, &journal)?;
                 self.validate_committed_config(current)?;
                 if artifact_exists(&journal.config_backup)? {
                     validate_recovery_artifact(&journal.config_backup, true)?;
@@ -1794,7 +1833,7 @@ impl Lifecycle {
             })?;
         ensure_installed(current)?;
         if enabled {
-            let verified = self.verify_record(current)?;
+            let verified = self.validate_committed_config(current)?;
             authorize_enabled_capabilities(&self.root, current, &verified.manifest)?;
         }
         current.enabled = enabled;
@@ -2036,6 +2075,15 @@ fn stage_service_config(
 
 fn validate_generated_units(dir: &Path, units: &[(String, String)]) -> Result<(), AppError> {
     validate_recovery_artifact(dir, true)?;
+    #[cfg(unix)]
+    {
+        let metadata = DirectoryMetadata::capture(dir)?;
+        if metadata.uid != unsafe { libc::geteuid() } || metadata.mode != 0o700 {
+            return Err(config_error(
+                "generated config must be private and manager-owned",
+            ));
+        }
+    }
     let mismatch = || AppError::InvalidField {
         field: "generated_config".into(),
         reason: "generated units differ from the active Bundle".into(),
@@ -2053,9 +2101,8 @@ fn validate_generated_units(dir: &Path, units: &[(String, String)]) -> Result<()
         let entry = entry.map_err(|e| AppError::io(dir, e))?;
         let path = entry.path();
         let bytes = expected.remove(&entry.file_name()).ok_or_else(mismatch)?;
-        let meta = fs::symlink_metadata(&path).map_err(|e| AppError::io(&path, e))?;
-        if !meta.is_file()
-            || meta.len() != bytes.len() as u64
+        let meta = manager_file(&path)?;
+        if meta.len() != bytes.len() as u64
             || fs::read(&path).map_err(|e| AppError::io(&path, e))? != bytes
         {
             return Err(mismatch());
@@ -2445,28 +2492,87 @@ fn restore_moved(moved: &[(PathBuf, PathBuf)]) -> Result<(), AppError> {
     Ok(())
 }
 
-fn prepare_mutable_directories(
-    paths: &[PathBuf],
-    manifest: &crate::manifest::AppManifest,
-) -> Result<(), AppError> {
-    for path in paths {
-        let metadata = fs::symlink_metadata(path).map_err(|source| AppError::io(path, source))?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(AppError::InvalidField {
-                field: "mutable_path".to_string(),
-                reason: "mutable application path must be a real directory".to_string(),
-            });
+fn config_error(reason: &str) -> AppError {
+    AppError::InvalidField {
+        field: "service_config".into(),
+        reason: reason.into(),
+    }
+}
+
+// systemd reads EnvironmentFile as the manager. Its containing directories
+// must not let a service replace a file even when the file itself is private.
+fn validate_manager_config(root: &Path, config: &Path, installed: bool) -> Result<bool, AppError> {
+    let mut current = root.to_owned();
+    for component in config
+        .strip_prefix(root)
+        .map_err(|_| config_error("outside manager root"))?
+    {
+        current.push(component);
+        if !artifact_exists(&current)? {
+            if installed {
+                return Err(AppError::NotDirectory(current));
+            }
+            return Ok(false);
         }
-        let mut permissions = metadata.permissions();
+        let metadata = DirectoryMetadata::capture(&current)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            permissions.set_mode(0o700);
+            let manager = unsafe { libc::geteuid() };
+            if (metadata.uid != manager && metadata.uid != 0)
+                || metadata.mode & 0o022 != 0
+                || (current == config
+                    && (metadata.uid != manager || (installed && metadata.mode != 0o700)))
+            {
+                return Err(config_error(
+                    "configuration must be controlled by the manager",
+                ));
+            }
         }
-        #[cfg(not(unix))]
-        permissions.set_readonly(false);
-        fs::set_permissions(path, permissions).map_err(|source| AppError::io(path, source))?;
     }
+    let env = config.join("service.env");
+    if !artifact_exists(&env)? && !installed {
+        return Ok(false);
+    }
+    manager_file(&env)?;
+    Ok(true)
+}
+
+fn manager_file(path: &Path) -> Result<fs::Metadata, AppError> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| AppError::io(path, e))?;
+    if !metadata.is_file() {
+        return Err(config_error("expected a regular configuration file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o7777 != 0o600
+        {
+            return Err(config_error(
+                "configuration file must be private and manager-owned",
+            ));
+        }
+    }
+    Ok(metadata)
+}
+
+fn create_environment_file(config: &Path) -> Result<(), AppError> {
+    let path = config.join("service.env");
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&path).map_err(|e| AppError::io(&path, e))?;
+    file.sync_all().map_err(|e| AppError::io(&path, e))?;
+    sync_directory(config)
+}
+
+#[cfg(unix)]
+fn service_owner(manifest: &crate::manifest::AppManifest) -> Result<(u32, u32), AppError> {
     let service_user = manifest.services.first().and_then(|service| {
         service
             .properties
@@ -2476,36 +2582,76 @@ fn prepare_mutable_directories(
     });
     let service_user =
         service_user.or_else(|| (!manifest.services.is_empty()).then_some("rongos-agent"));
-    if let Some(user) = service_user {
+    let manager = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+    let Some(user) = service_user else {
+        return Ok(manager);
+    };
+    let user = std::ffi::CString::new(user).map_err(|_| config_error("invalid account"))?;
+    let mut storage = vec![0u8; 16384];
+    let mut passwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result = std::ptr::null_mut();
+    // getpwnam_r writes the caller's passwd buffer; copy only the numeric IDs.
+    let status = unsafe {
+        libc::getpwnam_r(
+            user.as_ptr(),
+            passwd.as_mut_ptr(),
+            storage.as_mut_ptr().cast(),
+            storage.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return Err(config_error("service account is not provisioned"));
+    }
+    let passwd = unsafe { passwd.assume_init() };
+    if passwd.pw_uid == 0 || passwd.pw_uid == manager.0 {
+        return Err(config_error(
+            "service identity must differ from the manager and root",
+        ));
+    }
+    Ok((passwd.pw_uid, passwd.pw_gid))
+}
+
+fn prepare_mutable_directories(
+    paths: &AppPaths,
+    manifest: &crate::manifest::AppManifest,
+    journal: &InstallJournal,
+) -> Result<(), AppError> {
+    #[cfg(unix)]
+    let owner = service_owner(manifest)?;
+    #[cfg(not(unix))]
+    if !manifest.services.is_empty() {
+        return Err(config_error("service ownership is unavailable"));
+    }
+    for (key, path) in mutable_directories(paths) {
+        let mut expected = DirectoryMetadata::capture(path)?;
         #[cfg(unix)]
         {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-            let user = CString::new(user).map_err(|_| AppError::InvalidField {
-                field: "service.user".to_string(),
-                reason: "service account contains a NUL byte".to_string(),
-            })?;
-            let passwd = unsafe { libc::getpwnam(user.as_ptr()) };
-            if passwd.is_null() {
-                return Err(AppError::InvalidField {
-                    field: "service.user".to_string(),
-                    reason: "service account is not provisioned".to_string(),
-                });
-            }
-            let uid = unsafe { (*passwd).pw_uid };
-            let gid = unsafe { (*passwd).pw_gid };
-            for path in paths {
-                let bytes = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-                    AppError::InvalidField {
-                        field: "mutable_path".to_string(),
-                        reason: "path contains a NUL byte".to_string(),
-                    }
-                })?;
-                if unsafe { libc::chown(bytes.as_ptr(), uid, gid) } != 0 {
-                    return Err(AppError::io(path, std::io::Error::last_os_error()));
+            if let Some(saved) = journal
+                .original_metadata
+                .get(key)
+                .or_else(|| journal.created_metadata.get(key))
+            {
+                if (saved.dev, saved.ino) != (expected.dev, expected.ino) {
+                    return Err(config_error(
+                        "refusing to change a replaced application directory",
+                    ));
                 }
             }
+            // Only data/cache/log/runtime are service-writable. The manager
+            // owns config, generated units and EnvironmentFile throughout.
+            if key != "config" {
+                (expected.uid, expected.gid) = owner;
+            } else if expected.uid != unsafe { libc::geteuid() } {
+                return Err(config_error("config directory is not manager-owned"));
+            }
+            expected.mode = 0o700;
         }
+        #[cfg(not(unix))]
+        {
+            expected.readonly = false;
+        }
+        expected.restore(path)?;
     }
     Ok(())
 }
@@ -2772,6 +2918,31 @@ mod tests {
         )
         .unwrap();
         (root, input)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_restore_syncs_after_chmod_and_retries_sync_errors() {
+        use std::os::unix::fs::MetadataExt;
+        let (root, _) = source_bundle();
+        let mut expected = DirectoryMetadata::capture(&root).unwrap();
+        expected.mode = 0o700;
+        let error = expected
+            .restore_with_sync(&root, |dir| {
+                assert_eq!(dir.metadata()?.mode() & 0o7777, 0o700);
+                Err(std::io::Error::other("injected directory sync failure"))
+            })
+            .unwrap_err();
+        assert!(matches!(error, AppError::Io { .. }));
+        let retried = std::cell::Cell::new(false);
+        expected
+            .restore_with_sync(&root, |dir| {
+                retried.set(true);
+                dir.sync_all()
+            })
+            .unwrap();
+        assert!(retried.get());
+        remove_path(&root).unwrap();
     }
 
     #[cfg(unix)]

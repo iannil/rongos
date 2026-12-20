@@ -539,6 +539,11 @@ fn committed_install_retains_backup_until_generated_config_matches() {
     assert_eq!(fs::read(backup.join("previous.service")).unwrap(), b"keep");
     assert!(journal.is_file());
     fs::create_dir(&generated).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&generated, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     fs::write(generated.join("unexpected.service"), b"extra").unwrap();
     assert!(lifecycle.list().is_err());
     assert!(backup.exists() && journal.exists());
@@ -717,6 +722,17 @@ fn doctor_rejects_missing_extra_and_altered_generated_units_before_health() {
     assert!(lifecycle.doctor(&record.app_id).is_err());
     fs::create_dir(&dir).unwrap();
     fs::write(&unit, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&unit, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(lifecycle.doctor(&record.app_id).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&unit, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(lifecycle.doctor(&record.app_id).is_err());
+        fs::set_permissions(&unit, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     fs::write(dir.join("extra.service"), b"unexpected").unwrap();
     assert!(lifecycle.doctor(&record.app_id).is_err());
     assert!(!health.exists());

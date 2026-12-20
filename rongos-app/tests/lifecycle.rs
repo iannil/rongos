@@ -791,6 +791,11 @@ fn failed_install_does_not_chmod_preexisting_directories() {
     }
     let before = snapshot();
     fs::write(record.config_path.join("service.env"), b"keep").unwrap();
+    fs::set_permissions(
+        record.config_path.join("service.env"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     assert!(lifecycle.install(&record.app_id).is_err());
     assert_eq!(snapshot(), before);
     assert_eq!(lifecycle.record(&record.app_id).unwrap(), record);
@@ -1453,5 +1458,105 @@ fn verification_rejects_undeclared_special_files_even_after_open() {
     assert!(opened.verify(std::env::consts::ARCH).is_err());
     assert!(app.verify_path(&source).is_err());
     drop(listener);
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn manager_controls_private_service_env_and_preserves_its_contents() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = root("manager-env");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let env = record.config_path.join("service.env");
+    let metadata = fs::symlink_metadata(&env).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(
+        fs::metadata(&record.config_path).unwrap().uid(),
+        metadata.uid()
+    );
+    fs::write(&env, b"ADMIN_SETTING=keep").unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    assert_eq!(fs::read(&env).unwrap(), b"ADMIN_SETTING=keep");
+    fs::set_permissions(&env, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(lifecycle.enable(&record.app_id).is_err());
+    assert!(lifecycle.doctor(&record.app_id).is_err());
+    assert!(!lifecycle.record(&record.app_id).unwrap().enabled);
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn service_env_symlinks_are_rejected_before_install_and_activation() {
+    use std::os::unix::fs::symlink;
+    let root = root("env-link");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    fs::create_dir_all(&record.config_path).unwrap();
+    let target = root.join("outside");
+    fs::write(&target, b"untouched").unwrap();
+    let env = record.config_path.join("service.env");
+    symlink(&target, &env).unwrap();
+    assert!(lifecycle.install(&record.app_id).is_err());
+    assert!(env.is_symlink());
+    fs::remove_file(&env).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    fs::remove_file(&env).unwrap();
+    symlink(&target, &env).unwrap();
+    assert!(lifecycle.enable(&record.app_id).is_err());
+    assert!(lifecycle.doctor(&record.app_id).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"untouched");
+    fs::remove_file(&env).unwrap();
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_install_rechecks_private_modes_and_keeps_journal_on_unsafe_env() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    let root = root("committed-owner");
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let journal = root.join(format!(
+        "Applications/.rongos-transactions/install-{}.json",
+        record.app_id
+    ));
+    let backup = record.config_path.join(".generated.previous");
+    fs::create_dir(&backup).unwrap();
+    fs::write(&journal,serde_json::json!({"record":&record,"phase":"config_switched",
+        "config_path":record.config_path.join(".generated"),"config_backup":&backup,"config_had_previous":true
+    }).to_string()).unwrap();
+    let env = record.config_path.join("service.env");
+    if env.exists() {
+        fs::remove_file(&env).unwrap();
+    }
+    symlink(root.join("missing"), &env).unwrap();
+    fs::set_permissions(&record.data_path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(lifecycle.list().is_err());
+    assert!(journal.exists() && backup.exists());
+    fs::remove_file(&env).unwrap();
+    fs::write(&env, b"ADMIN_SETTING=keep").unwrap();
+    fs::set_permissions(&env, fs::Permissions::from_mode(0o600)).unwrap();
+    lifecycle.list().unwrap();
+    for path in [
+        &record.data_path,
+        &record.config_path,
+        &record.cache_path,
+        &record.log_path,
+        &record.runtime_path,
+    ] {
+        let metadata = fs::metadata(path).unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    }
+    assert!(!journal.exists() && !backup.exists());
+    assert_eq!(fs::read(env).unwrap(), b"ADMIN_SETTING=keep");
+    make_writable(&root);
     cleanup(&root);
 }
