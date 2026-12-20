@@ -72,6 +72,20 @@ pub enum AppError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("application {app_id} is not installed")]
+    NotInstalled { app_id: String },
+    #[error("application {app_id} must be enabled before launch")]
+    NotEnabled { app_id: String },
+    #[error("application {app_id} health check failed for version {version}")]
+    HealthCheckFailed {
+        app_id: String,
+        version: String,
+        diagnostics: PathBuf,
+    },
+    #[error("application {app_id} has no previous version to roll back to")]
+    NoRollbackVersion { app_id: String },
+    #[error("invalid lifecycle state for application {app_id}: {state}")]
+    InvalidLifecycleState { app_id: String, state: String },
 }
 
 impl AppError {
