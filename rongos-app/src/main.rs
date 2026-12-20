@@ -86,12 +86,14 @@ fn run(args: Vec<String>) -> i32 {
         };
     }
     let known_context = match command {
-        "register" | "upgrade" => Bundle::open(&PathBuf::from(argument)).ok().map(|bundle| {
-            (
-                bundle.manifest().id.clone(),
-                bundle.manifest().version.clone(),
-            )
-        }),
+        "register" | "upgrade" | "verify" => {
+            Bundle::open(&PathBuf::from(argument)).ok().map(|bundle| {
+                (
+                    bundle.manifest().id.clone(),
+                    bundle.manifest().version.clone(),
+                )
+            })
+        }
         _ => lifecycle
             .record(argument)
             .ok()
@@ -102,8 +104,20 @@ fn run(args: Vec<String>) -> i32 {
             .register(&PathBuf::from(argument))
             .map(|record| (record.app_id, record.version)),
         "verify" => lifecycle
-            .verify(argument)
+            .verify_path(&PathBuf::from(argument))
             .map(|bundle| (bundle.manifest.id, bundle.manifest.version)),
+        "install" if argument.ends_with(".app") => lifecycle
+            .register(&PathBuf::from(argument))
+            .and_then(|record| {
+                lifecycle
+                    .install(&record.app_id)
+                    .map(|_| (record.app_id, record.version))
+            }),
+        "install" if argument.ends_with(".rapp") => Err(AppError::InvalidField {
+            field: "bundle_path".to_string(),
+            reason: "RAPP extraction is outside Task 4 and must be performed before install"
+                .to_string(),
+        }),
         "install" => lifecycle.record(argument).and_then(|record| {
             lifecycle
                 .install(argument)

@@ -51,6 +51,7 @@ struct InstallJournal {
     config_path: PathBuf,
     config_backup: PathBuf,
     config_had_previous: bool,
+    phase: String,
 }
 
 #[derive(Clone, Debug)]
@@ -155,9 +156,13 @@ impl Lifecycle {
         Ok(record)
     }
 
+    pub fn verify_path(&self, bundle_path: &Path) -> Result<VerifiedBundle, AppError> {
+        Bundle::open(bundle_path)?.verify(&self.host_arch)
+    }
+
     pub fn verify(&self, app_id: &str) -> Result<VerifiedBundle, AppError> {
         let record = self.record(app_id)?;
-        Bundle::open(&record.bundle_path)?.verify(&self.host_arch)
+        self.verify_path(&record.bundle_path)
     }
 
     pub fn install(&self, app_id: &str) -> Result<(), AppError> {
@@ -204,11 +209,12 @@ impl Lifecycle {
         if let Some(parent) = journal_path.parent() {
             fs::create_dir_all(parent).map_err(|source| AppError::io(parent, source))?;
         }
-        let install_journal = InstallJournal {
+        let mut install_journal = InstallJournal {
             record: record.clone(),
             config_path: paths.config.clone(),
             config_backup: config_backup.clone(),
             config_had_previous: had_config,
+            phase: "prepared".to_string(),
         };
         let journal_bytes =
             serde_json::to_vec(&install_journal).map_err(|source| AppError::RegistrySerialize {
@@ -220,13 +226,33 @@ impl Lifecycle {
             fs::rename(&paths.config, &config_backup)
                 .map_err(|source| AppError::io(&paths.config, source))?;
         }
+        install_journal.phase = "backup_created".to_string();
+        write_durable(
+            &journal_path,
+            &serde_json::to_vec(&install_journal).map_err(|source| {
+                AppError::RegistrySerialize {
+                    path: journal_path.clone(),
+                    source,
+                }
+            })?,
+        )?;
         if let Err(error) = fs::rename(&staged_config, &paths.config)
             .map_err(|source| AppError::io(&paths.config, source))
         {
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             cleanup_new_directories(&created);
             return Err(error);
         }
+        install_journal.phase = "config_switched".to_string();
+        write_durable(
+            &journal_path,
+            &serde_json::to_vec(&install_journal).map_err(|source| {
+                AppError::RegistrySerialize {
+                    path: journal_path.clone(),
+                    source,
+                }
+            })?,
+        )?;
         let mut registry = AppRegistry::load(&self.registry_path())?;
         let current = registry
             .apps
@@ -238,7 +264,7 @@ impl Lifecycle {
         current.updated_at = now();
         if let Err(error) = registry.save_atomic(&self.registry_path()) {
             remove_path(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             cleanup_new_directories(&created);
             return Err(error);
         }
@@ -260,7 +286,7 @@ impl Lifecycle {
         }
         let _ =
             verified_signature_status(verified.manifest.signature.as_ref(), &verified.executable)?;
-        authorize_enabled_capabilities(&record, &verified.manifest)?;
+        authorize_enabled_capabilities(&self.root, &record, &verified.manifest)?;
         self.update_state(app_id, true, "enabled")
     }
 
@@ -367,13 +393,6 @@ impl Lifecycle {
             }
         };
         registry.apps.remove(app_id);
-        if let Err(error) = registry.save_atomic(&self.registry_path()) {
-            let restore_error = restore_moved(&moved).err();
-            if restore_error.is_none() {
-                let _ = remove_path(&transaction);
-            }
-            return Err(restore_error.unwrap_or(error));
-        }
         let committed_journal = serde_json::to_vec(&RemovalJournal {
             record: record.clone(),
             phase: "committed".to_string(),
@@ -383,6 +402,9 @@ impl Lifecycle {
             source,
         })?;
         write_durable(&journal, &committed_journal)?;
+        if let Err(error) = registry.save_atomic(&self.registry_path()) {
+            return Err(error);
+        }
         if let Err(cleanup_error) = remove_path(&transaction) {
             return Err(cleanup_error);
         }
@@ -443,7 +465,7 @@ impl Lifecycle {
         if let Err(error) = fs::rename(&staged_config, &paths.config)
             .map_err(|source| AppError::io(&paths.config, source))
         {
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
 
@@ -468,14 +490,14 @@ impl Lifecycle {
         write_durable(&journal_path, &journal_bytes)?;
         if let Err(error) = remove_path(&old_archive) {
             remove_path(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
         if let Err(error) = fs::rename(&paths.bundle, &old_archive)
             .map_err(|source| AppError::io(&paths.bundle, source))
         {
             remove_path(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
         let staged = paths
@@ -485,7 +507,7 @@ impl Lifecycle {
         if let Err(error) = copy_tree(&incoming_archive, &staged) {
             let _ = fs::rename(&old_archive, &paths.bundle);
             remove_path(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
         if let Err(error) =
@@ -494,7 +516,7 @@ impl Lifecycle {
             remove_path(&staged)?;
             let _ = fs::rename(&old_archive, &paths.bundle);
             remove_path(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
 
@@ -504,7 +526,7 @@ impl Lifecycle {
                 remove_path(&paths.bundle)?;
                 let _ = fs::rename(&old_archive, &paths.bundle);
                 remove_path(&paths.config)?;
-                restore_config(&paths.config, &config_backup, had_config);
+                restore_config(&paths.config, &config_backup, had_config)?;
                 return Err(error);
             }
         };
@@ -514,7 +536,7 @@ impl Lifecycle {
                 remove_path(&paths.bundle)?;
                 let _ = fs::rename(&old_archive, &paths.bundle);
                 remove_path(&paths.config)?;
-                restore_config(&paths.config, &config_backup, had_config);
+                restore_config(&paths.config, &config_backup, had_config)?;
                 return Err(AppError::UnknownApp {
                     app_id: app_id.clone(),
                 });
@@ -529,7 +551,7 @@ impl Lifecycle {
             remove_path(&paths.bundle)?;
             let _ = fs::rename(&old_archive, &paths.bundle);
             remove_path(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
         remove_path(&config_backup)?;
@@ -604,7 +626,7 @@ impl Lifecycle {
         if let Err(error) = fs::rename(&staged_config, &paths.config)
             .map_err(|source| AppError::io(&paths.config, source))
         {
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             remove_path(&journal_path)?;
             return Err(error);
         }
@@ -618,7 +640,7 @@ impl Lifecycle {
         if let Err(error) = copy_tree(&previous.1, &staged) {
             let _ = fs::rename(&current_archive, &current.bundle_path);
             remove_path(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
         if let Err(error) = fs::rename(&staged, &current.bundle_path)
@@ -627,7 +649,7 @@ impl Lifecycle {
             remove_path(&staged)?;
             let _ = fs::rename(&current_archive, &current.bundle_path);
             remove_path(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
         let mut registry = match AppRegistry::load(&self.registry_path()) {
@@ -656,7 +678,7 @@ impl Lifecycle {
             remove_path(&current.bundle_path)?;
             let _ = fs::rename(&current_archive, &current.bundle_path);
             remove_path(&paths.config)?;
-            restore_config(&paths.config, &config_backup, had_config);
+            restore_config(&paths.config, &config_backup, had_config)?;
             return Err(error);
         }
         remove_path(&config_backup)?;
@@ -717,6 +739,7 @@ impl Lifecycle {
                     source,
                 })?;
             if journal_state.phase == "committed" {
+                registry.apps.remove(app_id);
                 remove_path(&path)?;
                 recovered = true;
                 continue;
@@ -769,12 +792,12 @@ impl Lifecycle {
                 .is_some_and(|record| record.service_state == "installed");
             if installed {
                 remove_path(&journal.config_backup)?;
-            } else {
+            } else if journal.phase != "prepared" || journal.config_backup.exists() {
                 restore_config(
                     &journal.config_path,
                     &journal.config_backup,
                     journal.config_had_previous,
-                );
+                )?;
             }
             remove_path(&path)?;
             changed = true;
@@ -893,14 +916,23 @@ fn validate_declared_capabilities(manifest: &crate::manifest::AppManifest) -> Re
 }
 
 fn authorize_enabled_capabilities(
+    root: &Path,
     record: &AppRecord,
     manifest: &crate::manifest::AppManifest,
 ) -> Result<(), AppError> {
     let policy = CapabilityPolicy::from_manifest(manifest)?;
-    let approvals = load_approvals(record)?;
+    let approvals = load_approvals(root, &record.app_id)?;
     for grant in &manifest.capabilities {
         let context = match grant.authorization {
-            CapabilityAuthorization::Automatic => ApprovalContext::automatic_approved(),
+            CapabilityAuthorization::Automatic => {
+                if !approvals.contains(grant.name.as_str()) {
+                    return Err(AppError::CapabilityApprovalRequired {
+                        capability: grant.name.to_string(),
+                        level: "automatic".to_string(),
+                    });
+                }
+                ApprovalContext::automatic_approved()
+            }
             CapabilityAuthorization::AdminApproval => {
                 if !approvals.contains(grant.name.as_str()) {
                     return Err(AppError::CapabilityApprovalRequired {
@@ -939,8 +971,13 @@ fn authorize_enabled_capabilities(
     Ok(())
 }
 
-fn load_approvals(record: &AppRecord) -> Result<std::collections::BTreeSet<String>, AppError> {
-    let path = record.config_path.join("approvals.json");
+fn load_approvals(
+    root: &Path,
+    app_id: &str,
+) -> Result<std::collections::BTreeSet<String>, AppError> {
+    let path = root
+        .join("etc/rongos/app-approvals")
+        .join(format!("{app_id}.json"));
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|source| AppError::RegistryParse { path, source }),
@@ -989,11 +1026,12 @@ fn stage_service_config(
     Ok(staged)
 }
 
-fn restore_config(config: &Path, backup: &Path, had_config: bool) {
-    let _ = remove_path(config);
+fn restore_config(config: &Path, backup: &Path, had_config: bool) -> Result<(), AppError> {
+    remove_path(config)?;
     if had_config {
-        let _ = fs::rename(backup, config);
+        fs::rename(backup, config).map_err(|source| AppError::io(config, source))?;
     }
+    Ok(())
 }
 
 fn health_check_at(

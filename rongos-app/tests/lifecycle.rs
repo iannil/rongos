@@ -432,6 +432,7 @@ fn install_journal_recovers_config_before_registry_switch() {
             "config_path": &record.config_path,
             "config_backup": &backup,
             "config_had_previous": true,
+            "phase": "backup_created",
         }))
         .unwrap(),
     )
