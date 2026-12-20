@@ -651,6 +651,37 @@ impl Lifecycle {
         self.update_state(app_id, true, "enabled")
     }
 
+    /// Check one protected operation. The trusted caller supplies its current
+    /// context; neither user confirmation nor sandbox membership is persisted.
+    pub fn authorize_operation(
+        &self,
+        app_id: &str,
+        capability: &str,
+        context: ApprovalContext,
+    ) -> Result<(), AppError> {
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        let record = self.record_locked(&tx, app_id)?;
+        ensure_installed(&record)?;
+        if !record.enabled {
+            return Err(AppError::NotEnabled {
+                app_id: app_id.into(),
+            });
+        }
+        let verified = self.verify_record(&record)?;
+        let manifest = &verified.manifest;
+        authorize_enabled_capabilities(&self.root, &record, manifest)?;
+        let policy = CapabilityPolicy::from_manifest(manifest)?;
+        let name = CapabilityName::parse(capability)?;
+        if CapabilityPolicy::automatic_allowed(&name)
+            && manifest.capabilities.iter().any(|grant| {
+                grant.name == name && grant.authorization == CapabilityAuthorization::Automatic
+            })
+        {
+            return policy.authorize(capability, ApprovalContext::automatic_approved());
+        }
+        policy.authorize(capability, context)
+    }
+
     pub fn disable(&self, app_id: &str) -> Result<(), AppError> {
         self.update_state(app_id, false, "disabled")
     }
@@ -1736,7 +1767,6 @@ impl Lifecycle {
             self.validate_committed_config(current)?;
             // Publish proof of prior activation only after the registry commits.
             revalidate_registration_bundle(&journal.old_archive, old, &self.host_arch)?;
-            make_tree_read_only(&journal.old_archive)?;
             commit_archive(&journal.old_archive, &old.digest)?;
             if let Some(archive) = &journal.incoming_archive {
                 revalidate_registration_bundle(archive, current, &self.host_arch)?;
@@ -1847,11 +1877,14 @@ fn authorize_enabled_capabilities(
                 ApprovalContext::via_gateway()
             }
             CapabilityAuthorization::ReadOnly => ApprovalContext::default(),
+            // The bound manifest persists these requests, not a permanent
+            // confirmation or sandbox assertion. Network access is a static
+            // unit permission, so it cannot be deferred to an operation.
             CapabilityAuthorization::UserConfirmation | CapabilityAuthorization::SandboxOnly => {
-                return Err(AppError::CapabilityApprovalRequired {
-                    capability: grant.name.to_string(),
-                    level: format!("{:?}", grant.authorization).to_ascii_lowercase(),
-                });
+                if matches!(grant.name.as_str(), "network.external" | "network.gateway") {
+                    policy.authorize(grant.name.as_str(), ApprovalContext::default())?;
+                }
+                continue;
             }
             CapabilityAuthorization::Required
             | CapabilityAuthorization::Optional
@@ -2166,6 +2199,8 @@ fn reject_existing_archive(archive: &Path) -> Result<(), AppError> {
 }
 
 fn commit_archive(path: &Path, digest: &str) -> Result<(), AppError> {
+    make_tree_read_only(path)?;
+    verify_installed_modes(path)?;
     write_durable(&path.with_extension("committed"), digest.as_bytes())?;
     remove_durable(&path.with_extension("failed"))
 }
@@ -2533,10 +2568,30 @@ fn verify_installed_modes(path: &Path) -> Result<(), AppError> {
 }
 
 fn make_tree_read_only(root: &Path) -> Result<(), AppError> {
+    seal_tree(root, &sync_bundle_entry)
+}
+
+fn sync_bundle_entry(path: &Path) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .and_then(|entry| entry.sync_all())
+            .map_err(|error| AppError::io(path, error))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn seal_tree(root: &Path, sync: &impl Fn(&Path) -> Result<(), AppError>) -> Result<(), AppError> {
     let metadata = fs::symlink_metadata(root).map_err(|source| AppError::io(root, source))?;
-    if metadata.file_type().is_symlink() {
+    if !metadata.is_dir() && !metadata.is_file() {
         return Err(AppError::UnsafePath {
-            field: "Bundle".to_string(),
+            field: "Bundle".into(),
             path: root.to_string_lossy().into_owned(),
         });
     }
@@ -2544,9 +2599,7 @@ fn make_tree_read_only(root: &Path) -> Result<(), AppError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(if metadata.is_dir() {
-            0o555
-        } else if permissions.mode() & 0o111 != 0 {
+        permissions.set_mode(if metadata.is_dir() || permissions.mode() & 0o111 != 0 {
             0o555
         } else {
             0o444
@@ -2557,10 +2610,13 @@ fn make_tree_read_only(root: &Path) -> Result<(), AppError> {
     fs::set_permissions(root, permissions).map_err(|source| AppError::io(root, source))?;
     if metadata.is_dir() {
         for entry in fs::read_dir(root).map_err(|source| AppError::io(root, source))? {
-            make_tree_read_only(&entry.map_err(|source| AppError::io(root, source))?.path())?;
+            let child = entry.map_err(|source| AppError::io(root, source))?;
+            seal_tree(&child.path(), sync)?;
         }
     }
-    Ok(())
+    // A parent-directory sync cannot substitute for syncing file mode changes.
+    // Finish children before publishing their directory, including on replay.
+    sync(root)
 }
 
 fn revalidate_registration_bundle(
@@ -2716,6 +2772,56 @@ mod tests {
         )
         .unwrap();
         (root, input)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seal_syncs_normalized_files_before_directories_and_propagates_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, input) = source_bundle();
+        let synced = std::cell::RefCell::new(Vec::new());
+        seal_tree(&input, &|path| {
+            let mode = fs::symlink_metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o222, 0);
+            sync_bundle_entry(path)?;
+            synced.borrow_mut().push(path.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        let synced = synced.into_inner();
+        assert_eq!(synced.len(), 5);
+        for path in &synced {
+            if path != &input {
+                let index = |entry: &Path| synced.iter().position(|p| p == entry).unwrap();
+                assert!(index(path) < index(path.parent().unwrap()));
+            }
+        }
+        verify_installed_modes(&input).unwrap();
+        let result = seal_tree(&input, &|path| {
+            if path.ends_with("Contents/MacOS/app") {
+                return Err(AppError::io(path, std::io::Error::other("sync failed")));
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(result,Err(AppError::Io {path,..}) if path.ends_with("Contents/MacOS/app"))
+        );
+        remove_path(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integrity_check_rejects_special_files_before_writing_success() {
+        use std::os::unix::ffi::OsStrExt;
+        let (root, input) = source_bundle();
+        let mut manifest = Bundle::open(&input).unwrap().manifest().clone();
+        manifest.health_check = Some("bundle_integrity".into());
+        let fifo =
+            std::ffi::CString::new(input.join("Contents/pipe").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(health_check_at(&input, &manifest, &root, "1.0.0", "aarch64").is_err());
+        assert!(!root.join("health-1.0.0.log").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

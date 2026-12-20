@@ -1384,3 +1384,74 @@ fn cli_recovery_waits_for_the_app_lock_before_quarantining_an_incoming_copy() {
     make_writable(&root);
     cleanup(&root);
 }
+
+#[test]
+fn enable_defers_contextual_requests_without_persisting_runtime_authority() {
+    use rongos_app::capability::ApprovalContext;
+    let root = root("operation-approval");
+    let source = bundle(&root, "1.0.0", None);
+    add_manifest_fields(
+        &source,
+        r#"<key>RongOSCapabilities</key><array>
+        <dict><key>name</key><string>artifact.publish</string><key>authorization</key><string>user_confirmation</string></dict>
+        <dict><key>name</key><string>agent.observe</string><key>authorization</key><string>sandbox_only</string></dict>
+    </array>"#,
+    );
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&source).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    lifecycle.enable(&record.app_id).unwrap();
+    let reopened = Lifecycle::new(&root);
+    assert!(reopened.record(&record.app_id).unwrap().enabled);
+    let authorize =
+        |name: &str, context| reopened.authorize_operation(&record.app_id, name, context);
+    for (name, allowed, wrong) in [
+        (
+            "artifact.publish",
+            ApprovalContext::user_confirmed(),
+            ApprovalContext::sandboxed(),
+        ),
+        (
+            "agent.observe",
+            ApprovalContext::sandboxed(),
+            ApprovalContext::user_confirmed(),
+        ),
+    ] {
+        assert!(authorize(name, ApprovalContext::default()).is_err());
+        assert!(authorize(name, wrong).is_err());
+        authorize(name, allowed).unwrap();
+        assert!(authorize(name, ApprovalContext::default()).is_err());
+    }
+    reopened.disable(&record.app_id).unwrap();
+    assert!(matches!(
+        authorize("artifact.publish", ApprovalContext::user_confirmed()),
+        Err(rongos_app::AppError::NotEnabled { .. })
+    ));
+    assert!(!root.join("etc/rongos/app-approvals").exists());
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn verification_rejects_undeclared_special_files_even_after_open() {
+    use std::os::unix::{ffi::OsStrExt, net::UnixListener};
+    let root = root("special");
+    let source = bundle(&root, "1.0.0", Some("bundle_integrity"));
+    let opened = rongos_app::Bundle::open(&source).unwrap();
+    let app = Lifecycle::new(&root);
+    let special = source.join("Contents/extra");
+    let fifo = std::ffi::CString::new(special.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(opened.verify(std::env::consts::ARCH).is_err());
+    assert!(app.verify_path(&source).is_err());
+    fs::remove_file(&special).unwrap();
+    // A shorter socket path fits the platform's sockaddr_un limit.
+    let socket = root.join("sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::rename(socket, &special).unwrap();
+    assert!(opened.verify(std::env::consts::ARCH).is_err());
+    assert!(app.verify_path(&source).is_err());
+    drop(listener);
+    cleanup(&root);
+}

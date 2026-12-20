@@ -61,12 +61,14 @@ impl Bundle {
 
     pub fn content_digest(&self) -> Result<String, AppError> {
         let mut files = Vec::new();
-        collect_regular_files(&self.root, &self.root, &mut files)?;
-        files.sort_by(|left, right| left.0.cmp(&right.0));
+        visit_regular_files(&self.root, &mut |file| files.push(file))?;
+        files.sort_unstable_by(|a, b| digest_path_bytes(a).cmp(digest_path_bytes(b)));
         let mut hasher = Sha256::new();
-        for (relative, bytes) in files {
-            hasher.update(relative.as_bytes());
+        for file in files {
+            let relative = file.strip_prefix(&self.root).expect("visited Bundle child");
+            hasher.update(digest_path_bytes(relative));
             hasher.update([0]);
+            let bytes = fs::read(&file).map_err(|source| AppError::io(&file, source))?;
             hasher.update(bytes);
             hasher.update([0]);
         }
@@ -160,56 +162,45 @@ impl Bundle {
     }
 }
 
-fn collect_regular_files(
-    root: &Path,
-    current: &Path,
-    files: &mut Vec<(String, Vec<u8>)>,
-) -> Result<(), AppError> {
-    for entry in fs::read_dir(current).map_err(|source| AppError::io(current, source))? {
-        let entry = entry.map_err(|source| AppError::io(current, source))?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path).map_err(|source| AppError::io(&path, source))?;
-        if metadata.file_type().is_symlink() {
-            return Err(AppError::UnsafePath {
-                field: "Bundle".to_string(),
-                path: path.to_string_lossy().into_owned(),
-            });
-        }
-        if metadata.is_dir() {
-            collect_regular_files(root, &path, files)?;
-        } else if metadata.is_file() {
-            let relative = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            files.push((
-                relative,
-                fs::read(&path).map_err(|source| AppError::io(&path, source))?,
-            ));
-        } else {
-            return Err(AppError::InvalidField {
-                field: "Bundle".to_string(),
-                reason: "Bundle contains a special file".to_string(),
-            });
-        }
+// Unix paths are byte strings. A lossy UTF-8 conversion can merge distinct
+// filenames. Preserve the same byte ordering for existing UTF-8 Bundles.
+fn digest_path_bytes(path: &Path) -> &[u8] {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes()
     }
-    Ok(())
+    #[cfg(not(unix))]
+    path.as_os_str().as_encoded_bytes()
 }
 
 fn validate_bundle_tree(root: &Path) -> Result<(), AppError> {
+    visit_regular_files(root, &mut |_| {})
+}
+
+fn visit_regular_files(root: &Path, visit: &mut impl FnMut(PathBuf)) -> Result<(), AppError> {
+    let metadata = fs::symlink_metadata(root).map_err(|source| AppError::io(root, source))?;
+    if !metadata.is_dir() {
+        return Err(AppError::NotDirectory(root.to_owned()));
+    }
     for entry in fs::read_dir(root).map_err(|source| AppError::io(root, source))? {
         let entry = entry.map_err(|source| AppError::io(root, source))?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path).map_err(|source| AppError::io(&path, source))?;
-        if metadata.file_type().is_symlink() {
+        if metadata.is_dir() {
+            visit_regular_files(&path, visit)?;
+        } else if metadata.is_file() {
+            visit(path);
+        } else if metadata.file_type().is_symlink() {
             return Err(AppError::UnsafePath {
-                field: "Bundle".to_string(),
+                field: "Bundle".into(),
                 path: path.to_string_lossy().into_owned(),
             });
-        }
-        if metadata.is_dir() {
-            validate_bundle_tree(&path)?;
+        } else {
+            return Err(AppError::InvalidField {
+                field: "Bundle".into(),
+                reason: "Bundle contains a special file".into(),
+            });
         }
     }
     Ok(())
@@ -289,4 +280,22 @@ fn digest_file(path: &Path) -> Result<String, AppError> {
     let bytes = fs::read(path).map_err(|source| AppError::io(path, source))?;
     let digest = Sha256::digest(bytes);
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn different_raw_filenames_never_share_a_digest_key() {
+        let first = std::ffi::OsStr::from_bytes(b"Contents/name-\xff");
+        let second = std::ffi::OsStr::from_bytes(b"Contents/name-\xfe");
+        assert_eq!(first.to_string_lossy(), second.to_string_lossy());
+        assert_ne!(
+            digest_path_bytes(Path::new(first)),
+            digest_path_bytes(Path::new(second))
+        );
+        assert_eq!(digest_path_bytes(Path::new(first)), first.as_bytes());
+    }
 }
