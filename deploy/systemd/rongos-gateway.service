@@ -18,6 +18,7 @@ Environment=RONGOS_GATEWAY_METRICS_ADDR=127.0.0.1:9109
 Environment=RONGOS_GATEWAY_AUDIT_LOG=/var/log/rongos/gateway-audit.jsonl
 Environment=RONGOS_ANTHROPIC_KEY_FILE=/etc/rongos/secrets/anthropic_key
 Environment=RONGOS_LLM_ENV_FILE=/etc/rongos/gateway.env
+Environment=RONGOS_MODEL_TASK_READY=/run/rongos/models/task.ready
 ExecStart=/usr/local/bin/rongos-gateway
 Restart=always
 RestartSec=2

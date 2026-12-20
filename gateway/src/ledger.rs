@@ -401,6 +401,34 @@ fn log_done(aid: Aid, upstream: Upstream, route: Route) {
 
 /// M10:完整并发请求处理本体(支持多轮 messages / tools / model 透传与 tool_calls 返回)
 #[allow(clippy::too_many_arguments)]
+/// 判断本地上游当前是否可用:
+/// - 未配置 local_url -> false
+/// - 设置了 RONGOS_MODEL_TASK_READY 时,仅在就绪文件存在且(若配置了 local_model)内容匹配时为 true,
+///   避免 rongos-model 换档 loading 窗口期把请求打到未就绪的 8902。
+/// - 未设置 RONGOS_MODEL_TASK_READY 时保持兼容,返回 true。
+fn local_available_with_ready_file(cfg: &crate::Config, ready_file: Option<&Path>) -> bool {
+    if cfg.local_url.is_none() {
+        return false;
+    }
+    let Some(path) = ready_file else {
+        return true;
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    match cfg.local_model.as_deref() {
+        Some(want) if !want.is_empty() => content.trim() == want.trim(),
+        _ => true,
+    }
+}
+
+fn local_available(cfg: &crate::Config) -> bool {
+    let ready = std::env::var_os("RONGOS_MODEL_TASK_READY")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    local_available_with_ready_file(cfg, ready.as_deref())
+}
+
 pub fn handle_concurrent_ext(
     ledger: &Arc<Mutex<Ledger>>,
     proc_dir: &Path,
@@ -478,8 +506,8 @@ pub fn handle_concurrent_ext(
                 }
             };
             // ③ 上游调用(完全不持账本锁!)
-            // ③ 选边(线 2):外网未配置等同远端不可用(L2-9)
-            let sides = Sides { remote: cfg.remote_configured, local: cfg.local_url.is_some() };
+            // ③ 选边(线 2):外网未配置等同远端不可用(L2-9);若配了 RONGOS_MODEL_TASK_READY,loading 期间本地视为不可用
+            let sides = Sides { remote: cfg.remote_configured, local: local_available(&cfg) };
             let first = match route::first_attempt(cfg.route, sides) {
                 Ok(u) => u,
                 Err(reason) => {
@@ -652,8 +680,8 @@ where
     // 回调闭包在 call_side 内部创建,调用结束后还要读这个标志,所以用 Cell
     let any_chunk_sent = std::cell::Cell::new(false);
 
-    // ④ 选边(线 2):外网未配置等同远端不可用(L2-9)
-    let sides = Sides { remote: cfg.remote_configured, local: cfg.local_url.is_some() };
+    // ④ 选边(线 2):外网未配置等同远端不可用(L2-9);若配了 RONGOS_MODEL_TASK_READY,loading 期间本地视为不可用
+    let sides = Sides { remote: cfg.remote_configured, local: local_available(&cfg) };
     let first = match route::first_attempt(cfg.route, sides) {
         Ok(u) => u,
         Err(reason) => {
@@ -1191,6 +1219,37 @@ mod tests {
         let recorded = shared.lock().unwrap().accounts.get(&1).and_then(|a| a.upstream.clone());
         std::fs::remove_dir_all(&d).ok();
         (resp, meta, recorded)
+    }
+
+    #[test]
+    fn local_available_honors_optional_task_ready_file() {
+        let d = tmp_dir("task-ready");
+        let ready = d.join("task.ready");
+        let mut c = Config {
+            provider: crate::Provider::OpenAi,
+            upstream_url: "http://remote/v1/chat/completions".into(),
+            api_key: None,
+            model: "m".into(),
+            probe: false,
+            local_url: Some("http://127.0.0.1:8902/v1/chat/completions".into()),
+            local_model: Some("8b".into()),
+            route: Route::LocalFirst,
+            remote_configured: true,
+        };
+        // 未指定就绪文件:保持兼容
+        assert!(local_available_with_ready_file(&c, None));
+        // 文件不存在(loading 中):不可用
+        assert!(!local_available_with_ready_file(&c, Some(&ready)));
+        // 文件仍是旧模型 id(换档瞬间):不可用
+        std::fs::write(&ready, "test\n").unwrap();
+        assert!(!local_available_with_ready_file(&c, Some(&ready)));
+        // 文件与当前激活档一致:可用
+        std::fs::write(&ready, "8b\n").unwrap();
+        assert!(local_available_with_ready_file(&c, Some(&ready)));
+        // 未配置 local_url:始终不可用
+        c.local_url = None;
+        assert!(!local_available_with_ready_file(&c, Some(&ready)));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
