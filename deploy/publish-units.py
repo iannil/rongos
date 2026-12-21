@@ -374,6 +374,8 @@ def apply_entry(entry, stage, masking):
         sync(units)
         return None
     if current is not None and current != old and current != new:
+        if entry['action'] == 'publish' and current[2:] == new[2:]:
+            return current
         return None  # administrator replacement after the journal was written
     if entry['action'] == 'retire' and old != proof:
         return None  # administrator replacement
@@ -395,8 +397,16 @@ def apply_entry(entry, stage, masking):
                 if not os.path.lexists(backup):
                     os.link(saved, backup)
                 require(identity(backup) == old, 'legacy backup changed')
-            os.link(source, dest, follow_symlinks=False)
-    require(identity(dest) == new, 'unexpected publication destination: ' + name)
+            if masking:
+                os.link(source, dest, follow_symlinks=False)
+            else:
+                data = source.read_bytes()
+                with dest.open('xb') as published:
+                    published.write(data)
+                    published.flush()
+                    os.fsync(published.fileno())
+    actual = identity(dest)
+    require(actual is not None and actual[2:] == new[2:], 'unexpected publication destination: ' + name)
     if masking:
         pin = units / (name + '.rongos-mask')
         if not os.path.lexists(pin):
@@ -507,6 +517,8 @@ def finish(tx):
         for e in entries:
             if e['phase'] == 'intended':
                 e['result'] = apply_entry(e, stage, masking)
+                if e['result'] is not None and e['action'] == 'publish':
+                    e['result'] = identity(units / e['unit'])
                 if e['result'] is None and e['action'] == 'publish':
                     # Keep a durable ownership record when an administrator
                     # replaced the destination during the interruption. The
@@ -572,6 +584,10 @@ def main():
     if command == 'preflight-incoming':
         preflight_incoming()
         return
+    if command == 'remove' and compat and not os.path.lexists(inventory):
+        if not any(os.path.lexists(units / name) or os.path.lexists(units / (name + '.rongos-mask'))
+                   for name in wrappers.values()):
+            return
     if command != 'replay':
         tx = plan()
         persist(tx)

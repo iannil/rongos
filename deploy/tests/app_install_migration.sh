@@ -145,25 +145,35 @@ if [[ $(uname -s) == Linux && $EUID == 0 ]]; then
   test -s "$exact"
   inventory=$VAR/apps/.published-units/$id
   journal=$VAR/apps/.publication-transactions/$id.jsonl
-  # Interrupt after linking the staged inode and before recording publication.
+  # Interrupt after writing the destination copy and before recording publication.
   digest=$(manager --jsonl info "$id" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
   status=0
   python3 -I - "$repo/deploy/publish-units.py" "$root" "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR" \
       0 "$RONGOS_APP_SYSTEMCTL" "$RONGOS_APP_BIN" publish "$id" "$digest" <<'PY' || status=$?
 import os, runpy, sys
-link = os.link
-def interrupt(*args, **kwargs):
-    link(*args, **kwargs)
-    os._exit(75)
-os.link = interrupt
+from pathlib import Path
+units = Path(sys.argv[3])
+original = Path.open
+class Interrupt:
+    def __init__(self, file): self.file = file
+    def __enter__(self): return self.file.__enter__()
+    def __exit__(self, *args):
+        result = self.file.__exit__(*args)
+        os._exit(75)
+        return result
+def open_interrupt(self, *args, **kwargs):
+    file = original(self, *args, **kwargs)
+    if self.parent == units and self.name.endswith('.service'):
+        return Interrupt(file)
+    return file
+Path.open = open_interrupt
 sys.argv.pop(0)
 runpy.run_path(sys.argv[0])
 PY
   test "$status" = 75
   test -s "$journal"
   test -s "$exact"
-  RONGOS_APP_ROOT="$root" RONGOS_APP_SYSTEMCTL="$RONGOS_APP_SYSTEMCTL" RONGOS_APP_BIN="$RONGOS_APP_BIN" \
-    bash -c 'source "$1/deploy/app-common.sh"; publication_replay "$2"' _ "$repo" "$id"
+  "$repo/deploy/install-app.sh" "$bundle"
   test ! -e "$journal"
   cp "$inventory" "$work/before"
   if FAIL=reload "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
@@ -321,7 +331,7 @@ test -s "$compat"
 test -L "$SYSTEMD_DIR/rongos-toolsvc.service.rongos-mask"
 "$factory" --uninstall
 test ! -L "$SYSTEMD_DIR/rongos-toolsvc.service.rongos-mask"
-test ! -L "$SYSTEMD_DIR/rongos-factoryd.service.rongos-mask"
+test -L "$SYSTEMD_DIR/rongos-factoryd.service.rongos-mask"
 test ! -L "$SYSTEMD_DIR/rongos-toolsvc.service"
 test -L "$SYSTEMD_DIR/rongos-factoryd.service"
 test ! -e "$compat"

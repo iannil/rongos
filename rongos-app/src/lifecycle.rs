@@ -1309,8 +1309,15 @@ impl Lifecycle {
         journal.persist(&journal_path, "pre_archive")?;
         let result = (|| {
             if let Some(incoming) = incoming {
-                rename_durable(incoming, archive)?;
-                journal.persist(&journal_path, "archived")?;
+                if !artifact_exists(archive)? {
+                    rename_durable(incoming, archive)?;
+                    journal.persist(&journal_path, "archived")?;
+                } else {
+                    if verified_bundle_digest(&Bundle::open(archive)?.verify(&self.host_arch)?)? != expected {
+                        return Err(config_error("existing archive digest mismatch"));
+                    }
+                    journal.persist(&journal_path, "archived")?;
+                }
             }
             let source = self.verify_path(archive)?;
             let (copy, digest) = self.copy_verified(&source, expected, &staged)?;
@@ -1518,6 +1525,8 @@ impl Lifecycle {
                 let path = candidate.path();
                 validate_recovery_artifact(&path, true)?;
                 let marker = path.with_extension("failed");
+                make_tree_read_only(&path)?;
+                verify_installed_modes(&path)?;
                 if artifact_exists(&marker)? {
                     validate_recovery_artifact(&marker, false)?;
                 } else if !artifact_exists(&path.with_extension("committed"))? {
@@ -2582,14 +2591,14 @@ fn reject_existing_archive(
     if artifact_exists(archive)? || artifact_exists(&committed)? {
         if let Some(expected) = expected {
             if !artifact_exists(archive)? && artifact_exists(&committed)? {
-                remove_durable(&committed)?;
-                return Ok(());
+                return Err(AppError::Duplicate {
+                    kind: "version",
+                    name: archive.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                });
             }
             if artifact_exists(archive)?
                 && verified_bundle_digest(&Bundle::open(archive)?.verify(host_arch)?)? == expected.as_str()
             {
-                remove_durable(archive)?;
-                remove_durable(&committed)?;
                 return Ok(());
             }
         }
