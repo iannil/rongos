@@ -14,6 +14,15 @@ event=$(manager --jsonl verify "$bundle") || fail 'Bundle verification failed'
 id=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["app_id"])' <<< "$event")
 [[ $id =~ ^[a-zA-Z0-9_][a-zA-Z0-9._-]*$ && $id != *. ]] || fail 'invalid App ID'
 publication replay "$id"
+if registered "$id" && [[ ! -e $VAR/apps/.published-units/$id ]]; then
+  if [[ -d $ETC/apps/$id/.generated ]]; then
+    digest=$(manager --jsonl info "$id" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
+    publication publish "$id" "$digest"
+  else
+    mkdir -p "$VAR/apps/.published-units"
+    : > "$VAR/apps/.published-units/$id"
+  fi
+fi
 upgraded=0
 if registered "$id"; then
   manager verify "$id" >/dev/null

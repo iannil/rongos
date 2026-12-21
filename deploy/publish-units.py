@@ -374,6 +374,13 @@ def apply_entry(entry, stage, masking):
                 'missing retired unit remains active: ' + name)
         sync(units)
         return None
+    if entry['action'] == 'retire' and current is None:
+        state = inspect(name)
+        require('ActiveState=inactive' in state and
+                ('LoadState=not-found' in state or 'UnitFileState=disabled' in state),
+                'missing retired unit remains active: ' + name)
+        sync(units)
+        return None
     if entry['action'] == 'retire' and proof is not None and current == proof:
         stop(name, True)
         require(identity(dest) == current, 'unit changed while replaying retirement: ' + name)

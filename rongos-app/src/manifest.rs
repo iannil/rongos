@@ -117,6 +117,7 @@ impl AppManifest {
 
 pub(crate) fn validate_version(version: &str) -> Result<(), AppError> {
     if version.is_empty()
+        || version.len() > 96
         || version == "."
         || version == ".."
         || version

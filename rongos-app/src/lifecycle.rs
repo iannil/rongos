@@ -1684,12 +1684,23 @@ impl Lifecycle {
             }
             let journal = path.join("record.json");
             if !artifact_exists(&journal)? {
-                let mut contents = fs::read_dir(&path).map_err(|source| AppError::io(&path, source))?;
-                if contents.next().is_none() {
-                    remove_path(&path)?;
+                let mut clean = true;
+                for child in fs::read_dir(&path).map_err(|source| AppError::io(&path, source))? {
+                    let child = child.map_err(|source| AppError::io(&path, source))?;
+                    let temp = child.file_name().to_str()
+                        .and_then(|name| name.strip_prefix(".record.json.tmp-"))
+                        .and_then(|suffix| suffix.split_once('-'))
+                        .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok());
+                    if temp && child.file_type().map_err(|source| AppError::io(child.path(), source))?.is_file() {
+                        fs::remove_file(child.path()).map_err(|source| AppError::io(child.path(), source))?;
+                    } else {
+                        clean = false;
+                    }
+                }
+                if clean {
+                    fs::remove_dir(&path).map_err(|source| AppError::io(&path, source))?;
                     sync_directory(&applications)?;
                     recovered = true;
-                    continue;
                 }
                 continue;
             }
