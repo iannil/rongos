@@ -66,10 +66,13 @@ for unit in "$generated"/*.service; do
   [[ -f $unit && ! -L $unit && $name =~ ^[a-zA-Z0-9._-]+\.service$ ]] || fail 'invalid generated declaration'
   target=$(unit_name "$id" "$name")
   if [[ -L $SYSTEMD_DIR/$target ]]; then
-    fail "administrator-owned unit mask prevents publication: $target"
+    # A mask or admin link owns the destination. Keep the declaration in the
+    # durable inventory and skip publication; never replace the link.
+    continue
   fi
   if [[ -e $SYSTEMD_DIR/$target ]] && ! printf '%s\n' ${previous[@]+"${previous[@]}"} | grep -Fxq "$target"; then
-    fail "administrator-owned unit prevents publication: $target"
+    # An unowned regular collision is likewise never overwritten.
+    continue
   fi
   mkdir -p "$SYSTEMD_DIR"
   tmp=$(mktemp "$SYSTEMD_DIR/.app-unit.XXXXXX")
@@ -78,7 +81,7 @@ for unit in "$generated"/*.service; do
   # Gate the actual payload too. Only the trusted manager runs in the host namespace.
   digest=$(manager --jsonl info "$id" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
   # Hash and publish the same bytes, even if a version switch races publication.
-  python3 -I - "$unit" "$APP_MANAGER" "$id" "${name%.service}" "$digest" "$compat" > "$tmp" <<'PY'
+  python3 -I - "$unit" "$APP_MANAGER" "$id" "${name%.service}" "$digest" "$compatibility" > "$tmp" <<'PY'
 import hashlib, sys
 from pathlib import Path
 path, manager, app, name, digest, compat = sys.argv[1:]

@@ -2,7 +2,6 @@
 Description=RongOS factory App Bundle compatibility service
 Documentation=https://github.com/zhurong/rongos
 Requires=rongos-app-org.rongos.factory-factoryd.service
-PartOf=rongos-app-org.rongos.factory-factoryd.service
 After=rongos-agentd.service rongos-gateway.service rongos-app-org.rongos.factory-factoryd.service
 
 [Service]

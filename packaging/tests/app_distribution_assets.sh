@@ -207,7 +207,7 @@ EOF
     service=toolsvc
     if [[ $id == "$fac" ]]; then service=factoryd; fi
     unit=$units/rongos-app-$id-$service.service
-    grep -Fq "PartOf=rongos-app-$id-$service.service" "$unit"
+    if [[ $id == "$fac" ]]; then grep -Fq 'PartOf=rongos-factoryd.service' "$unit"; else grep -Fq 'PartOf=rongos-toolsvc.service' "$unit"; fi
     grep -Fq "ExecStartPre=+$RONGOS_APP_BIN --root / check-service $id $service " "$unit"
     grep -Fq 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' "$unit"
     grep -Fq "is-enabled $id" "$units/rongos-$service.service"

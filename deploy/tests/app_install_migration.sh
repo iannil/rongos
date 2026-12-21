@@ -152,7 +152,7 @@ if [[ $(uname -s) == Linux && $EUID == 0 ]]; then
   mv "$exact" "$work/preserved-mask"
   install_fixture
   grep -Fq "check-service $id worker" "$exact"
-  grep -Fq "PartOf=rongos-app-$id-worker.service" "$exact"
+  grep -Fq "PartOf=rongos-factoryd.service" "$exact"
   manager enable "$id"
   read -r _ _ _ command app service digest declaration < <(grep '^ExecStartPre=' "$exact")
   manager "$command" "$app" "$service" "$digest" "$declaration"
