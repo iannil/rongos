@@ -324,7 +324,7 @@ test ! -L "$SYSTEMD_DIR/rongos-toolsvc.service.rongos-mask"
 test -L "$SYSTEMD_DIR/rongos-factoryd.service.rongos-mask"
 test ! -L "$SYSTEMD_DIR/rongos-toolsvc.service"
 test -L "$SYSTEMD_DIR/rongos-factoryd.service"
-test ! -e "$compat"
+test -s "$compat"
 test "$(<"$fac/factory.state.json")" = managed-state
 replay_id=org.example.shell-replay
 mkdir -p "$ETC/apps/$replay_id/.generated"

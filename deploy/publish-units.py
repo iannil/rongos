@@ -107,7 +107,7 @@ def control(*argv):
 
 
 def inspect(name):
-    return control('show', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'UnitFileState', name)
+    return control('show', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'UnitFileState', '-p', 'FragmentPath', name)
 
 
 def stop(name, owned):
@@ -291,7 +291,9 @@ def plan():
         else:
             if not registered_only():
                 expected = generated_names()
-                require(expected <= previous.keys(), 'missing or incomplete service inventory')
+                if not expected <= previous.keys():
+                    require(not previous and all(not os.path.lexists(units / name) for name in expected),
+                            'missing or incomplete service inventory')
     desired = declarations()
     entries = []
     for name in sorted(previous.keys() | desired.keys()):
@@ -361,10 +363,15 @@ def remove_bundle():
         require(event.get('error_code') == 'unknown_app', 'cannot query application')
         return
     if event['service_state'] != 'registered':
+        expected = generated_names()
         if inventory.is_file():
-            require(generated_names() <= read_inventory().keys(), 'missing or incomplete service inventory')
+            records = read_inventory()
+            if not expected <= records.keys():
+                require(not records and all(not os.path.lexists(units / name) for name in expected),
+                        'missing or incomplete service inventory')
         else:
-            require(not generated_names(), 'missing service inventory')
+            require(not expected or all(not os.path.lexists(units / name) for name in expected),
+                    'missing service inventory')
         subprocess.run(cli + ['disable', app], stdout=subprocess.DEVNULL, check=True)
     subprocess.run(cli + ['remove', app], stdout=subprocess.DEVNULL, check=True)
 
@@ -490,6 +497,7 @@ def reconcile_replay_entries(tx, stage):
                 # while the identity mismatch keeps the replacement protected
                 # from later removal.
                 entry['result'] = proof
+                entry['preserved'] = True
                 changed = True
     return changed
 
@@ -544,6 +552,7 @@ def finish(tx):
                     e['result'] = e.get('proof') or e.get('staged')
                 if e['action'] == 'retire' and e['result'] is None and identity(units / e['unit']) is not None:
                     e['result'] = e.get('proof')
+                    e['preserved'] = True
                 e['phase'] = 'retired' if e['action'] == 'retire' else 'published'
                 persist(tx)
         if tx['reload']:
@@ -555,7 +564,8 @@ def finish(tx):
                         'legacy service not quiescent: ' + name)
         records = list(tx.get('carry', []))
         records += ['\t'.join([e['unit']] + e['result']) + '\n' for e in entries if e['result']]
-        if tx['operation'] == 'remove':
+        preserve = compat and any(e.get('preserved') for e in entries)
+        if tx['operation'] == 'remove' and not preserve:
             inventory.unlink(missing_ok=True)
             sync(inventory.parent)
         else:
