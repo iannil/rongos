@@ -25,6 +25,12 @@ if [ "$1" = upgrade ]; then
        grep -Fxq 'ExecStart=/bin/true' "$fragment"; then
       continue
     fi
+    fragment=$(printf '%s\n' "$state" | sed -n 's/^FragmentPath=//p')
+    if printf '%s\n' "$state" | grep -Fxq LoadState=loaded &&
+       [ -n "$fragment" ] && [ -f "$fragment" ] &&
+       ! grep -Fxq 'ExecStart=/bin/true' "$fragment"; then
+      continue
+    fi
     if printf '%s\n' "$state" | grep -Fxq LoadState=masked; then
       printf '%s\n' "$state" | grep -Fxq ActiveState=inactive || fail "$unit is masked but active"
       continue
