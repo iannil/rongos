@@ -893,3 +893,35 @@ fn failed_health_uses_final_marker_when_upgrade_log_is_unwritable() {
     make_writable(&root);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn retry_same_version_after_failed_archive_quarantines_marker() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let first = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&first.app_id).unwrap();
+    let incoming = bundle(&root, "2.0.0", None);
+    let versions = root
+        .join("Applications/.rongos-versions")
+        .join(&first.app_id);
+    fs::create_dir_all(&versions).unwrap();
+    let archive = versions.join("2.0.0.app");
+    fs::rename(&incoming, &archive).unwrap();
+    fs::write(archive.with_extension("failed"), b"failed health").unwrap();
+    let retry = bundle(&root, "2.0.0", None);
+    lifecycle.upgrade(&retry).unwrap();
+    assert_eq!(lifecycle.record(&first.app_id).unwrap().version, "2.0.0");
+    assert!(!archive.with_extension("failed").exists());
+    assert!(
+        versions
+            .iter()
+            .any(|p| p.to_string_lossy().contains("retry"))
+            || versions.read_dir().unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("retry"))
+    );
+    make_writable(&root);
+    fs::remove_dir_all(&root).unwrap();
+}

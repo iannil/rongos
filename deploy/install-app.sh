@@ -56,9 +56,18 @@ if (( ${#previous[@]} )); then
     fi
   done < "$inventory"
 fi
+case "$id" in
+  org.rongos.factory) compatibility=rongos-factoryd.service ;;
+  org.rongos.toolsvc) compatibility=rongos-toolsvc.service ;;
+  *) compatibility= ;;
+esac
 for unit in "$generated"/*.service; do
   name=${unit##*/}
   [[ -f $unit && ! -L $unit && $name =~ ^[a-zA-Z0-9._-]+\.service$ ]] || fail 'invalid generated declaration'
+  target=$(unit_name "$id" "$name")
+  if [[ -L $SYSTEMD_DIR/$target ]]; then
+    fail "administrator-owned unit mask prevents publication: $target"
+  fi
   mkdir -p "$SYSTEMD_DIR"
   tmp=$(mktemp "$SYSTEMD_DIR/.app-unit.XXXXXX")
   trap 'rm -f "$tmp"' EXIT
@@ -66,12 +75,14 @@ for unit in "$generated"/*.service; do
   # Gate the actual payload too. Only the trusted manager runs in the host namespace.
   digest=$(manager --jsonl info "$id" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
   # Hash and publish the same bytes, even if a version switch races publication.
-  python3 -I - "$unit" "$APP_MANAGER" "$id" "${name%.service}" "$digest" > "$tmp" <<'PY'
+  python3 -I - "$unit" "$APP_MANAGER" "$id" "${name%.service}" "$digest" "$compat" > "$tmp" <<'PY'
 import hashlib, sys
 from pathlib import Path
 path, manager, app, name, digest = sys.argv[1:]
 unit = Path(path).read_bytes()
-header = (f'[Unit]\nPartOf=rongos-app-{app}-{name}.service\n\n'
+compat = sys.argv[6]
+part = f'PartOf={compat}\\n' if compat else ''
+header = (f'[Unit]\n{part}\n'
           f'[Service]\nExecStartPre=+{manager} --root / check-service {app} {name} {digest} {hashlib.sha256(unit).hexdigest()}\n'
           f'RuntimeDirectory=rongos/apps/{app}\nRuntimeDirectoryMode=0700\nRuntimeDirectoryPreserve=yes\n')
 sys.stdout.buffer.write(header.encode() + unit)

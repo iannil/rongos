@@ -1158,6 +1158,7 @@ impl Lifecycle {
         sync_directory(&self.root.join("Applications"))?;
         let version = verified.manifest.version.clone();
         let archive = versions.join(format!("{version}.app"));
+        quarantine_failed_archive(&archive, &input_digest, &self.host_arch)?;
         reject_existing_archive(&archive)?;
         // Retain diagnostics even if a later process reuses the same PID.
         let staging = loop {
@@ -2533,10 +2534,7 @@ fn write_marker(bundle: &Path) -> Result<(), AppError> {
 }
 
 fn reject_existing_archive(archive: &Path) -> Result<(), AppError> {
-    if artifact_exists(archive)?
-        || artifact_exists(&archive.with_extension("committed"))?
-        || artifact_exists(&archive.with_extension("failed"))?
-    {
+    if artifact_exists(archive)? || artifact_exists(&archive.with_extension("committed"))? {
         return Err(AppError::Duplicate {
             kind: "version",
             name: archive
@@ -2547,6 +2545,47 @@ fn reject_existing_archive(archive: &Path) -> Result<(), AppError> {
         });
     }
     Ok(())
+}
+
+fn quarantine_failed_archive(
+    archive: &Path,
+    expected: &str,
+    host_arch: &str,
+) -> Result<(), AppError> {
+    let marker = archive.with_extension("failed");
+    if !artifact_exists(&marker)? {
+        return Ok(());
+    }
+    if !artifact_exists(archive)? {
+        return Err(AppError::Duplicate {
+            kind: "version".into(),
+            name: archive.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        });
+    }
+    let actual = if artifact_exists(archive)? {
+        let bundle = Bundle::open(archive)?;
+        verified_bundle_digest(&bundle.verify(host_arch)?)?
+    } else {
+        String::new()
+    };
+    if !actual.is_empty() && actual != expected {
+        return Err(AppError::Duplicate {
+            kind: "version".into(),
+            name: archive.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        });
+    }
+    let parent = archive.parent().unwrap();
+    let quarantine = parent.join(format!(
+        ".{}.retry-{}",
+        archive.file_stem().unwrap().to_string_lossy(),
+        NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&quarantine).map_err(|e| AppError::io(&quarantine, e))?;
+    if artifact_exists(archive)? {
+        fs::rename(archive, quarantine.join("bundle.app")).map_err(|e| AppError::io(archive, e))?;
+    }
+    fs::rename(&marker, quarantine.join("failed")).map_err(|e| AppError::io(&marker, e))?;
+    sync_directory(parent)
 }
 
 fn commit_archive(path: &Path, digest: &str) -> Result<(), AppError> {
