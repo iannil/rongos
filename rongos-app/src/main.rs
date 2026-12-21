@@ -62,12 +62,13 @@ fn run(args: Vec<String>) -> i32 {
     let command = positional[0].as_str();
     let expected_args = match command {
         "list" => 0,
+        "check-service" => 4,
         "register" | "verify" | "install" | "enable" | "disable" | "launch" | "stop" | "remove"
         | "upgrade" | "rollback" | "info" | "doctor" | "is-enabled" => 1,
         _ => return usage_error(jsonl, "unknown command"),
     };
     if positional.len() != expected_args + 1 {
-        return usage_error(jsonl, "the command requires exactly one argument");
+        return usage_error(jsonl, "wrong number of arguments");
     }
     let argument = positional.get(1).map(String::as_str).unwrap_or("");
     let lifecycle = Lifecycle::new(&root);
@@ -177,6 +178,9 @@ fn run(args: Vec<String>) -> i32 {
                 .record(argument)
                 .map(|record| (record.app_id, record.version))
         }),
+        "check-service" => lifecycle
+            .check_service(argument, &positional[2], &positional[3], &positional[4])
+            .map(|record| (record.app_id, record.version)),
         "is-enabled" => lifecycle
             .check_enabled(argument)
             .map(|record| (record.app_id, record.version)),
@@ -353,6 +357,7 @@ fn print_help() {
         println!("  {command:<10} Bundle path or App ID");
     }
     println!();
+    println!("  check-service APP_ID SERVICE BUNDLE_DIGEST UNIT_SHA256");
     println!("Options:");
     println!("  --root PATH  use an alternate RongOS application root");
     println!("  --jsonl      emit one JSON object per lifecycle transition");

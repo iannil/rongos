@@ -1,5 +1,6 @@
 """Import legacy state once. Never source an environment file or execute a payload."""
 import filecmp
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -49,6 +50,14 @@ def directory(path):
         raise SystemExit(f'expected directory at {path}')
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def publish(path, contents):
     check(path)
     directory(path.parent)
@@ -65,6 +74,7 @@ def publish(path, contents):
             os.fchown(tmp.fileno(), *owner(path))
             os.fsync(tmp.fileno())
             os.replace(tmp.name, path)
+            sync_directory(path.parent)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
 
@@ -101,15 +111,58 @@ def migrate(src, dst, legacy_tools=False):
     publish(dst, src)
 
 
+def import_factory_state():
+    # The snapshot and WAL form ONE history. Never append the legacy WAL to
+    # an unrelated managed snapshot. Replay an interrupted copy only when the
+    # already written files match the quiesced source byte for byte.
+    source = var / 'factory'
+    check(source)
+    if not source.is_dir():
+        return
+    pair = ('factory.state.json', 'factory.state.wal.jsonl')
+    pending = config / '.importing-state'
+    check(pending)
+    for name in pair:
+        for path in (source / name, factory / name):
+            check(path)
+            if path.exists() and not path.is_file():
+                raise SystemExit('invalid state or WAL file')
+    existing = [name for name in pair if (factory / name).exists()]
+    if existing and not pending.exists():
+        if any(not (factory / name).exists() or not (source / name).exists() or
+               not filecmp.cmp(factory / name, source / name, shallow=False)
+               for name in pair if (factory / name).exists() or (source / name).exists()):
+            for name in pair:
+                if (source / name).exists():
+                    preserve(source / name, Path('legacy/factory') / name)
+    else:
+        if not pending.exists():
+            publish(pending, b'1')
+        for name in existing:
+            if not (source / name).exists() or not filecmp.cmp(factory / name, source / name, shallow=False):
+                raise SystemExit('state changed during interrupted import')
+        for name in pair:
+            migrate(source / name, factory / name)
+        sync_directory(factory)
+        pending.unlink()
+        sync_directory(config)
+    for child in sorted(source.iterdir()):
+        if child.name not in pair:
+            migrate(child, factory / child.name)
+
+
 for path in (factory, tools, config, factory / 'tools.d', factory / 'workspaces',
              factory / 'spaces', factory / 'shared/kb', tools / 'knowledge'):
     directory(path)
+# Serialize concurrent installers through the manager-owned configuration directory.
+lock = os.open(config, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+fcntl.flock(lock, fcntl.LOCK_EX)
 check(marker)
 if not marker.exists():
     migrate(etc / 'factory/actors.toml', factory / 'actors.toml')
     migrate(etc / 'factory/tokens.toml', factory / 'tokens.toml')
     migrate(etc / 'factoryd.env', factory / 'legacy-factoryd.env')
-    migrate(var / 'factory', factory)
+    import_factory_state()
     migrate(var / 'spaces', factory / 'spaces')
     migrate(var / 'workspaces', factory / 'workspaces')
     migrate(var / 'shared', factory / 'shared')

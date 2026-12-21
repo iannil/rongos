@@ -734,7 +734,7 @@ fn interrupted_removal_restores_version_tree_even_when_move_list_is_stale() {
 }
 
 #[test]
-fn doctor_requires_all_installed_mutable_directories_without_recreating_them() {
+fn doctor_recreates_only_absent_runtime_and_rejects_replaced_paths() {
     let root = root();
     let lifecycle = Lifecycle::new(&root);
     let record = lifecycle
@@ -750,12 +750,17 @@ fn doctor_requires_all_installed_mutable_directories_without_recreating_them() {
     ] {
         let saved = path.with_extension("saved");
         fs::rename(path, &saved).unwrap();
-        assert!(
-            lifecycle.doctor(&record.app_id).is_err(),
-            "{}",
-            path.display()
-        );
-        assert!(!path.exists());
+        if path == &record.runtime_path {
+            lifecycle.doctor(&record.app_id).unwrap();
+            fs::remove_dir(path).unwrap();
+        } else {
+            assert!(
+                lifecycle.doctor(&record.app_id).is_err(),
+                "{}",
+                path.display()
+            );
+            assert!(!path.exists());
+        }
         fs::write(path, b"not a directory").unwrap();
         assert!(lifecycle.doctor(&record.app_id).is_err());
         fs::remove_file(path).unwrap();

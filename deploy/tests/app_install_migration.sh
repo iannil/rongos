@@ -19,10 +19,12 @@ cat > "$work/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TRACE"
 case "$1" in
-  daemon-reload) exit 0 ;;
+  daemon-reload) [[ ${FAIL:-} != reload ]] ;;
   disable) [[ ${FAIL:-} != disable ]] ;;
   show)
     [[ ${FAIL:-} != bus ]] || exit 1
+    if [[ ! -e $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'; exit; fi
+    if [[ -L $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n'; exit; fi
     printf 'LoadState=loaded\nActiveState=%s\nUnitFileState=%s\n' "${ACTIVE:-inactive}" "${ENABLED:-disabled}" ;;
   *) exit 99 ;;
 esac
@@ -49,7 +51,19 @@ printf 'RONGOS_FACTORY_METRICS_ADDR=127.0.0.1:9110\nRONGOS_FACTORY_SOCK=/old\n' 
 printf 'auth_token_file = "/etc/rongos/toolsvc.token"\nlegacy = true\n' > "$ETC/tools.d/stage1-kb-docs.toml"
 printf managed-state > "$fac/factory.state.json"
 cp "$repo/deploy/tools.d/stage1-kb-docs.toml" "$fac/tools.d/"
+printf legacy > "$SYSTEMD_DIR/rongos-factoryd.service"
+printf legacy > "$SYSTEMD_DIR/rongos-toolsvc.service"
+printf 'legacy-wal' > "$VAR/factory/factory.state.wal.jsonl"
+if FAIL=disable "$factory" --migrate-legacy 2>"$work/error"; then exit 1; fi
+test ! -e "$fac/audit.jsonl"
+if ACTIVE=active "$factory" --migrate-legacy 2>"$work/error"; then exit 1; fi
+test ! -e "$fac/audit.jsonl"
 "$factory" --migrate-legacy
+grep -Fq 'disable --now rongos-factoryd.service' "$TRACE"
+grep -Fq 'disable --now rongos-toolsvc.service' "$TRACE"
+test ! -e "$fac/factory.state.wal.jsonl"
+cmp "$VAR/factory/factory.state.wal.jsonl" "$fac/legacy-backups/"*/legacy/factory/factory.state.wal.jsonl
+mv "$TRACE" "$work/migration.log"
 for pair in actors.toml:actors tokens.toml:tokens spaces/space.json:space workspaces/workspace.json:workspace gateway-ledger.json:ledger audit.jsonl:audit shared/kb/legacy.md:kb; do
   test "$(<"$fac/${pair%:*}")" = "legacy-${pair#*:}"
 done
@@ -114,7 +128,10 @@ exact=$SYSTEMD_DIR/rongos-app-$id-worker.service
 collision=$SYSTEMD_DIR/rongos-app-$id-worker-extra.service
 if [[ $(uname -s) == Linux && $EUID == 0 ]]; then
   test -s "$exact"
-  grep -Fq "is-enabled $id" "$exact"
+  grep -Fq "check-service $id worker" "$exact"
+  manager enable "$id"
+  read -r _ _ _ command app service digest declaration < <(grep '^ExecStartPre=' "$exact")
+  manager "$command" "$app" "$service" "$digest" "$declaration"
   test ! -e "$SYSTEMD_DIR/multi-user.target.wants/${exact##*/}"
   manifest 1.3.0 bundle_integrity
   python3 -I - "$bundle/Contents/Info.plist" <<'PY'
@@ -127,8 +144,10 @@ p.write_bytes(plistlib.dumps(m))
 PY
   if FAIL=disable "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
   test -s "$exact"
+  if manager "$command" "$app" "$service" "$digest" "$declaration"; then exit 1; fi
   "$repo/deploy/install-app.sh" "$bundle"
   test ! -e "$exact"
+  manager disable "$id"
   manifest 1.4.0 bundle_integrity
   install_fixture
   mv "$generated/worker.service" "$work/retired-declaration"
@@ -152,7 +171,11 @@ reject_uninstall ACTIVE=active
 reject_uninstall ENABLED=enabled
 reject_uninstall ACTIVE=deactivating
 ln -s "$VAR/apps/$id/keep" "$root/run/rongos/apps/$id/linked"
+if FAIL=reload "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
+test ! -e "$root/Applications/$id.app"
+test -s "$VAR/apps/.published-units/$id"
 "$repo/deploy/uninstall-app.sh" "$id"
+test ! -e "$VAR/apps/.published-units/$id"
 test ! -e "$root/run/rongos/apps/$id"
 test ! -e "$exact"
 test -e "$collision"
@@ -162,6 +185,9 @@ test -z "$(manager list)"
 
 # Reach remove in the real wrapper, without touching host systemd or accounts.
 for app in factory toolsvc; do mkdir -p "$ETC/apps/org.rongos.$app/.generated"; done
+for unit in rongos-toolsvc.service rongos-factoryd.service; do
+  mv "$SYSTEMD_DIR/$unit" "$work/$unit.mask"
+done
 printf compat > "$SYSTEMD_DIR/rongos-toolsvc.service"
 printf compat > "$SYSTEMD_DIR/rongos-factoryd.service"
 cat > "$work/fake-manager" <<'EOF'

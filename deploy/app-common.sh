@@ -34,10 +34,11 @@ registered() {
 # ':' cannot occur in an ID. Reserve '-' for the ID/service separator.
 unit_name() { printf 'rongos-app-%s-%s' "$1" "${2//-/:}"; }
 
-# The inventory lives outside .generated so it survives lifecycle version switches.
+# Stored separately from both manager-removed config and service-writable data.
 collect_units() {
-  local dir=$ETC/apps/$id file name
-  inventory=$dir/.published-units
+  local dir=$ETC/apps/$id file name source
+  inventory=$VAR/apps/.published-units/$id
+  [[ ! -L ${inventory%/*} ]] || fail 'invalid inventory directory'
   current=()
   previous=()
   shopt -s nullglob
@@ -46,22 +47,43 @@ collect_units() {
     [[ -f $file && ! -L $file && $name =~ ^[a-zA-Z0-9._-]+\.service$ ]] || fail 'invalid service declaration'
     current+=("$(unit_name "$id" "$name")")
   done
-  if [[ -e $inventory || -L $inventory ]]; then
-    [[ -f $inventory && ! -L $inventory && -r $inventory ]] || fail 'invalid service inventory'
+  for source in "$inventory" "$dir/.published-units"; do
+    [[ -e $source || -L $source ]] || continue
+    [[ -f $source && ! -L $source && -r $source ]] || fail 'invalid service inventory'
     while IFS= read -r name || [[ -n $name ]]; do
       [[ $name == "rongos-app-$id-"* && ${name#"rongos-app-$id-"} =~ ^[a-zA-Z0-9._:]+\.service$ ]] || fail 'invalid service inventory entry'
       previous+=("$name")
-    done < "$inventory"
-  fi
+    done < "$source"
+  done
   # Include pre-inventory installations and interrupted first publications.
   if (( ${#current[@]} )); then previous+=("${current[@]}"); fi
 }
 
 save_inventory() {
-  local tmp
-  tmp=$(mktemp "$inventory.XXXXXX")
-  if (( $# )); then printf '%s\n' "$@" | LC_ALL=C sort -u > "$tmp"; fi
-  mv -f "$tmp" "$inventory"
+  python3 -I - "$inventory" "$@" <<'PY'
+import os, stat, sys, tempfile
+from pathlib import Path
+path = Path(sys.argv[1])
+parent = path.parent
+parent.mkdir(mode=0o700, exist_ok=True)
+metadata = parent.lstat()
+if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+    raise SystemExit('untrusted unit inventory directory')
+if sys.argv[2:] == ['--delete']:
+    path.unlink(missing_ok=True)
+else:
+    with tempfile.NamedTemporaryFile(dir=parent, delete=False) as tmp:
+        for name in sorted(set(sys.argv[2:])):
+            tmp.write((name + '\n').encode('ascii'))
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+for directory in (parent, parent.parent):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    os.fsync(fd)
+    os.close(fd)
+PY
+  rm -f "$ETC/apps/$id/.published-units"
 }
 
 stop_units() {
@@ -76,7 +98,11 @@ stop_units() {
         grep -Fxq 'ActiveState=inactive' <<< "$state" || fail "cannot stop $unit"
       continue
     fi
-    state=$(systemctl show -p ActiveState -p UnitFileState "$unit") || fail "cannot verify $unit"
+    state=$(systemctl show -p LoadState -p ActiveState -p UnitFileState "$unit") || fail "cannot verify $unit"
+    if [[ ! -e $SYSTEMD_DIR/$unit && ! -L $SYSTEMD_DIR/$unit ]] &&
+      grep -Fxq LoadState=not-found <<< "$state" && grep -Fxq ActiveState=inactive <<< "$state"; then
+      continue
+    fi
     grep -Fxq 'ActiveState=inactive' <<< "$state" && grep -Fxq 'UnitFileState=disabled' <<< "$state" || fail "cannot confirm $unit is inactive and disabled"
   done
 }

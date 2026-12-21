@@ -138,7 +138,7 @@ if [[ -n ${RONGOS_PACKAGE_TEST_MANAGER:-} ]]; then
     service=toolsvc
     if [[ $id == "$fac" ]]; then service=factoryd; fi
     unit=$units/rongos-app-$id-$service.service
-    grep -Fq "ExecStartPre=+$RONGOS_APP_BIN --root / is-enabled $id" "$unit"
+    grep -Fq "ExecStartPre=+$RONGOS_APP_BIN --root / check-service $id $service " "$unit"
     grep -Fq 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' "$unit"
     grep -Fq "is-enabled $id" "$units/rongos-$service.service"
   done

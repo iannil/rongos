@@ -64,11 +64,17 @@ for unit in "$generated"/*.service; do
   trap 'rm -f "$tmp"' EXIT
   # A compatibility unit's Requires starts dependencies before its own checks.
   # Gate the actual payload too. Only the trusted manager runs in the host namespace.
-  {
-    printf '[Service]\nExecStartPre=+%s --root / is-enabled %s\n' "$APP_MANAGER" "$id"
-    printf 'RuntimeDirectory=rongos/apps/%s\nRuntimeDirectoryMode=0700\nRuntimeDirectoryPreserve=yes\n' "$id"
-    cat "$unit"
-  } > "$tmp"
+  digest=$(manager --jsonl info "$id" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
+  # Hash and publish the same bytes, even if a version switch races publication.
+  python3 -I - "$unit" "$APP_MANAGER" "$id" "${name%.service}" "$digest" > "$tmp" <<'PY'
+import hashlib, sys
+from pathlib import Path
+path, manager, app, name, digest = sys.argv[1:]
+unit = Path(path).read_bytes()
+header = (f'[Service]\nExecStartPre=+{manager} --root / check-service {app} {name} {digest} {hashlib.sha256(unit).hexdigest()}\n'
+          f'RuntimeDirectory=rongos/apps/{app}\nRuntimeDirectoryMode=0700\nRuntimeDirectoryPreserve=yes\n')
+sys.stdout.buffer.write(header.encode() + unit)
+PY
   chmod 0644 "$tmp"
   mv -f "$tmp" "$SYSTEMD_DIR/$(unit_name "$id" "$name")"
   trap - EXIT

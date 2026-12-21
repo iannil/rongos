@@ -43,7 +43,7 @@ sudo ./deploy/uninstall-app.sh org.rongos.factory
 
 `install-factory.sh` 使用 `packaging/build-rongos-app.sh` 构建 `factory.app` 和 `toolsvc.app`。tarball 安装需要 Bash 和 Python 3。deb 与 rpm 将组装输入放在 `/usr/share/rongos`，并在安装时调用相同的脚本。已有 App ID 走 `rongos-app upgrade`，失败时脚本返回非零。两个应用各自提交升级，后一个失败时前一个可能已经升级。`agentd`、`gateway` 和 `llama-server` 仍由系统包管理。
 
-首次安装会保留旧文件并复制工厂状态、审计日志、空间、工作区、共享资源、工具清单、身份和令牌到 `/var/lib/rongos/apps/org.rongos.factory`。`factoryd.env` 原文保留为 `legacy-factoryd.env`，门户监听设置写入 `/etc/rongos/apps/org.rongos.factory/service.env`。工厂按状态文件所在目录查找 `audit.jsonl` 和 `spaces/`。`gateway-ledger.json` 是旧账本的迁移快照，后续不会同步网关的新记账。知识库和令牌也复制到 `org.rongos.toolsvc` 的数据目录，各应用读取本地副本。已有数据冲突时保留应用副本，首次导入的旧工具清单优先，另一份存入 `legacy-backups/`。升级保留管理员设置和已编辑清单。
+首次导入前脚本会停用旧服务，临时屏蔽两个旧单元并核实其已停止，无法确认时中止。原有本地单元保留为 `.legacy`；导入失败后保持屏蔽，重试成功后由兼容单元替换。快照与 WAL 成对迁移或成对保留在备份中。首次安装会保留旧文件并复制工厂状态、审计日志、空间、工作区、共享资源、工具清单、身份和令牌到 `/var/lib/rongos/apps/org.rongos.factory`。`factoryd.env` 原文保留为 `legacy-factoryd.env`，门户监听设置写入 `/etc/rongos/apps/org.rongos.factory/service.env`。工厂按状态文件所在目录查找 `audit.jsonl` 和 `spaces/`。`gateway-ledger.json` 是旧账本的迁移快照，后续不会同步网关的新记账。知识库和令牌也复制到 `org.rongos.toolsvc` 的数据目录，各应用读取本地副本。已有数据冲突时保留应用副本，首次导入的旧工具清单优先，另一份存入 `legacy-backups/`。升级保留管理员设置和已编辑清单。
 
 安装后服务**不自动启动**（`rongos-llama.service` 是例外：它随包启用，没有模型时空转，见下节）。没有外网 key 也能启动，只是外网 LLM 调用不可用（网关会打一行警告）；放好密钥再启动：
 
@@ -56,7 +56,7 @@ sudo rongos-app enable org.rongos.toolsvc
 sudo systemctl enable --now rongos-toolsvc
 ```
 
-管理员授权文件为 `/etc/rongos/app-approvals/<app-id>.json`，由 root 持有，权限 0600。文件中列出管理员同意的能力。toolsvc 的 HTTP 监听需要 `["network.external"]`。工厂连接本机 HTTP 服务和使用门户也需要此能力，并要求审核 `agent.spawn`、`agent.observe`、`deployment.plan` 和 `deployment.apply`。安装脚本不签发授权。兼容单元和实际服务在启动时都通过 `rongos-app is-enabled` 复核当前授权。
+管理员授权文件为 `/etc/rongos/app-approvals/<app-id>.json`，由 root 持有，权限 0600。文件中列出管理员同意的能力。toolsvc 的 HTTP 监听需要 `["network.external"]`。工厂连接本机 HTTP 服务和使用门户也需要此能力，并要求审核 `agent.spawn`、`agent.observe`、`deployment.plan` 和 `deployment.apply`。安装脚本不签发授权。兼容单元使用 `rongos-app is-enabled`，实际服务使用 `rongos-app check-service` 同时复核授权、服务名、包含版本的 Bundle 摘要及渲染声明摘要。升级、回滚后必须重新发布匹配的单元，旧单元不能用于启动新版本。
 
 **工厂控制面当前禁止启动。** 现有应用服务与其他 worker 共享 UID，不能据此让它控制 agentd 的其他进程。即便管理员批准全部能力，`rongos-app enable org.rongos.factory` 及服务启动检查也会拒绝，直至提供可验证且受限的 agentd 控制身份。未向应用挂载通用 agentd 套接字，toolsvc 可独立启用。
 
@@ -136,6 +136,6 @@ sudo ./deploy/install-factory.sh --uninstall
 sudo ./deploy/install-host.sh --uninstall
 ```
 
-卸载前脚本逐项确认应用服务已经停止且已禁用。`SKIP_SYSTEMD=1` 仅适合离线安装，会写入单元文件但不启用。存在服务声明时，跳过 systemd、查询失败或停止失败都会阻止卸载。卸载保留 `/var/lib/rongos/apps/<app-id>` 和旧版文件，移除 Bundle 及应用专用配置、缓存和日志。请提前备份 `service.env`。彻底删除数据需要另行确认目录并单独操作。
+已发布单元清单在 `/var/lib/rongos/apps/.published-units/<app-id>`，直到删除单元且 systemd 重载成功才清除；注册表记录已删除时仍可重试卸载。卸载前脚本逐项确认应用服务已经停止且已禁用。`SKIP_SYSTEMD=1` 仅适合离线安装，会写入单元文件但不启用。存在服务声明时，跳过 systemd、查询失败或停止失败都会阻止卸载。卸载保留 `/var/lib/rongos/apps/<app-id>` 和旧版文件，移除 Bundle 及应用专用配置、缓存和日志。请提前备份 `service.env`。彻底删除数据需要另行确认目录并单独操作。
 
 `deploy/install-host.sh --uninstall` 删模型供给两件（`/usr/bin/rongos-model`、`/usr/lib/rongos/llama-server`）时按安装记录 `/var/lib/rongos/install-host.files` 来：只在是本脚本装的时才删，属于 deb / rpm 包的不碰；安装时跳过了模型供给的，没有旧记录就写一个空记录，卸载时一个都不删（有旧记录则保留，仍按旧记录删）；修复前的旧安装没有记录，按老办法删（不属于 deb / rpm 包的才删）。

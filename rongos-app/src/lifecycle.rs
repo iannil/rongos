@@ -787,6 +787,24 @@ impl Lifecycle {
 
     /// Revalidate the current grant and installation under one registry lock.
     pub fn check_enabled(&self, app_id: &str) -> Result<AppRecord, AppError> {
+        self.check_start(app_id, None)
+    }
+
+    pub fn check_service(
+        &self,
+        app_id: &str,
+        name: &str,
+        digest: &str,
+        declaration: &str,
+    ) -> Result<AppRecord, AppError> {
+        self.check_start(app_id, Some((name, digest, declaration)))
+    }
+
+    fn check_start(
+        &self,
+        app_id: &str,
+        binding: Option<(&str, &str, &str)>,
+    ) -> Result<AppRecord, AppError> {
         let tx = Transaction::begin(&self.root, Some(app_id))?;
         let record = self.record_locked(&tx, app_id)?;
         ensure_installed(&record)?;
@@ -795,11 +813,25 @@ impl Lifecycle {
                 app_id: app_id.into(),
             });
         }
-        self.check_activation(&record)?;
+        let verified = self.check_activation(&record)?;
+        if let Some((name, digest, declaration)) = binding {
+            use sha2::{Digest, Sha256};
+            // The registry digest covers Info.plist (including the version).
+            // Bind the renderer output too: renderer policy can change separately.
+            let units = authorized_services(&verified, &paths_for_record(&record))?;
+            if record.digest != digest
+                || !units.iter().any(|(service, unit)| {
+                    service == name
+                        && format!("{:x}", Sha256::digest(unit.as_bytes())) == declaration
+                })
+            {
+                return Err(config_error("stale or retired service declaration"));
+            }
+        }
         Ok(record)
     }
 
-    fn check_activation(&self, record: &AppRecord) -> Result<(), AppError> {
+    fn check_activation(&self, record: &AppRecord) -> Result<VerifiedBundle, AppError> {
         let verified = self.validate_committed_config(record)?;
         self.check_mutable_directories(
             &paths_for_record(record),
@@ -814,7 +846,7 @@ impl Lifecycle {
                 "factory activation blocked: scoped agentd control is unavailable",
             ));
         }
-        Ok(())
+        Ok(verified)
     }
 
     /// Check one protected operation. The trusted caller supplies its current
@@ -1177,6 +1209,7 @@ impl Lifecycle {
         let paths = paths_for_record(old);
         validate_manager_config(&self.root, &paths.config, true)?;
         validate_mutable_paths(&self.root, &paths)?;
+        self.provision_runtime(&paths, &self.verify_record(old)?.manifest)?;
         let original_metadata = version_directory_snapshot(&paths)?;
         let journal_path = self.version_journal_path(app_id);
         let mut journal = VersionJournal {
@@ -1986,8 +2019,10 @@ impl Lifecycle {
                 journal.config_had_previous,
             )?;
             if let Some(original) = &journal.original_metadata {
+                let recreated =
+                    self.provision_runtime(&paths, &self.verify_record(current)?.manifest)?;
                 for (key, path) in mutable_directories(&paths) {
-                    if key != "config" {
+                    if key != "config" && !(key == "runtime" && recreated) {
                         original
                             .get(key)
                             .ok_or_else(|| config_error("incomplete version directory snapshot"))?
@@ -2941,6 +2976,43 @@ enum DirectoryAction<'a> {
 }
 
 impl Lifecycle {
+    // /run is disposable. Recreate only absent directories beneath trusted
+    // parents, never repair existing ownership or follow links on verification.
+    fn provision_runtime(
+        &self,
+        paths: &AppPaths,
+        manifest: &crate::manifest::AppManifest,
+    ) -> Result<bool, AppError> {
+        validate_mutable_paths(&self.root, paths)?;
+        #[cfg(unix)]
+        let manager = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+        let mut parent = self.root.clone();
+        for component in ["run", "rongos", "apps"] {
+            parent.push(component);
+            if !artifact_exists(&parent)? {
+                fs::create_dir(&parent).map_err(|e| AppError::io(&parent, e))?;
+                sync_directory(parent.parent().unwrap())?;
+            }
+            let metadata = DirectoryMetadata::capture(&parent)?;
+            #[cfg(unix)]
+            if (metadata.uid != manager.0 && metadata.uid != 0) || metadata.mode & 0o022 != 0 {
+                return Err(config_error("untrusted runtime parent"));
+            }
+        }
+        if artifact_exists(&paths.runtime)? {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        let owner = (self.resolve_owner)(manifest)?;
+        create_private_directory(&paths.runtime)?;
+        #[cfg(unix)]
+        DirectoryMetadata::capture(&paths.runtime)?
+            .installed("runtime", owner, manager)?
+            .restore(&paths.runtime)?;
+        sync_directory(&parent)?;
+        Ok(true)
+    }
+
     // Only a durable journal authorizes mutations. Doctor and enable only verify.
     fn check_mutable_directories(
         &self,
@@ -2956,12 +3028,14 @@ impl Lifecycle {
         }
         #[cfg(unix)]
         let manager = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+        let recreated = self.provision_runtime(paths, manifest)?;
         let mut targets = Vec::new();
         for (key, path) in mutable_directories(paths) {
             let actual = DirectoryMetadata::capture(path)?;
             #[cfg(unix)]
             let expected = {
                 let snapshot = match action {
+                    _ if key == "runtime" && recreated => None,
                     DirectoryAction::Install(journal) => journal
                         .original_metadata
                         .get(key)
@@ -3324,6 +3398,29 @@ mod tests {
         )
         .unwrap();
         (root, lifecycle, old, input)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_service_is_bound_to_the_committed_version_and_declaration() {
+        use sha2::{Digest, Sha256};
+        let (root, lifecycle, old, next) = service_transition();
+        lifecycle.upgrade(&next).unwrap();
+        lifecycle.enable(&old.app_id).unwrap();
+        let current = lifecycle.record(&old.app_id).unwrap();
+        let bytes = fs::read(old.config_path.join(".generated/worker.service")).unwrap();
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        let check = |name: &str, digest: &str, declaration: &str| {
+            lifecycle.check_service(&old.app_id, name, digest, declaration)
+        };
+        check("worker", &current.digest, &hash).unwrap();
+        assert!(check("other", &current.digest, &hash).is_err());
+        assert!(check("worker", &old.digest, &hash).is_err());
+        assert!(check("worker", &current.digest, "stale").is_err());
+        lifecycle.rollback(&old.app_id).unwrap();
+        assert!(check("worker", &current.digest, &hash).is_err());
+        assert!(check("worker", &old.digest, &hash).is_err());
+        remove_path(&root).unwrap();
     }
 
     #[cfg(unix)]

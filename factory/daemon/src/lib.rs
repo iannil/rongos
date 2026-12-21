@@ -459,8 +459,14 @@ fn migrate_bundle_workspaces(
         }
         Ok(Some(path))
     };
-    let mut changed = false;
+    let live = live_stage_aids(&state.workflows);
+    let count = state.tool_grants.len();
+    state.tool_grants.retain(|aid, _| live.contains(aid));
+    let mut changed = state.tool_grants.len() != count;
     for item in state.workflows.items.values_mut() {
+        if matches!(item.status, WorkItemStatus::Completed | WorkItemStatus::Rejected { .. }) {
+            continue;
+        }
         if let Some(new) = remap(Path::new(&item.workspace))? {
             item.workspace = new.to_str().ok_or("invalid workspace encoding")?.to_owned();
             changed = true;
@@ -3246,7 +3252,15 @@ mod tests {
         wal.compact(&snapshot).unwrap();
         let mut other = snapshot.workflows.get("wf-1").unwrap().clone();
         other.id = "wf-2".into();
-        for op in [FactoryWalOp::WorkflowCreate(other), FactoryWalOp::ToolGrant {
+        other.status = WorkItemStatus::Running { aid: 42 };
+        let mut historical = other.clone();
+        historical.id = "done".into();
+        historical.status = WorkItemStatus::Completed;
+        historical.workspace = "/var/lib/rongos/workspaces/deleted".into();
+        let deleted = PathBuf::from(&historical.workspace);
+        for op in [FactoryWalOp::WorkflowCreate(historical),
+            FactoryWalOp::ToolGrant { aid: 99, slots: vec![], workspace: deleted.clone() },
+            FactoryWalOp::WorkflowCreate(other), FactoryWalOp::ToolGrant {
             aid: 42, slots: vec![], workspace: legacy.into(),
         }] {
             snapshot.apply(&op).unwrap();
@@ -3254,6 +3268,8 @@ mod tests {
         }
         let mut migrated = mk_svc(&app);
         let persisted = wal.load().unwrap();
+        assert_eq!(Path::new(&persisted.workflows.get("done").unwrap().workspace), deleted);
+        assert!(!persisted.tool_grants.contains_key(&99));
         for id in ["wf-1", "wf-2"] {
             let item = persisted.workflows.get(id).unwrap();
             assert_eq!(Path::new(&item.workspace), dest);

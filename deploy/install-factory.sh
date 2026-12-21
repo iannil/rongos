@@ -20,7 +20,41 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Do not copy live state. Mask both old names until the compatibility units
+# replace them. A failed import leaves the old inputs intact and quiesced.
+quiesce_legacy() {
+  local name file state
+  [[ ! -e $VAR/apps/org.rongos.factory/.legacy-imported ]] || return 0
+  if [[ $APP_ROOT != / && ! -e $SYSTEMD_DIR/rongos-factoryd.service && ! -e $SYSTEMD_DIR/rongos-toolsvc.service && ! -d $VAR/factory && ! -d $VAR/toolsvc ]]; then
+    return 0 # Offline tree without legacy service units.
+  fi
+  [[ $SKIP_SYSTEMD == 0 && -d $SYSTEMD_RUNTIME_DIR ]] || fail 'cannot confirm legacy shutdown'
+  mkdir -p "$SYSTEMD_DIR"
+  for name in rongos-factoryd.service rongos-toolsvc.service; do
+    file=$SYSTEMD_DIR/$name
+    if [[ -L $file && $(readlink "$file") == /dev/null ]]; then continue; fi
+    state=$(systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect $name"
+    if ! grep -Fxq LoadState=not-found <<< "$state"; then
+      stop_units "$name"
+    else
+      grep -Fxq ActiveState=inactive <<< "$state" || fail "cannot confirm $name is absent"
+    fi
+    if [[ -e $file || -L $file ]]; then
+      [[ ! -e $file.legacy && ! -L $file.legacy ]] || fail "legacy backup already exists for $name"
+      cp -pP "$file" "$file.legacy"
+    fi
+    ln -s /dev/null "$file.mask.$$"
+    mv -f "$file.mask.$$" "$file"
+  done
+  systemctl daemon-reload
+  for name in rongos-factoryd.service rongos-toolsvc.service; do
+    state=$(systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect masked $name"
+    grep -Fxq LoadState=masked <<< "$state" && grep -Fxq ActiveState=inactive <<< "$state" || fail "legacy service not quiescent: $name"
+  done
+}
+
 migrate_legacy_data() {
+  quiesce_legacy
   python3 -I "$ROOT/deploy/migrate-factory.py" "$APP_ROOT" "$ROOT/deploy/tools.d"
 }
 
@@ -43,7 +77,7 @@ if [[ ${1:-} == --uninstall ]]; then
   done
   if (( ${#compat[@]} )); then stop_units "${compat[@]}"; fi
   for id in org.rongos.factory org.rongos.toolsvc; do
-    if registered "$id"; then
+    if registered "$id" || [[ -f $VAR/apps/.published-units/$id ]]; then
       RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
         "$ROOT/deploy/uninstall-app.sh" "$id" >/dev/null
     fi

@@ -1886,3 +1886,39 @@ fn removal_uses_sibling_staging_and_disposes_runtime_after_commit() {
     assert_eq!(fs::read(data).unwrap(), b"preserve");
     cleanup(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn reboot_provisions_missing_runtime_for_activation_doctor_and_versions() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+    let root = root("reboot-runtime");
+    let app = Lifecycle::new(&root);
+    let record = app.register(&bundle(&root, "1.0.0", None)).unwrap();
+    let id = &record.app_id;
+    app.install(id).unwrap();
+    for command in ["doctor", "enable", "upgrade", "rollback", "check"] {
+        fs::remove_dir_all(root.join("run")).unwrap();
+        match command {
+            "doctor" => app.doctor(id).unwrap(),
+            "enable" => app.enable(id).unwrap(),
+            "upgrade" => {
+                app.upgrade(&bundle(&root, "2.0.0", None)).unwrap();
+            }
+            "rollback" => {
+                app.rollback(id).unwrap();
+            }
+            _ => {
+                app.check_enabled(id).unwrap();
+            }
+        }
+        let metadata = fs::metadata(&record.runtime_path).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o700);
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    }
+    fs::remove_dir_all(root.join("run")).unwrap();
+    symlink(root.join("var"), root.join("run")).unwrap();
+    assert!(app.doctor(id).is_err());
+    fs::remove_file(root.join("run")).unwrap();
+    make_writable(&root);
+    cleanup(&root);
+}
