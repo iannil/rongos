@@ -249,7 +249,8 @@ def plan():
     if command == 'remove-wrapper' and compat:
         target = wrappers[args[0]]
         previous = {target: all_previous[target]} if target in all_previous else {}
-        carry = [line for name, line in all_previous.items() if name != target]
+        carry = ['\t'.join([name] + fields) + '\n'
+                 for name, fields in all_previous.items() if name != target]
     if command in ('remove', 'remove-wrapper') and compat:
         for name in wrappers.values():
             pin = identity(units / (name + '.rongos-mask'))
@@ -271,11 +272,12 @@ def plan():
                 if current is not None and current[-1:] != ['mask']:
                     require('UnitFileState=disabled' in state,
                             'compatibility service is enabled: ' + name)
-            observed_names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
-            observed = {name for name in observed_names
-                        if os.path.lexists(units / name)
-                        and not (identity(units / name) or [])[-1:] == ['mask']}
-            require(observed <= previous.keys(), 'missing or incomplete compatibility inventory')
+            if os.path.lexists(inventory):
+                observed_names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
+                observed = {name for name in observed_names
+                            if os.path.lexists(units / name)
+                            and not (identity(units / name) or [])[-1:] == ['mask']}
+                require(observed <= previous.keys(), 'missing or incomplete compatibility inventory')
         else:
             if not registered_only():
                 expected = generated_names()
@@ -436,6 +438,10 @@ def reconcile_replay_entries(tx, stage):
             current = identity(destination)
             proof = entry.get('proof')
             if current is None:
+                state = inspect(name)
+                require('ActiveState=inactive' in state and
+                        ('LoadState=not-found' in state or 'UnitFileState=disabled' in state),
+                        'missing retired unit remains active: ' + name)
                 changed = True
                 continue
             state = inspect(name)
@@ -566,13 +572,6 @@ def main():
         tx = plan()
         persist(tx)
         finish(tx)
-        if command in ('remove', 'remove-wrapper') and compat:
-            names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
-            for name in names:
-                pin = units / (name + '.rongos-mask')
-                if os.path.lexists(pin):
-                    pin.unlink()
-            sync(units)
 
 
 try:

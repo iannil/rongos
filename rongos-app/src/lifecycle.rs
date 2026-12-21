@@ -2682,6 +2682,10 @@ fn recover_quarantine(dir: &Path, host_arch: &str) -> Result<(), AppError> {
             }
         }
         if moved {
+            if bundle {
+                make_tree_read_only(&to)?;
+                verify_installed_modes(&to)?;
+            }
             sync_move_parents(&from, &to)?;
         } else if bundle {
             move_bundle(&from, &to)?;
