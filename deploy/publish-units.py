@@ -383,7 +383,11 @@ def reconcile_replay_entries(tx, stage):
                 changed = True
         elif entry['phase'] == 'retired' and entry['action'] == 'retire':
             current = identity(destination)
-            if current == entry.get('proof'):
+            proof = entry.get('proof')
+            if current is None:
+                changed = True
+                continue
+            if proof is not None and current == proof:
                 stop(name, True)
                 require(identity(destination) == current, 'unit changed while replaying retirement: ' + name)
                 destination.unlink()
@@ -429,7 +433,7 @@ def finish(tx):
         for e in entries:
             if e['phase'] == 'intended':
                 e['result'] = apply_entry(e, stage, masking)
-                if e['result'] is None and e['action'] in ('publish', 'retire'):
+                if e['result'] is None and e['action'] == 'publish':
                     # Keep a durable ownership record when an administrator
                     # replaced the destination during the interruption. The
                     # next retirement verifies the live replacement state and
