@@ -46,6 +46,10 @@ fn read_http_body(s: &mut std::net::TcpStream) -> String {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux SO_PEERCRED PID-to-AID semantics"
+)]
 fn m11_streaming_sse_cancel_and_local_fallback() {
     let dir = std::env::temp_dir().join(format!("rongos-m11-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

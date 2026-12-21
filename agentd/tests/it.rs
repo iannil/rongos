@@ -6,6 +6,42 @@ use common::{boot_server, write_bundle};
 use std::time::Duration;
 
 #[test]
+fn common_fixture_resolves_usr_bin_fallback_for_macos_tools() {
+    let resolved = common::resolve_fixture_source("/bin/true");
+    assert!(std::path::Path::new(&resolved).exists(), "fixture source must exist: {resolved}");
+    assert!(resolved.ends_with("/true"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn common_fixture_wraps_signed_macos_system_tools() {
+    let tmp = std::env::temp_dir().join(format!("rongos-fixture-wrapper-{}", std::process::id()));
+    let bundle = common::write_bundle(&tmp, "wrapper", "/bin/true");
+    let manifest = std::fs::read_to_string(std::path::Path::new(&bundle).join("manifest.toml")).unwrap();
+    let entry = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("entry = \""))
+        .and_then(|line| line.strip_suffix("\""))
+        .unwrap()
+        .to_string();
+    let contents = std::fs::read_to_string(std::path::Path::new(&bundle).join(entry)).unwrap();
+    assert!(contents.starts_with("#!/bin/sh\n"));
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn common_fixture_wraps_signed_shell_tool() {
+    let tmp = std::env::temp_dir().join(format!("rongos-shell-wrapper-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let entry = tmp.join("sh");
+    common::copy_shell_fixture(&entry);
+    let contents = std::fs::read_to_string(entry).unwrap();
+    assert!(contents.starts_with("#!/bin/sh\n"));
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn full_m1_lifecycle() {
     let tmp = std::env::temp_dir().join(format!("rongos-it8-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();

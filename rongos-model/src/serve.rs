@@ -775,6 +775,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux /proc comm process identity")]
     fn startup_cleanup_terminates_only_a_live_llama_server() {
         let d = tmp("stale");
         let p = paths(&d);

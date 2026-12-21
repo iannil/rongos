@@ -6,6 +6,10 @@ use common::{boot_server_with_timeout, write_bundle};
 use std::time::Duration;
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux musl agent artifacts and DEEP checkpoint runtime"
+)]
 fn m3_deep_suspend_full_chain() {
     let tmp = std::env::temp_dir().join(format!("rongos-it-m3a-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();

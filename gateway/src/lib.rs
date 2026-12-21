@@ -12,7 +12,7 @@ pub mod upstream;
 use abi::{read_msg, write_msg, GatewayRequest};
 use route::{CallMeta, Route, Upstream};
 use std::io::Result;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -208,6 +208,20 @@ impl Drop for ConnPermit {
     }
 }
 
+fn notify_ready() {
+    let Ok(path) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    notify_ready_at(Path::new(&path));
+}
+
+fn notify_ready_at(path: &Path) {
+    let Ok(socket) = UnixDatagram::unbound() else {
+        return;
+    };
+    let _ = socket.send_to(b"READY=1\nSTATUS=gateway socket bound\n", path);
+}
+
 pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -> Result<()> {
     // 探针在 bind 之前:探针进程退出后 watch 循环会再拉起,不留半开 socket
     if cfg.probe {
@@ -233,6 +247,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
     }
+    notify_ready();
     warn_if_no_key(&c);
     println!(
         "gateway ready (provider={:?}, upstream={}, model={}, max_conns={MAX_CONCURRENT_CONNS})",
@@ -436,6 +451,23 @@ mod tests {
     use super::*;
     use crate::route::Route;
     use std::time::Duration;
+
+    #[test]
+    fn sends_systemd_ready_notification_to_notify_socket() {
+        let path = std::env::temp_dir().join(format!("rongos-notify-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let receiver = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+
+        notify_ready_at(&path);
+
+        let mut message = [0_u8; 128];
+        let size = receiver.recv(&mut message).unwrap();
+        assert_eq!(&message[..size], b"READY=1\nSTATUS=gateway socket bound\n");
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn apply_reload_swaps_the_config_and_resets_the_breaker() {

@@ -48,7 +48,17 @@ pub fn fork_exec_with_options(
     ro_mounts: &[crate::sandbox::PreparedMount],
 ) -> io::Result<u32> {
     // M7:fork 前预构建 seccomp BPF 程序(子进程内零堆分配)
+    #[cfg(target_os = "linux")]
     let seccomp_prog = sandbox.seccomp.then(crate::sandbox::SeccompProg::default_blacklist);
+    #[cfg(not(target_os = "linux"))]
+    let seccomp_prog: Option<crate::sandbox::SeccompProg> = None;
+    #[cfg(not(target_os = "linux"))]
+    if sandbox.has_linux_only_features() || !ro_mounts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Linux sandbox isolation, seccomp, and ro_mounts are unsupported on this platform",
+        ));
+    }
     // M10:fork 前预构建日志路径 CString(如父目录不存在先创建)
     let log_c = if let Some(lp) = log_path {
         if let Some(dir) = lp.parent() {
@@ -81,13 +91,15 @@ pub fn fork_exec_with_options(
         .map(|p| CString::new(p.join("cgroup.procs").as_os_str().as_bytes()))
         .transpose()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cgroup 路径含 NUL"))?;
-    // —— 打开入口(fail-fast;此后所有错误路径必须回收 fd)——
+    // Linux opens the entry and executes the verified fd. Other Unix targets
+    // use execve(entry path), which is the native portable API on macOS.
+    #[cfg(target_os = "linux")]
     let fd_entry = unsafe { libc::open(entry_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    #[cfg(target_os = "linux")]
     if fd_entry < 0 {
         return Err(io::Error::last_os_error());
     }
-    // Rosetta 回退路径:fd 号 fork 前后一致,故 /proc/self/fd/<fd> 亦可预构建
-    // (唯一可能失败且已持 fd 的构建点,显式回收——不留泄漏)
+    #[cfg(target_os = "linux")]
     let procfd_c = match CString::new(format!("/proc/self/fd/{fd_entry}")) {
         Ok(s) => s,
         Err(_) => {
@@ -96,9 +108,28 @@ pub fn fork_exec_with_options(
         }
     };
     let mut pipefds = [0i32; 2];
+    #[cfg(target_os = "linux")]
     if unsafe { libc::pipe2(pipefds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         unsafe { libc::close(fd_entry) };
         return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // macOS has pipe but no pipe2. Set close-on-exec before fork so an
+        // unsuccessful exec can still be reported without leaking descriptors.
+        if unsafe { libc::pipe(pipefds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in pipefds {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } != 0 {
+                unsafe {
+                    libc::close(pipefds[0]);
+                    libc::close(pipefds[1]);
+                }
+                return Err(io::Error::last_os_error());
+            }
+        }
     }
     let (pipe_r, pipe_w) = (pipefds[0], pipefds[1]);
 
@@ -107,11 +138,14 @@ pub fn fork_exec_with_options(
     argv_p.push(std::ptr::null());
     let mut envp_p: Vec<*const libc::c_char> = envs.iter().map(|c| c.as_ptr()).collect();
     envp_p.push(std::ptr::null());
+    #[cfg(target_os = "linux")]
     let empty = b"\0";
     let pid = unsafe { libc::fork() };
     match pid {
         -1 => {
-            unsafe { libc::close(fd_entry); libc::close(pipe_r); libc::close(pipe_w) };
+            unsafe { libc::close(pipe_r); libc::close(pipe_w) };
+            #[cfg(target_os = "linux")]
+            unsafe { libc::close(fd_entry) };
             Err(io::Error::last_os_error())
         }
         0 => unsafe {
@@ -154,13 +188,20 @@ pub fn fork_exec_with_options(
                     libc::_exit(127);
                 }
             }
-            // raw syscall:libc 0.2.191 musl target 无 execveat 包装,统一走 SYS_execveat
-            libc::syscall(libc::SYS_execveat, fd_entry, empty.as_ptr(), argv_p.as_ptr(), envp_p.as_ptr(), libc::AT_EMPTY_PATH);
-            // 伪 ENOENT(Apple Rosetta/OrbStack 翻译层对 fork 后的 AT_EMPTY_PATH 不实现):
-            // 回退 /proc/self/fd/<fd> 路径 execveat,内核按 fd 已打开文件重开,仍无路径 TOCTOU。
-            // 仅 ENOENT 触发——真实内核的 AT_EMPTY_PATH 失败(ENOEXEC/EACCES 等)语义明确,不得掩盖。
-            if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                libc::syscall(libc::SYS_execveat, fd_entry, procfd_c.as_ptr(), argv_p.as_ptr(), envp_p.as_ptr(), 0);
+            #[cfg(target_os = "linux")]
+            {
+                // raw syscall:libc 0.2.191 musl target 无 execveat 包装,统一走 SYS_execveat
+                libc::syscall(libc::SYS_execveat, fd_entry, empty.as_ptr(), argv_p.as_ptr(), envp_p.as_ptr(), libc::AT_EMPTY_PATH);
+                // 伪 ENOENT(Apple Rosetta/OrbStack 翻译层对 fork 后的 AT_EMPTY_PATH 不实现):
+                // 回退 /proc/self/fd/<fd> 路径 execveat,内核按 fd 已打开文件重开,仍无路径 TOCTOU。
+                // 仅 ENOENT 触发——真实内核的 AT_EMPTY_PATH 失败(ENOEXEC/EACCES 等)语义明确,不得掩盖。
+                if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                    libc::syscall(libc::SYS_execveat, fd_entry, procfd_c.as_ptr(), argv_p.as_ptr(), envp_p.as_ptr(), 0);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                libc::execve(entry_c.as_ptr(), argv_p.as_ptr(), envp_p.as_ptr());
             }
             // exec 失败:回传 errno 一个字节,父进程读到此即知 exec 未成功
             let e = io::Error::last_os_error().raw_os_error().unwrap_or(127) as u8;
@@ -170,6 +211,7 @@ pub fn fork_exec_with_options(
         pid => {
             unsafe {
                 libc::close(pipe_w);
+                #[cfg(target_os = "linux")]
                 libc::close(fd_entry);
                 let mut b = [0u8; 1];
                 let n = libc::read(pipe_r, b.as_mut_ptr() as *mut libc::c_void as *mut libc::c_void, 1);
@@ -184,5 +226,26 @@ pub fn fork_exec_with_options(
             }
             Ok(pid as u32)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_spawn_uses_execve_entry_path() {
+        let pid = fork_exec(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exit 0".into()],
+            &[],
+            None,
+        )
+        .unwrap();
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid as i32, &mut status, 0) }, pid as i32);
+        assert!(unsafe { libc::WIFEXITED(status) });
+        assert_eq!(unsafe { libc::WEXITSTATUS(status) }, 0);
     }
 }

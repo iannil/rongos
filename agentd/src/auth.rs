@@ -15,7 +15,12 @@ pub struct PeerCred {
     pub gid: u32,
 }
 
-/// 从 UDS 连接提取对端内核凭证(SO_PEERCRED)
+/// 从 UDS 连接提取对端内核凭证。
+///
+/// Linux supplies a kernel PID through SO_PEERCRED. macOS exposes uid/gid
+/// through getpeereid but has no equivalent managed-agent PID, so PID zero is
+/// deliberately used and is never eligible for managed-agent lookup.
+#[cfg(target_os = "linux")]
 pub fn peer_cred(s: &UnixStream) -> Option<PeerCred> {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -33,6 +38,23 @@ pub fn peer_cred(s: &UnixStream) -> Option<PeerCred> {
         uid: cred.uid,
         gid: cred.gid,
     })
+}
+
+#[cfg(target_os = "macos")]
+pub fn peer_cred(s: &UnixStream) -> Option<PeerCred> {
+    let mut uid = 0 as libc::uid_t;
+    let mut gid = 0 as libc::gid_t;
+    let rc = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
+    (rc == 0).then_some(PeerCred {
+        pid: 0,
+        uid: uid as u32,
+        gid: gid as u32,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn peer_cred(_s: &UnixStream) -> Option<PeerCred> {
+    None
 }
 
 pub fn self_uid() -> u32 {
@@ -70,6 +92,11 @@ fn read_ppid(pid: u32) -> Option<u32> {
 
 /// 解析对端 PID 所属的托管 agent(直接匹配或沿 /proc/<pid>/status PPid 祖先链匹配)
 fn find_caller_agent<'a>(table: &'a Table, pid: u32) -> Option<&'a crate::table::Agent> {
+    // macOS credentials have no managed-agent PID. Never let the sentinel zero
+    // match a malformed or synthetic table entry and bypass uid authorization.
+    if pid == 0 {
+        return None;
+    }
     if let Some(a) = table.agents.values().find(|a| a.pid == Some(pid)) {
         return Some(a);
     }
@@ -97,7 +124,9 @@ pub fn authorize_checkpoint(
     daemon_uid: u32,
 ) -> Result<(), String> {
     let Some(c) = cred else {
-        return Ok(());
+        // Missing peer credentials are an authentication failure. This keeps
+        // unsupported credential APIs from becoming an authorization bypass.
+        return Err("无法获取对端凭证".into());
     };
     if let Some(caller) = find_caller_agent(table, c.pid) {
         if caller.aid != req_aid {
@@ -125,7 +154,9 @@ pub fn authorize_control(
     daemon_uid: u32,
 ) -> Result<(), String> {
     let Some(c) = cred else {
-        return Ok(());
+        // Missing peer credentials are an authentication failure. This keeps
+        // unsupported credential APIs from becoming an authorization bypass.
+        return Err("无法获取对端凭证".into());
     };
     if let Some(caller) = find_caller_agent(table, c.pid) {
         if caller.privileged || caller.aid == target_aid || is_descendant(table, caller.aid, target_aid) {
@@ -201,5 +232,17 @@ mod tests {
 
         // 非 root 外部进程拒绝
         assert!(authorize_control(&t, non_root_ext, 1, 0).is_err());
+    }
+
+    #[test]
+    fn pidless_peer_uses_uid_authorization_without_agent_lookup() {
+        let mut t = Table::new();
+        t.agents.insert(1, mk_agent(1, 0, 0, true));
+        let peer = Some(PeerCred { pid: 0, uid: 1001, gid: 1001 });
+
+        // macOS getpeereid supplies uid/gid but no managed-agent PID. A PID of
+        // zero must never be treated as a managed agent identity.
+        assert!(authorize_control(&t, peer, 1, 1000).is_err());
+        assert!(authorize_control(&t, peer, 1, 1001).is_ok());
     }
 }

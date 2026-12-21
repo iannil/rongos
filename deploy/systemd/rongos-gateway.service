@@ -5,7 +5,7 @@ After=network-online.target rongos-agentd.service
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
 # 线 2(裁定 R-5-2):不要用 EnvironmentFile 把 /etc/rongos/gateway.env 导进网关的进程环境——网关自己读这个文件
 # (Environment=RONGOS_LLM_ENV_FILE);导进环境后外网四键按 L2-10「环境变量优先于文件」永远停在开机值,
 # rongos-model upstream set / clear 写完文件发 SIGHUP 也不生效(与镜像里 init.sh 的同一处缺陷)。

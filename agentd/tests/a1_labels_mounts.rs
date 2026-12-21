@@ -9,6 +9,7 @@ mod common;
 use abi::{AgentSpec, MountSpec, Quota};
 use std::collections::BTreeMap;
 
+#[cfg(target_os = "linux")]
 #[test]
 fn p1_labels_and_ro_mounts_real_agentd() {
     let dir = std::env::temp_dir().join(format!("rongos-p1-lm-{}", std::process::id()));
@@ -34,7 +35,7 @@ fn p1_labels_and_ro_mounts_real_agentd() {
     // 1. labels 正常透传 + /proc 导出验证
     let plain_bundle = dir.join("plain-bundle");
     std::fs::create_dir_all(&plain_bundle).unwrap();
-    std::fs::copy("/bin/sh", plain_bundle.join("sh")).unwrap();
+    common::copy_shell_fixture(&plain_bundle.join("sh"));
     std::fs::write(
         plain_bundle.join("manifest.toml"),
         "name = \"p1-plain\"\nentry = \"sh\"\n",

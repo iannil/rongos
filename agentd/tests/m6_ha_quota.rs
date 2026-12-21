@@ -8,6 +8,10 @@ use abi::{AgentSpec, AgentState, Quota};
 use std::process::Command;
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux checkpoint root and crash re-adopt runtime"
+)]
 fn m6_disk_quota_and_crash_readopt() {
     let dir = std::env::temp_dir().join(format!("rongos-m6-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

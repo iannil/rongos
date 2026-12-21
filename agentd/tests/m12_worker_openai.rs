@@ -61,6 +61,10 @@ fn read_http_req(s: &mut std::net::TcpStream) -> (String, String) {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux musl worker artifact and runtime"
+)]
 fn m12_worker_openai_tool_loop_and_budget_stop() {
     let dir = std::env::temp_dir().join(format!("rongos-m12-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

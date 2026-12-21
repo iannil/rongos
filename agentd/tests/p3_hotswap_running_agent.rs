@@ -221,6 +221,7 @@ fn wait_agent(aid: abi::Aid, timeout: Duration) -> abi::ExitStatus {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux musl worker artifacts and runtime Tool Proxy")]
 fn p3_hot_swap_spares_the_running_agent_and_reaches_new_dispatches() {
     let dir = std::env::temp_dir().join(format!("rongos-p3-hotswap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

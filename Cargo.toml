@@ -8,6 +8,7 @@ members = [
     "factory/core", "factory/toolbus", "factory/daemon",
     "toolsvc",
     "rongos-model",
+    "rongos-app",
 ]
 
 [workspace.package]
@@ -20,5 +21,7 @@ libc = "0.2"
 toml = "0.8"
 ureq = "3"
 sha2 = "0.10"
+plist = "1"
+thiserror = "2"
 abi = { path = "abi" }
 librongos = { path = "librongos" }

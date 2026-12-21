@@ -16,6 +16,10 @@ fn running_under_rosetta() -> bool {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux namespaces and seccomp sandbox"
+)]
 fn m7_bundle_integrity_and_seccomp_sandbox() {
     let dir = std::env::temp_dir().join(format!("rongos-m7-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

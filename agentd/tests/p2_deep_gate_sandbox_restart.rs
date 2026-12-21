@@ -113,6 +113,7 @@ fn assert_sandboxed(aid: abi::Aid) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux sandbox and aarch64 container")]
 #[ignore = "需要真实上游与特权 aarch64 容器；运行命令见 docs/superpowers/plans/2026-12-18-rongos-p2-sandbox-deep-gate.md"]
 fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream() {
     let upstream_url = env_required("P2_UPSTREAM_URL");
