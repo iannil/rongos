@@ -29,7 +29,7 @@ fn call(req: FactoryRequest) -> Result<FactoryResponse, String> {
 
 fn usage() {
     eprintln!(
-        "用法:\n  factoryctl space ls\n  factoryctl tool ls\n  factoryctl tool reload\n  factoryctl line load <embedded|component>\n  factoryctl workflow ls\n  factoryctl workflow approve <id>\n  factoryctl workflow retry <id>\n  factoryctl token add <actor> <admin|architect|developer|ops_engineer|end_user>\n  factoryctl workflow reject <id> <reason>\n  factoryctl asset search [keyword]\n  factoryctl price <simple|medium|complex> <main|embedded|component> [reusable_assets]\n  factoryctl efficiency\n  factoryctl ticket ls"
+        "用法:\n  factoryctl space ls\n  factoryctl tool ls\n  factoryctl tool reload\n  factoryctl app reload\n  factoryctl line load <embedded|component>\n  factoryctl workflow ls\n  factoryctl workflow approve <id>\n  factoryctl workflow retry <id>\n  factoryctl token add <actor> <admin|architect|developer|ops_engineer|end_user>\n  factoryctl workflow reject <id> <reason>\n  factoryctl asset search [keyword]\n  factoryctl price <simple|medium|complex> <main|embedded|component> [reusable_assets]\n  factoryctl efficiency\n  factoryctl ticket ls"
     );
 }
 
@@ -39,6 +39,7 @@ fn main() {
         ["space", "ls"] => FactoryRequest::SpaceList,
         ["tool", "ls"] => FactoryRequest::ToolList,
         ["tool", "reload"] => FactoryRequest::ToolReload,
+        ["app", "reload"] => FactoryRequest::AppReload,
         ["line", "load", kind] => {
             let k = match *kind {
                 "embedded" => LineKind::Embedded,

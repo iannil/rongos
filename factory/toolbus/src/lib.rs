@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+pub mod apps;
+pub use apps::{AppPluginMetadata, EnabledApp, ToolError};
 pub mod lines;
 pub mod mcp_http;
 pub mod pathconf;
@@ -211,12 +213,20 @@ impl ToolPlugin {
 pub struct ToolRegistry {
     /// slot -> active ToolPlugin
     pub active_by_slot: BTreeMap<String, ToolPlugin>,
+    /// Slots currently supplied by enabled App Bundles.
+    #[serde(default)]
+    pub(crate) app_slots: BTreeSet<String>,
+    /// App identity for each active App-supplied slot, used by audit records.
+    #[serde(default)]
+    pub(crate) app_metadata: BTreeMap<String, apps::AppPluginMetadata>,
 }
 
 impl ToolRegistry {
     /// 注册或热替换某槽位上的插件实现
     pub fn register(&mut self, plugin: ToolPlugin) -> Result<Option<ToolPlugin>, String> {
         plugin.validate()?;
+        self.app_slots.remove(&plugin.slot);
+        self.app_metadata.remove(&plugin.slot);
         Ok(self.active_by_slot.insert(plugin.slot.clone(), plugin))
     }
 
@@ -226,6 +236,18 @@ impl ToolRegistry {
 
     pub fn list(&self) -> Vec<&ToolPlugin> {
         self.active_by_slot.values().collect()
+    }
+
+    pub fn app_metadata_for_slot(&self, slot: &str) -> Option<&apps::AppPluginMetadata> {
+        self.app_metadata.get(slot)
+    }
+
+    pub fn app_plugin_count(&self) -> usize {
+        self.app_slots.len()
+    }
+
+    pub(crate) fn app_metadata_snapshot(&self) -> BTreeMap<String, apps::AppPluginMetadata> {
+        self.app_metadata.clone()
     }
 
     /// 扫描目录内所有 *.toml 工具声明并原子替换当前注册表（支持热重载）

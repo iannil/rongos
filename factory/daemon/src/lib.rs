@@ -34,6 +34,8 @@ use factory_toolbus::proxy::{
 use factory_toolbus::{
     ToolHealthReport, ToolPlugin, ToolProxyRequest, ToolProxyResponse, ToolRegistry,
 };
+use factory_toolbus::apps::ToolError;
+use rongos_app::AppError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
@@ -41,10 +43,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub mod apps;
 pub mod auth;
 pub mod cred;
 pub mod http;
 pub mod limits;
+pub use apps::{AppDiscovery, EnabledApp};
 
 pub const FACTORY_SOCK_PATH: &str = "/run/rongos/factoryd.sock";
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/rongos/factory/factory.state.json";
@@ -57,6 +61,7 @@ pub const DEFAULT_SHARED_ROOT: &str = "/var/lib/rongos/shared";
 pub const DEFAULT_WORKSPACES_ROOT: &str = "/var/lib/rongos/workspaces";
 pub const DEFAULT_ACTORS_PATH: &str = "/etc/rongos/factory/actors.toml";
 pub const DEFAULT_TOKENS_PATH: &str = "/etc/rongos/factory/tokens.toml";
+pub const DEFAULT_APP_REGISTRY_PATH: &str = "/var/lib/rongos/apps/registry.json";
 
 /// 启动时从审计日志尾部读回的最大行数。
 const AUDIT_TAIL_LINES: usize = 2 * AUDIT_MEM_CAP;
@@ -90,6 +95,8 @@ pub enum FactoryRequest {
     ToolRegister(ToolPlugin),
     ToolList,
     ToolReload,
+    /// Reload validated enabled App Bundle plugins without restarting the system services.
+    AppReload,
     ToolHealthCheck,
     /// 签发 HTTP 访问令牌（仅 Admin），令牌原文只在响应里出现一次
     TokenAdd { actor: String, role: ActorRole },
@@ -240,6 +247,7 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         }
         FactoryRequest::ToolRegister(p) => Some((Action::ToolManage, format!("tool:{}", p.id))),
         FactoryRequest::ToolReload => Some((Action::ToolManage, "tool:reload".into())),
+        FactoryRequest::AppReload => Some((Action::ToolManage, "app:reload".into())),
         FactoryRequest::ToolList | FactoryRequest::ToolHealthCheck => {
             Some((Action::MetricsRead, "tool:list".into()))
         }
@@ -302,6 +310,22 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum FactoryError {
+    #[error("App Bundle discovery failed: {0}")]
+    App(#[from] AppError),
+    #[error("App plugin registration failed: {0}")]
+    Tool(#[from] ToolError),
+    #[error("factory audit failed: {0}")]
+    Audit(String),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppReloadReport {
+    pub loaded_apps: Vec<String>,
+    pub loaded_plugins: usize,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum FactoryResponse {
     Ok,
@@ -309,6 +333,7 @@ pub enum FactoryResponse {
     EffectiveQuota(Quota),
     Budget(BudgetStatus),
     Tools(Vec<ToolPlugin>),
+    AppReload(AppReloadReport),
     ToolHealth(Vec<ToolHealthReport>),
     Token { token: String },
     Dispatched {
@@ -364,6 +389,7 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub proc_dir: PathBuf,
     pub gateway_ledger_path: PathBuf,
     pub tools_dir: PathBuf,
+    pub app_registry_path: PathBuf,
     pub shared_root: PathBuf,
     pub workspaces_root: PathBuf,
     pub tool_proxy_sock: Option<String>,
@@ -506,6 +532,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let worker_bundle_override = std::env::var("RONGOS_WORKER_BUNDLE")
             .ok()
             .filter(|s| !s.is_empty());
+        let app_registry_path = std::env::var("RONGOS_APP_REGISTRY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_APP_REGISTRY_PATH));
         for id in budget::departments_without_pool(&recovered.spaces, &recovered.budgets) {
             eprintln!("factoryd: 部门空间 {id} 没有预算池，token 消耗没有总量上限");
         }
@@ -522,6 +553,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             tokens: TokenStore::empty(),
             tokens_path: None,
             tools,
+            app_registry_path,
             proxy,
             runtime: Arc::new(runtime),
             spaces_root,
@@ -977,6 +1009,25 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         None
     }
 
+    pub fn reload_enabled_apps(&mut self) -> Result<AppReloadReport, FactoryError> {
+        let apps = AppDiscovery::load_registry(&self.app_registry_path)?;
+        let mut next = ToolRegistry::load_dir(&self.tools_dir).map_err(ToolError::Registry)?;
+        next.load_enabled_apps(&apps)?;
+        for plugin in next.list() {
+            let Some(metadata) = next.app_metadata_for_slot(&plugin.slot) else {
+                continue;
+            };
+            if let Err(error) = self.record_audit(GovernanceAudit { actor: "factoryd".into(), actor_role: None, action: Action::ToolManage, target: format!("app:{}@{}:plugin:{}", metadata.app_id, metadata.app_version, metadata.plugin_id), allowed: true, reason: "enabled App Bundle plugin loaded".into() }) {
+                return Err(FactoryError::Audit(error));
+            }
+        }
+        self.tools = next;
+        Ok(AppReloadReport {
+            loaded_apps: apps.into_iter().map(|app| app.id).collect(),
+            loaded_plugins: self.tools.app_plugin_count(),
+        })
+    }
+
     /// 工具调用的第三阶段（持锁）：停机检查、记审计、审计落盘。
     pub fn finish_tool(
         &mut self,
@@ -1161,6 +1212,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     FactoryResponse::Ok
                 }
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
+            FactoryRequest::AppReload => match self.reload_enabled_apps() {
+                Ok(report) => FactoryResponse::AppReload(report),
+                Err(error) => FactoryResponse::Err { code: abi::EINVAL, message: error.to_string() },
             },
             FactoryRequest::ToolHealthCheck => FactoryResponse::Err {
                 code: abi::EPERM,
@@ -2358,6 +2413,29 @@ mod tests {
             dir.join("workspaces"),
         )
         .expect("测试目录状态可加载")
+    }
+
+    #[test]
+    fn app_reload_replaces_app_plugins_without_restarting_runtime() {
+        let dir = std::env::temp_dir().join(format!("rongos-app-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools.d")).unwrap();
+        let static_plugin = stdio_plugin("static", "scm.git", "status");
+        std::fs::write(
+            dir.join("tools.d/static.toml"),
+            toml::to_string(&static_plugin).unwrap(),
+        )
+        .unwrap();
+        let mut svc = mk_svc(&dir);
+        svc.app_registry_path = dir.join("var/lib/rongos/apps/registry.json");
+
+        let report = svc.reload_enabled_apps().unwrap();
+
+        assert!(report.loaded_apps.is_empty());
+        assert_eq!(report.loaded_plugins, 0);
+        assert_eq!(svc.tools.get_slot("scm.git").unwrap().id, "static");
+        assert!(svc.runtime.list().is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `mcp_http` + 不可达 URL：探测会真实发请求并失败，但宿主上不执行任何命令。

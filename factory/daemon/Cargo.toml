@@ -8,7 +8,9 @@ license.workspace = true
 abi.workspace = true
 factory-core = { path = "../core" }
 factory-toolbus = { path = "../toolbus" }
+rongos-app = { path = "../../rongos-app" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 toml.workspace = true

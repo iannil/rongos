@@ -25,6 +25,10 @@ pub struct ToolAuditEntry {
     pub aid: Aid,
     pub slot: String,
     pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: std::option::Option<std::string::String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: std::option::Option<std::string::String>,
     pub method: String,
     /// 请求里原始参数对象序列化后的 SHA-256，不记录原文
     pub args_sha256: String,
@@ -334,6 +338,7 @@ pub const MAX_INFLIGHT_TOOL_CALLS: usize = 16;
 pub struct ToolProxyEngine<E: ToolExecutor> {
     pub executor: Arc<E>,
     pub grants: BTreeMap<Aid, ToolGrant>,
+    audit_app_metadata: BTreeMap<String, crate::apps::AppPluginMetadata>,
     pub audit_log: Vec<ToolAuditEntry>,
     /// handle 之后尚未被调用方取走的审计条目
     pending_audit: Vec<ToolAuditEntry>,
@@ -352,6 +357,8 @@ pub struct PreparedCall<E: ToolExecutor> {
     pub aid: Aid,
     pub slot: String,
     pub plugin_id: String,
+    app_id: std::option::Option<std::string::String>,
+    app_version: std::option::Option<std::string::String>,
     pub method: String,
     pub args_sha256: String,
     plugin: ToolPlugin,
@@ -382,6 +389,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
         Self {
             executor: Arc::new(executor),
             grants: BTreeMap::new(),
+            audit_app_metadata: BTreeMap::new(),
             audit_log: Vec::new(),
             pending_audit: Vec::new(),
             inflight: Arc::new(AtomicUsize::new(0)),
@@ -449,6 +457,8 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
             aid,
             slot: slot.to_string(),
             plugin_id: plugin_id.to_string(),
+            app_id: self.audit_app_metadata.get(slot).map(|metadata| metadata.app_id.clone()),
+            app_version: self.audit_app_metadata.get(slot).map(|metadata| metadata.app_version.clone()),
             method: method.to_string(),
             args_sha256: args_sha256.to_string(),
             allowed: false,
@@ -460,6 +470,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
 
     /// 校验一次请求并决定是当场回答还是放行执行。不执行工具。
     pub fn prepare(&mut self, registry: &ToolRegistry, req: ToolProxyRequest) -> Prepared<E> {
+        self.audit_app_metadata = registry.app_metadata_snapshot();
         match req {
             ToolProxyRequest::ListTools { aid } => {
                 let Some(grant) = self.grants.get(&aid) else {
@@ -675,6 +686,8 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                 self.inflight.fetch_add(1, Ordering::SeqCst);
                 Prepared::Run(PreparedCall {
                     aid,
+                    app_id: self.audit_app_metadata.get(&slot).map(|metadata| metadata.app_id.clone()),
+                    app_version: self.audit_app_metadata.get(&slot).map(|metadata| metadata.app_version.clone()),
                     slot,
                     plugin_id,
                     method,
@@ -695,7 +708,16 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
         call: PreparedCall<E>,
         outcome: Result<serde_json::Value, ToolExecError>,
     ) -> ToolProxyResponse {
-        let PreparedCall { aid, slot, plugin_id, method, args_sha256, .. } = call;
+        let PreparedCall {
+            aid,
+            slot,
+            plugin_id,
+            app_id,
+            app_version,
+            method,
+            args_sha256,
+            ..
+        } = call;
         let (deny_reason, detail, result) = match outcome {
             Ok(output) => ("", "ok".to_string(), ToolProxyResponse::Result { ok: true, output }),
             Err(ToolExecError::Timeout(msg)) => {
@@ -709,6 +731,8 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
             aid,
             slot,
             plugin_id,
+            app_id,
+            app_version,
             method,
             args_sha256,
             allowed: true,
@@ -1234,6 +1258,8 @@ mod tests {
                 aid: i,
                 slot: "kb.docs".into(),
                 plugin_id: "kb".into(),
+                app_id: None,
+                app_version: None,
                 method: "kb_search".into(),
                 args_sha256: String::new(),
                 allowed: false,

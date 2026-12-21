@@ -233,8 +233,10 @@ dependencies = [
  "abi",
  "factory-core",
  "libc",
+ "rongos-app",
  "serde",
  "serde_json",
+ "thiserror",
  "toml",
  "ureq",
 ]
@@ -247,8 +249,10 @@ dependencies = [
  "factory-core",
  "factory-toolbus",
  "libc",
+ "rongos-app",
  "serde",
  "serde_json",
+ "thiserror",
  "toml",
 ]
 

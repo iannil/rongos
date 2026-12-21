@@ -511,6 +511,8 @@ fn tool_proxy_audit_entries_are_reloaded_from_disk() {
         aid: 7,
         slot: "kb.docs".into(),
         plugin_id: "kb-docs".into(),
+        app_id: None,
+        app_version: None,
         method: "read".into(),
         args_sha256: "ab".repeat(32),
         allowed: false,
