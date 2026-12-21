@@ -197,6 +197,13 @@ def preflight_incoming():
             raise SystemExit('unowned unit collision: ' + name)
     retiring = set(previous) - incoming
     require((skip != '0' or runtime.is_dir()), 'publication requires systemd')
+    for name in retiring:
+        current = identity(units / name)
+        proof = previous.get(name)
+        if current is not None and current != proof:
+            state = inspect(name)
+            require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
+                    'active or enabled administrator replacement: ' + name)
     require(not retiring or (skip == '0' and runtime.is_dir()),
             'service retirement requires systemd')
 
@@ -317,8 +324,10 @@ def remove_bundle():
         require(event.get('error_code') == 'unknown_app', 'cannot query application')
         return
     if event['service_state'] != 'registered':
-        require(inventory.is_file(), 'missing service inventory')
-        require(generated_names() <= read_inventory().keys(), 'missing or incomplete service inventory')
+        if inventory.is_file():
+            require(generated_names() <= read_inventory().keys(), 'missing or incomplete service inventory')
+        else:
+            require(not generated_names(), 'missing service inventory')
         subprocess.run(cli + ['disable', app], stdout=subprocess.DEVNULL, check=True)
     subprocess.run(cli + ['remove', app], stdout=subprocess.DEVNULL, check=True)
 
@@ -394,11 +403,24 @@ def reconcile_replay_entries(tx, stage):
             if current is None:
                 changed = True
                 continue
+            state = inspect(name)
+            if current[-1] == 'mask':
+                require('ActiveState=inactive' in state and 'LoadState=masked' in state,
+                        'retired mask became active: ' + name)
+            else:
+                require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
+                        'retired unit became active or enabled: ' + name)
             if proof is not None and current == proof:
                 stop(name, True)
                 require(identity(destination) == current, 'unit changed while replaying retirement: ' + name)
                 destination.unlink()
                 sync(units)
+                changed = True
+            else:
+                # Preserve an administrator replacement after proving it is
+                # inactive and disabled. The inventory remains complete until
+                # the committed transaction records the preserve result.
+                entry['result'] = current
                 changed = True
     return changed
 
@@ -503,14 +525,15 @@ def main():
         preflight_incoming()
         return
     if command == 'remove' and compat and not os.path.lexists(inventory):
+        require(skip == '0' and runtime.is_dir(), 'cannot verify compatibility service state')
+        for name in wrappers.values():
+            path = units / name
+            state = inspect(name)
+            require('ActiveState=inactive' in state, 'compatibility service is active: ' + name)
+            if os.path.lexists(path) and (identity(path) or [])[-1:] != ['mask']:
+                require('UnitFileState=disabled' in state,
+                        'compatibility replacement is enabled: ' + name)
         if not any(os.path.lexists(units / (name + '.rongos-mask')) for name in wrappers.values()):
-            for name in wrappers.values():
-                path = units / name
-                if not os.path.lexists(path) or (identity(path) or [])[-1:] == ['mask']:
-                    continue
-                state = inspect(name)
-                require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
-                        'unverified administrator replacement: ' + name)
             sync(units)
             return
     if command != 'replay':

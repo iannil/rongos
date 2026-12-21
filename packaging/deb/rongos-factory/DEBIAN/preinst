@@ -31,7 +31,7 @@ if [ "$1" = upgrade ]; then
        [ -n "$fragment" ] && [ -f "$fragment" ] &&
        ! grep -Fxq 'ExecStart=/bin/true' "$fragment"; then
       case "$unit" in
-        rongos-factoryd.service) legacy_hash=77b50ba05ae66bbf7564db43045893d4e43ccc1c0e4a03d824e59e1dfba2e4 ;;
+        rongos-factoryd.service) legacy_hash=77b50ba05ae66bbf7564db43045893d4e43ccc1c1a0e4a03d824e59e1dfba2e4 ;;
         rongos-toolsvc.service) legacy_hash=b1657dad40f1905d6eb38e98800f9868a142fa5b45db4af3095fe5e825f85e96 ;;
       esac
       if [ "$(sha256sum "$fragment" | awk '{print $1}')" = "$legacy_hash" ]; then
