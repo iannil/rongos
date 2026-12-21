@@ -33,8 +33,10 @@ app_systemctl() {
 
 is_mask() { [[ -L $1 && $(readlink "$1") == /dev/null ]]; }
 remove_published_unit() {
-  local file=${SYSTEMD_DIR:?}/${1:?}
+  local name=${1:?} file=${SYSTEMD_DIR:?}/$1
   [[ -L $file ]] && return 0
+  [[ -f $file ]] || return 0
+  [[ -f ${inventory:-} ]] && grep -Fxq "$name" "$inventory" || return 0
   rm -f "$file"
 }
 APP_MANAGER=${RONGOS_APP_BIN:-$PREFIX/rongos-app}
