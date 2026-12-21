@@ -1140,6 +1140,15 @@ impl Lifecycle {
         write_durable(&journal, &committed_journal)?;
         registry.save_atomic(&self.registry_path())?;
         cleanup_local_removal(&paths)?;
+        for entry in fs::read_dir(&transaction).map_err(|source| AppError::io(&transaction, source))? {
+            let entry = entry.map_err(|source| AppError::io(&transaction, source))?;
+            if entry.file_name() != "record.json" {
+                remove_path(&entry.path())?;
+            }
+        }
+        sync_directory(&transaction)?;
+        remove_path(&journal)?;
+        sync_directory(&transaction)?;
         remove_path(&transaction)?;
         sync_directory(&self.root.join("Applications"))
     }
@@ -1176,6 +1185,18 @@ impl Lifecycle {
         sync_directory(&self.root.join("Applications"))?;
         let version = verified.manifest.version.clone();
         let archive = versions.join(format!("{version}.app"));
+        if versions.is_dir() {
+            for entry in fs::read_dir(&versions).map_err(|source| AppError::io(&versions, source))? {
+                let entry = entry.map_err(|source| AppError::io(&versions, source))?;
+                if let Some(existing) = entry.file_name().to_str() {
+                    if existing.ends_with(".app") &&
+                       existing.trim_end_matches(".app").eq_ignore_ascii_case(&version) &&
+                       existing.trim_end_matches(".app") != version {
+                        return Err(config_error("version collides on case-insensitive filesystem"));
+                    }
+                }
+            }
+        }
         quarantine_failed_archive(&archive, &input_digest, &self.host_arch)?;
         reject_existing_archive(&archive, Some(&input_digest), &self.host_arch)?;
         // Retain diagnostics even if a later process reuses the same PID.

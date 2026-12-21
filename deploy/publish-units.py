@@ -590,8 +590,13 @@ def main():
         preflight_incoming()
         return
     if command == 'remove' and compat and not os.path.lexists(inventory):
+        require(skip == '0' and runtime.is_dir(), 'cannot verify compatibility service state')
         if not any(os.path.lexists(units / name) or os.path.lexists(units / (name + '.rongos-mask'))
                    for name in wrappers.values()):
+            for name in wrappers.values():
+                state = inspect(name)
+                require('ActiveState=inactive' in state,
+                        'compatibility service is active: ' + name)
             return
     if command != 'replay':
         tx = plan()
