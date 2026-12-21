@@ -12,6 +12,30 @@ PREFIX=${PREFIX:-${APP_ROOT%/}/usr/local/bin}
 SYSTEMD_DIR=${SYSTEMD_DIR:-${APP_ROOT%/}/etc/systemd/system}
 SYSTEMD_RUNTIME_DIR=${RONGOS_SYSTEMD_RUNTIME_DIR:-${APP_ROOT%/}/run/systemd/system}
 SKIP_SYSTEMD=${SKIP_SYSTEMD:-0}
+# Runtime files in a staging tree do not prove a manager is running there.
+# An isolated test/guest controller must be selected explicitly, never via PATH.
+if [[ $APP_ROOT != / ]]; then
+  if [[ -z ${RONGOS_APP_SYSTEMCTL:-} ]]; then
+    SKIP_SYSTEMD=1
+  else
+    [[ $RONGOS_APP_SYSTEMCTL == /* && -f $RONGOS_APP_SYSTEMCTL && -x $RONGOS_APP_SYSTEMCTL &&
+       ! $RONGOS_APP_SYSTEMCTL -ef /usr/bin/systemctl && ! $RONGOS_APP_SYSTEMCTL -ef /bin/systemctl ]] || fail 'expected isolated service controller'
+  fi
+fi
+app_systemctl() {
+  [[ $SKIP_SYSTEMD == 0 ]] || fail 'service control disabled'
+  if [[ $APP_ROOT == / ]]; then
+    command systemctl "$@"
+  else
+    RONGOS_APP_ROOT=$APP_ROOT "${RONGOS_APP_SYSTEMCTL:?}" "$@"
+  fi
+}
+
+is_mask() { [[ -L $1 && $(readlink "$1") == /dev/null ]]; }
+remove_published_unit() {
+  local file=${SYSTEMD_DIR:?}/${1:?}
+  if [[ ! -L $file ]]; then rm -f "$file"; fi
+}
 APP_MANAGER=${RONGOS_APP_BIN:-$PREFIX/rongos-app}
 if [[ ! -x $APP_MANAGER && -z ${RONGOS_APP_BIN:-} ]]; then
   APP_MANAGER=$(command -v rongos-app || true)
@@ -88,17 +112,28 @@ PY
 
 stop_units() {
   [[ $# -gt 0 ]] || return 0
-  [[ $SKIP_SYSTEMD == 0 && -d $SYSTEMD_RUNTIME_DIR ]] && command -v systemctl >/dev/null || fail 'cannot verify service state without systemd'
+  [[ $SKIP_SYSTEMD == 0 && -d $SYSTEMD_RUNTIME_DIR ]] || fail 'cannot verify service state without systemd'
   local unit state
   for unit in "$@"; do
-    if ! systemctl disable --now "$unit"; then
-      state=$(systemctl show -p LoadState -p ActiveState "$unit") || fail "cannot verify $unit"
+    if [[ -L $SYSTEMD_DIR/$unit ]]; then
+      # Never disable an administrator's link or operate on its target.
+      state=$(app_systemctl show -p LoadState -p ActiveState -p UnitFileState "$unit") || fail "cannot verify $unit"
+      grep -Fxq ActiveState=inactive <<< "$state" || fail "linked unit is not inactive: $unit"
+      if is_mask "$SYSTEMD_DIR/$unit"; then
+        grep -Fxq LoadState=masked <<< "$state" || fail "unconfirmed mask: $unit"
+      else
+        grep -Fxq UnitFileState=disabled <<< "$state" || fail "unverified administrator link: $unit"
+      fi
+      continue
+    fi
+    if ! app_systemctl disable --now "$unit"; then
+      state=$(app_systemctl show -p LoadState -p ActiveState "$unit") || fail "cannot verify $unit"
       [[ ! -e $SYSTEMD_DIR/$unit && ! -L $SYSTEMD_DIR/$unit ]] &&
         grep -Fxq 'LoadState=not-found' <<< "$state" &&
         grep -Fxq 'ActiveState=inactive' <<< "$state" || fail "cannot stop $unit"
       continue
     fi
-    state=$(systemctl show -p LoadState -p ActiveState -p UnitFileState "$unit") || fail "cannot verify $unit"
+    state=$(app_systemctl show -p LoadState -p ActiveState -p UnitFileState "$unit") || fail "cannot verify $unit"
     if [[ ! -e $SYSTEMD_DIR/$unit && ! -L $SYSTEMD_DIR/$unit ]] &&
       grep -Fxq LoadState=not-found <<< "$state" && grep -Fxq ActiveState=inactive <<< "$state"; then
       continue

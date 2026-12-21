@@ -4,7 +4,7 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/rongos-install.XXXXXX")
 trap 'chmod -R u+rwX "$work"; rm -rf "$work"' EXIT
 umask 022
-unset RONGOS_APP_ROOT SKIP_SYSTEMD RONGOS_APP_VERSION
+unset RONGOS_APP_ROOT SKIP_SYSTEMD RONGOS_APP_VERSION RONGOS_APP_SYSTEMCTL
 root=${RONGOS_TEST_SPLIT_ROOT:-$work/root}
 if [[ -n ${RONGOS_TEST_SPLIT_ROOT:-} ]]; then
   [[ $root == /test-app-root && ! -e $root/Applications ]]
@@ -13,7 +13,7 @@ if [[ -n ${RONGOS_TEST_SPLIT_ROOT:-} ]]; then
 fi
 export ETC=$root/etc/rongos VAR=$root/var/lib/rongos PREFIX=$root/usr/local/bin OPT=$root/opt/rongos
 export SYSTEMD_DIR=$root/etc/systemd/system RONGOS_SYSTEMD_RUNTIME_DIR=$root/run/systemd/system
-export TRACE=$work/control.log PATH=$work/bin:$PATH
+export TRACE=$work/control.log PATH=$work/bin:$PATH RONGOS_APP_SYSTEMCTL=$work/bin/systemctl
 mkdir -p "$work/bin" "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR" "$PREFIX"
 cat > "$work/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
@@ -23,6 +23,7 @@ case "$1" in
   disable) [[ ${FAIL:-} != disable ]] ;;
   show)
     [[ ${FAIL:-} != bus ]] || exit 1
+    if [[ -n ${CONTROL_LINK_ACTIVE:-} && -L $SYSTEMD_DIR/${@: -1} ]]; then printf "LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n"; exit; fi
     if [[ ! -e $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'; exit; fi
     if [[ -L $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=masked\nActiveState=%s\nUnitFileState=masked\n' "${MASK_ACTIVE:-inactive}"; exit; fi
     printf 'LoadState=loaded\nActiveState=%s\nUnitFileState=%s\n' "${ACTIVE:-inactive}" "${ENABLED:-disabled}" ;;
@@ -30,6 +31,10 @@ case "$1" in
 esac
 EOF
 chmod +x "$work/bin/systemctl"
+# A runtime directory does not make an alternate root the running host.
+export HOST_TRACE=$work/host-called
+cp "$work/bin/systemctl" "$work/isolated-control"
+printf '#!/bin/sh\ntouch "$HOST_TRACE"\nexit 70\n' > "$work/bin/systemctl"
 cargo build --manifest-path "$repo/Cargo.toml" -p rongos-app --offline --quiet
 export RONGOS_APP_BIN=${CARGO_TARGET_DIR:-$repo/target}/debug/rongos-app
 manager() { "$RONGOS_APP_BIN" --root "$root" "$@"; }
@@ -54,6 +59,9 @@ cp "$repo/deploy/tools.d/stage1-kb-docs.toml" "$fac/tools.d/"
 printf legacy > "$SYSTEMD_DIR/rongos-factoryd.service"
 printf legacy > "$SYSTEMD_DIR/rongos-toolsvc.service"
 printf 'legacy-wal' > "$VAR/factory/factory.state.wal.jsonl"
+if RONGOS_APP_ROOT="$root" SKIP_SYSTEMD=1 "$factory" --migrate-legacy 2>"$work/error"; then exit 1; fi
+test ! -e "$HOST_TRACE"
+export RONGOS_APP_SYSTEMCTL=$work/isolated-control
 if FAIL=disable "$factory" --migrate-legacy 2>"$work/error"; then exit 1; fi
 test ! -e "$fac/audit.jsonl"
 if ACTIVE=active "$factory" --migrate-legacy 2>"$work/error"; then exit 1; fi
@@ -112,6 +120,8 @@ test ! -e "$root/Applications/$id.app"
 test "$(<"$VAR/apps/$id/legacy")" = saved
 manager register "$bundle"
 install_fixture
+RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/install-app.sh" "$bundle"
+test ! -e "$HOST_TRACE"
 install_fixture
 cp "$bundle/Contents/MacOS/worker" "$work/original"
 printf changed >> "$bundle/Contents/MacOS/worker"
@@ -134,6 +144,13 @@ exact=$SYSTEMD_DIR/rongos-app-$id-worker.service
 collision=$SYSTEMD_DIR/rongos-app-$id-worker-extra.service
 if [[ $(uname -s) == Linux && $EUID == 0 ]]; then
   test -s "$exact"
+  mv "$exact" "$work/original-unit"
+  ln -s /dev/null "$exact"
+  install_fixture
+  test -L "$exact"
+  grep -Fxq "${exact##*/}" "$VAR/apps/.published-units/$id"
+  mv "$exact" "$work/preserved-mask"
+  install_fixture
   grep -Fq "check-service $id worker" "$exact"
   manager enable "$id"
   read -r _ _ _ command app service digest declaration < <(grep '^ExecStartPre=' "$exact")
@@ -149,6 +166,8 @@ m['RongOSServices']=[]
 p.write_bytes(plistlib.dumps(m))
 PY
   if FAIL=disable "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
+  # The old service is disabled in the unit fixture; the isolated controller
+  # reports that linked masks are inactive.
   test -s "$exact"
   if manager "$command" "$app" "$service" "$digest" "$declaration"; then exit 1; fi
   "$repo/deploy/install-app.sh" "$bundle"
@@ -168,6 +187,8 @@ reject_uninstall() {
   test -e "$collision"
   test -d "$root/Applications/$id.app"
 }
+reject_uninstall RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root"
+test ! -e "$HOST_TRACE"
 reject_uninstall FAIL=disable
 grep -q 'disable --now' "$TRACE"
 reject_uninstall SKIP_SYSTEMD=1
@@ -191,9 +212,11 @@ test -z "$(manager list)"
 # Removal interrupted after unregister, followed by registration before cleanup.
 manager register "$bundle"
 printf '%s\n' "${exact##*/}" > "$VAR/apps/.published-units/$id"
-printf old > "$exact"
+ln -s /dev/null "$exact"
+if MASK_ACTIVE=active "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
 "$repo/deploy/uninstall-app.sh" "$id"
-test ! -e "$exact"
+test -L "$exact"
+test "$(readlink "$exact")" = /dev/null
 test ! -e "$VAR/apps/.published-units/$id"
 test ! -e "$root/Applications/$id.app"
 test "$(<"$VAR/apps/$id/keep")" = keep
@@ -245,4 +268,5 @@ grep -q 'remove org.rongos' "$TRACE"
 test -e "$SYSTEMD_DIR/rongos-factoryd.service"
 test -e "$SYSTEMD_DIR/rongos-toolsvc.service"
 if grep -q 'were uninstalled' "$work/log"; then exit 1; fi
+test ! -e "$HOST_TRACE"
 printf 'app install migration passed\n'

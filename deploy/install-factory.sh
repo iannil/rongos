@@ -65,13 +65,13 @@ quiesce_legacy() {
   for name in rongos-factoryd.service rongos-toolsvc.service; do
     file=$SYSTEMD_DIR/$name
     if [[ -L $file && $(readlink "$file") == /dev/null ]]; then continue; fi
-    state=$(systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect $name"
+    state=$(app_systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect $name"
     if ! grep -Fxq LoadState=not-found <<< "$state"; then
       stop_units "$name"
     else
       if ! grep -Fxq ActiveState=inactive <<< "$state"; then
-        systemctl stop "$name" || fail "cannot stop missing $name"
-        state=$(systemctl show -p ActiveState "$name") || fail "cannot inspect $name"
+        app_systemctl stop "$name" || fail "cannot stop missing $name"
+        state=$(app_systemctl show -p ActiveState "$name") || fail "cannot inspect $name"
         grep -Fxq ActiveState=inactive <<< "$state" || fail "cannot confirm $name is stopped"
       fi
     fi
@@ -83,9 +83,9 @@ quiesce_legacy() {
     python3 -I -c 'import os,sys; os.link(sys.argv[1],sys.argv[2],follow_symlinks=False)' "$file.mask.$$" "$file.rongos-mask"
     mv -f "$file.mask.$$" "$file"
   done
-  systemctl daemon-reload
+  app_systemctl daemon-reload
   for name in rongos-factoryd.service rongos-toolsvc.service; do
-    state=$(systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect masked $name"
+    state=$(app_systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect masked $name"
     grep -Fxq LoadState=masked <<< "$state" && grep -Fxq ActiveState=inactive <<< "$state" || fail "legacy service not quiescent: $name"
   done
 }
@@ -115,7 +115,7 @@ if [[ ${1:-} == --uninstall ]]; then
     if is_mask "$file"; then
       if ! installer_mask "$file"; then continue; fi
       [[ $SKIP_SYSTEMD == 0 && -d $SYSTEMD_RUNTIME_DIR ]] || fail 'cannot confirm mask state'
-      state=$(systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect $name"
+      state=$(app_systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect $name"
       grep -Fxq LoadState=masked <<< "$state" && grep -Fxq ActiveState=inactive <<< "$state" || fail "mask is not inactive: $name"
       compat+=("$name")
     elif [[ -e $file ]]; then
@@ -135,7 +135,7 @@ if [[ ${1:-} == --uninstall ]]; then
       if is_mask "$file" && ! installer_mask "$file"; then continue; fi
       rm -f "$file" "$file.rongos-mask"
     done
-    systemctl daemon-reload
+    app_systemctl daemon-reload
   fi
   printf 'Factory Bundles were uninstalled. Application data remains in %s/apps.\n' "$VAR"
   exit 0
@@ -218,5 +218,5 @@ for name in rongos-factoryd.service rongos-toolsvc.service; do
   mv -f "$tmp" "$file"
   rm -f "$file.rongos-mask"
 done
-if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then systemctl daemon-reload; fi
+if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then app_systemctl daemon-reload; fi
 printf 'Factory and toolsvc configured. Use rongos-app enable after administrator approval.\n'

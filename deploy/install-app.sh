@@ -79,6 +79,6 @@ PY
   mv -f "$tmp" "$SYSTEMD_DIR/$(unit_name "$id" "$name")"
   trap - EXIT
 done
-if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then systemctl daemon-reload; fi
+if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then app_systemctl daemon-reload; fi
 save_inventory ${current[@]+"${current[@]}"}
 printf '%s %s\n' "$id" "$result"

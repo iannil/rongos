@@ -173,6 +173,8 @@ for path in (factory, tools, config, factory / 'tools.d', factory / 'workspaces'
 # Serialize concurrent installers through the manager-owned configuration directory.
 lock = os.open(config, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 fcntl.flock(lock, fcntl.LOCK_EX)
+
+
 def reconcile_import(data):
     # A standalone migration may predate account provisioning. Only transfer
     # manager-owned entries, using pinned directories and no-follow descriptors.
@@ -198,9 +200,6 @@ def reconcile_import(data):
 
 
 check(marker)
-if marker.exists() and not (config / '.service-owners').exists():
-    for data in (factory, tools):
-        reconcile_import(data)
 if not marker.exists():
     migrate(etc / 'factory/actors.toml', factory / 'actors.toml')
     migrate(etc / 'factory/tokens.toml', factory / 'tokens.toml')
@@ -264,8 +263,26 @@ if old != new:
     if old:
         preserve(env, 'managed/service.env')
     publish(env, new.encode())
+# A previous attempt may have copied only some files, with either marker
+# missing or stale. Reconcile before declaring either phase complete.
+if all(identity[0] != os.geteuid() for identity in identities.values()):
+    owners = config / '.service-owners'
+    check(owners)
+    owners.unlink(missing_ok=True)
+    sync_directory(config)
+    for data in (factory, tools):
+        reconcile_import(data)
+    for path in (factory / 'actors.toml', factory / 'tokens.toml',
+                 factory / 'factory.state.json', factory / 'factory.state.wal.jsonl',
+                 factory / 'toolsvc.token', tools / 'toolsvc.token'):
+        check(path)
+        if not path.exists() and path.name != 'toolsvc.token':
+            continue
+        metadata = path.lstat()
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or
+                (metadata.st_uid, metadata.st_gid) != owner(path) or
+                metadata.st_mode & 0o077 or not metadata.st_mode & 0o400):
+            raise SystemExit(f'invalid imported credential or state ownership: {path}')
+    publish(owners, b'1\n')
 if not marker.exists():
     publish(marker, b'1\n')
-
-if all(identity[0] != os.geteuid() for identity in identities.values()):
-    publish(config / '.service-owners', b'1\n')

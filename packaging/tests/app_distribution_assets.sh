@@ -163,6 +163,7 @@ case "$1" in
   *) exit 9 ;;
 esac
 EOF
+  export RONGOS_APP_SYSTEMCTL="$WORK/bin/systemctl"
   export PATH="$WORK/bin:$PATH"
   for bin in factoryd factoryctl rongos-toolsvc; do cp /bin/false "$app/bin/$bin"; done
   fac=org.rongos.factory
@@ -172,6 +173,8 @@ EOF
   units=$RONGOS_APP_ROOT/etc/systemd/system
   "$app/deploy/install-factory.sh" --migrate-legacy
   test -f "$data/.legacy-imported"
+  # Simulate interruption after the credential copy but before the import marker.
+  mv "$data/.legacy-imported" "$WORK/interrupted-marker"
   ln -s /dev/null "$units/admin-mask.tmp"
   mv -f "$units/admin-mask.tmp" "$units/rongos-factoryd.service"
   RONGOS_APP_VERSION=2.3.3 "$app/deploy/install-factory.sh" "$app/bin"
@@ -204,6 +207,7 @@ EOF
     service=toolsvc
     if [[ $id == "$fac" ]]; then service=factoryd; fi
     unit=$units/rongos-app-$id-$service.service
+    grep -Fxq "PartOf=rongos-$service.service" "$unit"
     grep -Fq "ExecStartPre=+$RONGOS_APP_BIN --root / check-service $id $service " "$unit"
     grep -Fq 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' "$unit"
     grep -Fq "is-enabled $id" "$units/rongos-$service.service"

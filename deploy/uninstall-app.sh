@@ -28,7 +28,7 @@ if (( present )); then
 fi
 if (( ${#units[@]} )); then
   for name in "${units[@]}"; do rm -f "$SYSTEMD_DIR/$name"; done
-  systemctl daemon-reload
+  app_systemctl daemon-reload
 fi
 if [[ -f $inventory ]]; then save_inventory --delete; fi
 printf 'Removed %s. Persistent data remains in %s/apps/%s.\n' "$id" "$VAR" "$id"
