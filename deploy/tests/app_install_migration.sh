@@ -253,6 +253,13 @@ else
   test "$(<"$exact")" = admin
 fi
 test ! -e "$HOST_TRACE"
+test -e "$exact"
+# The generic admin collision was never owned, so no control backend is called.
+mkdir -p "$root/run/rongos/apps/$id"
+ln -s "$VAR/apps/$id/keep" "$root/run/rongos/apps/$id/linked"
+manager register "$bundle"
+printf '%s\t0\t0\t0\t0\t600\tdeadbeef\n' "${exact##*/}" > "$VAR/apps/.published-units/$id"
+if FAIL=reload "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
 test ! -e "$root/Applications/$id.app"
 test "$(<"$VAR/apps/$id/keep")" = keep
 
