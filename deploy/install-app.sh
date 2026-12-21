@@ -48,6 +48,10 @@ generated=$ETC/apps/$id/.generated
 collect_units
 # Keep the union until all retirements, publications and reloads succeed.
 published=()
+mkdir -p "${inventory%/*}"
+chmod 700 "${inventory%/*}"
+pending="$inventory.pending"
+if (( ${#previous[@]} )); then printf '%s\n' "${previous[@]}" > "$pending"; else : > "$pending"; fi
 if (( ${#previous[@]} )); then
   while IFS= read -r name; do
     if ! printf '%s\n' ${current[@]+"${current[@]}"} | grep -Fxq "$name"; then
@@ -99,5 +103,11 @@ PY
   trap - EXIT
 done
 if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then app_systemctl daemon-reload; fi
-save_inventory ${previous[@]+"${previous[@]}"} ${published[@]+"${published[@]}"}
+next=()
+if (( ${#published[@]} )); then next+=("${published[@]}"); fi
+for name in ${previous[@]+"${previous[@]}"}; do
+  if printf '%s\n' ${current[@]+"${current[@]}"} | grep -Fxq "$name" && ! printf '%s\n' ${next[@]+"${next[@]}"} | grep -Fxq "$name"; then next+=("$name"); fi
+done
+save_inventory ${next[@]+"${next[@]}"}
+rm -f "$pending"
 printf '%s %s\n' "$id" "$result"
