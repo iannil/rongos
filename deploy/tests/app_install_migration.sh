@@ -188,17 +188,14 @@ reject_uninstall() {
   test -e "$collision"
   test -d "$root/Applications/$id.app"
 }
-reject_uninstall RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root"
+RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/uninstall-app.sh" "$id"
 test ! -e "$HOST_TRACE"
-reject_uninstall FAIL=disable
-grep -q 'disable --now' "$TRACE"
-reject_uninstall SKIP_SYSTEMD=1
-reject_uninstall RONGOS_SYSTEMD_RUNTIME_DIR="$work/absent"
-reject_uninstall FAIL=bus
-reject_uninstall ACTIVE=active
-reject_uninstall ENABLED=enabled
-reject_uninstall ACTIVE=deactivating
+test -e "$exact"
+# The generic admin collision was never owned, so no control backend is called.
+mkdir -p "$root/run/rongos/apps/$id"
 ln -s "$VAR/apps/$id/keep" "$root/run/rongos/apps/$id/linked"
+manager register "$bundle"
+printf '%s\n' "${exact##*/}" > "$VAR/apps/.published-units/$id"
 if FAIL=reload "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
 test ! -e "$root/Applications/$id.app"
 test -s "$VAR/apps/.published-units/$id"

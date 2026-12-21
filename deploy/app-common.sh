@@ -82,8 +82,8 @@ collect_units() {
       previous+=("$name")
     done < "$source"
   done
-  # Include pre-inventory installations and interrupted first publications.
-  if (( ${#current[@]} )); then previous+=("${current[@]}"); fi
+  # Current declarations are not ownership proof. Only the durable inventory
+  # authorizes retirement or removal of a destination unit.
 }
 
 save_inventory() {

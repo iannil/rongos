@@ -47,7 +47,7 @@ generated=$ETC/apps/$id/.generated
 [[ -d $generated && ! -L $generated ]] || fail 'missing generated declarations'
 collect_units
 # Keep the union until all retirements, publications and reloads succeed.
-save_inventory ${previous[@]+"${previous[@]}"}
+published=()
 if (( ${#previous[@]} )); then
   while IFS= read -r name; do
     if ! printf '%s\n' ${current[@]+"${current[@]}"} | grep -Fxq "$name"; then
@@ -66,8 +66,7 @@ for unit in "$generated"/*.service; do
   [[ -f $unit && ! -L $unit && $name =~ ^[a-zA-Z0-9._-]+\.service$ ]] || fail 'invalid generated declaration'
   target=$(unit_name "$id" "$name")
   if [[ -L $SYSTEMD_DIR/$target ]]; then
-    # A mask or admin link owns the destination. Keep the declaration in the
-    # durable inventory and skip publication; never replace the link.
+    # A mask or admin link owns the destination. Never publish ownership.
     continue
   fi
   if [[ -e $SYSTEMD_DIR/$target ]] && ! printf '%s\n' ${previous[@]+"${previous[@]}"} | grep -Fxq "$target"; then
@@ -93,9 +92,10 @@ header = (f'[Unit]\n{part}\n'
 sys.stdout.buffer.write(header.encode() + unit)
 PY
   chmod 0644 "$tmp"
-  mv -f "$tmp" "$SYSTEMD_DIR/$(unit_name "$id" "$name")"
+  mv -f "$tmp" "$SYSTEMD_DIR/$target"
+  published+=("$target")
   trap - EXIT
 done
 if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then app_systemctl daemon-reload; fi
-save_inventory ${current[@]+"${current[@]}"}
+save_inventory ${previous[@]+"${previous[@]}"} ${published[@]+"${published[@]}"}
 printf '%s %s\n' "$id" "$result"

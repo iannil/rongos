@@ -110,6 +110,10 @@ fi
 if [[ ${1:-} == --uninstall ]]; then
   [[ $# == 1 ]] || fail 'usage: install-factory.sh --uninstall'
   compat=()
+  compat_inventory="$VAR/apps/.compatibility-units"
+  if [[ -f $compat_inventory ]]; then
+    while IFS= read -r name; do [[ -n $name ]] && compat+=("$name"); done < "$compat_inventory"
+  fi
   for name in rongos-factoryd.service rongos-toolsvc.service; do
     file=${SYSTEMD_DIR:?}/${name:?}
     if is_mask "$file"; then
@@ -137,6 +141,7 @@ if [[ ${1:-} == --uninstall ]]; then
       rm -f "$file.rongos-mask"
     done
     app_systemctl daemon-reload
+    rm -f "$compat_inventory"
   fi
   printf 'Factory Bundles were uninstalled. Application data remains in %s/apps.\n' "$VAR"
   exit 0
@@ -209,7 +214,8 @@ install_one "$BUILD_ROOT/toolsvc.app"
 
 migrate_legacy_data
 
-mkdir -p "$SYSTEMD_DIR"
+mkdir -p "$SYSTEMD_DIR" "$VAR/apps"
+compat_published=()
 for name in rongos-factoryd.service rongos-toolsvc.service; do
   file=${SYSTEMD_DIR:?}/${name:?}
   if is_mask "$file" && ! installer_mask "$file"; then continue; fi
@@ -218,6 +224,8 @@ for name in rongos-factoryd.service rongos-toolsvc.service; do
   chmod 0644 "$tmp"
   mv -f "$tmp" "$file"
   rm -f "$file.rongos-mask"
+  compat_published+=("$name")
 done
+printf '%s\n' "${compat_published[@]}" > "$VAR/apps/.compatibility-units"
 if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then app_systemctl daemon-reload; fi
 printf 'Factory and toolsvc configured. Use rongos-app enable after administrator approval.\n'
