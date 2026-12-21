@@ -152,6 +152,27 @@ fn loads_tool_declarations_with_bundle_paths_and_app_metadata() {
 }
 
 #[test]
+fn rejects_absolute_traversal_and_non_regular_app_stdio_commands() {
+    for command in [
+        "/bin/echo",
+        "Contents/Tools/../MacOS/server",
+        "Contents/Tools",
+    ] {
+        let root = temp_root();
+        let app = write_bundle(&root);
+        let plugin_path = app.bundle_path.join("Contents/Tools/git.toml");
+        let text = fs::read_to_string(&plugin_path).unwrap();
+        fs::write(plugin_path, text.replace("Contents/MacOS/server", command)).unwrap();
+        let mut registry = ToolRegistry::default();
+
+        assert!(registry.load_enabled_apps(&[app]).is_err(), "command {command} must be rejected");
+        assert!(registry.get_slot("scm.git").is_none());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn failed_app_plugin_load_leaves_existing_registry_unchanged() {
     let root = temp_root();
     let mut app = write_bundle(&root);
@@ -177,6 +198,62 @@ impl ToolExecutor for NoopExecutor {
     ) -> Result<serde_json::Value, ToolExecError> {
         Ok(serde_json::json!({"ok": true}))
     }
+}
+
+#[test]
+fn bound_plugin_audit_identity_survives_registry_reload() {
+    let first_root = temp_root();
+    let first_app = write_bundle(&first_root);
+    let mut registry = ToolRegistry::default();
+    registry.load_enabled_apps(&[first_app.clone()]).unwrap();
+    let bound = [("scm.git".into(), registry.get_slot("scm.git").unwrap().clone())]
+        .into_iter()
+        .collect();
+    let metadata = [("scm.git".into(), factory_toolbus::AppPluginMetadata {
+        app_id: first_app.id.clone(),
+        app_version: first_app.version.clone(),
+        plugin_id: "git".into(),
+    })]
+    .into_iter()
+    .collect();
+    let mut proxy = ToolProxyEngine::new(NoopExecutor);
+    proxy.grant_bound_with_metadata(7, ["scm.git".into()], first_root.clone(), bound, metadata);
+
+    let second_root = temp_root();
+    let mut second_app = write_bundle(&second_root);
+    second_app.version = "9.9.9".into();
+    registry.load_enabled_apps(&[second_app]).unwrap();
+
+    let denied = proxy.handle(
+        &registry,
+        ToolProxyRequest::Invoke {
+            aid: 7,
+            slot: "scm.git".into(),
+            method: "missing".into(),
+            arguments: serde_json::json!({}),
+        },
+    );
+    assert!(matches!(denied, factory_toolbus::ToolProxyResponse::Err { .. }));
+    let denied_audit = proxy.audit_log.last().unwrap();
+    assert_eq!(denied_audit.app_id.as_deref(), Some(first_app.id.as_str()));
+    assert_eq!(denied_audit.app_version.as_deref(), Some(first_app.version.as_str()));
+
+    let completed = proxy.handle(
+        &registry,
+        ToolProxyRequest::Invoke {
+            aid: 7,
+            slot: "scm.git".into(),
+            method: "status".into(),
+            arguments: serde_json::json!({}),
+        },
+    );
+    assert!(matches!(completed, factory_toolbus::ToolProxyResponse::Result { .. }));
+    let completed_audit = proxy.audit_log.last().unwrap();
+    assert_eq!(completed_audit.app_id.as_deref(), Some(first_app.id.as_str()));
+    assert_eq!(completed_audit.app_version.as_deref(), Some(first_app.version.as_str()));
+
+    fs::remove_dir_all(first_root).unwrap();
+    fs::remove_dir_all(second_root).unwrap();
 }
 
 #[test]

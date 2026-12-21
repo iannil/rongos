@@ -330,6 +330,8 @@ pub struct ToolGrant {
     pub workspace: PathBuf,
     /// 派发时绑定的"槽位 → 插件"快照。空表示重启后从 WAL 恢复的授权，按当前注册表解析。
     pub bound: BTreeMap<String, ToolPlugin>,
+    /// 派发时绑定的 App identity snapshot for each App-supplied plugin.
+    pub bound_metadata: BTreeMap<String, crate::apps::AppPluginMetadata>,
 }
 
 /// 同时在途（已通过校验、正在执行）的 Agent 工具调用上限。
@@ -431,9 +433,25 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
         workspace: impl Into<PathBuf>,
         bound: BTreeMap<String, ToolPlugin>,
     ) {
+        self.grant_bound_with_metadata(aid, slots, workspace, bound, BTreeMap::new());
+    }
+
+    pub fn grant_bound_with_metadata(
+        &mut self,
+        aid: Aid,
+        slots: impl IntoIterator<Item = String>,
+        workspace: impl Into<PathBuf>,
+        bound: BTreeMap<String, ToolPlugin>,
+        bound_metadata: BTreeMap<String, crate::apps::AppPluginMetadata>,
+    ) {
         self.grants.insert(
             aid,
-            ToolGrant { slots: slots.into_iter().collect(), workspace: workspace.into(), bound },
+            ToolGrant {
+                slots: slots.into_iter().collect(),
+                workspace: workspace.into(),
+                bound,
+                bound_metadata,
+            },
         );
     }
 
@@ -492,6 +510,14 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                 let args_sha256 = crate::sha256::sha256_hex(
                     serde_json::to_string(&arguments).unwrap_or_default().as_bytes(),
                 );
+                if let Some(metadata) = self
+                    .grants
+                    .get(&aid)
+                    .and_then(|grant| grant.bound_metadata.get(&slot))
+                    .cloned()
+                {
+                    self.audit_app_metadata.insert(slot.clone(), metadata);
+                }
 
                 // 0. 并发上限：先于七步校验
                 let inflight = self.inflight.load(Ordering::SeqCst);

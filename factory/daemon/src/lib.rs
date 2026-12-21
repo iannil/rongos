@@ -34,7 +34,7 @@ use factory_toolbus::proxy::{
 use factory_toolbus::{
     ToolHealthReport, ToolPlugin, ToolProxyRequest, ToolProxyResponse, ToolRegistry,
 };
-use factory_toolbus::apps::ToolError;
+use factory_toolbus::apps::{AppPluginMetadata, ToolError};
 use rongos_app::AppError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -778,6 +778,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         slots: Vec<String>,
         workspace: PathBuf,
         bound: BTreeMap<String, ToolPlugin>,
+        bound_metadata: BTreeMap<String, AppPluginMetadata>,
     ) -> Result<(), GrantFailure> {
         let op = FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone() };
         let mut snap = self.snapshot();
@@ -787,7 +788,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Err(msg) = self.wal_append(snap, &op) {
             return Err(GrantFailure::Persist(msg));
         }
-        self.proxy.grant_bound(aid, slots, workspace, bound);
+        self.proxy
+            .grant_bound_with_metadata(aid, slots, workspace, bound, bound_metadata);
         Ok(())
     }
 
@@ -1672,6 +1674,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         // 派发时刻的"槽位 → 插件"快照：绑进授权后，热替换不会把在跑的 Agent 挪到新插件上
         let bound: BTreeMap<String, ToolPlugin> =
             resolved.iter().map(|p| (p.slot.clone(), (*p).clone())).collect();
+        let bound_metadata: BTreeMap<String, AppPluginMetadata> = resolved
+            .iter()
+            .filter_map(|p| self.tools.app_metadata_for_slot(&p.slot).cloned().map(|metadata| (p.slot.clone(), metadata)))
+            .collect();
         let resolved_tools: Vec<String> = resolved
             .into_iter()
             .map(|p| format!("{}@{}", p.slot, p.id))
@@ -1718,7 +1724,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         match self.runtime.spawn(&spec) {
             Ok(aid) => {
-                if let Err(failure) = self.grant_tools(aid, resolved_slots, workspace_canon, bound) {
+                if let Err(failure) = self.grant_tools(aid, resolved_slots, workspace_canon, bound, bound_metadata) {
                     // 派发失败：已起跑的 Agent 没有工单认领也没有授权，收回它，
                     // 不留控制面不认识的孤儿（aid 0 在 agentd 里查无此人，回收是空操作）。
                     if let Err(e) = self.runtime.kill_tree(aid) {
