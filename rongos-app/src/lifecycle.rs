@@ -2679,6 +2679,8 @@ fn recover_quarantine(dir: &Path, host_arch: &str) -> Result<(), AppError> {
         }
         if moved {
             sync_move_parents(&from, &to)?;
+        } else if bundle {
+            move_bundle(&from, &to)?;
         } else {
             rename_durable(&from, &to)?;
         }

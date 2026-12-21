@@ -67,7 +67,7 @@ if [[ ${1:-} == --uninstall ]]; then
     "$SYSTEMD_DIR/rongos-toolsvc.service.rongos-mask"
   for id in org.rongos.factory org.rongos.toolsvc; do
     RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
-      "$ROOT/deploy/uninstall-app.sh" "$id" >/dev/null
+      RONGOS_SKIP_COMPAT_WRAPPER=1 "$ROOT/deploy/uninstall-app.sh" "$id" >/dev/null
   done
   printf 'Factory Bundles were uninstalled. Application data remains in %s/apps.\n' "$VAR"
   exit 0

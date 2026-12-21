@@ -202,8 +202,12 @@ def preflight_incoming():
         proof = previous.get(name)
         if current is not None and current != proof:
             state = inspect(name)
-            require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
-                    'active or enabled administrator replacement: ' + name)
+            if current[-1] == 'mask':
+                require('ActiveState=inactive' in state and 'LoadState=masked' in state,
+                        'active administrator mask: ' + name)
+            else:
+                require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
+                        'active or enabled administrator replacement: ' + name)
     require(not retiring or (skip == '0' and runtime.is_dir()),
             'service retirement requires systemd')
 
@@ -218,6 +222,11 @@ def compatibility_declarations():
 def declarations():
     if command == 'remove':
         return {}
+    if command == 'remove-wrapper':
+        target = wrappers.get(args[0])
+        require(target is not None, 'invalid compatibility App ID')
+        return {name: content for name, content in compatibility_declarations().items()
+                if name != target}
     if command == 'mask':
         return dict.fromkeys(wrappers.values())
     if compat:
@@ -240,15 +249,16 @@ def declarations():
 
 def plan():
     previous = read_inventory()
-    if command == 'remove' and compat:
+    if command in ('remove', 'remove-wrapper') and compat:
         for name in wrappers.values():
             pin = identity(units / (name + '.rongos-mask'))
             if pin and pin[-1] == 'mask' and name not in previous:
                 previous[name] = pin
-    if command == 'remove':
+    if command in ('remove', 'remove-wrapper'):
         if compat:
             require(skip == '0' and runtime.is_dir(), 'cannot verify compatibility service state')
-            for name in wrappers.values():
+            names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
+            for name in names:
                 state = inspect(name)
                 require('ActiveState=inactive' in state,
                         'compatibility service is active: ' + name)
@@ -256,7 +266,8 @@ def plan():
                 if os.path.lexists(path) and (identity(path) or [])[-1:] != ['mask']:
                     require('UnitFileState=disabled' in state,
                             'compatibility service is enabled: ' + name)
-            observed = {name for name in wrappers.values()
+            observed_names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
+            observed = {name for name in observed_names
                         if os.path.lexists(units / name)
                         and not (identity(units / name) or [])[-1:] == ['mask']}
             require(observed <= previous.keys(), 'missing or incomplete compatibility inventory')
@@ -393,6 +404,16 @@ def reconcile_replay_entries(tx, stage):
     for entry in tx['entries']:
         name = entry['unit']
         destination = units / name
+        if entry['action'] == 'retire' and entry['phase'] == 'intended':
+            current = identity(destination)
+            if current is not None:
+                state = inspect(name)
+                if current[-1] == 'mask':
+                    require('ActiveState=inactive' in state and 'LoadState=masked' in state,
+                            'retirement mask became active: ' + name)
+                else:
+                    require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
+                            'retirement unit became active or enabled: ' + name)
         if entry['phase'] == 'published':
             expected = entry.get('result')
             current = identity(destination)
@@ -435,7 +456,7 @@ def reconcile_replay_entries(tx, stage):
 
 
 def finish(tx):
-    require(tx['app_id'] == app and tx['operation'] in ('mask', 'publish', 'remove'), 'invalid journal')
+    require(tx['app_id'] == app and tx['operation'] in ('mask', 'publish', 'remove', 'remove-wrapper'), 'invalid journal')
     stage = Path(tx['stage'])
     require(stage.parent == units and re.fullmatch(r'\.rongos-[a-z0-9_]+', stage.name)
             and not stage.is_symlink(), 'invalid publication stage')
@@ -551,7 +572,7 @@ def main():
         tx = plan()
         persist(tx)
         finish(tx)
-        if command == 'remove' and compat:
+        if command in ('remove', 'remove-wrapper') and compat:
             for name in wrappers.values():
                 pin = units / (name + '.rongos-mask')
                 if os.path.lexists(pin):
