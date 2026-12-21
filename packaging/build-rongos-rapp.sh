@@ -96,15 +96,33 @@ def inspect_bundle(bundle):
         fail(f"cannot parse {info}: {error}")
     if not isinstance(manifest, dict):
         fail(f"Bundle manifest is not a dictionary: {info}")
-    required = ("CFBundleIdentifier", "CFBundleVersion", "CFBundlePackageType", "RongOSArchitectures", "RongOSMainExecutable", "RongOSCapabilities")
+    required = ("CFBundleIdentifier", "CFBundleName", "CFBundleVersion", "CFBundlePackageType", "RongOSArchitectures", "RongOSMainExecutable", "RongOSCapabilities")
     for field in required:
         if field not in manifest:
             fail(f"Bundle manifest is missing {field}: {info}")
     if manifest["CFBundlePackageType"] not in ("APPL", "RAPP"):
         fail(f"unsupported Bundle package type in {info}")
-    architectures = manifest["RongOSArchitectures"]
-    if not isinstance(architectures, list) or not architectures or not all(isinstance(value, str) for value in architectures):
-        fail(f"invalid Bundle architectures in {info}")
+    safe_component = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]$")
+    for field in ("CFBundleIdentifier", "CFBundleName", "CFBundleVersion"):
+        value = manifest[field]
+        if not isinstance(value, str) or not value or any(ord(character) < 32 for character in value):
+            fail(f"{field} must be a safe non-empty string in {info}")
+    if any(character.isspace() for character in manifest["CFBundleIdentifier"] + manifest["CFBundleVersion"]):
+        fail(f"CFBundleIdentifier and CFBundleVersion must not contain whitespace in {info}")
+    if not safe_component.fullmatch(manifest["CFBundleIdentifier"]):
+        fail(f"unsafe CFBundleIdentifier in {info}")
+    if "/" in manifest["CFBundleVersion"] or "\x5c" in manifest["CFBundleVersion"]:
+        fail(f"unsafe CFBundleVersion in {info}")
+    normalized_architectures = set()
+    for value in manifest["RongOSArchitectures"]:
+        if not isinstance(value, str):
+            fail(f"invalid Bundle architecture in {info}")
+        normalized = {"amd64": "x86_64", "arm64": "aarch64"}.get(value, value)
+        if normalized not in {"x86_64", "aarch64"}:
+            fail(f"unsupported Bundle architecture in {info}: {value}")
+        normalized_architectures.add(normalized)
+    if not normalized_architectures:
+        fail(f"Bundle architecture list is empty in {info}")
     capability_names = set()
     for grant in manifest["RongOSCapabilities"]:
         if not isinstance(grant, dict) or set(grant) != {"name", "authorization"}:
@@ -130,19 +148,44 @@ def inspect_bundle(bundle):
                 reject_install_hooks(nested)
 
     reject_install_hooks(manifest)
+    services = manifest.get("RongOSServices", [])
+    if not isinstance(services, list):
+        fail(f"RongOSServices must be an array in {info}")
+    service_names = set()
+    for service in services:
+        if not isinstance(service, dict) or not isinstance(service.get("Name"), str) or not isinstance(service.get("Executable"), str):
+            fail(f"each RongOSServices entry requires Name and Executable in {info}")
+        name = service["Name"]
+        if not safe_component.fullmatch(name) or name in service_names:
+            fail(f"unsafe or duplicate service Name in {info}")
+        service_names.add(name)
+    for path in bundle.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            normalized_name = re.sub(r"[^a-z0-9]", "", path.name.lower())
+            if normalized_name.startswith(("preinstall", "postinstall", "preinst", "postinst", "installhook", "shellhook")) or normalized_name in {"install", "installsh", "shell", "shellsh"}:
+                fail(f"Bundle contains an install hook file: {path.relative_to(bundle)}")
     digest_map = manifest.get("RongOSContentDigest")
     if not isinstance(digest_map, dict) or not digest_map:
         fail(f"Bundle has no content digest map: {info}")
+    declared_digest_paths = set()
     for relative, expected in digest_map.items():
-        if not isinstance(relative, str) or not isinstance(expected, str) or len(expected) != 64:
+        if not isinstance(relative, str) or not isinstance(expected, str) or len(expected) != 64 or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
             fail(f"invalid content digest declaration in {info}")
         safe_relative(Path(relative))
         path = bundle / relative
         if path.is_symlink() or not path.is_file():
             fail(f"declared digest file is missing or unsafe: {relative}")
+        declared_digest_paths.add(relative)
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
         if actual != expected.lower():
             fail(f"content digest mismatch for {relative} in {bundle}")
+    actual_digest_paths = {
+        path.relative_to(bundle).as_posix()
+        for path in (bundle / "Contents").rglob("*")
+        if path.is_file() and not path.is_symlink() and path.name != "Info.plist" and path.name != "Contents.sha256"
+    }
+    if declared_digest_paths != actual_digest_paths:
+        fail(f"content digest map is incomplete in {info}")
     main = manifest["RongOSMainExecutable"]
     if not isinstance(main, str) or not main.startswith("Contents/MacOS/"):
         fail(f"invalid main executable path in {info}")
@@ -152,6 +195,13 @@ def inspect_bundle(bundle):
     main_path = bundle / main_relative
     if main_path.is_symlink() or not main_path.is_file() or not main_path.stat().st_mode & 0o111:
         fail(f"main executable is missing or not executable in {bundle}")
+    for service in services:
+        service_relative = Path(service["Executable"])
+        if service_relative.is_absolute() or ".." in service_relative.parts or service_relative.parts[0:2] != ("Contents", "MacOS"):
+            fail(f"unsafe service executable path in {info}")
+        service_path = bundle / service_relative
+        if service_path.is_symlink() or not service_path.is_file() or not service_path.stat().st_mode & 0o111:
+            fail(f"service executable is missing or not executable in {bundle}")
     for path in bundle.rglob("*"):
         relative = path.relative_to(bundle)
         if path.is_symlink():
@@ -160,7 +210,8 @@ def inspect_bundle(bundle):
             continue
         if not path.is_file():
             fail(f"Bundle contains a special file: {relative}")
-        if path.name.lower() in {"preinstall", "postinstall", "install_hook", "shell_hook"}:
+        normalized_name = re.sub(r"[^a-z0-9]", "", path.name.lower())
+        if normalized_name.startswith(("preinstall", "postinstall", "preinst", "postinst", "installhook", "shellhook")) or normalized_name in {"install", "installsh", "shell", "shellsh"}:
             fail(f"Bundle contains an install hook file: {relative}")
     return manifest
 
@@ -182,14 +233,18 @@ def bundle_digest(bundle):
 
 entries = []
 seen_ids = set()
+seen_basenames = set()
 archive_roots = []
 for bundle in sorted(bundle_paths, key=lambda path: path.name):
     manifest = inspect_bundle(bundle)
     bundle_id = manifest["CFBundleIdentifier"]
     if not isinstance(bundle_id, str) or bundle_id in seen_ids:
         fail(f"duplicate or invalid Bundle ID: {bundle_id!r}")
+    if bundle.name in seen_basenames:
+        fail(f"duplicate Bundle basename: {bundle.name}")
     seen_ids.add(bundle_id)
-    archive_name = bundle.name
+    seen_basenames.add(bundle.name)
+    archive_name = f"{bundle_id}.app"
     archive_root = Path("Bundles") / archive_name
     archive_roots.append((archive_root, bundle))
     entries.append({
@@ -199,6 +254,16 @@ for bundle in sorted(bundle_paths, key=lambda path: path.name):
         "path": archive_root.as_posix(),
         "version": manifest["CFBundleVersion"],
     })
+
+archive_members = set()
+for archive_root, bundle in archive_roots:
+    names = [archive_root.as_posix()]
+    names.extend((archive_root / path.relative_to(bundle)).as_posix() for path in bundle.rglob("*"))
+    for name in names:
+        safe_relative(Path(name))
+        if name in archive_members:
+            fail(f"duplicate archive member path: {name}")
+        archive_members.add(name)
 
 manifest_bytes = json.dumps(
     {"bundles": entries, "format": "rongos-rapp", "version": 1},

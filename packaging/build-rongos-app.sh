@@ -101,7 +101,24 @@ fi
 [[ -n $app && $app != */* && $app != .* ]] || { printf 'a safe --app name is required\n' >&2; exit 2; }
 [[ -n $output && $output == *.app ]] || { printf '--output must end in .app\n' >&2; exit 2; }
 [[ -n $manifest && -f $manifest && ! -L $manifest ]] || { printf 'manifest is not a regular file: %s\n' "${manifest:-<missing>}" >&2; exit 2; }
-[[ -n $version && $version != */* && $version != *$'\n'* && $version != *$'\r'* ]] || { printf 'a safe --version is required\n' >&2; exit 2; }
+[[ -n $version && $version != */* && $version != *\\* && $version != *$'\n'* && $version != *$'\r'* ]] || { printf 'a safe --version is required\n' >&2; exit 2; }
+
+reject_hook_resource() {
+    local source=$1
+    local name normalized
+    name=$(basename "$source")
+    normalized=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')
+    case $normalized in
+        preinstall*|postinstall*|preinst*|postinst*|installhook*|shellhook*|install|installsh|shell|shellsh)
+            printf 'install hook resource is forbidden: %s\n' "$name" >&2
+            exit 2
+            ;;
+    esac
+}
+
+for source in "${resources[@]}"; do
+    reject_hook_resource "$source"
+done
 
 case $architecture in
     amd64) architecture=x86_64 ;;
@@ -178,7 +195,9 @@ if not isinstance(manifest, dict):
 for field in (
     "CFBundleIdentifier",
     "CFBundleName",
+    "CFBundleVersion",
     "CFBundlePackageType",
+    "RongOSArchitectures",
     "RongOSMainExecutable",
     "RongOSCapabilities",
 ):
@@ -186,6 +205,32 @@ for field in (
         raise SystemExit(f"Info.plist is missing {field}")
 if manifest["CFBundlePackageType"] not in ("APPL", "RAPP"):
     raise SystemExit("Info.plist has an unsupported package type")
+
+safe_component = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]$")
+for field in ("CFBundleIdentifier", "CFBundleName", "CFBundleVersion"):
+    value = manifest[field]
+    if not isinstance(value, str) or not value or any(ord(character) < 32 for character in value):
+        raise SystemExit(f"{field} must be a safe non-empty string")
+if any(character.isspace() for character in manifest["CFBundleIdentifier"] + manifest["CFBundleVersion"]):
+    raise SystemExit("CFBundleIdentifier and CFBundleVersion must not contain whitespace")
+if not safe_component.fullmatch(manifest["CFBundleIdentifier"]):
+    raise SystemExit("CFBundleIdentifier must be a safe single component")
+if "/" in manifest["CFBundleVersion"] or "\x5c" in manifest["CFBundleVersion"]:
+    raise SystemExit("CFBundleVersion must be a safe single component")
+
+architectures = manifest["RongOSArchitectures"]
+if not isinstance(architectures, list) or not architectures:
+    raise SystemExit("RongOSArchitectures must be a non-empty array")
+def normalize_architecture(value):
+    if value == "amd64":
+        return "x86_64"
+    if value == "arm64":
+        return "aarch64"
+    return value
+normalized_architectures = {normalize_architecture(value) for value in architectures if isinstance(value, str)}
+if not normalized_architectures.issubset({"x86_64", "aarch64"}) or architecture not in normalized_architectures:
+    raise SystemExit("RongOSArchitectures must list the requested supported architecture")
+
 if not isinstance(manifest["RongOSCapabilities"], list):
     raise SystemExit("RongOSCapabilities must be an array")
 
@@ -216,6 +261,18 @@ def reject_install_hooks(value):
 
 
 reject_install_hooks(manifest)
+services = manifest.get("RongOSServices", [])
+if not isinstance(services, list):
+    raise SystemExit("RongOSServices must be an array")
+service_names = set()
+for service in services:
+    if not isinstance(service, dict) or not isinstance(service.get("Name"), str) or not isinstance(service.get("Executable"), str):
+        raise SystemExit("each RongOSServices entry requires Name and Executable strings")
+    name = service["Name"]
+    if not safe_component.fullmatch(name) or name in service_names:
+        raise SystemExit("RongOSServices contains an unsafe or duplicate Name")
+    service_names.add(name)
+
 manifest["CFBundleVersion"] = version
 manifest["RongOSArchitectures"] = [architecture]
 
@@ -236,6 +293,11 @@ if not main_path.is_file() or main_path.is_symlink():
     raise SystemExit(f"declared main executable is missing: {main}")
 if main_path.stat().st_mode & 0o111 == 0:
     raise SystemExit(f"declared main executable is not executable: {main}")
+for service in services:
+    service_relative = bundle_relative(service["Executable"], "RongOSServices.Executable")
+    service_path = stage / service_relative
+    if not service_path.is_file() or service_path.is_symlink() or service_path.stat().st_mode & 0o111 == 0:
+        raise SystemExit(f"declared service executable is missing or not executable: {service_relative}")
 
 extra = manifest.get("RongOSExecutables", [])
 if not isinstance(extra, list) or not all(isinstance(value, str) for value in extra):
@@ -287,22 +349,17 @@ for path in sorted(stage.rglob("*")):
             os.chmod(path, 0o644)
 PY
 
-backup=""
-restore_output() {
-    rm -rf "$tmp_dir"
-    if [[ -n $backup && ! -e $output && -e $backup ]]; then
-        mv "$backup" "$output"
-    fi
-}
-trap restore_output EXIT
-if [[ -e $output ]]; then
-    backup="$output.previous.$$"
-    [[ ! -e $backup && ! -L $backup ]] || { printf 'temporary backup already exists: %s\n' "$backup" >&2; exit 1; }
-    mv "$output" "$backup"
+if [[ -e $output || -L $output ]]; then
+    printf 'refusing to replace existing Bundle destination: %s\n' "$output" >&2
+    exit 2
 fi
-mv "$tmp_dir" "$output"
-if [[ -n $backup ]]; then
-    rm -rf "$backup"
+if ! mv -n "$tmp_dir" "$output"; then
+    printf 'unable to publish Bundle atomically: %s\n' "$output" >&2
+    exit 1
+fi
+if [[ -e $tmp_dir ]]; then
+    printf 'Bundle destination appeared during publication: %s\n' "$output" >&2
+    exit 1
 fi
 trap - EXIT
 printf '%s\n' "$output"

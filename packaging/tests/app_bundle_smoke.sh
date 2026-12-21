@@ -78,6 +78,13 @@ build_app() {
     "$repo_root/packaging/build-rongos-app.sh" "$@"
 }
 
+assert_rejected() {
+    if "$@" >/dev/null 2>&1; then
+        printf 'expected command to fail: %s\n' "$*" >&2
+        exit 1
+    fi
+}
+
 build_app \
     --app factory \
     --output "$work_root/output/factory.app" \
@@ -112,8 +119,62 @@ build_app \
     --resource "$repo_root/apps/portal/README.md"
 assert_bundle_contract "$work_root/output/portal.app" "$smoke_arch" portal
 
+mutate_manifest() {
+    local source=$1
+    local destination=$2
+    local mutation=$3
+    SOURCE="$source" DESTINATION="$destination" MUTATION="$mutation" python3 -I - <<'PY'
+import os
+import plistlib
+from pathlib import Path
+
+source = Path(os.environ["SOURCE"])
+destination = Path(os.environ["DESTINATION"])
+mutation = os.environ["MUTATION"]
+with source.open("rb") as stream:
+    manifest = plistlib.load(stream)
+if mutation.startswith("delete:"):
+    del manifest[mutation.split(":", 1)[1]]
+elif mutation.startswith("set:"):
+    field, value = mutation.split(":", 2)[1:]
+    manifest[field] = value
+elif mutation == "bad_service":
+    manifest["RongOSServices"] = [{"Name": "factoryd"}]
+elif mutation == "bad_arch":
+    manifest["RongOSArchitectures"] = ["wat-arch"]
+elif mutation == "unsafe_version":
+    manifest["CFBundleVersion"] = "../escape"
+else:
+    raise SystemExit(f"unknown mutation {mutation}")
+with destination.open("wb") as stream:
+    plistlib.dump(manifest, stream, fmt=plistlib.FMT_XML, sort_keys=True)
+PY
+}
+
+for missing_field in CFBundleName CFBundleIdentifier CFBundleVersion RongOSArchitectures RongOSMainExecutable; do
+    invalid_manifest="$work_root/$missing_field.plist"
+    mutate_manifest "$repo_root/apps/factory/Contents/Info.plist" "$invalid_manifest" "delete:$missing_field"
+    assert_rejected build_app --app factory --output "$work_root/output/$missing_field.app" --manifest "$invalid_manifest" \
+        --version 9.8.7 --architecture "$smoke_arch" --binary "$work_root/bin/factoryd" --resource "$repo_root/apps/factory/README.md"
+    test ! -e "$work_root/output/$missing_field.app"
+done
+
+for invalid_mutation in bad_service bad_arch unsafe_version; do
+    invalid_manifest="$work_root/$invalid_mutation.plist"
+    mutate_manifest "$repo_root/apps/factory/Contents/Info.plist" "$invalid_manifest" "$invalid_mutation"
+    assert_rejected build_app --app factory --output "$work_root/output/$invalid_mutation.app" --manifest "$invalid_manifest" \
+        --version 9.8.7 --architecture "$smoke_arch" --binary "$work_root/bin/factoryd" --resource "$repo_root/apps/factory/README.md"
+    test ! -e "$work_root/output/$invalid_mutation.app"
+done
+
+hook_resource="$work_root/post-install.sh"
+printf '%s\n' 'forbidden hook resource' >"$hook_resource"
+assert_rejected build_app --app factory --output "$work_root/output/hook.app" --manifest "$repo_root/apps/factory/Contents/Info.plist" \
+    --version 9.8.7 --architecture "$smoke_arch" --binary "$work_root/bin/factoryd" --resource "$hook_resource"
+test ! -e "$work_root/output/hook.app"
+
 old_digest=$(shasum -a 256 "$work_root/output/factory.app/Contents/MacOS/factoryd" | cut -d ' ' -f 1)
-build_app \
+assert_rejected build_app \
     --app factory \
     --output "$work_root/output/factory.app" \
     --manifest "$repo_root/apps/factory/Contents/Info.plist" \
@@ -122,8 +183,41 @@ build_app \
     --binary "$work_root/bin/factoryd" \
     --binary "$work_root/bin/factoryctl" \
     --resource "$repo_root/apps/factory/README.md"
-assert_bundle_contract "$work_root/output/factory.app" "$smoke_arch" factoryd factoryctl
+test -d "$work_root/output/factory.app"
 test "$(shasum -a 256 "$work_root/output/factory.app/Contents/MacOS/factoryd" | cut -d ' ' -f 1)" = "$old_digest"
+
+mkdir -p "$work_root/alternate"
+cp -a "$work_root/output/factory.app" "$work_root/alternate/factory.app"
+mutate_manifest "$work_root/alternate/factory.app/Contents/Info.plist" "$work_root/alternate/factory-info.plist" 'set:CFBundleIdentifier:org.rongos.factory.alt'
+mv "$work_root/alternate/factory-info.plist" "$work_root/alternate/factory.app/Contents/Info.plist"
+
+assert_rejected "$repo_root/packaging/build-rongos-rapp.sh" --output "$work_root/archives/duplicate-id.rapp" \
+    --bundle "$work_root/output/factory.app" --bundle "$work_root/output/factory.app"
+assert_rejected "$repo_root/packaging/build-rongos-rapp.sh" --output "$work_root/archives/duplicate-basename.rapp" \
+    --bundle "$work_root/output/factory.app" --bundle "$work_root/alternate/factory.app"
+malformed_rapp="$work_root/malformed-rapp.app"
+cp -a "$work_root/output/factory.app" "$malformed_rapp"
+mutate_manifest "$malformed_rapp/Contents/Info.plist" "$work_root/malformed-rapp-info.plist" 'delete:CFBundleName'
+mv "$work_root/malformed-rapp-info.plist" "$malformed_rapp/Contents/Info.plist"
+assert_rejected "$repo_root/packaging/build-rongos-rapp.sh" --output "$work_root/archives/malformed.rapp" --bundle "$malformed_rapp"
+hook_bundle="$work_root/hook-rapp.app"
+cp -a "$work_root/output/factory.app" "$hook_bundle"
+printf '%s\n' 'forbidden hook resource' >"$hook_bundle/Contents/Resources/post-install.sh"
+assert_rejected "$repo_root/packaging/build-rongos-rapp.sh" --output "$work_root/archives/hook.rapp" --bundle "$hook_bundle"
+mv "$work_root/alternate/factory.app" "$work_root/alternate/factory-alt.app"
+
+# Distinct Bundle IDs and basenames use ID-derived roots.
+# The archive must stay byte-identical when callers provide the Bundles in reverse order.
+"$repo_root/packaging/build-rongos-rapp.sh" --output "$work_root/archives/multi.rapp" \
+    --bundle "$work_root/output/factory.app" --bundle "$work_root/alternate/factory-alt.app"
+"$repo_root/packaging/build-rongos-rapp.sh" --output "$work_root/archives/multi-reversed.rapp" \
+    --bundle "$work_root/alternate/factory-alt.app" --bundle "$work_root/output/factory.app"
+test "$(shasum -a 256 "$work_root/archives/multi.rapp" | cut -d ' ' -f 1)" = "$(shasum -a 256 "$work_root/archives/multi-reversed.rapp" | cut -d ' ' -f 1)"
+mkdir -p "$work_root/multi-unpacked"
+tar -xzf "$work_root/archives/multi.rapp" -C "$work_root/multi-unpacked"
+test -d "$work_root/multi-unpacked/Bundles/org.rongos.factory.app"
+test -d "$work_root/multi-unpacked/Bundles/org.rongos.factory.alt.app"
+test "$(tar -tzf "$work_root/archives/multi.rapp" | sort | uniq -d | wc -l | tr -d ' ')" = 0
 
 "$repo_root/packaging/build-rongos-rapp.sh" \
     --output "$work_root/archives/factory.rapp" \
@@ -137,7 +231,7 @@ test "$(shasum -a 256 "$work_root/archives/factory.rapp" | cut -d ' ' -f 1)" = "
 mkdir -p "$work_root/unpacked"
 tar -xzf "$work_root/archives/factory.rapp" -C "$work_root/unpacked"
 test -f "$work_root/unpacked/manifest.json"
-test -d "$work_root/unpacked/Bundles/factory.app"
+test -d "$work_root/unpacked/Bundles/org.rongos.factory.app"
 
 RAPP_ROOT="$work_root/unpacked" EXPECTED_ARCH="$smoke_arch" python3 -I - <<'PY'
 import json
@@ -153,7 +247,7 @@ entry = manifest["bundles"][0]
 assert entry["id"] == "org.rongos.factory"
 assert entry["version"] == "9.8.7"
 assert entry["architectures"] == [os.environ["EXPECTED_ARCH"]]
-assert entry["path"] == "Bundles/factory.app"
+assert entry["path"] == "Bundles/org.rongos.factory.app"
 assert entry["digest"].startswith("sha256:")
 for member in root.rglob("*"):
     assert not member.is_symlink(), member
