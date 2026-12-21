@@ -1,35 +1,13 @@
 [Unit]
-Description=rongos software factory control plane (factoryd)
+Description=RongOS factory App Bundle compatibility service
 Documentation=https://github.com/zhurong/rongos
-After=network-online.target rongos-agentd.service rongos-gateway.service rongos-toolsvc.service
-Wants=network-online.target
-Requires=rongos-agentd.service
+Requires=rongos-app-org.rongos.factory-factoryd.service
+After=rongos-agentd.service rongos-gateway.service rongos-app-org.rongos.factory-factoryd.service
 
 [Service]
-Type=simple
-EnvironmentFile=-/etc/rongos/factoryd.env
-ExecStart=/usr/local/bin/factoryd
-Restart=on-failure
-RestartSec=2
-User=root
-Group=root
-RuntimeDirectory=rongos
-RuntimeDirectoryPreserve=yes
-StateDirectory=rongos/factory
-LogsDirectory=rongos
-UMask=0077
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-RestrictNamespaces=yes
-LockPersonality=yes
-ReadWritePaths=/run/rongos /var/lib/rongos /var/log/rongos /etc/rongos/factory
-LimitNOFILE=65536
+Type=oneshot
+ExecStart=/bin/true
+RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target

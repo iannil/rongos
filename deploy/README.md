@@ -34,15 +34,25 @@ tar -xzf rongos-factory-1.0.0-linux-x86_64.tar.gz
 cd rongos-factory-1.0.0-linux-x86_64 && sudo ./deploy/install-factory.sh ./bin && cd ..
 ```
 
+应用 Bundle 也可以独立注册和安装。安装只注册、校验和生成受控服务声明，默认保持禁用状态，不会运行 Bundle 入口：
+
+```sh
+sudo ./deploy/install-app.sh ./factory.app
+sudo ./deploy/uninstall-app.sh org.rongos.factory
+```
+
+`install-factory.sh` 是旧版系统安装入口的兼容包装器。它现在组装并注册 `factory.app` 与 `toolsvc.app`，保留 `factoryd`、`toolsvc` 的旧 systemd 名称作为受控兼容单元，不再把应用二进制直接复制到通用系统路径。`agentd`、`gateway` 和 `llama-server` 仍由 `install-host.sh` 和系统包管理。
+
 安装后服务**不自动启动**（`rongos-llama.service` 是例外：它随包启用，没有模型时空转，见下节）。没有外网 key 也能启动，只是外网 LLM 调用不可用（网关会打一行警告）；放好密钥再启动：
 
 ```sh
 printf '%s' "$YOUR_API_KEY" | sudo tee /etc/rongos/secrets/llm_key >/dev/null
 sudo chmod 600 /etc/rongos/secrets/llm_key
-sudo systemctl enable --now rongos-agentd rongos-gateway rongos-toolsvc rongos-factoryd
+sudo systemctl enable --now rongos-agentd rongos-gateway
+sudo systemctl enable --now rongos-toolsvc rongos-factoryd
 ```
 
-按需改 `/etc/rongos/gateway.env`（上游地址与模型名）与 `/etc/rongos/factoryd.env`。
+前两项是系统层服务。后两项是应用 Bundle 的兼容服务名，只有明确启用后才会拉起对应的 Bundle 声明。按需改 `/etc/rongos/gateway.env`，应用配置位于 `/etc/rongos/apps/<app-id>/service.env`。
 
 ## 模型供给（线 2）
 
@@ -112,10 +122,11 @@ sudo dpkg -r rongos-factory rongos          # 或 sudo dnf remove rongos-factory
 tarball 形态（在解压目录里）：
 
 ```sh
-sudo ./deploy/install-factory.sh --uninstall
+sudo ./deploy/uninstall-app.sh org.rongos.toolsvc
+sudo ./deploy/uninstall-app.sh org.rongos.factory
 sudo ./deploy/install-host.sh --uninstall
 ```
 
-卸载会停服务、删二进制、单元与程序目录，**保留** `/etc/rongos`（配置、密钥、工具服务令牌）与 `/var/lib/rongos`（工作区、账本、工厂状态）。要彻底清干净再手工删这两个目录。
+`install-factory.sh --uninstall` 仍可作为旧入口使用。它会先禁用并移除两个应用 Bundle，再删除兼容服务单元和旧版应用二进制。应用数据目录 `/var/lib/rongos/apps/<app-id>`、旧 `/var/lib/rongos` 数据、`/etc/rongos` 配置与密钥都会保留。彻底删除某个应用数据必须单独执行明确的 `rm -rf /var/lib/rongos/apps/<app-id>` 命令。
 
 `deploy/install-host.sh --uninstall` 删模型供给两件（`/usr/bin/rongos-model`、`/usr/lib/rongos/llama-server`）时按安装记录 `/var/lib/rongos/install-host.files` 来：只在是本脚本装的时才删，属于 deb / rpm 包的不碰；安装时跳过了模型供给的，没有旧记录就写一个空记录，卸载时一个都不删（有旧记录则保留，仍按旧记录删）；修复前的旧安装没有记录，按老办法删（不属于 deb / rpm 包的才删）。

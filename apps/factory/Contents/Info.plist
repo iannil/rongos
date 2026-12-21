@@ -40,7 +40,8 @@
       <key>Name</key><string>factoryd</string>
       <key>Executable</key><string>Contents/MacOS/factoryd</string>
       <key>Mode</key><string>on-demand</string>
-      <key>User</key><string>rongos-factory</string>
+      <key>Arguments</key>
+      <array/>
     </dict>
   </array>
   <key>RongOSDataDirectory</key>

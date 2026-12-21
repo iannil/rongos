@@ -30,7 +30,13 @@
       <key>Name</key><string>toolsvc</string>
       <key>Executable</key><string>Contents/MacOS/rongos-toolsvc</string>
       <key>Mode</key><string>on-demand</string>
-      <key>User</key><string>rongos-toolsvc</string>
+      <key>Arguments</key>
+      <array>
+        <string>--listen</string><string>127.0.0.1:9200</string>
+        <string>--token-file</string><string>/var/lib/rongos/apps/org.rongos.toolsvc/toolsvc.token</string>
+        <string>--kb-root</string><string>/var/lib/rongos/apps/org.rongos.toolsvc/knowledge</string>
+        <string>--kb-index</string><string>/var/cache/rongos/apps/org.rongos.toolsvc</string>
+      </array>
     </dict>
   </array>
   <key>RongOSTools</key>
