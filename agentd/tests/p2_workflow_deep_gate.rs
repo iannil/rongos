@@ -69,6 +69,7 @@ fn read_http_req(s: &mut std::net::TcpStream) -> String {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux musl worker artifacts and deep suspend runtime")]
 fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
     let dir = std::env::temp_dir().join(format!("rongos-p2-wf-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

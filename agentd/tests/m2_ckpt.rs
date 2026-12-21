@@ -7,6 +7,10 @@ use common::{boot_server, write_bundle};
 use std::time::Duration;
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux checkpoint root and lifecycle semantics"
+)]
 fn m2_checkpoint_and_containment() {
     let tmp = std::env::temp_dir().join(format!("rongos-it-m2c-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();

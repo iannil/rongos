@@ -9,6 +9,8 @@
 //!    - 在另一项目空间下执行 AssemblyExecute -> 产出真实 run.sh + deployment.manifest.json
 //!      （宿主不执行产物；健康检查由受管 Agent 在沙箱内完成）
 
+mod common;
+
 use factory_core::assets::{AssetKind, AssetRecord};
 use factory_core::lines::{AssemblyPlan, DeployTarget, LineKind};
 use factory_core::space::{Space, SpaceKind};
@@ -26,6 +28,7 @@ fn target_debug_dir() -> PathBuf {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux musl worker artifacts and runtime Tool Proxy")]
 fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     let bin_dir = target_debug_dir();
     let worker_elf = bin_dir.join("worker");
@@ -229,11 +232,7 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
             let bundle = dir.join("branch-b-bundle");
             std::fs::create_dir_all(&bundle).unwrap();
             let entry = bundle.join("sh");
-            std::fs::copy("/bin/sh", &entry).unwrap();
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            common::copy_shell_fixture(&entry);
             std::fs::write(
                 bundle.join("manifest.toml"),
                 "name = \"branch-b-hc\"\nversion = \"1.0.0\"\nentry = \"sh\"\n",

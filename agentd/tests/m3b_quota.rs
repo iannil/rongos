@@ -10,6 +10,10 @@ use common::{boot_gateway, boot_server, write_bundle};
 use std::time::Duration;
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux musl LLM agent artifacts and gateway credential semantics"
+)]
 fn m3b_quota_full_chain() {
     let tmp = std::env::temp_dir().join(format!("rongos-m3b-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();

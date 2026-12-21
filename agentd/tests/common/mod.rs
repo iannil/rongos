@@ -55,6 +55,36 @@ pub fn target_bin(name: &str) -> String {
     format!("{}/../target/{triple}/debug/{name}", env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Resolve a host fixture path across Linux and macOS layouts.
+#[allow(dead_code)]
+pub fn resolve_fixture_source(src_bin: &str) -> String {
+    if std::path::Path::new(src_bin).exists() {
+        return src_bin.to_string();
+    }
+    if let Some(name) = src_bin.strip_prefix("/bin/") {
+        let usr = format!("/usr/bin/{name}");
+        if std::path::Path::new(&usr).exists() {
+            return usr;
+        }
+    }
+    src_bin.to_string()
+}
+
+/// Copy a shell fixture without copying macOS code-signed system binaries.
+#[allow(dead_code)]
+pub fn copy_shell_fixture(destination: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::write(destination, "#!/bin/sh\nexec /bin/sh \"$@\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::copy("/bin/sh", destination).unwrap();
+    }
+}
+
 /// 写测试 bundle:拷贝入口二进制入 bundle。
 /// 对 `/bin/sleep` / `/bin/true` 优先使用本仓静态 musl 的 `longrun` / `echo` 产物,
 /// 避免 Ubuntu 25.10+/26.04 `uutils-coreutils` multi-call 宿主二进制跨路径拷贝后立即退出。
@@ -62,16 +92,27 @@ pub fn target_bin(name: &str) -> String {
 pub fn write_bundle(tmp: &std::path::Path, name: &str, src_bin: &str) -> String {
     let b = tmp.join(name);
     std::fs::create_dir_all(&b).unwrap();
+    #[cfg(target_os = "macos")]
+    if matches!(src_bin, "/bin/sleep" | "/bin/true" | "/bin/sh") {
+        let resolved_host = resolve_fixture_source(src_bin);
+        let entry = std::path::Path::new(src_bin).file_name().unwrap().to_string_lossy();
+        let script = format!("#!/bin/sh\nexec {resolved_host} \"$@\"\n");
+        std::fs::write(b.join(entry.as_ref()), script).unwrap();
+        std::fs::write(b.join("manifest.toml"), format!("name = \"{name}\"\nentry = \"{entry}\"\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(b.join(entry.as_ref()), mode).unwrap();
+        return b.to_string_lossy().into();
+    }
     let resolved = match src_bin {
         "/bin/sleep" => {
             let p = target_bin("longrun");
-            if std::path::Path::new(&p).exists() { p } else { src_bin.to_string() }
+            if std::path::Path::new(&p).exists() { p } else { resolve_fixture_source(src_bin) }
         }
         "/bin/true" => {
             let p = target_bin("echo");
-            if std::path::Path::new(&p).exists() { p } else { src_bin.to_string() }
+            if std::path::Path::new(&p).exists() { p } else { resolve_fixture_source(src_bin) }
         }
-        other => other.to_string(),
+        other => resolve_fixture_source(other),
     };
     let entry = std::path::Path::new(&resolved)
         .file_name()

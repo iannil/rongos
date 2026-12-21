@@ -72,6 +72,7 @@ fn read_http_req(s: &mut std::net::TcpStream) -> (String, String) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux musl worker artifacts and SO_PEERCRED runtime")]
 fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
     let dir = std::env::temp_dir().join(format!("rongos-p2-real-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

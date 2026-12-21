@@ -30,7 +30,7 @@ fn m10_logs_auth_and_sandbox() {
     // 1. 基础日志采集(stdout + stderr)、0600 权限、tail_lines 与 ESRCH
     let sh_bundle = dir.join("sh-bundle");
     std::fs::create_dir_all(&sh_bundle).unwrap();
-    std::fs::copy("/bin/sh", sh_bundle.join("sh")).unwrap();
+    common::copy_shell_fixture(&sh_bundle.join("sh"));
     std::fs::write(sh_bundle.join("manifest.toml"), "name = \"m10-echo\"\nentry = \"sh\"\n").unwrap();
     let script1 = dir.join("t1.sh");
     std::fs::write(&script1, "echo m10-line-1\necho m10-line-2\necho m10-stderr-3 >&2\n").unwrap();
@@ -56,6 +56,16 @@ fn m10_logs_auth_and_sandbox() {
     let mode = std::fs::metadata(log_dir.join(format!("{aid1}.log"))).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "日志文件权限必须收紧为 0600");
     assert_eq!(librongos::logs(999, 10), Err(librongos::AbiError::NoSuchAgent));
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("skip Linux-only SO_PEERCRED PID/PPid authorization checks on non-Linux host");
+        std::env::remove_var("RONGOS_SOCK");
+        std::env::remove_var("RONGOS_RUNTIME_STATE");
+        std::env::remove_var("RONGOS_AGENT_LOG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
 
     // 2. D1 安全回归:复用本测试二进制作为托管 agent 入口(零外部工具依赖,双架构/CI 通用)
     let self_exe = std::env::current_exe().unwrap();
@@ -111,7 +121,7 @@ fn m10_logs_auth_and_sandbox() {
     if unsafe { libc::geteuid() } == 0 {
         let uid_bundle = dir.join("uid-bundle");
         std::fs::create_dir_all(&uid_bundle).unwrap();
-        std::fs::copy("/bin/sh", uid_bundle.join("sh")).unwrap();
+        common::copy_shell_fixture(&uid_bundle.join("sh"));
         std::fs::write(
             uid_bundle.join("manifest.toml"),
             "name = \"m10-uid\"\nentry = \"sh\"\nrun_uid = 65534\nrun_gid = 65534\n",

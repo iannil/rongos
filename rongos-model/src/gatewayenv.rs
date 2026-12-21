@@ -253,6 +253,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux /proc gateway process identity")]
     fn signal_refuses_non_gateway_pids() {
         let d = tmp("signal");
         let pid_file = d.join("gateway.pid");

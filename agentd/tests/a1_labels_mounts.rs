@@ -35,7 +35,7 @@ fn p1_labels_and_ro_mounts_real_agentd() {
     // 1. labels 正常透传 + /proc 导出验证
     let plain_bundle = dir.join("plain-bundle");
     std::fs::create_dir_all(&plain_bundle).unwrap();
-    std::fs::copy("/bin/sh", plain_bundle.join("sh")).unwrap();
+    common::copy_shell_fixture(&plain_bundle.join("sh"));
     std::fs::write(
         plain_bundle.join("manifest.toml"),
         "name = \"p1-plain\"\nentry = \"sh\"\n",
