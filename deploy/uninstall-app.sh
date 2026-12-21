@@ -4,7 +4,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/app-common.sh"
 [[ $# == 1 && $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9._-]*$ && $1 != *. ]] || fail 'usage: uninstall-app.sh APP_ID'
 id=$1
 publication replay "$id"
-if registered "$id"; then publication recover "$id"; fi
+if registered "$id"; then
+  publication recover "$id"
+fi
 if [[ ${RONGOS_SKIP_COMPAT_WRAPPER:-0} != 1 && ($id == org.rongos.factory || $id == org.rongos.toolsvc) ]]; then
   publication replay .compatibility
   publication remove-wrapper .compatibility "$id"
