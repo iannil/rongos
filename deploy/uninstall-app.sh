@@ -27,7 +27,7 @@ if (( present )); then
   manager remove "$id" >/dev/null
 fi
 if (( ${#units[@]} )); then
-  for name in "${units[@]}"; do rm -f "$SYSTEMD_DIR/$name"; done
+  for name in "${units[@]}"; do remove_published_unit "$name"; done
   app_systemctl daemon-reload
 fi
 if [[ -f $inventory ]]; then save_inventory --delete; fi

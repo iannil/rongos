@@ -133,7 +133,8 @@ if [[ ${1:-} == --uninstall ]]; then
     for name in "${compat[@]}"; do
       file=${SYSTEMD_DIR:?}/${name:?}
       if is_mask "$file" && ! installer_mask "$file"; then continue; fi
-      rm -f "$file" "$file.rongos-mask"
+      remove_published_unit "${file#$SYSTEMD_DIR/}"
+      rm -f "$file.rongos-mask"
     done
     app_systemctl daemon-reload
   fi

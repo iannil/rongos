@@ -52,7 +52,7 @@ if (( ${#previous[@]} )); then
   while IFS= read -r name; do
     if ! printf '%s\n' ${current[@]+"${current[@]}"} | grep -Fxq "$name"; then
       stop_units "$name"
-      rm -f "$SYSTEMD_DIR/$name"
+      remove_published_unit "$name"
     fi
   done < "$inventory"
 fi
@@ -71,7 +71,8 @@ import hashlib, sys
 from pathlib import Path
 path, manager, app, name, digest = sys.argv[1:]
 unit = Path(path).read_bytes()
-header = (f'[Service]\nExecStartPre=+{manager} --root / check-service {app} {name} {digest} {hashlib.sha256(unit).hexdigest()}\n'
+header = (f'[Unit]\nPartOf=rongos-app-{app}-{name}.service\n\n'
+          f'[Service]\nExecStartPre=+{manager} --root / check-service {app} {name} {digest} {hashlib.sha256(unit).hexdigest()}\n'
           f'RuntimeDirectory=rongos/apps/{app}\nRuntimeDirectoryMode=0700\nRuntimeDirectoryPreserve=yes\n')
 sys.stdout.buffer.write(header.encode() + unit)
 PY

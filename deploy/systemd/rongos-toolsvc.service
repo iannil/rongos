@@ -2,6 +2,7 @@
 Description=RongOS tool service App Bundle compatibility service
 Documentation=https://github.com/zhurong/rongos
 Requires=rongos-app-org.rongos.toolsvc-toolsvc.service
+PartOf=rongos-app-org.rongos.toolsvc-toolsvc.service
 After=network-online.target rongos-app-org.rongos.toolsvc-toolsvc.service
 Wants=network-online.target
 

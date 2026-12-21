@@ -34,7 +34,8 @@ app_systemctl() {
 is_mask() { [[ -L $1 && $(readlink "$1") == /dev/null ]]; }
 remove_published_unit() {
   local file=${SYSTEMD_DIR:?}/${1:?}
-  if [[ ! -L $file ]]; then rm -f "$file"; fi
+  [[ -L $file ]] && return 0
+  rm -f "$file"
 }
 APP_MANAGER=${RONGOS_APP_BIN:-$PREFIX/rongos-app}
 if [[ ! -x $APP_MANAGER && -z ${RONGOS_APP_BIN:-} ]]; then

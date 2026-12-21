@@ -152,6 +152,7 @@ if [[ $(uname -s) == Linux && $EUID == 0 ]]; then
   mv "$exact" "$work/preserved-mask"
   install_fixture
   grep -Fq "check-service $id worker" "$exact"
+  grep -Fq "PartOf=rongos-app-$id-worker.service" "$exact"
   manager enable "$id"
   read -r _ _ _ command app service digest declaration < <(grep '^ExecStartPre=' "$exact")
   manager "$command" "$app" "$service" "$digest" "$declaration"
@@ -225,7 +226,8 @@ test -e "$collision"
 mv "$SYSTEMD_DIR/rongos-toolsvc.service" "$work/previous-mask"
 ln -s /dev/null "$SYSTEMD_DIR/rongos-toolsvc.service"
 "$factory" --uninstall
-test ! -L "$SYSTEMD_DIR/rongos-factoryd.service"
+test -L "$SYSTEMD_DIR/rongos-factoryd.service"
+test "$(readlink "$SYSTEMD_DIR/rongos-factoryd.service")" = /dev/null
 test -L "$SYSTEMD_DIR/rongos-toolsvc.service"
 test "$(readlink "$SYSTEMD_DIR/rongos-toolsvc.service")" = /dev/null
 
@@ -244,7 +246,8 @@ test "$(readlink "$SYSTEMD_DIR/rongos-toolsvc.service")" = /dev/null
   if MASK_ACTIVE=active "$factory" --uninstall 2>"$work/error"; then exit 1; fi
   test -L "$SYSTEMD_DIR/rongos-factoryd.service"
   "$factory" --uninstall
-  test ! -L "$SYSTEMD_DIR/rongos-factoryd.service"
+  test -L "$SYSTEMD_DIR/rongos-factoryd.service"
+  test "$(readlink "$SYSTEMD_DIR/rongos-factoryd.service")" = /dev/null
   test ! -L "$SYSTEMD_DIR/rongos-factoryd.service.rongos-mask"
   test -L "$SYSTEMD_DIR/rongos-toolsvc.service"
 )
