@@ -36,7 +36,8 @@ remove_published_unit() {
   local name=${1:?} file=${SYSTEMD_DIR:?}/$1
   [[ -L $file ]] && return 0
   [[ -f $file ]] || return 0
-  [[ -f ${inventory:-} ]] && grep -Fxq "$name" "$inventory" || return 0
+  [[ -f ${inventory:-} ]] && grep -Fq "$name" "$inventory" || return 0
+  verify_owned_unit "$name" || fail "unit ownership changed: $name"
   rm -f "$file"
 }
 APP_MANAGER=${RONGOS_APP_BIN:-$PREFIX/rongos-app}
@@ -61,20 +62,19 @@ registered() {
 # ':' cannot occur in an ID. Reserve '-' for the ID/service separator.
 unit_name() { printf 'rongos-app-%s-%s' "$1" "${2//-/:}"; }
 publication_root() { printf '%s/apps/.publication-transactions' "$VAR"; }
-publication_path() { printf '%s/%s.json' "$(publication_root)" "$1"; }
+publication_path() { printf '%s/%s.jsonl' "$(publication_root)" "$1"; }
 publication_event() {
   local app=$1 phase=$2 unit=$3 path=$4
   mkdir -p "$(publication_root)"
   python3 -I - "$app" "$phase" "$unit" "$path" "$(publication_path "$app")" <<'PY'
-import json, os, sys, tempfile
+import hashlib, json, os, sys
 app,phase,unit,path,out=sys.argv[1:]
 record={'app_id':app,'phase':phase,'unit':unit,'destination':path}
 if os.path.isfile(path) and not os.path.islink(path):
-    st=os.stat(path); record.update(dev=st.st_dev,ino=st.st_ino)
-    import hashlib
-    record['sha256']=hashlib.sha256(open(path,'rb').read()).hexdigest()
-fd,tmp=tempfile.mkstemp(dir=os.path.dirname(out)); os.write(fd,(json.dumps(record,sort_keys=True)+'\n').encode()); os.fsync(fd); os.close(fd); os.replace(tmp,out)
-fd=os.open(os.path.dirname(out),os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
+    st=os.stat(path); record.update(dev=st.st_dev,ino=st.st_ino,uid=st.st_uid,gid=st.st_gid,mode=st.st_mode & 0o7777,sha256=hashlib.sha256(open(path,'rb').read()).hexdigest())
+line=(json.dumps(record,sort_keys=True)+'\n').encode()
+fd=os.open(out,os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW,0o600); os.write(fd,line); os.fsync(fd); os.close(fd)
+fd=os.open(os.path.dirname(out),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW); os.fsync(fd); os.close(fd)
 PY
 }
 publication_clear() { rm -f "$(publication_path "$1")"; }
@@ -97,8 +97,9 @@ collect_units() {
     [[ -e $source || -L $source ]] || continue
     [[ -f $source && ! -L $source && -r $source ]] || fail 'invalid service inventory'
     while IFS= read -r name || [[ -n $name ]]; do
-      [[ $name == "rongos-app-$id-"* && ${name#"rongos-app-$id-"} =~ ^[a-zA-Z0-9._:]+\.service$ ]] || fail 'invalid service inventory entry'
-      previous+=("${name%%$'\t'*}")
+      unit_name_read=${name%%$'\t'*}
+      [[ $unit_name_read == "rongos-app-$id-"* && ${unit_name_read#"rongos-app-$id-"} =~ ^[a-zA-Z0-9._:]+\.service$ ]] || fail 'invalid service inventory entry'
+      previous+=("$unit_name_read")
     done < "$source"
   done
   # Current declarations are not ownership proof. Only the durable inventory
@@ -106,30 +107,41 @@ collect_units() {
 }
 
 save_inventory() {
-  python3 -I - "$inventory" "$@" <<'PY'
-import os, stat, sys, tempfile
+  python3 -I - "$inventory" "$SYSTEMD_DIR" "$@" <<'PY'
+import hashlib, os, stat, sys, tempfile
 from pathlib import Path
-path = Path(sys.argv[1])
-parent = path.parent
-parent.mkdir(mode=0o700, exist_ok=True)
-metadata = parent.lstat()
-if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
-    raise SystemExit('untrusted unit inventory directory')
-if sys.argv[2:] == ['--delete']:
+path, systemd = Path(sys.argv[1]), Path(sys.argv[2]); names=sys.argv[3:]
+parent=path.parent; parent.mkdir(mode=0o700,exist_ok=True); parent.chmod(0o700)
+if sys.argv[3:] == ['--delete']:
     path.unlink(missing_ok=True)
 else:
-    with tempfile.NamedTemporaryFile(dir=parent, delete=False) as tmp:
-        for name in sorted(set(sys.argv[2:])):
-            tmp.write((name + '\n').encode('ascii'))
-        tmp.flush()
-        os.fsync(tmp.fileno())
-    os.replace(tmp.name, path)
-for directory in (parent, parent.parent):
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    os.fsync(fd)
-    os.close(fd)
+    records=[]
+    for name in sorted(set(names)):
+        p=systemd/name
+        if p.is_symlink(): continue
+        if not p.is_file(): raise SystemExit(f'unowned unit collision: {p}')
+        st=p.stat(); digest=hashlib.sha256(p.read_bytes()).hexdigest()
+        records.append(f'{name}\t{st.st_dev}\t{st.st_ino}\t{st.st_uid}\t{st.st_gid}\t{st.st_mode & 0o7777:o}\t{digest}\n')
+    with tempfile.NamedTemporaryFile(dir=parent,delete=False,mode='w') as tmp:
+        tmp.writelines(records); tmp.flush(); os.fsync(tmp.fileno())
+    os.replace(tmp.name,path)
+fd=os.open(parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW); os.fsync(fd); os.close(fd)
 PY
   rm -f "$ETC/apps/$id/.published-units"
+}
+verify_owned_unit() {
+  local name=$1 file=$SYSTEMD_DIR/$1
+  [[ -f $file && ! -L $file ]] || return 1
+  python3 -I - "$inventory" "$file" "$name" <<'PY'
+import hashlib,sys,os
+for line in open(sys.argv[1]):
+    fields=line.rstrip('\n').split('\t')
+    if fields[0] != sys.argv[3]: continue
+    st=os.stat(sys.argv[2]); digest=hashlib.sha256(open(sys.argv[2],'rb').read()).hexdigest()
+    if len(fields)>=7 and (str(st.st_dev),str(st.st_ino),str(st.st_uid),str(st.st_gid),f'{st.st_mode&0o7777:o}',digest) != tuple(fields[1:7]): raise SystemExit(1)
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
 }
 
 stop_units() {
