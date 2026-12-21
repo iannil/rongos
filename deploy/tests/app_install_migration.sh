@@ -20,9 +20,20 @@ BUNDLE="$WORK_ROOT/factory.app"
 MARKER="$WORK_ROOT/executed"
 
 mkdir -p "$APP_ROOT" "$PREFIX" "$SYSTEMD_DIR" "$BUNDLE/Contents/MacOS"
-mkdir -p "$ETC" "$VAR/shared/kb" "$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/tools.d"
+mkdir -p "$ETC/tools.d" "$ETC/factory" "$VAR/shared/kb" "$VAR/factory" "$VAR/spaces" \
+  "$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/tools.d"
 printf legacy-token > "$ETC/toolsvc.token"
 printf legacy-kb > "$VAR/shared/kb/legacy.md"
+printf legacy-actors > "$ETC/factory/actors.toml"
+printf legacy-tokens > "$ETC/factory/tokens.toml"
+printf legacy-state > "$VAR/factory/factory.state.json"
+printf legacy-space > "$VAR/spaces/space.json"
+cat > "$ETC/tools.d/stage1-kb-docs.toml" <<'EOF'
+url = "http://127.0.0.1:9200/mcp"
+auth_token_file = "/etc/rongos/toolsvc.token"
+legacy = true
+EOF
+printf managed-state > "$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/factory.state.json"
 cp "$REPO_ROOT/deploy/tools.d/stage1-kb-docs.toml" \
   "$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/tools.d/stage1-kb-docs.toml"
 cargo build -p rongos-app --offline --quiet
@@ -74,9 +85,17 @@ ETC="$ETC" VAR="$VAR" RONGOS_APP_ROOT="$APP_ROOT" SKIP_SYSTEMD=1 \
 
 test "$(<"$APP_ROOT/var/lib/rongos/apps/org.rongos.toolsvc/toolsvc.token")" = legacy-token
 test "$(<"$APP_ROOT/var/lib/rongos/apps/org.rongos.toolsvc/knowledge/legacy.md")" = legacy-kb
+test "$(<"$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/actors.toml")" = legacy-actors
+test "$(<"$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/tokens.toml")" = legacy-tokens
+test "$(<"$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/spaces/space.json")" = legacy-space
+test "$(<"$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/factory.state.json")" = managed-state
 grep -q '/var/lib/rongos/apps/org.rongos.toolsvc/toolsvc.token' \
   "$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/tools.d/stage1-kb-docs.toml"
+grep -q 'legacy = true' \
+  "$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/tools.d/stage1-kb-docs.toml"
 test "$(<"$ETC/toolsvc.token")" = legacy-token
+test -f "$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/legacy-backups/"*/legacy/factory/factory.state.json
+test -f "$APP_ROOT/var/lib/rongos/apps/org.rongos.factory/legacy-backups/"*/managed/tools.d/stage1-kb-docs.toml
 
 auto_service="$SYSTEMD_DIR/rongos-app-org.example.factory-migration-factoryd.service"
 
@@ -182,4 +201,45 @@ ETC="$ETC" VAR="$VAR" RONGOS_APP_BIN="$MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" SKIP_
   "$REPO_ROOT/deploy/uninstall-app.sh" org.example.factory-migration
 test ! -e "$exact_unit"
 test -e "$collision_unit"
+
+mkdir -p "$APP_ROOT/etc/rongos/apps/org.rongos.toolsvc/.generated" \
+  "$APP_ROOT/etc/rongos/apps/org.rongos.factory/.generated" "$WORK_ROOT/install-fake-bin"
+printf '[Unit]\n' > "$APP_ROOT/etc/rongos/apps/org.rongos.toolsvc/.generated/toolsvc.service"
+printf '[Unit]\n' > "$APP_ROOT/etc/rongos/apps/org.rongos.factory/.generated/factoryd.service"
+printf '[Unit]\n' > "$SYSTEMD_DIR/rongos-factoryd.service"
+printf '[Unit]\n' > "$SYSTEMD_DIR/rongos-toolsvc.service"
+cat > "$WORK_ROOT/install-fake-manager" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${*: -1}" in
+  info|disable) exit 0 ;;
+esac
+case "$*" in
+  *' info '*) exit 0 ;;
+  *' remove org.rongos.toolsvc'*) exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod 0755 "$WORK_ROOT/install-fake-manager"
+cat > "$WORK_ROOT/install-fake-bin/id" <<'EOF'
+#!/usr/bin/env bash
+printf '0\n'
+EOF
+cat > "$WORK_ROOT/install-fake-bin/cat" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  /proc/1/comm) printf 'systemd\n' ;;
+  /sys/fs/cgroup/cgroup.controllers) printf 'cpu memory\n' ;;
+  *) /bin/cat "$@" ;;
+esac
+EOF
+chmod 0755 "$WORK_ROOT/install-fake-bin/id" "$WORK_ROOT/install-fake-bin/cat"
+if PATH="$WORK_ROOT/install-fake-bin:$PATH" RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$WORK_ROOT/install-fake-manager" \
+  PREFIX="$PREFIX" ETC="$ETC" VAR="$VAR" OPT="$OPT" SYSTEMD_DIR="$SYSTEMD_DIR" SKIP_SYSTEMD=1 \
+  "$REPO_ROOT/deploy/install-factory.sh" --uninstall; then
+  printf 'expected install-factory uninstall failure\n' >&2
+  exit 1
+fi
+test -e "$SYSTEMD_DIR/rongos-factoryd.service"
+test -e "$SYSTEMD_DIR/rongos-toolsvc.service"
 printf 'app install migration passed\n'

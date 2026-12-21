@@ -44,18 +44,47 @@ migrate_legacy_data() {
   TOOLS_DATA="$FACTORY_DATA/tools.d"
   TOOL_DATA="$APP_ROOT/var/lib/rongos/apps/org.rongos.toolsvc"
   TOKEN="$TOOL_DATA/toolsvc.token"
+  MIGRATION_ID="${RONGOS_MIGRATION_ID:-$(date +%Y%m%d%H%M%S).$$}"
+  BACKUP_ROOT="$FACTORY_DATA/legacy-backups/$MIGRATION_ID"
   mkdir -p "$TOOLS_DATA" "$TOOL_DATA/knowledge"
-  marker="$TOOL_DATA/.legacy-data-migrated"
-  if [ ! -e "$marker" ]; then
-    if [ -f "$ETC/toolsvc.token" ] && [ ! -e "$TOKEN" ]; then
-      install -m600 "$ETC/toolsvc.token" "$TOKEN"
+
+  copy_legacy_file() {
+    local source="$1" destination="$2" relative="$3" prefer_legacy="${4:-0}"
+    [ -f "$source" ] || return 0
+    if [ ! -e "$destination" ]; then
+      mkdir -p "$(dirname "$destination")"
+      cp -a "$source" "$destination"
+    elif cmp -s "$source" "$destination"; then
+      return 0
+    elif [ "$prefer_legacy" = 1 ]; then
+      mkdir -p "$BACKUP_ROOT/managed/$(dirname "$relative")"
+      cp -a "$destination" "$BACKUP_ROOT/managed/$relative"
+      cp -a "$source" "$destination"
+    else
+      mkdir -p "$BACKUP_ROOT/legacy/$(dirname "$relative")"
+      cp -a "$source" "$BACKUP_ROOT/legacy/$relative"
     fi
-    if [ -d "$VAR/shared/kb" ]; then
-      cp -a "$VAR/shared/kb/." "$TOOL_DATA/knowledge/"
-    fi
-    : > "$marker"
-    chmod 0600 "$marker"
-  fi
+  }
+
+  copy_legacy_tree() {
+    local source="$1" destination="$2" prefix="$3" prefer_legacy="${4:-0}" path relative
+    [ -d "$source" ] || return 0
+    while IFS= read -r path; do
+      relative="${path#"$source"/}"
+      copy_legacy_file "$path" "$destination/$relative" "$prefix/$relative" "$prefer_legacy"
+    done < <(find "$source" -type f -print | LC_ALL=C sort)
+  }
+
+  # Application-owned files win on conflict. The old copy is retained under an
+  # explicit legacy-backups tree so migration never silently discards data.
+  copy_legacy_file "$ETC/toolsvc.token" "$TOKEN" "toolsvc.token"
+  copy_legacy_file "$ETC/factory/actors.toml" "$FACTORY_DATA/actors.toml" "factory/actors.toml"
+  copy_legacy_file "$ETC/factory/tokens.toml" "$FACTORY_DATA/tokens.toml" "factory/tokens.toml"
+  copy_legacy_tree "$VAR/factory" "$FACTORY_DATA" "factory" 0
+  copy_legacy_tree "$VAR/spaces" "$FACTORY_DATA/spaces" "spaces" 0
+  copy_legacy_tree "$VAR/shared/kb" "$TOOL_DATA/knowledge" "shared/kb" 0
+  copy_legacy_tree "$ETC/tools.d" "$TOOLS_DATA" "tools.d" 1
+
   for manifest in "$TOOLS_DATA"/*.toml; do
     [ -f "$manifest" ] || continue
     migrated="${manifest}.migration.$$"
@@ -64,6 +93,9 @@ migrate_legacy_data() {
     chmod 0644 "$migrated"
     mv -f "$migrated" "$manifest"
   done
+  marker="$TOOL_DATA/.legacy-data-migrated"
+  : > "$marker"
+  chmod 0600 "$marker"
 }
 
 if [ "${1:-}" = "--migrate-legacy" ]; then
@@ -100,12 +132,19 @@ find_manager() {
 
 run_uninstall() {
   find_manager
-  if [ -n "$APP_MANAGER" ]; then
-    RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
-      SKIP_SYSTEMD="$SKIP_SYSTEMD" "$ROOT/deploy/uninstall-app.sh" org.rongos.toolsvc >/dev/null 2>&1 || true
-    RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
-      SKIP_SYSTEMD="$SKIP_SYSTEMD" "$ROOT/deploy/uninstall-app.sh" org.rongos.factory >/dev/null 2>&1 || true
+  if [ -z "$APP_MANAGER" ]; then
+    printf 'error: rongos-app manager is required for factory uninstall\n' >&2
+    return 1
   fi
+  uninstall_one() {
+    local app_id="$1"
+    if "$APP_MANAGER" --root "$APP_ROOT" info "$app_id" >/dev/null 2>&1; then
+      RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
+        SKIP_SYSTEMD="$SKIP_SYSTEMD" "$ROOT/deploy/uninstall-app.sh" "$app_id" >/dev/null
+    fi
+  }
+  uninstall_one org.rongos.toolsvc
+  uninstall_one org.rongos.factory
   # Remove only legacy application binaries and compatibility units. Mutable
   # application data, legacy state, keys and configuration remain untouched.
   rm -f "$PREFIX/factoryd" "$PREFIX/factoryctl" "$PREFIX/rongos-toolsvc"

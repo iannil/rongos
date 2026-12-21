@@ -26,30 +26,12 @@ exit 0
 
 %post
 set -e
-install -d -m 0750 -o root -g root /etc/rongos
-install -d -m 0700 -o root -g root /etc/rongos/tools.d /etc/rongos/factory /var/lib/rongos/shared/kb /var/lib/rongos/toolsvc
-install -d -m 0755 -o root -g root /var/lib/rongos/factory /var/lib/rongos/spaces
-TOKEN=/etc/rongos/toolsvc.token
-if [ ! -s "$TOKEN" ]; then
-  TMP="$TOKEN.tmp.$$"
-  ( umask 077; od -An -tx1 -N 32 /dev/urandom | tr -d ' \n' > "$TMP" )
-  if ! grep -Eq '^[0-9a-f]{64}$' "$TMP"; then
-    rm -f "$TMP"
-    echo "rongos-factory: 生成令牌失败" >&2
-    exit 1
-  fi
-  mv -f "$TMP" "$TOKEN"
-fi
-chown root:root "$TOKEN"
-chmod 0600 "$TOKEN"
-systemctl daemon-reload
-echo "rongos-factory 已安装(未启动)。下一步:"
-echo "  systemctl enable --now rongos-toolsvc rongos-factoryd"
+/usr/share/rongos/deploy/install-factory.sh /usr/share/rongos/bin
 exit 0
 
 %preun
 if [ "$1" -eq 0 ]; then
-  systemctl disable --now rongos-factoryd.service rongos-toolsvc.service >/dev/null 2>&1 || :
+  /usr/share/rongos/deploy/install-factory.sh --uninstall
 fi
 exit 0
 
@@ -63,12 +45,4 @@ mkdir -p %{buildroot}
 cp -a %{_sourcedir}/rootfs-rongos-factory/. %{buildroot}/
 
 %files
-%dir /etc/rongos
-%config(noreplace) /etc/rongos/factoryd.env
-%config(noreplace) /etc/rongos/tools.d/stage1-kb-docs.toml
-/usr/bin/factoryd
-/usr/bin/factoryctl
-/usr/bin/rongos-toolsvc
-/usr/lib/systemd/system/rongos-factoryd.service
-/usr/lib/systemd/system/rongos-toolsvc.service
-/opt/rongos/factory
+/usr/share/rongos

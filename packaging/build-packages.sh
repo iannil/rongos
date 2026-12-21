@@ -14,7 +14,7 @@ case "$ARCH" in
 esac
 REL="$ROOT/target/${ARCH}-unknown-linux-musl/release"
 AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker"
-for b in agentd gateway agsh factoryd factoryctl rongos-toolsvc rongos-model; do
+for b in agentd gateway agsh factoryd factoryctl rongos-toolsvc rongos-model rongos-app; do
   [ -f "$REL/$b" ] || { echo "error: 缺少 $REL/$b,请先 cargo build --release --target ${ARCH}-unknown-linux-musl" >&2; exit 1; }
 done
 [ -f "$LLAMA_SRC" ] || { echo "error: 缺少 $LLAMA_SRC,请先 make build/llama-server-$( [ "$ARCH" = x86_64 ] && echo amd64 || echo aarch64 )" >&2; exit 1; }
@@ -30,6 +30,7 @@ stage_base() {
   install -m755 "$REL/agentd" "$r/usr/bin/rongos-agentd"
   install -m755 "$REL/gateway" "$r/usr/bin/rongos-gateway"
   install -m755 "$REL/agsh" "$r/usr/bin/agsh"
+  install -m755 "$REL/rongos-app" "$r/usr/bin/rongos-app"
   install -m755 "$REL/rongos-model" "$r/usr/bin/rongos-model"
   install -m755 "$LLAMA_SRC" "$r/usr/lib/rongos/llama-server"
   for a in $AGENTS; do
@@ -50,15 +51,17 @@ stage_base() {
 
 stage_factory() {
   local r="$1"
-  install -d "$r/usr/bin" "$r/opt/rongos/factory/web" "$r/etc/rongos/tools.d" "$r/usr/lib/systemd/system"
-  install -m755 "$REL/factoryd" "$r/usr/bin/factoryd"
-  install -m755 "$REL/factoryctl" "$r/usr/bin/factoryctl"
-  install -m755 "$REL/rongos-toolsvc" "$r/usr/bin/rongos-toolsvc"
-  install -m644 "$ROOT/factory/web/index.html" "$r/opt/rongos/factory/web/index.html"
-  install -m644 "$ROOT"/deploy/tools.d/*.toml "$r/etc/rongos/tools.d/"
-  install -m640 "$ROOT/deploy/config/factoryd.env.example" "$r/etc/rongos/factoryd.env"
-  unit_subst "$ROOT/deploy/systemd/rongos-factoryd.service" > "$r/usr/lib/systemd/system/rongos-factoryd.service"
-  unit_subst "$ROOT/deploy/systemd/rongos-toolsvc.service" > "$r/usr/lib/systemd/system/rongos-toolsvc.service"
+  install -d "$r/usr/share/rongos/bin" "$r/usr/share/rongos/apps" "$r/usr/share/rongos/packaging" "$r/usr/share/rongos/deploy/systemd" "$r/usr/share/rongos/deploy/config" "$r/usr/share/rongos/deploy/tools.d"
+  install -m755 "$REL/factoryd" "$r/usr/share/rongos/bin/factoryd"
+  install -m755 "$REL/factoryctl" "$r/usr/share/rongos/bin/factoryctl"
+  install -m755 "$REL/rongos-toolsvc" "$r/usr/share/rongos/bin/rongos-toolsvc"
+  install -m644 "$ROOT/factory/web/index.html" "$r/usr/share/rongos/factory-web-index.html"
+  install -m755 "$ROOT/deploy/install-factory.sh" "$ROOT/deploy/install-app.sh" "$ROOT/deploy/uninstall-app.sh" "$r/usr/share/rongos/deploy/"
+  install -m755 "$ROOT/packaging/build-rongos-app.sh" "$r/usr/share/rongos/packaging/"
+  install -m644 "$ROOT/deploy/systemd/rongos-factoryd.service" "$ROOT/deploy/systemd/rongos-toolsvc.service" "$ROOT/deploy/systemd/rongos-app@.service" "$r/usr/share/rongos/deploy/systemd/"
+  install -m644 "$ROOT/deploy/config/factoryd.env.example" "$r/usr/share/rongos/deploy/config/"
+  install -m644 "$ROOT"/deploy/tools.d/*.toml "$r/usr/share/rongos/deploy/tools.d/"
+  cp -a "$ROOT/apps/factory" "$ROOT/apps/toolsvc" "$ROOT/apps/portal" "$r/usr/share/rongos/apps/"
 }
 
 stage_deb() {
