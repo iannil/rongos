@@ -9,6 +9,7 @@ mod common;
 use abi::{AgentSpec, MountSpec, Quota};
 use std::collections::BTreeMap;
 
+#[cfg(target_os = "linux")]
 #[test]
 fn p1_labels_and_ro_mounts_real_agentd() {
     let dir = std::env::temp_dir().join(format!("rongos-p1-lm-{}", std::process::id()));

@@ -7,8 +7,11 @@
 //! async-signal-safe 的原始 syscall(unshare/setgid/setuid/prctl),零堆分配。
 
 use std::ffi::CString;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::{Component, Path};
+use std::path::PathBuf;
 
 /// A1:宿主机共享资源库白名单根目录(可用 RONGOS_SHARED_ROOT 覆盖)
 pub const DEFAULT_SHARED_ROOT: &str = "/var/lib/rongos/shared";
@@ -34,6 +37,7 @@ pub struct PreparedMount {
 /// - 要求 isolate_mnt=true(否则返回 EPERM,绝不污染宿主全局挂载表)
 /// - source 必须在 canonicalize(shared_root) 内且为目录(防 .. 与 symlink 逃逸)
 /// - target 必须以 /mnt/rongos/ 开头且不含 .. 组件
+#[cfg(target_os = "linux")]
 pub fn prepare_ro_mounts(
     mounts: &[abi::MountSpec],
     policy: &SandboxPolicy,
@@ -110,6 +114,20 @@ pub fn prepare_ro_mounts(
     Ok(prepared)
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn prepare_ro_mounts(
+    mounts: &[abi::MountSpec],
+    policy: &SandboxPolicy,
+) -> Result<Vec<PreparedMount>, (u16, String)> {
+    if policy.has_linux_only_features() || !mounts.is_empty() {
+        return Err((
+            libc::EOPNOTSUPP as u16,
+            "Linux sandbox isolation and ro_mounts are unsupported on this platform".into(),
+        ));
+    }
+    Ok(Vec::new())
+}
+
 /// Agent 沙箱策略(由 manifest 与全局 env RONGOS_SANDBOX 合并生成)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SandboxPolicy {
@@ -158,10 +176,23 @@ impl SandboxPolicy {
             || self.no_new_privs
             || self.seccomp
     }
+
+    /// Linux-only protection must never be silently omitted on another host.
+    pub fn has_linux_only_features(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.isolate_net || self.isolate_uts_ipc || self.isolate_mnt || self.no_new_privs || self.seccomp
+        }
+    }
 }
 
 // —— seccomp-bpf 原始结构(零外部 crate,双架构 x86_64 / aarch64 对齐 Linux ABI) ——
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SockFilter {
@@ -171,42 +202,60 @@ pub struct SockFilter {
     pub k: u32,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 pub struct SockFprog {
     pub len: u16,
     pub filter: *const SockFilter,
 }
 
+#[cfg(target_os = "linux")]
 const BPF_LD: u16 = 0x00;
+#[cfg(target_os = "linux")]
 const BPF_W: u16 = 0x00;
+#[cfg(target_os = "linux")]
 const BPF_ABS: u16 = 0x20;
+#[cfg(target_os = "linux")]
 const BPF_JMP: u16 = 0x05;
+#[cfg(target_os = "linux")]
 const BPF_JEQ: u16 = 0x10;
+#[cfg(target_os = "linux")]
 const BPF_K: u16 = 0x00;
+#[cfg(target_os = "linux")]
 const BPF_RET: u16 = 0x06;
 
+#[cfg(target_os = "linux")]
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+#[cfg(target_os = "linux")]
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+#[cfg(target_os = "linux")]
 const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
 /// offsetof(struct seccomp_data, nr) = 0
+#[cfg(target_os = "linux")]
 const OFFSET_NR: u32 = 0;
 /// offsetof(struct seccomp_data, arch) = 4
+#[cfg(target_os = "linux")]
 const OFFSET_ARCH: u32 = 4;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const AUDIT_ARCH: u32 = 0xc000_003e;
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const AUDIT_ARCH: u32 = 0xc000_00b7;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 const AUDIT_ARCH: u32 = 0;
 
 /// 预构建的 seccomp-bpf 程序(在 fork() 前构造,子进程只读其指针)
+#[cfg(target_os = "linux")]
 pub struct SeccompProg {
     insns: Vec<SockFilter>,
 }
 
+#[cfg(not(target_os = "linux"))]
+pub struct SeccompProg;
+
 /// 高危内核攻击面 syscall 列表(拦截并返回 EPERM)
+#[cfg(target_os = "linux")]
 fn blocked_syscalls() -> Vec<u32> {
     vec![
         libc::SYS_mount as u32,
@@ -225,6 +274,7 @@ fn blocked_syscalls() -> Vec<u32> {
     ]
 }
 
+#[cfg(target_os = "linux")]
 impl SeccompProg {
     /// 构建默认黑名单 BPF 程序:
     /// 1. 校验 arch == 本机 AUDIT_ARCH(防 32-bit 兼容号绕过)
@@ -283,6 +333,7 @@ impl SeccompProg {
 
 /// 在 fork() 后的子进程内执行沙箱加固(仅 async-signal-safe 原始 syscall)。
 /// 返回 Ok(()) 或具体失败的 errno。
+#[cfg(target_os = "linux")]
 pub unsafe fn apply_in_child(
     policy: &SandboxPolicy,
     seccomp_prog: Option<&SeccompProg>,
@@ -385,10 +436,36 @@ pub unsafe fn apply_in_child(
     Ok(())
 }
 
+/// Non-Linux keeps the safe uid/gid downgrade available. Linux-only
+/// isolation and seccomp are rejected so callers never receive a false
+/// indication that the requested protection was installed.
+#[cfg(not(target_os = "linux"))]
+pub unsafe fn apply_in_child(
+    policy: &SandboxPolicy,
+    _seccomp_prog: Option<&SeccompProg>,
+    ro_mounts: &[PreparedMount],
+) -> Result<(), i32> {
+    if policy.has_linux_only_features() || !ro_mounts.is_empty() {
+        return Err(libc::EOPNOTSUPP);
+    }
+    if let Some(gid) = policy.gid {
+        if libc::setgid(gid) != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
+        }
+    }
+    if let Some(uid) = policy.uid {
+        if libc::setuid(uid) != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn seccomp_program_builds_valid_bpf_structure() {
         let prog = SeccompProg::default_blacklist();
@@ -407,6 +484,30 @@ mod tests {
         assert!(!SandboxPolicy::disabled().is_active());
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn disabled_policy_is_a_noop_on_non_linux() {
+        let result = unsafe { apply_in_child(&SandboxPolicy::disabled(), None, &[]) };
+        assert_eq!(result, Ok(()));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn linux_only_sandbox_features_are_explicitly_unsupported() {
+        let mut policy = SandboxPolicy::disabled();
+        policy.seccomp = true;
+        let result = unsafe { apply_in_child(&policy, None, &[]) };
+        assert_eq!(result, Err(libc::EOPNOTSUPP));
+
+        let mounts = vec![abi::MountSpec {
+            source: "/tmp".into(),
+            target: "/mnt/rongos/test".into(),
+        }];
+        let err = prepare_ro_mounts(&mounts, &SandboxPolicy::disabled()).unwrap_err();
+        assert_eq!(err.0, libc::EOPNOTSUPP as u16);
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn prepare_ro_mounts_enforces_isolate_mnt_and_shared_root() {
         let mut policy = SandboxPolicy::disabled();
