@@ -127,7 +127,7 @@ fn version_directory_snapshot(
 ) -> Result<std::collections::BTreeMap<String, DirectoryMetadata>, AppError> {
     mutable_directories(paths)
         .into_iter()
-        .filter(|(key, _)| *key != "config")
+        .filter(|(key, _)| !matches!(*key, "config" | "runtime"))
         .map(|(key, path)| Ok((key.to_owned(), DirectoryMetadata::capture(path)?)))
         .collect()
 }
@@ -310,6 +310,10 @@ impl InstallJournal {
                 if artifact_exists(path)? {
                     let found = DirectoryMetadata::capture(path)?;
                     if (saved.dev, saved.ino) != (found.dev, found.ino) {
+                        if path.starts_with(root.join("run")) {
+                            self.created_paths.remove(&key);
+                            continue;
+                        }
                         return Err(AppError::InvalidField {
                             field: "install_journal".into(),
                             reason: "created directory has been replaced".into(),
@@ -356,6 +360,18 @@ impl InstallJournal {
         // Derive all targets locally. A journal key is never interpreted as a path.
         for (key, path) in mutable_directories(paths) {
             if let Some(saved) = self.original_metadata.get(key) {
+                if key == "runtime" {
+                    if !artifact_exists(path)? {
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        let found = DirectoryMetadata::capture(path)?;
+                        if (found.dev, found.ino) != (saved.dev, saved.ino) {
+                            continue;
+                        }
+                    }
+                }
                 saved.restore(path)?;
             }
         }
@@ -367,7 +383,7 @@ impl InstallJournal {
                         sync_directory(path.parent().expect("managed directory has a parent"))?
                     }
                     Err(e)
-                        if key.starts_with("parent:")
+                        if (key.starts_with("parent:") || key == "runtime")
                             && e.kind() == std::io::ErrorKind::DirectoryNotEmpty =>
                     {
                         continue
@@ -1482,6 +1498,14 @@ impl Lifecycle {
             for candidate in fs::read_dir(&dir).map_err(|e| AppError::io(&dir, e))? {
                 let candidate = candidate.map_err(|e| AppError::io(&dir, e))?;
                 let name = candidate.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|n| n.starts_with('.') && n.contains(".retry-"))
+                {
+                    let _lock = tx.recovery_lock(id)?;
+                    recover_quarantine(&candidate.path(), &self.host_arch)?;
+                    continue;
+                }
                 if !name
                     .to_str()
                     .is_some_and(|s| s.starts_with(".incoming-") && s.ends_with(".app"))
@@ -1737,6 +1761,12 @@ impl Lifecycle {
                 };
                 if artifact_exists(&staged)? {
                     validate_recovery_artifact(&staged, true)?;
+                    if name == "runtime" {
+                        // Older journals may hold a previous boot's runtime tree.
+                        fs::remove_dir_all(&staged).map_err(|e| AppError::io(&staged, e))?;
+                        sync_directory(&path)?;
+                        continue;
+                    }
                     moved.push((original.to_owned(), staged));
                 }
             }
@@ -2052,10 +2082,18 @@ impl Lifecycle {
                 journal.config_had_previous,
             )?;
             if let Some(original) = &journal.original_metadata {
-                let recreated =
-                    self.provision_runtime(&paths, &self.verify_record(current)?.manifest)?;
+                let active = self.verify_record(current)?;
+                self.provision_runtime(&paths, &active.manifest)?;
+                #[cfg(unix)]
+                DirectoryMetadata::capture(&paths.runtime)?
+                    .installed(
+                        "runtime",
+                        (self.resolve_owner)(&active.manifest)?,
+                        (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
+                    )?
+                    .restore(&paths.runtime)?;
                 for (key, path) in mutable_directories(&paths) {
-                    if key != "config" && !(key == "runtime" && recreated) {
+                    if !matches!(key, "config" | "runtime") {
                         original
                             .get(key)
                             .ok_or_else(|| config_error("incomplete version directory snapshot"))?
@@ -2556,36 +2594,82 @@ fn quarantine_failed_archive(
     if !artifact_exists(&marker)? {
         return Ok(());
     }
-    if !artifact_exists(archive)? {
+    let version = archive.file_stem().unwrap().to_str().unwrap();
+    if !artifact_exists(archive)?
+        || artifact_exists(&archive.with_extension("committed"))?
+        || verified_bundle_digest(&Bundle::open(archive)?.verify(host_arch)?)? != expected
+    {
         return Err(AppError::Duplicate {
-            kind: "version".into(),
-            name: archive.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            kind: "version",
+            name: version.into(),
         });
     }
-    let actual = if artifact_exists(archive)? {
-        let bundle = Bundle::open(archive)?;
-        verified_bundle_digest(&bundle.verify(host_arch)?)?
-    } else {
-        String::new()
-    };
-    if !actual.is_empty() && actual != expected {
-        return Err(AppError::Duplicate {
-            kind: "version".into(),
-            name: archive.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-        });
-    }
+    validate_recovery_artifact(&marker, false)?;
     let parent = archive.parent().unwrap();
-    let quarantine = parent.join(format!(
-        ".{}.retry-{}",
-        archive.file_stem().unwrap().to_string_lossy(),
-        NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir(&quarantine).map_err(|e| AppError::io(&quarantine, e))?;
-    if artifact_exists(archive)? {
-        fs::rename(archive, quarantine.join("bundle.app")).map_err(|e| AppError::io(archive, e))?;
+    // Exclusive mkdir handles PID reuse as well as separate invocations.
+    let quarantine = loop {
+        let seq = NEXT_JOURNAL_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!(".{version}.retry-{}-{seq}", std::process::id()));
+        match fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(AppError::io(dir, e)),
+        }
+    };
+    sync_directory(parent)?;
+    write_durable(&quarantine.join("pending"), expected.as_bytes())?;
+    recover_quarantine(&quarantine, host_arch)
+}
+
+fn recover_quarantine(dir: &Path, host_arch: &str) -> Result<(), AppError> {
+    validate_recovery_artifact(dir, true)?;
+    let pending = dir.join("pending");
+    if !artifact_exists(&pending)? {
+        return Ok(());
     }
-    fs::rename(&marker, quarantine.join("failed")).map_err(|e| AppError::io(&marker, e))?;
-    sync_directory(parent)
+    validate_recovery_artifact(&pending, false)?;
+    let expected = fs::read_to_string(&pending).map_err(|e| AppError::io(&pending, e))?;
+    let version = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix('.'))
+        .and_then(|s| s.rsplit_once(".retry-"))
+        .ok_or_else(|| config_error("invalid quarantine name"))?
+        .0;
+    crate::manifest::validate_version(version)?;
+    let parent = dir.parent().unwrap();
+    let archive = parent.join(format!("{version}.app"));
+    if artifact_exists(&archive.with_extension("committed"))? {
+        return Err(config_error("cannot quarantine a committed archive"));
+    }
+    // A crash can occur on either side of either rename, including before its
+    // directory sync. Only one copy of each artifact may exist at a time.
+    for (from, to, bundle) in [
+        (archive.clone(), dir.join("bundle.app"), true),
+        (archive.with_extension("failed"), dir.join("failed"), false),
+    ] {
+        let moved = artifact_exists(&to)?;
+        if moved == artifact_exists(&from)? {
+            return Err(config_error("ambiguous quarantine artifact"));
+        }
+        let path = if moved { &to } else { &from };
+        validate_recovery_artifact(path, bundle)?;
+        if bundle {
+            let verified = Bundle::open(path)?.verify(host_arch)?;
+            if verified.manifest.version != version
+                || verified_bundle_digest(&verified)? != expected
+                || parent.file_name() != Some(std::ffi::OsStr::new(&verified.manifest.id))
+            {
+                return Err(config_error("quarantine identity mismatch"));
+            }
+        }
+        if moved {
+            sync_move_parents(&from, &to)?;
+        } else {
+            rename_durable(&from, &to)?;
+        }
+    }
+    remove_durable(&pending)
 }
 
 fn commit_archive(path: &Path, digest: &str) -> Result<(), AppError> {
@@ -3078,7 +3162,7 @@ impl Lifecycle {
         &self,
         paths: &AppPaths,
         manifest: &crate::manifest::AppManifest,
-    ) -> Result<bool, AppError> {
+    ) -> Result<(), AppError> {
         validate_mutable_paths(&self.root, paths)?;
         #[cfg(unix)]
         let manager = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
@@ -3096,7 +3180,7 @@ impl Lifecycle {
             }
         }
         if artifact_exists(&paths.runtime)? {
-            return Ok(false);
+            return Ok(());
         }
         #[cfg(unix)]
         let owner = (self.resolve_owner)(manifest)?;
@@ -3106,7 +3190,7 @@ impl Lifecycle {
             .installed("runtime", owner, manager)?
             .restore(&paths.runtime)?;
         sync_directory(&parent)?;
-        Ok(true)
+        Ok(())
     }
 
     // Only a durable journal authorizes mutations. Doctor and enable only verify.
@@ -3124,14 +3208,14 @@ impl Lifecycle {
         }
         #[cfg(unix)]
         let manager = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
-        let recreated = self.provision_runtime(paths, manifest)?;
+        self.provision_runtime(paths, manifest)?;
         let mut targets = Vec::new();
         for (key, path) in mutable_directories(paths) {
             let actual = DirectoryMetadata::capture(path)?;
             #[cfg(unix)]
             let expected = {
                 let snapshot = match action {
-                    _ if key == "runtime" && recreated => None,
+                    _ if key == "runtime" => None,
                     DirectoryAction::Install(journal) => journal
                         .original_metadata
                         .get(key)
@@ -3635,8 +3719,15 @@ mod tests {
         assert!(journal_path.exists());
         fs::remove_dir(&paths.data).unwrap();
         fs::rename(saved, &paths.data).unwrap();
+        fs::rename(&paths.runtime, root.join("prior-run")).unwrap();
+        create_private_directory(&paths.runtime).unwrap();
         assert_eq!(lifecycle.record(&old.app_id).unwrap(), old);
         assert_eq!(version_directory_snapshot(&paths).unwrap(), original);
+        let runtime = DirectoryMetadata::capture(&paths.runtime).unwrap();
+        let prior = DirectoryMetadata::capture(&root.join("prior-run")).unwrap();
+        assert_ne!(runtime.ino, prior.ino);
+        assert_eq!(runtime.mode, 0o700);
+        assert_eq!(runtime.uid, unsafe { libc::geteuid() });
         assert!(!journal_path.exists());
         remove_path(&root).unwrap();
     }

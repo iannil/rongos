@@ -138,6 +138,10 @@ sudo ./deploy/install-factory.sh --uninstall
 sudo ./deploy/install-host.sh --uninstall
 ```
 
-已发布单元清单在 `/var/lib/rongos/apps/.published-units/<app-id>`，直到删除单元且 systemd 重载成功才清除；注册表记录已删除时仍可重试卸载。卸载前脚本逐项确认应用服务已经停止且已禁用。`SKIP_SYSTEMD=1` 仅适合离线安装，会写入单元文件但不启用。存在服务声明时，跳过 systemd、查询失败或停止失败都会阻止卸载。卸载保留 `/var/lib/rongos/apps/<app-id>` 和旧版文件，移除 Bundle 及应用专用配置、缓存和日志。请提前备份 `service.env`。彻底删除数据需要另行确认目录并单独操作。
+安装脚本将应用单元清单写入 `/var/lib/rongos/apps/.published-units/<app-id>`，将兼容单元和迁移期间的临时屏蔽记录写入同目录下的 `.compatibility-units`。每行以单元名开头，后面依次记录设备号、inode、UID、GID、权限和 SHA-256 摘要或屏蔽标记。脚本保留管理员设置的屏蔽和替换文件。遇到同名文件且无法确认所有权时，安装会停止，请先检查该文件和清单。旧版 tarball 的两个原始单元会在迁移时另存为 `.legacy`，修改过的版本需要管理员处理。
+
+发布中断时，重新运行安装或卸载命令。脚本会先恢复 `.publication-transactions` 中该应用的事务，完成 systemd 重载并更新清单后才清理事务。不要手动删除清单、事务或暂存文件。`SKIP_SYSTEMD=1` 仅适合离线安装，不会启用服务，也不能跳过已记录的在线重载。卸载前脚本会确认已发布的服务停止且禁用，无法查询或停止时会中止卸载。
+
+卸载保留 `/var/lib/rongos/apps/<app-id>` 和旧版文件，移除 Bundle 及应用专用配置、缓存和日志。请提前备份 `service.env`。彻底删除数据需要另行确认目录并单独操作。
 
 `deploy/install-host.sh --uninstall` 删模型供给两件（`/usr/bin/rongos-model`、`/usr/lib/rongos/llama-server`）时按安装记录 `/var/lib/rongos/install-host.files` 来：只在是本脚本装的时才删，属于 deb / rpm 包的不碰；安装时跳过了模型供给的，没有旧记录就写一个空记录，卸载时一个都不删（有旧记录则保留，仍按旧记录删）；修复前的旧安装没有记录，按老办法删（不属于 deb / rpm 包的才删）。

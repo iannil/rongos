@@ -1306,6 +1306,56 @@ fn interrupted_install_removes_only_new_directories_and_restores_existing_modes(
 
 #[cfg(unix)]
 #[test]
+fn install_journals_survive_a_recreated_runtime_tree_on_either_side_of_commit() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for committed in [false, true] {
+        let root = root("install-reboot");
+        let lifecycle = Lifecycle::new(&root);
+        let record = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+        if committed {
+            lifecycle.install(&record.app_id).unwrap();
+        } else {
+            fs::create_dir_all(&record.runtime_path).unwrap();
+        }
+        let old = fs::metadata(&record.runtime_path).unwrap();
+        fs::rename(root.join("run"), root.join("prior-run")).unwrap();
+        fs::create_dir_all(&record.runtime_path).unwrap();
+        fs::write(record.runtime_path.join("new-boot"), b"preserve").unwrap();
+        let journal = root.join(format!(
+            "Applications/.rongos-transactions/install-{}.json",
+            record.app_id
+        ));
+        fs::write(&journal, serde_json::json!({
+            "record": &record, "phase": if committed {"config_switched"} else {"prepared"},
+            "config_path": record.config_path.join(".generated"),
+            "config_backup": record.config_path.join(".generated.previous"),
+            "config_had_previous":false, "created_paths":["runtime"],
+            "created_metadata":{"runtime":{"mode":0o700,"uid":old.uid(),"gid":old.gid(),"ino":old.ino(),"dev":old.dev()}}
+        }).to_string()).unwrap();
+        lifecycle.list().unwrap();
+        assert!(!journal.exists());
+        assert_eq!(
+            fs::read(record.runtime_path.join("new-boot")).unwrap(),
+            b"preserve"
+        );
+        if committed {
+            assert_eq!(
+                fs::metadata(&record.runtime_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            lifecycle.doctor(&record.app_id).unwrap();
+        }
+        make_writable(&root);
+        cleanup(&root);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn interrupted_install_never_erases_new_user_files_or_replacement_directories() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let root = root("created-identity");

@@ -38,60 +38,12 @@ provision_accounts() {
   [[ $(id -u rongos-factory) != $(id -u rongos-toolsvc) ]] || fail 'service identities must be distinct'
 }
 
-# The second hard link pins the exact symlink inode. An administrator's
-# replacement may also point to /dev/null but is not our inode.
-installer_mask() {
-  python3 -I - "$1" "$1.rongos-mask" <<'PY'
-import os, sys
-try:
-    current, saved = (os.lstat(path) for path in sys.argv[1:])
-except FileNotFoundError:
-    sys.exit(1)
-sys.exit(0 if os.path.samestat(current, saved) else 1)
-PY
-}
-is_mask() { [[ -L $1 && $(readlink "$1") == /dev/null ]]; }
-
-# Do not copy live state. Mask both old names until the compatibility units
-# replace them. A failed import leaves the old inputs intact and quiesced.
-quiesce_legacy() {
-  local name file state
-  [[ ! -e $VAR/apps/org.rongos.factory/.legacy-imported ]] || return 0
-  if [[ $APP_ROOT != / && ! -e $SYSTEMD_DIR/rongos-factoryd.service && ! -e $SYSTEMD_DIR/rongos-toolsvc.service && ! -d $VAR/factory && ! -d $VAR/toolsvc ]]; then
-    return 0 # Offline tree without legacy service units.
-  fi
-  [[ $SKIP_SYSTEMD == 0 && -d $SYSTEMD_RUNTIME_DIR ]] || fail 'cannot confirm legacy shutdown'
-  mkdir -p "$SYSTEMD_DIR"
-  for name in rongos-factoryd.service rongos-toolsvc.service; do
-    file=$SYSTEMD_DIR/$name
-    if [[ -L $file && $(readlink "$file") == /dev/null ]]; then continue; fi
-    state=$(app_systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect $name"
-    if ! grep -Fxq LoadState=not-found <<< "$state"; then
-      stop_units "$name"
-    else
-      if ! grep -Fxq ActiveState=inactive <<< "$state"; then
-        app_systemctl stop "$name" || fail "cannot stop missing $name"
-        state=$(app_systemctl show -p ActiveState "$name") || fail "cannot inspect $name"
-        grep -Fxq ActiveState=inactive <<< "$state" || fail "cannot confirm $name is stopped"
-      fi
-    fi
-    if [[ -e $file || -L $file ]]; then
-      [[ ! -e $file.legacy && ! -L $file.legacy ]] || fail "legacy backup already exists for $name"
-      cp -pP "$file" "$file.legacy"
-    fi
-    ln -s /dev/null "$file.mask.$$"
-    python3 -I -c 'import os,sys; os.link(sys.argv[1],sys.argv[2],follow_symlinks=False)' "$file.mask.$$" "$file.rongos-mask"
-    mv -f "$file.mask.$$" "$file"
-  done
-  app_systemctl daemon-reload
-  for name in rongos-factoryd.service rongos-toolsvc.service; do
-    state=$(app_systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect masked $name"
-    grep -Fxq LoadState=masked <<< "$state" && grep -Fxq ActiveState=inactive <<< "$state" || fail "legacy service not quiescent: $name"
-  done
-}
-
+# Compatibility units and temporary legacy masks have their own transaction.
 migrate_legacy_data() {
-  quiesce_legacy
+  if [[ ! -e $VAR/apps/org.rongos.factory/.legacy-imported ]] &&
+     [[ $APP_ROOT == / || -e $SYSTEMD_DIR/rongos-factoryd.service || -e $SYSTEMD_DIR/rongos-toolsvc.service || -d $VAR/factory || -d $VAR/toolsvc ]]; then
+    publication mask .compatibility
+  fi
   python3 -I "$ROOT/deploy/migrate-factory.py" "$APP_ROOT" "$ROOT/deploy/tools.d"
 }
 
@@ -101,6 +53,7 @@ if [[ $APP_ROOT == / ]]; then
   [[ $(</proc/1/comm) == systemd ]] || fail 'PID 1 is not systemd'
   [[ -f /sys/fs/cgroup/cgroup.controllers ]] || fail 'cgroup v2 is not mounted'
 fi
+publication replay .compatibility
 if [[ ${1:-} == --migrate-legacy ]]; then
   [[ $# == 1 ]] || fail 'usage: install-factory.sh --migrate-legacy'
   if [[ $APP_ROOT == / ]]; then provision_accounts; fi
@@ -109,40 +62,11 @@ if [[ ${1:-} == --migrate-legacy ]]; then
 fi
 if [[ ${1:-} == --uninstall ]]; then
   [[ $# == 1 ]] || fail 'usage: install-factory.sh --uninstall'
-  compat=()
-  compat_inventory="$VAR/apps/.compatibility-units"
-  if [[ -f $compat_inventory ]]; then
-    while IFS= read -r name; do [[ -n $name ]] && compat+=("$name"); done < "$compat_inventory"
-  fi
-  for name in rongos-factoryd.service rongos-toolsvc.service; do
-    file=${SYSTEMD_DIR:?}/${name:?}
-    if is_mask "$file"; then
-      if ! installer_mask "$file"; then continue; fi
-      [[ $SKIP_SYSTEMD == 0 && -d $SYSTEMD_RUNTIME_DIR ]] || fail 'cannot confirm mask state'
-      state=$(app_systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect $name"
-      grep -Fxq LoadState=masked <<< "$state" && grep -Fxq ActiveState=inactive <<< "$state" || fail "mask is not inactive: $name"
-      compat+=("$name")
-    elif [[ -e $file ]]; then
-      stop_units "$name"
-      compat+=("$name")
-    fi
-  done
+  publication remove .compatibility
   for id in org.rongos.factory org.rongos.toolsvc; do
-    if registered "$id" || [[ -f $VAR/apps/.published-units/$id ]]; then
-      RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
-        "$ROOT/deploy/uninstall-app.sh" "$id" >/dev/null
-    fi
+    RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
+      "$ROOT/deploy/uninstall-app.sh" "$id" >/dev/null
   done
-  if (( ${#compat[@]} )); then
-    for name in "${compat[@]}"; do
-      file=${SYSTEMD_DIR:?}/${name:?}
-      if is_mask "$file" && ! installer_mask "$file"; then continue; fi
-      remove_published_unit "${file#$SYSTEMD_DIR/}"
-      rm -f "$file.rongos-mask"
-    done
-    app_systemctl daemon-reload
-    rm -f "$compat_inventory"
-  fi
   printf 'Factory Bundles were uninstalled. Application data remains in %s/apps.\n' "$VAR"
   exit 0
 fi
@@ -214,18 +138,5 @@ install_one "$BUILD_ROOT/toolsvc.app"
 
 migrate_legacy_data
 
-mkdir -p "$SYSTEMD_DIR" "$VAR/apps"
-compat_published=()
-for name in rongos-factoryd.service rongos-toolsvc.service; do
-  file=${SYSTEMD_DIR:?}/${name:?}
-  if is_mask "$file" && ! installer_mask "$file"; then continue; fi
-  tmp=$(mktemp "$SYSTEMD_DIR/.$name.XXXXXX")
-  sed "s|@RONGOS_APP_MANAGER@|$APP_MANAGER|g" "$ROOT/deploy/systemd/$name" > "$tmp"
-  chmod 0644 "$tmp"
-  mv -f "$tmp" "$file"
-  rm -f "$file.rongos-mask"
-  compat_published+=("$name")
-done
-printf '%s\n' "${compat_published[@]}" > "$VAR/apps/.compatibility-units"
-if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then app_systemctl daemon-reload; fi
+publication publish .compatibility
 printf 'Factory and toolsvc configured. Use rongos-app enable after administrator approval.\n'

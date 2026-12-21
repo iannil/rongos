@@ -925,3 +925,47 @@ fn retry_same_version_after_failed_archive_quarantines_marker() {
     make_writable(&root);
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn quarantine_replays_either_move_before_processing_another_upgrade() {
+    for moved in 0..=2 {
+        let root = root();
+        let lifecycle = Lifecycle::new(&root);
+        let old = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+        lifecycle.install(&old.app_id).unwrap();
+        let versions = root.join("Applications/.rongos-versions").join(&old.app_id);
+        let dir = versions.join(".2.0.0.retry-123-1");
+        fs::create_dir_all(&dir).unwrap();
+        let incoming = bundle(&root, "2.0.0", None);
+        let digest = rongos_app::Bundle::open(&incoming)
+            .unwrap()
+            .content_digest()
+            .unwrap();
+        fs::write(dir.join("pending"), digest).unwrap();
+        fs::rename(
+            incoming,
+            if moved == 0 {
+                versions.join("2.0.0.app")
+            } else {
+                dir.join("bundle.app")
+            },
+        )
+        .unwrap();
+        fs::write(
+            if moved == 2 {
+                dir.join("failed")
+            } else {
+                versions.join("2.0.0.failed")
+            },
+            b"diagnostic",
+        )
+        .unwrap();
+        lifecycle.list().unwrap();
+        assert!(!dir.join("pending").exists());
+        assert!(dir.join("bundle.app").is_dir());
+        assert_eq!(fs::read(dir.join("failed")).unwrap(), b"diagnostic");
+        lifecycle.upgrade(&bundle(&root, "2.0.0", None)).unwrap();
+        make_writable(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

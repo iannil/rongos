@@ -44,6 +44,7 @@ entries="$(tar -tzf "$factory_tar")"
 for required in \
   "rongos-factory-1.0.0-linux-$ARCH/bin/rongos-app" \
   "rongos-factory-1.0.0-linux-$ARCH/deploy/app-common.sh" \
+  "rongos-factory-1.0.0-linux-$ARCH/deploy/publish-units.py" \
   "rongos-factory-1.0.0-linux-$ARCH/deploy/migrate-factory.py" \
   "rongos-factory-1.0.0-linux-$ARCH/deploy/install-app.sh" \
   "rongos-factory-1.0.0-linux-$ARCH/deploy/uninstall-app.sh" \
@@ -87,6 +88,7 @@ for prefix in "$CAPTURE/deb/" "$CAPTURE/rpm/SOURCES/rootfs-"; do
   test -s "$app/factory/web/index.html"
   test -s "$app/deploy/migrate-factory.py"
   test -s "$app/deploy/app-common.sh"
+  test -s "$app/deploy/publish-units.py"
 done
 grep -Fxq /usr/bin/rongos-app "$CAPTURE/rpm/SPECS/rongos.spec"
 grep -q python3 "$CAPTURE/deb/rongos-factory/DEBIAN/control"
@@ -158,8 +160,11 @@ EOF
   cat > "$WORK/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 case "$1" in
-  show) if [[ -L $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=masked\nActiveState=inactive\n'; else printf 'LoadState=not-found\nActiveState=inactive\n'; fi ;;
-  daemon-reload) exit 0 ;;
+  show) if [[ -L $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=masked\nActiveState=inactive\n'
+        elif [[ -f $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n'
+        else printf 'LoadState=not-found\nActiveState=inactive\n'; fi ;;
+  disable) exit 0 ;;
+  daemon-reload) [[ -z ${FAIL_COMPAT_RELOAD:-} || -e $SYSTEMD_DIR/rongos-toolsvc.service ]] ;;
   *) exit 9 ;;
 esac
 EOF
@@ -235,5 +240,24 @@ EOF
   chmod 600 "$approvals/$tool.json"
   RONGOS_APP_VERSION=2.3.5 "$app/deploy/install-factory.sh" "$app/bin"
   for id in "$fac" "$tool"; do "$RONGOS_APP_BIN" info "$id" | grep -Fq '2.3.5 ok'; done
+  # An administrator mask survives reinstall. An edited wrapper remains
+  # administrator-owned through reload failure and uninstall replay.
+  rm "$units/rongos-factoryd.service"
+  ln -s /dev/null "$units/rongos-factoryd.service"
+  RONGOS_APP_VERSION=2.3.5 "$app/deploy/install-factory.sh" "$app/bin"
+  test -L "$units/rongos-factoryd.service"
+  rm "$units/rongos-factoryd.service"
+  printf edited > "$units/rongos-factoryd.service"
+  if RONGOS_APP_VERSION=2.3.5 "$app/deploy/install-factory.sh" "$app/bin"; then exit 1; fi
+  test "$(<"$units/rongos-factoryd.service")" = edited
+  if FAIL_COMPAT_RELOAD=1 "$app/deploy/install-factory.sh" --uninstall; then exit 1; fi
+  test -s "$RONGOS_APP_ROOT/var/lib/rongos/apps/.compatibility-units"
+  test ! -e "$units/rongos-toolsvc.service"
+  "$app/deploy/install-factory.sh" --uninstall
+  test ! -e "$RONGOS_APP_ROOT/var/lib/rongos/apps/.compatibility-units"
+  test "$(<"$units/rongos-factoryd.service")" = edited
+  test ! -e "$units/rongos-app-$fac-factoryd.service"
+  test ! -e "$units/rongos-app-$tool-toolsvc.service"
+  test "$(<"$data/custom")" = kept
 fi
 printf 'app distribution assets passed\n'

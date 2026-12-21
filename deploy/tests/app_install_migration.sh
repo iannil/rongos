@@ -56,8 +56,7 @@ printf 'RONGOS_FACTORY_METRICS_ADDR=127.0.0.1:9110\nRONGOS_FACTORY_SOCK=/old\n' 
 printf 'auth_token_file = "/etc/rongos/toolsvc.token"\nlegacy = true\n' > "$ETC/tools.d/stage1-kb-docs.toml"
 printf managed-state > "$fac/factory.state.json"
 cp "$repo/deploy/tools.d/stage1-kb-docs.toml" "$fac/tools.d/"
-printf legacy > "$SYSTEMD_DIR/rongos-factoryd.service"
-printf legacy > "$SYSTEMD_DIR/rongos-toolsvc.service"
+cp "$repo"/deploy/tests/legacy/*.service "$SYSTEMD_DIR/"
 printf 'legacy-wal' > "$VAR/factory/factory.state.wal.jsonl"
 if RONGOS_APP_ROOT="$root" SKIP_SYSTEMD=1 "$factory" --migrate-legacy 2>"$work/error"; then exit 1; fi
 test ! -e "$HOST_TRACE"
@@ -139,20 +138,59 @@ grep -Fxq 'CUSTOM=keep' "$ETC/apps/$id/service.env"
 test "$(<"$VAR/apps/$id/keep")" = keep
 test ! -e "$work/executed"
 test ! -e "$TRACE"
-generated=$ETC/apps/$id/.generated
 exact=$SYSTEMD_DIR/rongos-app-$id-worker.service
 collision=$SYSTEMD_DIR/rongos-app-$id-worker-extra.service
 if [[ $(uname -s) == Linux && $EUID == 0 ]]; then
+  manifest 1.1.0 bundle_integrity
   test -s "$exact"
+  inventory=$VAR/apps/.published-units/$id
+  journal=$VAR/apps/.publication-transactions/$id.jsonl
+  # Interrupt after linking the staged inode and before recording publication.
+  digest=$(manager --jsonl info "$id" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
+  status=0
+  python3 -I - "$repo/deploy/publish-units.py" "$root" "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR" \
+      0 "$RONGOS_APP_SYSTEMCTL" "$RONGOS_APP_BIN" publish "$id" "$digest" <<'PY' || status=$?
+import os, runpy, sys
+link = os.link
+def interrupt(*args, **kwargs):
+    link(*args, **kwargs)
+    os._exit(75)
+os.link = interrupt
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0])
+PY
+  test "$status" = 75
+  test -s "$journal"
+  test -s "$exact"
+  "$repo/deploy/install-app.sh" "$bundle"
+  test ! -e "$journal"
+  cp "$inventory" "$work/before"
+  if FAIL=reload "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
+  cmp "$inventory" "$work/before"
+  test -s "$journal"
+  # Even with an unrelated Bundle basename, an offline retry cannot dismiss a live reload.
+  if install_fixture; then exit 1; fi
+  "$repo/deploy/install-app.sh" "$bundle"
+  test ! -e "$journal"
+  # Neither an identical replacement inode nor a metadata edit grants ownership.
+  mv "$exact" "$work/owned"
+  cp -p "$work/owned" "$exact"
+  if install_fixture; then exit 1; fi
+  cmp "$exact" "$work/owned"
+  mv -f "$work/owned" "$exact"
+  chmod 600 "$exact"
+  if install_fixture; then exit 1; fi
+  test "$(stat -c %a "$exact")" = 600
+  chmod 644 "$exact"
   mv "$exact" "$work/original-unit"
   ln -s /dev/null "$exact"
   install_fixture
   test -L "$exact"
-  grep -Fxq "${exact##*/}" "$VAR/apps/.published-units/$id"
+  cut -f1 "$inventory" | grep -Fxq "${exact##*/}"
   mv "$exact" "$work/preserved-mask"
   install_fixture
   grep -Fq "check-service $id worker" "$exact"
-  grep -Fq "PartOf=rongos-factoryd.service" "$exact"
+  if grep -q '^PartOf=' "$exact"; then exit 1; fi
   manager enable "$id"
   read -r _ _ _ command app service digest declaration < <(grep '^ExecStartPre=' "$exact")
   manager "$command" "$app" "$service" "$digest" "$declaration"
@@ -167,8 +205,7 @@ m['RongOSServices']=[]
 p.write_bytes(plistlib.dumps(m))
 PY
   if FAIL=disable "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
-  # The old service is disabled in the unit fixture; the isolated controller
-  # reports that linked masks are inactive.
+  # The isolated controller refused to stop the old service.
   test -s "$exact"
   if manager "$command" "$app" "$service" "$digest" "$declaration"; then exit 1; fi
   "$repo/deploy/install-app.sh" "$bundle"
@@ -176,28 +213,81 @@ PY
   manager disable "$id"
   manifest 1.4.0 bundle_integrity
   install_fixture
-  mv "$generated/worker.service" "$work/retired-declaration"
-else
-  printf '[Service]\n' > "$generated/worker.service"
-  cp "$generated/worker.service" "$exact"
-fi
-printf other > "$collision"
-reject_uninstall() {
-  if env "$@" "$repo/deploy/uninstall-app.sh" "$id" >"$work/log" 2>&1; then exit 1; fi
-  test -e "$exact"
-  test -e "$collision"
+  printf other > "$collision"
+  if RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
+  test ! -e "$HOST_TRACE"
+  test -s "$exact"
   test -d "$root/Applications/$id.app"
-}
-RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/uninstall-app.sh" "$id"
+  mkdir -p "$root/run/rongos/apps/$id"
+  ln -s "$VAR/apps/$id/keep" "$root/run/rongos/apps/$id/linked"
+  if FAIL=reload "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
+  test ! -e "$root/Applications/$id.app"
+  test ! -e "$exact"
+  test ! -L "$exact"
+  test -s "$inventory"
+  test -s "$journal"
+  "$repo/deploy/uninstall-app.sh" "$id"
+  test ! -e "$inventory"
+  test ! -e "$journal"
+  test "$(<"$collision")" = other
+  test "$(<"$VAR/apps/$id/keep")" = keep
+  printf admin > "$exact"
+  if install_fixture; then exit 1; fi
+  test "$(<"$exact")" = admin
+  RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/uninstall-app.sh" "$id"
+  test "$(<"$exact")" = admin
+  test ! -e "$root/Applications/$id.app"
+  rm "$exact"
+  if FAIL=reload "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
+  test -s "$journal"
+  # Uninstall must first replay an interrupted first publication.
+  "$repo/deploy/uninstall-app.sh" "$id"
+  test ! -e "$exact"
+  install_fixture
+  printf replacement > "$exact"
+  "$repo/deploy/uninstall-app.sh" "$id"
+  test "$(<"$exact")" = replacement
+else
+  printf admin > "$exact"
+  RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/uninstall-app.sh" "$id"
+  test "$(<"$exact")" = admin
+fi
 test ! -e "$HOST_TRACE"
-test -e "$exact"
-# The generic admin collision was never owned, so no control backend is called.
-mkdir -p "$root/run/rongos/apps/$id"
-ln -s "$VAR/apps/$id/keep" "$root/run/rongos/apps/$id/linked"
-manager register "$bundle"
-printf '%s\n' "${exact##*/}" > "$VAR/apps/.published-units/$id"
-if FAIL=reload "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
 test ! -e "$root/Applications/$id.app"
-test -s "$VAR/apps/.published-units/$id"
-"$repo/deploy/uninstall-app.sh" "$id"
+test "$(<"$VAR/apps/$id/keep")" = keep
+
+# A failed archive retry in another process must never reuse a diagnostic directory.
+manifest 2.0.0 bundle_integrity
+manager register "$bundle"
+manager install "$id"
+manifest 2.1.0 bundle_integrity
+versions=$root/Applications/.rongos-versions/$id
+mkdir -p "$versions"
+for attempt in one two; do
+  cp -R "$bundle" "$versions/2.1.0.app"
+  printf '%s' "$attempt" > "$versions/2.1.0.failed"
+  # Force the switch to fail after quarantine but before version activation.
+  mkdir "$ETC/apps/$id/.generated.previous"
+  if manager upgrade "$bundle"; then exit 1; fi
+  rmdir "$ETC/apps/$id/.generated.previous"
+  test ! -e "$versions/2.1.0.failed"
+  test ! -e "$versions/2.1.0.app"
+  grep -Fxq "$attempt" "$versions"/.2.1.0.retry-*/failed
+done
+manager upgrade "$bundle"
+manager info "$id" | grep -Fq '2.1.0 ok'
+# Only the migration masks are owned. A new administrator mask must survive.
+compat=$VAR/apps/.compatibility-units
+rm "$SYSTEMD_DIR/rongos-factoryd.service"
+ln -s /dev/null "$SYSTEMD_DIR/rongos-factoryd.service"
+if FAIL=reload "$factory" --uninstall; then exit 1; fi
+test -s "$compat"
+test -L "$SYSTEMD_DIR/rongos-toolsvc.service.rongos-mask"
+"$factory" --uninstall
+test ! -L "$SYSTEMD_DIR/rongos-toolsvc.service.rongos-mask"
+test ! -L "$SYSTEMD_DIR/rongos-factoryd.service.rongos-mask"
+test ! -L "$SYSTEMD_DIR/rongos-toolsvc.service"
+test -L "$SYSTEMD_DIR/rongos-factoryd.service"
+test ! -e "$compat"
+test "$(<"$fac/factory.state.json")" = managed-state
 printf 'app install migration passed\n'

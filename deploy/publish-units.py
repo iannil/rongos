@@ -1,0 +1,368 @@
+"""Publish service units while app-common.sh holds the deployment lock."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+root, units, runtime = map(Path, sys.argv[1:4])
+skip, controller, manager, command, app, *args = sys.argv[4:]
+apps = root / 'var/lib/rongos/apps'
+compat = app == '.compatibility'
+inventory = apps / '.compatibility-units' if compat else apps / '.published-units' / app
+journal = apps / '.publication-transactions' / (app + '.jsonl')
+wrappers = {'org.rongos.factory': 'rongos-factoryd.service',
+            'org.rongos.toolsvc': 'rongos-toolsvc.service'}
+# Exact pre-Bundle tarball templates. Never migrate an edited local unit.
+legacy = {'rongos-factoryd.service': '5961ed44e7f55f9edcd7622a1b48dbd9b61a7f609e788660b8104cbcacfca06e',
+          'rongos-toolsvc.service': '208d77f37d74b7c34fb9259903bb5604f193fabaaa2923641d7b2f0ac6b9e075'}
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit('error: ' + message)
+
+
+def sync(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def ensure_dir(path, private=False):
+    require(path.is_absolute() and '..' not in path.parts, 'unsafe directory')
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        if not os.path.lexists(current):
+            current.mkdir(mode=0o700 if private and current == path else 0o755)
+            sync(current.parent)
+        st = current.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.geteuid()) and not st.st_mode & 0o022,
+                f'untrusted directory {current}')
+
+
+def atomic(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(content.encode())
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+    sync(path.parent)
+
+
+def state_file(path):
+    if not os.path.lexists(path):
+        return None
+    st = path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o022,
+            f'untrusted publication state {path}')
+    return path.read_text()
+
+
+def identity(path):
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        digest = 'mask' if os.readlink(path) == '/dev/null' else 'link'
+    else:
+        require(stat.S_ISREG(st.st_mode), f'unexpected unit type {path}')
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
+            require(os.path.samestat(st, os.fstat(f.fileno())), 'unit changed while reading')
+            digest = hashlib.sha256(f.read()).hexdigest()
+    return [str(st.st_dev), str(st.st_ino), str(st.st_uid), str(st.st_gid),
+            f'{stat.S_IMODE(st.st_mode):o}', digest]
+
+
+def validate_name(name):
+    valid = name in wrappers.values() if compat else re.fullmatch(
+        'rongos-app-' + re.escape(app) + r'-[A-Za-z0-9._:]+\.service', name)
+    require(valid, 'invalid publication unit name')
+
+
+def read_inventory():
+    records = {}
+    for line in (state_file(inventory) or '').splitlines():
+        name, *fields = line.split('\t')
+        validate_name(name)
+        require(name not in records and len(fields) == 6 and all(x.isdecimal() for x in fields[:5])
+                and (re.fullmatch('[a-f0-9]{64}', fields[5]) or (compat and fields[5] == 'mask')),
+                'missing or invalid ownership evidence for ' + name)
+        records[name] = fields
+    return records
+
+
+def control(*argv):
+    require(skip == '0' and controller and runtime.is_dir(), 'cannot verify service state without systemd')
+    return subprocess.run([controller, *argv], env=dict(os.environ, RONGOS_APP_ROOT=str(root)),
+                          stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines()
+
+
+def inspect(name):
+    return control('show', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'UnitFileState', name)
+
+
+def stop(name, owned):
+    # Never follow or disable an administrator's replacement. Missing fragments
+    # can still be active in PID 1. Confirm inactivity even for a mask.
+    path = units / name
+    if owned and not path.is_symlink():
+        try:
+            control('disable', '--now', name)
+        except subprocess.CalledProcessError:
+            if os.path.lexists(path):
+                raise
+    state = inspect(name)
+    require('ActiveState=inactive' in state, 'unit still active: ' + name)
+    if not os.path.lexists(path):
+        require('LoadState=not-found' in state or 'UnitFileState=disabled' in state, 'unconfirmed missing unit')
+    elif path.is_symlink() and os.readlink(path) == '/dev/null':
+        require('LoadState=masked' in state, 'unconfirmed mask: ' + name)
+    else:
+        require('UnitFileState=disabled' in state, 'unit still enabled: ' + name)
+
+
+def declarations():
+    if command == 'remove':
+        return {}
+    if command == 'mask':
+        return dict.fromkeys(wrappers.values())
+    require(re.fullmatch(r'/[a-zA-Z0-9_./-]+', manager), 'invalid manager path')
+    if compat:
+        templates = Path(__file__).parent / 'systemd'
+        return {name: (templates / name).read_bytes().replace(b'@RONGOS_APP_MANAGER@', manager.encode())
+                for name in wrappers.values()}
+    generated = root / 'etc/rongos/apps' / app / '.generated'
+    require(generated.is_dir() and not generated.is_symlink(), 'missing generated declarations')
+    wrapper = wrappers.get(app)
+    part = f'PartOf={wrapper}\n' if wrapper else ''
+    result = {}
+    for path in generated.glob('*.service'):
+        require(re.fullmatch(r'[a-zA-Z0-9._-]+\.service', path.name) and path.is_file()
+                and not path.is_symlink(), 'invalid generated declaration')
+        unit = path.read_bytes()
+        header = (f'[Unit]\n{part}\n[Service]\nExecStartPre=+{manager} --root / check-service '
+                  f'{app} {path.stem} {args[0]} {hashlib.sha256(unit).hexdigest()}\n'
+                  f'RuntimeDirectory=rongos/apps/{app}\nRuntimeDirectoryMode=0700\nRuntimeDirectoryPreserve=yes\n')
+        result[f'rongos-app-{app}-' + path.name.replace('-', ':')] = header.encode() + unit
+    return result
+
+
+def plan():
+    previous = read_inventory()
+    desired = declarations()
+    entries = []
+    for name in sorted(previous.keys() | desired.keys()):
+        validate_name(name)
+        dest = units / name
+        old = identity(dest)
+        proof = previous.get(name)
+        # Keep the mask inode allocated even after an administrator unlinks
+        # the service name. A new /dev/null symlink must never inherit ownership.
+        pin = units / (name + '.rongos-mask')
+        if proof and proof[-1] == 'mask' and identity(pin) != proof:
+            proof = None
+        owned = old is not None and old == proof
+        action = 'retire'
+        if name in desired:
+            action = 'publish'
+            if old and old[-1] in ('link', 'mask') and not owned:
+                require(app not in wrappers and old[-1] == 'mask',
+                        'administrator link blocks publication: ' + name)
+                action = 'preserve'
+            elif command == 'mask' and old and old[-1] == 'mask':
+                action = 'preserve'
+            elif old and not owned:
+                require(command == 'mask' and proof is None and old[-1] == legacy[name]
+                        and old[2:5] == [str(os.geteuid()), str(os.getegid()), '644'],
+                        'unowned unit collision: ' + name)
+                require(not os.path.lexists(str(dest) + '.legacy'), 'legacy backup exists')
+        if action == 'publish' and command == 'mask':
+            require(not os.path.lexists(pin), 'mask pin already exists: ' + name)
+        entries.append(dict(unit=name, destination=str(dest), old=old, proof=proof,
+                            action=action, phase='intended', source=None, staged=None))
+    reload = bool(entries) and (skip == '0' or command == 'mask' or any(
+        e['action'] == 'retire' for e in entries))
+    require(not reload or (skip == '0' and runtime.is_dir()), 'publication requires systemd')
+    stage = Path(tempfile.mkdtemp(prefix='.rongos-', dir=units))
+    for entry in entries:
+        if entry['action'] != 'publish':
+            continue
+        source = stage / entry['unit']
+        if command == 'mask':
+            source.symlink_to('/dev/null')
+        else:
+            with source.open('xb') as f:
+                f.write(desired[source.name])
+                f.flush()
+                os.fchmod(f.fileno(), 0o644)
+                os.fsync(f.fileno())
+        entry.update(source=str(source), staged=identity(source))
+    sync(stage)
+    sync(units)
+    return dict(app_id=app, operation=command, stage=str(stage), entries=entries,
+                reload=reload, phase='intended')
+
+
+def persist(tx):
+    atomic(journal, json.dumps(tx, sort_keys=True) + '\n')
+
+
+def remove_bundle():
+    require(re.fullmatch(r'/[a-zA-Z0-9_./-]+', manager), 'invalid manager path')
+    cli = [manager, '--root', str(root)]
+    info = subprocess.run(cli + ['--jsonl', 'info', app], stdout=subprocess.PIPE)
+    event = json.loads(info.stdout)
+    if info.returncode:
+        require(event.get('error_code') == 'unknown_app', 'cannot query application')
+        return
+    if event['service_state'] != 'registered':
+        require(inventory.is_file() or (root / 'etc/rongos/apps' / app / '.generated').is_dir(),
+                'missing service inventory')
+        subprocess.run(cli + ['disable', app], stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(cli + ['remove', app], stdout=subprocess.DEVNULL, check=True)
+
+
+def apply_entry(entry, stage, masking):
+    name = entry['unit']
+    dest, source, saved = units / name, stage / name, stage / (name + '.old')
+    old, new, proof = entry['old'], entry['staged'], entry['proof']
+    current = identity(dest)
+    if entry['action'] == 'preserve':
+        return proof
+    if entry['action'] == 'retire' and old != proof:
+        return None  # administrator replacement
+    # Move the old inode aside and verify it before disposal. link() publishes
+    # exclusively, so a concurrent administrator creation can never be clobbered.
+    if current != new:
+        if current is not None:
+            require(current == old and not os.path.lexists(saved), 'unit changed: ' + name)
+            os.rename(dest, saved)
+            if identity(saved) != old:
+                os.link(saved, dest, follow_symlinks=False)
+                raise SystemExit('unit changed during retirement: ' + name)
+            sync(stage)
+            sync(units)
+        if new:
+            require(identity(source) == new, 'staged source changed: ' + name)
+            if masking and old:
+                backup = Path(str(dest) + '.legacy')
+                if not os.path.lexists(backup):
+                    os.link(saved, backup)
+                require(identity(backup) == old, 'legacy backup changed')
+            os.link(source, dest, follow_symlinks=False)
+    require(identity(dest) == new, 'unexpected publication destination: ' + name)
+    if masking:
+        pin = units / (name + '.rongos-mask')
+        if not os.path.lexists(pin):
+            os.link(source, pin, follow_symlinks=False)
+        require(identity(pin) == new, 'mask pin changed: ' + name)
+    sync(stage)
+    sync(units)
+    return new
+
+
+def finish(tx):
+    require(tx['app_id'] == app and tx['operation'] in ('mask', 'publish', 'remove'), 'invalid journal')
+    stage = Path(tx['stage'])
+    require(stage.parent == units and re.fullmatch(r'\.rongos-[a-z0-9_]+', stage.name)
+            and not stage.is_symlink(), 'invalid publication stage')
+    entries = tx['entries']
+    masking = tx['operation'] == 'mask'
+    for e in entries:
+        name = e['unit']
+        validate_name(name)
+        require(e['destination'] == str(units / name) and e['source'] in (None, str(stage / name)),
+                'publication path mismatch')
+    if tx['phase'] == 'intended':
+        if tx['reload']:
+            require(skip == '0' and runtime.is_dir(), 'pending publication needs systemd')
+        for e in entries:
+            name = e['unit']
+            if masking and e['action'] == 'publish':
+                require(identity(units / name) == e['old'], 'legacy unit changed: ' + name)
+                state = inspect(name)
+                if 'LoadState=not-found' not in state:
+                    stop(name, True)
+                elif 'ActiveState=inactive' not in state:
+                    control('stop', name)
+                    require('ActiveState=inactive' in inspect(name), 'legacy service still active')
+            elif e['action'] == 'retire':
+                stop(name, identity(units / name) == e['proof'])
+        if tx['operation'] == 'remove' and not compat:
+            remove_bundle()
+        tx['phase'] = 'publishing'
+        persist(tx)
+    if tx['phase'] == 'publishing':
+        for e in entries:
+            if e['phase'] == 'intended':
+                e['result'] = apply_entry(e, stage, masking)
+                e['phase'] = 'retired' if e['action'] == 'retire' else 'published'
+                persist(tx)
+        if tx['reload']:
+            control('daemon-reload')
+        if masking:
+            for name in wrappers.values():
+                state = inspect(name)
+                require('LoadState=masked' in state and 'ActiveState=inactive' in state,
+                        'legacy service not quiescent: ' + name)
+        records = ['\t'.join([e['unit']] + e['result']) + '\n' for e in entries if e['result']]
+        if tx['operation'] == 'remove':
+            inventory.unlink(missing_ok=True)
+            sync(inventory.parent)
+        else:
+            atomic(inventory, ''.join(records))
+        tx['phase'] = 'committed'
+        persist(tx)
+    require(tx['phase'] == 'committed', 'invalid publication phase')
+    if stage.exists():
+        for e in entries:
+            proof = e['proof']
+            if proof and proof[-1] == 'mask' and e['result'] != proof:
+                pin = units / (e['unit'] + '.rongos-mask')
+                if identity(pin) == proof:
+                    pin.unlink()
+            for suffix, expected in [('', e['staged']), ('.old', e['old'])]:
+                path = stage / (e['unit'] + suffix)
+                if os.path.lexists(path):
+                    actual = identity(path)
+                    # The staged file can still alias a published unit edited
+                    # during a failed reload. Release only our private link.
+                    alias = (not suffix and actual[:2] == expected[:2] and
+                             actual == identity(units / e['unit']))
+                    require(actual == expected or alias, 'changed publication artifact')
+                    path.unlink()
+        stage.rmdir()
+    sync(units)
+    journal.unlink()
+    sync(journal.parent)
+
+
+def main():
+    require(compat or re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9._-]*', app), 'invalid App ID')
+    ensure_dir(journal.parent, private=True)
+    ensure_dir(inventory.parent, private=not compat)
+    ensure_dir(units)
+    pending = state_file(journal)
+    if pending is not None:
+        finish(json.loads(pending))
+    if command != 'replay':
+        if command == 'remove' and compat and not os.path.lexists(inventory):
+            return
+        tx = plan()
+        persist(tx)
+        finish(tx)
+
+
+try:
+    main()
+except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    raise SystemExit(f'publication failed: {error}')
