@@ -3,22 +3,46 @@
 # 支持从解压后的发布包根目录(./bin + ./agents)或源码仓库目录执行。
 set -euo pipefail
 
-PREFIX="/usr/local/bin"
-
-if [ "$(id -u)" -ne 0 ]; then
-  echo "error: 请使用 root/sudo 运行 install-host.sh" >&2
-  exit 1
+DESTDIR=${DESTDIR:-}
+if [[ -n $DESTDIR ]]; then
+  [[ $DESTDIR == /* && -d $DESTDIR && ! -L $DESTDIR ]] || exit 2
+  DESTDIR=$(cd "$DESTDIR" && pwd -P)
+  [[ $DESTDIR != / ]] || exit 2
 fi
+PREFIX="$DESTDIR/usr/local/bin"
+MANAGER_STATE="$DESTDIR/var/lib/rongos/install-host.manager"
 
-# 安装前检查(与 deb/rpm 的 preinst/%pre 同一套):不满足即中止,不留半截安装。
-if [ "$(cat /proc/1/comm 2>/dev/null || true)" != systemd ]; then
-  echo "error: PID 1 不是 systemd(rongos 依赖 systemd)" >&2; exit 1
-fi
-if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
-  echo "error: 未挂载 cgroup v2(/sys/fs/cgroup/cgroup.controllers 不存在)" >&2; exit 1
-fi
+install_manager() {
+  local manager=$PREFIX/rongos-app
+  if [[ -e $manager && ! -f $MANAGER_STATE ]]; then
+    printf 'error: manager not owned by install-host: %s\n' "$manager" >&2
+    exit 1
+  fi
+  install -Dm755 "$BIN_DIR/rongos-app" "$manager"
+  install -Dm600 /dev/null "$MANAGER_STATE"
+}
 
+if [[ -z $DESTDIR ]]; then
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "error: 请使用 root/sudo 运行 install-host.sh" >&2
+    exit 1
+  fi
+  # 安装前检查(与 deb/rpm 的 preinst/%pre 同一套):不满足即中止,不留半截安装。
+  if [ "$(cat /proc/1/comm 2>/dev/null || true)" != systemd ]; then
+    echo "error: PID 1 不是 systemd(rongos 依赖 systemd)" >&2; exit 1
+  fi
+  if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
+    echo "error: 未挂载 cgroup v2(/sys/fs/cgroup/cgroup.controllers 不存在)" >&2; exit 1
+  fi
+fi
 if [ "${1:-}" = "--uninstall" ]; then
+  if [[ -f $MANAGER_STATE ]]; then
+    rm -f "$PREFIX/rongos-app" "$MANAGER_STATE"
+  fi
+  if [[ -n $DESTDIR ]]; then
+    rm -f "$PREFIX/rongos-agentd" "$PREFIX/rongos-gateway" "$PREFIX/agsh"
+    exit 0
+  fi
   systemctl disable --now rongos-agentd.service rongos-gateway.service rongos-llama.service >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/rongos-agentd.service /etc/systemd/system/rongos-gateway.service /etc/systemd/system/rongos-llama.service
   systemctl daemon-reload >/dev/null 2>&1 || true
@@ -74,9 +98,16 @@ if [ "$GOT_MACHINE" != "$WANT_MACHINE" ]; then
   echo "error: CPU 架构与包不匹配(本机 $(uname -m),$BIN_DIR/agentd 的 e_machine=${GOT_MACHINE:-读不出})" >&2; exit 1
 fi
 
+if [[ ! -x $BIN_DIR/rongos-app || -L $BIN_DIR/rongos-app ]]; then
+  printf 'error: missing rongos-app manager\n' >&2
+  exit 1
+fi
+install_manager
 install -Dm755 "$BIN_DIR/agentd"  "$PREFIX/rongos-agentd"
 install -Dm755 "$BIN_DIR/gateway" "$PREFIX/rongos-gateway"
 install -Dm755 "$BIN_DIR/agsh"    "$PREFIX/agsh"
+# A DESTDIR is a binary staging tree, never a running system installation.
+if [[ -n $DESTDIR ]]; then exit 0; fi
 if [ -x "$BIN_DIR/mock-upstream" ]; then
   install -Dm755 "$BIN_DIR/mock-upstream" "$PREFIX/rongos-mock-upstream"
 fi

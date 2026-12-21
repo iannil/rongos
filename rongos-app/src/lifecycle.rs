@@ -34,6 +34,8 @@ struct RemovalJournal {
     phase: String,
     #[serde(default)]
     moved: Option<Vec<String>>,
+    #[serde(default)]
+    local_staging: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -804,7 +806,15 @@ impl Lifecycle {
             &verified.manifest,
             DirectoryAction::Verify,
         )?;
-        authorize_enabled_capabilities(&self.root, record, &verified.manifest)
+        authorize_enabled_capabilities(&self.root, record, &verified.manifest)?;
+        // A shared worker UID cannot be authorized to control unrelated agents.
+        // No agentd socket is mounted until a scoped control identity exists.
+        if record.app_id == "org.rongos.factory" && !verified.manifest.services.is_empty() {
+            return Err(config_error(
+                "factory activation blocked: scoped agentd control is unavailable",
+            ));
+        }
+        Ok(())
     }
 
     /// Check one protected operation. The trusted caller supplies its current
@@ -905,6 +915,16 @@ impl Lifecycle {
         validate_mutable_paths(&self.root, &paths)?;
         let versions = self.version_root(app_id);
         validate_transaction_roots(&self.root, &versions)?;
+        if record.enabled && !self.verify_record(&record)?.manifest.services.is_empty() {
+            return Err(config_error(
+                "disable services before removing an application",
+            ));
+        }
+        for dir in [&paths.config, &paths.cache, &paths.log] {
+            if artifact_exists(&dir.with_file_name(format!(".{app_id}.removing")))? {
+                return Err(config_error("unclaimed local removal stage"));
+            }
+        }
         let transaction = self
             .root
             .join("Applications")
@@ -913,6 +933,7 @@ impl Lifecycle {
         fs::create_dir(&transaction).map_err(|source| AppError::io(&transaction, source))?;
         let journal = transaction.join("record.json");
         let record_bytes = serde_json::to_vec(&RemovalJournal {
+            local_staging: true,
             record: record.clone(),
             phase: "pre_commit".to_string(),
             moved: Some(Vec::new()),
@@ -935,7 +956,13 @@ impl Lifecycle {
         let mut moved = Vec::new();
         for (name, source) in movable {
             if artifact_exists(source)? {
-                let destination = transaction.join(name);
+                if name == "runtime" {
+                    continue; // /run is disposable, often tmpfs. Never move it.
+                }
+                let destination = removal_stage(&transaction, name, source);
+                if matches!(name, "config" | "cache" | "log") && artifact_exists(&destination)? {
+                    return Err(config_error("removal stage already exists"));
+                }
                 if name == "bundle" {
                     // Only the directory itself needs write access to change parents.
                     allow_bundle_move(source)?;
@@ -962,6 +989,7 @@ impl Lifecycle {
                     })
                     .collect();
                 let journal_bytes = serde_json::to_vec(&RemovalJournal {
+                    local_staging: true,
                     record: record.clone(),
                     phase: "pre_commit".to_string(),
                     moved: Some(moved_names),
@@ -996,6 +1024,7 @@ impl Lifecycle {
         write_durable(
             &journal,
             &serde_json::to_vec(&RemovalJournal {
+                local_staging: true,
                 record: record.clone(),
                 phase: "pre_commit".to_string(),
                 moved: Some(moved_names.clone()),
@@ -1017,6 +1046,7 @@ impl Lifecycle {
         };
         registry.apps.remove(app_id);
         let committed_journal = serde_json::to_vec(&RemovalJournal {
+            local_staging: true,
             record: record.clone(),
             phase: "committed".to_string(),
             moved: Some(moved_names),
@@ -1027,6 +1057,7 @@ impl Lifecycle {
         })?;
         write_durable(&journal, &committed_journal)?;
         registry.save_atomic(&self.registry_path())?;
+        cleanup_local_removal(&paths)?;
         remove_path(&transaction)?;
         sync_directory(&self.root.join("Applications"))
     }
@@ -1587,8 +1618,13 @@ impl Lifecycle {
                     sync_directory(&applications.join(".rongos-versions"))?;
                     sync_directory(&path)?;
                 }
+                let paths = AppPaths::for_id(&self.root, app_id)?;
+                validate_mutable_paths(&self.root, &paths)?;
                 registry.apps.remove(app_id);
                 registry.save_atomic(&self.registry_path())?;
+                if journal_state.local_staging {
+                    cleanup_local_removal(&paths)?;
+                }
                 remove_path(&path)?;
                 sync_directory(&applications)?;
                 recovered = true;
@@ -1628,7 +1664,11 @@ impl Lifecycle {
             // are authoritative, including when moved is empty or absent.
             let mut moved = Vec::new();
             for (name, original) in removal_artifacts(&expected_paths, &versions) {
-                let staged = path.join(name);
+                let staged = if journal_state.local_staging {
+                    removal_stage(&path, name, original)
+                } else {
+                    path.join(name)
+                };
                 if artifact_exists(&staged)? {
                     validate_recovery_artifact(&staged, true)?;
                     moved.push((original.to_owned(), staged));
@@ -2613,6 +2653,34 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), AppError> {
             field: "bundle".to_string(),
             reason: "Bundle contains a non-regular special file".to_string(),
         });
+    }
+    Ok(())
+}
+
+// Config, cache and logs may each be on a separate mount. Their private
+// siblings are derived from the managed layout, never from journal input.
+fn removal_stage(transaction: &Path, name: &str, source: &Path) -> PathBuf {
+    if matches!(name, "config" | "cache" | "log") {
+        source.with_file_name(transaction.file_name().unwrap())
+    } else {
+        transaction.join(name)
+    }
+}
+
+fn cleanup_local_removal(paths: &AppPaths) -> Result<(), AppError> {
+    let id = paths.data.file_name().unwrap().to_string_lossy();
+    for path in [
+        paths.config.with_file_name(format!(".{id}.removing")),
+        paths.cache.with_file_name(format!(".{id}.removing")),
+        paths.log.with_file_name(format!(".{id}.removing")),
+        paths.runtime.clone(),
+    ] {
+        if artifact_exists(&path)? {
+            validate_recovery_artifact(&path, true)?;
+            // Do not recursively chmod service-owned files or follow symlinks.
+            fs::remove_dir_all(&path).map_err(|e| AppError::io(&path, e))?;
+            sync_directory(path.parent().unwrap())?;
+        }
     }
     Ok(())
 }
@@ -3682,6 +3750,7 @@ mod tests {
         write_durable(
             &journal,
             &serde_json::to_vec(&RemovalJournal {
+                local_staging: true,
                 record: record.clone(),
                 phase: "pre_commit".into(),
                 moved: Some(Vec::new()),

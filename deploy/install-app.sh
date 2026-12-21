@@ -14,8 +14,28 @@ event=$(manager --jsonl verify "$bundle") || fail 'Bundle verification failed'
 id=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["app_id"])' <<< "$event")
 [[ $id =~ ^[a-zA-Z0-9_][a-zA-Z0-9._-]*$ && $id != *. ]] || fail 'invalid App ID'
 if registered "$id"; then
-  manager upgrade "$bundle" >/dev/null
-  result=upgraded
+  manager verify "$id" >/dev/null
+  collect_units
+  if (( ${#previous[@]} )); then save_inventory "${previous[@]}"; fi
+  action=$(manager --jsonl info "$id" | python3 -I -c '
+import json,sys
+current=json.load(sys.stdin)
+incoming=json.loads(sys.argv[1])
+if current["service_state"] == "registered": print("resume")
+elif current["version"] == incoming["version"]: print("identical")
+else: print("upgrade")' "$event")
+  if [[ $action == upgrade ]]; then
+    manager upgrade "$bundle" >/dev/null
+    result=upgraded
+  else
+    diff -qr "$bundle" "${APP_ROOT%/}/Applications/$id.app" >/dev/null || fail 'same ID requires identical registered content or a new version'
+    if [[ $action == resume ]]; then
+      manager install "$id" >/dev/null
+    else
+      manager doctor "$id" >/dev/null
+    fi
+    result=configured
+  fi
 else
   manager register "$bundle" >/dev/null
   manager verify "$id" >/dev/null
@@ -25,7 +45,17 @@ fi
 
 generated=$ETC/apps/$id/.generated
 [[ -d $generated && ! -L $generated ]] || fail 'missing generated declarations'
-shopt -s nullglob
+collect_units
+# Keep the union until all retirements, publications and reloads succeed.
+save_inventory ${previous[@]+"${previous[@]}"}
+if (( ${#previous[@]} )); then
+  while IFS= read -r name; do
+    if ! printf '%s\n' ${current[@]+"${current[@]}"} | grep -Fxq "$name"; then
+      stop_units "$name"
+      rm -f "$SYSTEMD_DIR/$name"
+    fi
+  done < "$inventory"
+fi
 for unit in "$generated"/*.service; do
   name=${unit##*/}
   [[ -f $unit && ! -L $unit && $name =~ ^[a-zA-Z0-9._-]+\.service$ ]] || fail 'invalid generated declaration'
@@ -44,4 +74,5 @@ for unit in "$generated"/*.service; do
   trap - EXIT
 done
 if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then systemctl daemon-reload; fi
+save_inventory ${current[@]+"${current[@]}"}
 printf '%s %s\n' "$id" "$result"

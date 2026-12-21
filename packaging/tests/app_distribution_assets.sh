@@ -25,6 +25,10 @@ for binary in agentd gateway agsh factoryd factoryctl rongos-toolsvc rongos-mode
   printf '#!/bin/sh\nexit 0\n' > "$REL/$binary"
   chmod 0755 "$REL/$binary"
 done
+if [[ -n ${RONGOS_PACKAGE_TEST_MANAGER:-} ]]; then
+  cp "$RONGOS_PACKAGE_TEST_MANAGER" "$REL/rongos-app"
+  for b in agentd gateway agsh; do cp /bin/false "$REL/$b"; done
+fi
 LLAMA="build/llama-server-amd64"
 [ "$ARCH" = aarch64 ] && LLAMA="build/llama-server-aarch64"
 printf '#!/bin/sh\nexit 0\n' > "$ROOT/$LLAMA"
@@ -98,6 +102,21 @@ fi
 
 # Optional Linux check with a provisioned service identity in a disposable container.
 if [[ -n ${RONGOS_PACKAGE_TEST_MANAGER:-} ]]; then
+  # No factory archive, manager override or host writes. The base installs
+  # its own manager before independently registering a service-free Bundle.
+  mkdir -p "$WORK/base" "$WORK/base-root"
+  tar -xzf "$WORK/out/rongos-1.0.0-linux-$ARCH.tar.gz" -C "$WORK/base"
+  base=$WORK/base/rongos-1.0.0-linux-$ARCH
+  test ! -e "$base/bin/factoryd"
+  DESTDIR="$WORK/base-root" "$base/deploy/install-host.sh" "$base/bin"
+  test -x "$WORK/base-root/usr/local/bin/rongos-app"
+  "$base/packaging/build-rongos-app.sh" --app portal --manifest "$ROOT/apps/portal/Contents/Info.plist" \
+    --output "$WORK/portal.app" --binary "$ROOT/factory/web/index.html" --binary-name portal \
+    --resource "$ROOT/factory/web/index.html" --architecture "$ARCH" --version 1.0.0
+  RONGOS_APP_ROOT="$WORK/base-root" SKIP_SYSTEMD=1 "$base/deploy/install-app.sh" "$WORK/portal.app"
+  "$WORK/base-root/usr/local/bin/rongos-app" --root "$WORK/base-root" list | grep -q 'enabled=false service_state=installed'
+  DESTDIR="$WORK/base-root" "$base/deploy/install-host.sh" --uninstall
+  test ! -e "$WORK/base-root/usr/local/bin/rongos-app"
   export RONGOS_APP_ROOT=$WORK/root SKIP_SYSTEMD=1 RONGOS_APP_BIN=$RONGOS_PACKAGE_TEST_MANAGER
   mkdir -p "$RONGOS_APP_ROOT"
   for bin in factoryd factoryctl rongos-toolsvc; do cp /bin/false "$app/bin/$bin"; done
@@ -109,6 +128,7 @@ if [[ -n ${RONGOS_PACKAGE_TEST_MANAGER:-} ]]; then
   RONGOS_APP_VERSION=2.3.3 "$app/deploy/install-factory.sh" "$app/bin"
   printf 'ADMIN_SETTING=keep\n' >> "$config"
   printf kept > "$data/custom"
+  RONGOS_APP_VERSION=2.3.4 "$app/deploy/install-factory.sh" "$app/bin"
   RONGOS_APP_VERSION=2.3.4 "$app/deploy/install-factory.sh" "$app/bin"
   grep -Fxq ADMIN_SETTING=keep "$config"
   test "$(<"$data/custom")" = kept
@@ -127,6 +147,10 @@ if [[ -n ${RONGOS_PACKAGE_TEST_MANAGER:-} ]]; then
   mkdir -p "$approvals"
   printf '["network.external"]' > "$approvals/$tool.json"
   chmod 600 "$approvals/$tool.json"
+  printf '["network.external","agent.spawn","agent.observe","deployment.apply","deployment.plan"]' > "$approvals/$fac.json"
+  chmod 600 "$approvals/$fac.json"
+  if "$RONGOS_APP_BIN" enable "$fac" 2>"$WORK/refusal"; then exit 1; fi
+  grep -q 'agentd' "$WORK/refusal"
   "$RONGOS_APP_BIN" enable "$tool"
   "$RONGOS_APP_BIN" is-enabled "$tool"
   rm "$approvals/$tool.json"
@@ -137,5 +161,9 @@ if [[ -n ${RONGOS_PACKAGE_TEST_MANAGER:-} ]]; then
   cmp "$WORK/old.service" "$units/rongos-app-$tool-toolsvc.service"
   grep -Fxq ADMIN_SETTING=keep "$config"
   test "$(<"$data/custom")" = kept
+  printf '["network.external"]' > "$approvals/$tool.json"
+  chmod 600 "$approvals/$tool.json"
+  RONGOS_APP_VERSION=2.3.5 "$app/deploy/install-factory.sh" "$app/bin"
+  for id in "$fac" "$tool"; do "$RONGOS_APP_BIN" info "$id" | grep -Fq '2.3.5 ok'; done
 fi
 printf 'app distribution assets passed\n'

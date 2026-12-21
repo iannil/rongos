@@ -34,6 +34,36 @@ registered() {
 # ':' cannot occur in an ID. Reserve '-' for the ID/service separator.
 unit_name() { printf 'rongos-app-%s-%s' "$1" "${2//-/:}"; }
 
+# The inventory lives outside .generated so it survives lifecycle version switches.
+collect_units() {
+  local dir=$ETC/apps/$id file name
+  inventory=$dir/.published-units
+  current=()
+  previous=()
+  shopt -s nullglob
+  for file in "$dir/.generated"/*.service; do
+    name=${file##*/}
+    [[ -f $file && ! -L $file && $name =~ ^[a-zA-Z0-9._-]+\.service$ ]] || fail 'invalid service declaration'
+    current+=("$(unit_name "$id" "$name")")
+  done
+  if [[ -e $inventory || -L $inventory ]]; then
+    [[ -f $inventory && ! -L $inventory && -r $inventory ]] || fail 'invalid service inventory'
+    while IFS= read -r name || [[ -n $name ]]; do
+      [[ $name == "rongos-app-$id-"* && ${name#"rongos-app-$id-"} =~ ^[a-zA-Z0-9._:]+\.service$ ]] || fail 'invalid service inventory entry'
+      previous+=("$name")
+    done < "$inventory"
+  fi
+  # Include pre-inventory installations and interrupted first publications.
+  if (( ${#current[@]} )); then previous+=("${current[@]}"); fi
+}
+
+save_inventory() {
+  local tmp
+  tmp=$(mktemp "$inventory.XXXXXX")
+  if (( $# )); then printf '%s\n' "$@" | LC_ALL=C sort -u > "$tmp"; fi
+  mv -f "$tmp" "$inventory"
+}
+
 stop_units() {
   [[ $# -gt 0 ]] || return 0
   [[ $SKIP_SYSTEMD == 0 && -d $SYSTEMD_RUNTIME_DIR ]] && command -v systemctl >/dev/null || fail 'cannot verify service state without systemd'

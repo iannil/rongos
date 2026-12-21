@@ -12,6 +12,10 @@ case "$smoke_arch" in
     arm64) smoke_arch=aarch64 ;;
 esac
 
+digest() {
+    python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
 make_fixture() {
     local name=$1
     cat >"$work_root/bin/$name" <<'EOF'
@@ -96,7 +100,8 @@ build_app \
     --resource "$repo_root/apps/factory/README.md"
 assert_bundle_contract "$work_root/output/factory.app" "$smoke_arch" factoryd factoryctl
 
-test "$(stat -f '%OLp' "$work_root/output/factory.app/Contents/MacOS/factoryd" 2>/dev/null || stat -c '%a' "$work_root/output/factory.app/Contents/MacOS/factoryd")" = 755
+python3 -I -c 'import os,stat,sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o755' \
+    "$work_root/output/factory.app/Contents/MacOS/factoryd"
 
 build_app \
     --app toolsvc \
@@ -173,7 +178,7 @@ assert_rejected build_app --app factory --output "$work_root/output/hook.app" --
     --version 9.8.7 --architecture "$smoke_arch" --binary "$work_root/bin/factoryd" --resource "$hook_resource"
 test ! -e "$work_root/output/hook.app"
 
-old_digest=$(shasum -a 256 "$work_root/output/factory.app/Contents/MacOS/factoryd" | cut -d ' ' -f 1)
+old_digest=$(digest "$work_root/output/factory.app/Contents/MacOS/factoryd")
 build_app \
     --app factory \
     --output "$work_root/output/factory.app" \
@@ -184,16 +189,16 @@ build_app \
     --binary "$work_root/bin/factoryctl" \
     --resource "$repo_root/apps/factory/README.md"
 test -d "$work_root/output/factory.app"
-test "$(shasum -a 256 "$work_root/output/factory.app/Contents/MacOS/factoryd" | cut -d ' ' -f 1)" = "$old_digest"
+test "$(digest "$work_root/output/factory.app/Contents/MacOS/factoryd")" = "$old_digest"
 
 make APP_BUILD_DIR="$work_root/make-output" APP=portal ARCH="$smoke_arch" VERSION=9.8.7 app-bundle >/dev/null
-make_digest=$(shasum -a 256 "$work_root/make-output/portal.app/Contents/MacOS/portal" | cut -d ' ' -f 1)
+make_digest=$(digest "$work_root/make-output/portal.app/Contents/MacOS/portal")
 make APP_BUILD_DIR="$work_root/make-output" APP=portal ARCH="$smoke_arch" VERSION=9.8.7 app-bundle >/dev/null
-test "$(shasum -a 256 "$work_root/make-output/portal.app/Contents/MacOS/portal" | cut -d ' ' -f 1)" = "$make_digest"
+test "$(digest "$work_root/make-output/portal.app/Contents/MacOS/portal")" = "$make_digest"
 make APP_BUILD_DIR="$work_root/make-image-output" APP=portal ARCH="$smoke_arch" VERSION=9.8.7 app-image >/dev/null
-rapp_digest=$(shasum -a 256 "$work_root/make-image-output/portal.rapp" | cut -d ' ' -f 1)
+rapp_digest=$(digest "$work_root/make-image-output/portal.rapp")
 make APP_BUILD_DIR="$work_root/make-image-output" APP=portal ARCH="$smoke_arch" VERSION=9.8.7 app-image >/dev/null
-test "$(shasum -a 256 "$work_root/make-image-output/portal.rapp" | cut -d ' ' -f 1)" = "$rapp_digest"
+test "$(digest "$work_root/make-image-output/portal.rapp")" = "$rapp_digest"
 
 mv_wrapper="$work_root/mv-wrapper"
 mkdir -p "$mv_wrapper"
@@ -224,7 +229,7 @@ assert_rejected env PATH="$mv_wrapper:$PATH" RONGOS_MV_COUNT="$work_root/mv-coun
     --binary "$work_root/bin/factoryctl" \
     --resource "$repo_root/apps/factory/README.md"
 test -d "$work_root/output/factory.app"
-test "$(shasum -a 256 "$work_root/output/factory.app/Contents/MacOS/factoryd" | cut -d ' ' -f 1)" = "$old_digest"
+test "$(digest "$work_root/output/factory.app/Contents/MacOS/factoryd")" = "$old_digest"
 stale_backup="$work_root/output/factory.app.previous.crash"
 mv "$work_root/output/factory.app" "$stale_backup"
 build_app \
@@ -265,7 +270,7 @@ mv "$work_root/alternate/factory.app" "$work_root/alternate/factory-alt.app"
     --bundle "$work_root/output/factory.app" --bundle "$work_root/alternate/factory-alt.app"
 "$repo_root/packaging/build-rongos-rapp.sh" --output "$work_root/archives/multi-reversed.rapp" \
     --bundle "$work_root/alternate/factory-alt.app" --bundle "$work_root/output/factory.app"
-test "$(shasum -a 256 "$work_root/archives/multi.rapp" | cut -d ' ' -f 1)" = "$(shasum -a 256 "$work_root/archives/multi-reversed.rapp" | cut -d ' ' -f 1)"
+test "$(digest "$work_root/archives/multi.rapp")" = "$(digest "$work_root/archives/multi-reversed.rapp")"
 mkdir -p "$work_root/multi-unpacked"
 tar -xzf "$work_root/archives/multi.rapp" -C "$work_root/multi-unpacked"
 test -d "$work_root/multi-unpacked/Bundles/org.rongos.factory.app"
@@ -279,7 +284,7 @@ test "$(tar -tzf "$work_root/archives/multi.rapp" | sort | uniq -d | wc -l | tr 
     --output "$work_root/archives/factory-second.rapp" \
     --bundle "$work_root/output/factory.app"
 
-test "$(shasum -a 256 "$work_root/archives/factory.rapp" | cut -d ' ' -f 1)" = "$(shasum -a 256 "$work_root/archives/factory-second.rapp" | cut -d ' ' -f 1)"
+test "$(digest "$work_root/archives/factory.rapp")" = "$(digest "$work_root/archives/factory-second.rapp")"
 
 mkdir -p "$work_root/unpacked"
 tar -xzf "$work_root/archives/factory.rapp" -C "$work_root/unpacked"

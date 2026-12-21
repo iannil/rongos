@@ -432,6 +432,52 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     health_waiters: Arc<AtomicUsize>,
 }
 
+// Rewrite only typed workspace fields after WAL replay and durably compact
+// before restoring grants. Descriptions, audit records and other paths are opaque.
+fn migrate_bundle_workspaces(
+    wal: &FactoryWal,
+    state: &mut FactoryStateSnapshot,
+    root: &Path,
+) -> Result<(), String> {
+    if !root.ends_with("var/lib/rongos/apps/org.rongos.factory/workspaces") {
+        return Ok(());
+    }
+    let remap = |old: &Path| -> Result<Option<PathBuf>, String> {
+        let Ok(relative) = old.strip_prefix(DEFAULT_WORKSPACES_ROOT) else {
+            return Ok(None);
+        };
+        if relative.as_os_str().is_empty()
+            || relative.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err("unsafe legacy workspace path".into());
+        }
+        let path = root.join(relative);
+        let canonical = path.canonicalize().map_err(|e| e.to_string())?;
+        let base = root.canonicalize().map_err(|e| e.to_string())?;
+        if !canonical.is_dir() || canonical == base || !canonical.starts_with(base) {
+            return Err("migrated workspace outside application root".into());
+        }
+        Ok(Some(path))
+    };
+    let mut changed = false;
+    for item in state.workflows.items.values_mut() {
+        if let Some(new) = remap(Path::new(&item.workspace))? {
+            item.workspace = new.to_str().ok_or("invalid workspace encoding")?.to_owned();
+            changed = true;
+        }
+    }
+    for grant in state.tool_grants.values_mut() {
+        if let Some(new) = remap(&grant.workspace)? {
+            grant.workspace = new;
+            changed = true;
+        }
+    }
+    if changed {
+        wal.compact(state).map_err(|e| format!("workspace migration failed: {e}"))?;
+    }
+    Ok(())
+}
+
 impl<R: RuntimeClient + 'static> FactoryService<R, LocalToolExecutor> {
     pub fn new(
         runtime: R,
@@ -491,7 +537,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         workspaces_root: PathBuf,
     ) -> Result<Self, String> {
         let wal = FactoryWal::new(state_path, 32);
-        let recovered = wal.load().map_err(|e| e.to_string())?;
+        let mut recovered = wal.load().map_err(|e| e.to_string())?;
+        migrate_bundle_workspaces(&wal, &mut recovered, &workspaces_root)?;
         let audit_log = RotatingAuditLog::new(audit_path, DEFAULT_AUDIT_MAX_BYTES);
         let lines = audit_log
             .read_tail(AUDIT_TAIL_LINES)
@@ -3182,6 +3229,45 @@ mod tests {
                 artifact: Some(ArtifactRef { name: "需求规格".into(), path: "/w/spec.md".into(), kind: "markdown".into() }),
             },
         )
+    }
+
+    #[test]
+    fn legacy_snapshot_and_wal_grants_advance_under_bundle_workspace() {
+        let (dir, mut svc, ws) = wf_env("bundle-workflow");
+        let legacy = "/var/lib/rongos/workspaces/wf";
+        let aid = wf_create(&mut svc, "wf-1", "project", legacy, &ws, None);
+        let mut snapshot = svc.snapshot();
+        snapshot.workflows.get_mut("wf-1").unwrap().workspace = legacy.into();
+        snapshot.tool_grants.get_mut(&aid).unwrap().workspace = legacy.into();
+        let app = dir.join("var/lib/rongos/apps/org.rongos.factory");
+        let dest = app.join("workspaces/wf");
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut wal = FactoryWal::new(app.join("factory.state.json"), 32);
+        wal.compact(&snapshot).unwrap();
+        let mut other = snapshot.workflows.get("wf-1").unwrap().clone();
+        other.id = "wf-2".into();
+        for op in [FactoryWalOp::WorkflowCreate(other), FactoryWalOp::ToolGrant {
+            aid: 42, slots: vec![], workspace: legacy.into(),
+        }] {
+            snapshot.apply(&op).unwrap();
+            wal.append(&snapshot, &op).unwrap();
+        }
+        let mut migrated = mk_svc(&app);
+        let persisted = wal.load().unwrap();
+        for id in ["wf-1", "wf-2"] {
+            let item = persisted.workflows.get(id).unwrap();
+            assert_eq!(Path::new(&item.workspace), dest);
+            assert_eq!(item.description, legacy);
+        }
+        for id in [aid, 42] { assert_eq!(persisted.tool_grants[&id].workspace, dest); }
+        assert_eq!(migrated.proxy.grants[&aid].workspace, dest);
+        migrated.runtime.exit(aid, 0);
+        let result = migrated.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance {
+            id: "wf-1".into(), artifact: None,
+        });
+        assert!(matches!(&result, FactoryResponse::Workflow(w) if w.current_stage == Stage::ArchDesign), "{result:?}");
+        assert!(migrated.runtime.spawned.lock().unwrap()[0].args.contains(&dest.canonicalize().unwrap().display().to_string()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

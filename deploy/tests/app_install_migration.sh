@@ -5,7 +5,12 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/rongos-install.XXXXXX")
 trap 'chmod -R u+rwX "$work"; rm -rf "$work"' EXIT
 umask 022
 unset RONGOS_APP_ROOT SKIP_SYSTEMD RONGOS_APP_VERSION
-root=$work/root
+root=${RONGOS_TEST_SPLIT_ROOT:-$work/root}
+if [[ -n ${RONGOS_TEST_SPLIT_ROOT:-} ]]; then
+  [[ $root == /test-app-root && ! -e $root/Applications ]]
+  test "$(stat -c %d "$root/run")" != "$(stat -c %d "$root")"
+  test "$(stat -c %d "$root/var")" != "$(stat -c %d "$root")"
+fi
 export ETC=$root/etc/rongos VAR=$root/var/lib/rongos PREFIX=$root/usr/local/bin OPT=$root/opt/rongos
 export SYSTEMD_DIR=$root/etc/systemd/system RONGOS_SYSTEMD_RUNTIME_DIR=$root/run/systemd/system
 export TRACE=$work/control.log PATH=$work/bin:$PATH
@@ -85,7 +90,13 @@ PY
 }
 install_fixture() { SKIP_SYSTEMD=1 "$repo/deploy/install-app.sh" "$bundle"; }
 manifest 1.0.0 bundle_integrity
+manager register "$bundle"
 install_fixture
+install_fixture
+cp "$bundle/Contents/MacOS/worker" "$work/original"
+printf changed >> "$bundle/Contents/MacOS/worker"
+if install_fixture 2>"$work/error"; then exit 1; fi
+cp "$work/original" "$bundle/Contents/MacOS/worker"
 manager info "$id" | grep -Fq '1.0.0 ok enabled=false service_state=installed'
 printf 'CUSTOM=keep\n' > "$ETC/apps/$id/service.env"
 printf keep > "$VAR/apps/$id/keep"
@@ -105,6 +116,22 @@ if [[ $(uname -s) == Linux && $EUID == 0 ]]; then
   test -s "$exact"
   grep -Fq "is-enabled $id" "$exact"
   test ! -e "$SYSTEMD_DIR/multi-user.target.wants/${exact##*/}"
+  manifest 1.3.0 bundle_integrity
+  python3 -I - "$bundle/Contents/Info.plist" <<'PY'
+import sys, plistlib
+from pathlib import Path
+p=Path(sys.argv[1])
+m=plistlib.loads(p.read_bytes())
+m['RongOSServices']=[]
+p.write_bytes(plistlib.dumps(m))
+PY
+  if FAIL=disable "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
+  test -s "$exact"
+  "$repo/deploy/install-app.sh" "$bundle"
+  test ! -e "$exact"
+  manifest 1.4.0 bundle_integrity
+  install_fixture
+  mv "$generated/worker.service" "$work/retired-declaration"
 else
   printf '[Service]\n' > "$generated/worker.service"
   cp "$generated/worker.service" "$exact"
@@ -124,7 +151,9 @@ reject_uninstall FAIL=bus
 reject_uninstall ACTIVE=active
 reject_uninstall ENABLED=enabled
 reject_uninstall ACTIVE=deactivating
+ln -s "$VAR/apps/$id/keep" "$root/run/rongos/apps/$id/linked"
 "$repo/deploy/uninstall-app.sh" "$id"
+test ! -e "$root/run/rongos/apps/$id"
 test ! -e "$exact"
 test -e "$collision"
 test ! -e "$root/Applications/$id.app"

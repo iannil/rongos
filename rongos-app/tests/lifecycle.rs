@@ -1855,3 +1855,34 @@ fn approval_ancestors_must_be_real_and_not_group_or_world_writable() {
     make_writable(&root);
     cleanup(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn removal_uses_sibling_staging_and_disposes_runtime_after_commit() {
+    let root = root("local-removal");
+    let app = Lifecycle::new(&root);
+    let record = app.register(&bundle(&root, "1.0.0", None)).unwrap();
+    app.install(&record.app_id).unwrap();
+    let tx = root.join(format!("Applications/.{}.removing", record.app_id));
+    fs::create_dir(&tx).unwrap();
+    let journal = tx.join("record.json");
+    let staged = record
+        .config_path
+        .with_file_name(format!(".{}.removing", record.app_id));
+    fs::rename(&record.config_path, &staged).unwrap();
+    fs::write(
+        journal,
+        serde_json::json!({"record":&record,"phase":"pre_commit","local_staging":true}).to_string(),
+    )
+    .unwrap();
+    app.list().unwrap();
+    assert!(record.config_path.join("service.env").is_file());
+    assert!(!staged.exists());
+    let data = record.data_path.join("state");
+    fs::write(&data, b"preserve").unwrap();
+    std::os::unix::fs::symlink(&data, record.runtime_path.join("pointer")).unwrap();
+    app.remove(&record.app_id).unwrap();
+    assert!(!record.runtime_path.exists());
+    assert_eq!(fs::read(data).unwrap(), b"preserve");
+    cleanup(&root);
+}

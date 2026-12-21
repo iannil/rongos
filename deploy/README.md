@@ -53,11 +53,14 @@ sudo chmod 600 /etc/rongos/secrets/llm_key
 sudo systemctl enable --now rongos-agentd rongos-gateway
 # 管理员审核授权后，再分别启用应用和服务
 sudo rongos-app enable org.rongos.toolsvc
-sudo rongos-app enable org.rongos.factory
-sudo systemctl enable --now rongos-toolsvc rongos-factoryd
+sudo systemctl enable --now rongos-toolsvc
 ```
 
 管理员授权文件为 `/etc/rongos/app-approvals/<app-id>.json`，由 root 持有，权限 0600。文件中列出管理员同意的能力。toolsvc 的 HTTP 监听需要 `["network.external"]`。工厂连接本机 HTTP 服务和使用门户也需要此能力，并要求审核 `agent.spawn`、`agent.observe`、`deployment.plan` 和 `deployment.apply`。安装脚本不签发授权。兼容单元和实际服务在启动时都通过 `rongos-app is-enabled` 复核当前授权。
+
+**工厂控制面当前禁止启动。** 现有应用服务与其他 worker 共享 UID，不能据此让它控制 agentd 的其他进程。即便管理员批准全部能力，`rongos-app enable org.rongos.factory` 及服务启动检查也会拒绝，直至提供可验证且受限的 agentd 控制身份。未向应用挂载通用 agentd 套接字，toolsvc 可独立启用。
+
+工厂加载应用数据时在 WAL 重放后按类型迁移工单和工具授权中的旧工作区路径，写入新快照后才恢复授权；不会替换描述或审计文本。`install-host.sh` 独立安装 `rongos-app`，无需安装工厂即可注册其他 Bundle。首次安装中断在注册之后可用相同内容重试；重装同版本时校验已装内容，拒绝同版本不同内容。升级保留旧服务清单直至停止并移除废弃单元。卸载时配置、缓存、日志在各自目录内暂存，`/run` 下的临时文件在提交后就地清理。
 
 `factoryctl` 和客户端优先读取 `RONGOS_FACTORY_SOCK`，默认检测 `/run/rongos/apps/org.rongos.factory/factoryd.sock`，没有应用套接字时使用旧路径。示例命令为 `sudo /Applications/org.rongos.factory.app/Contents/MacOS/factoryctl space ls`。
 
