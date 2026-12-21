@@ -48,6 +48,8 @@ struct VersionJournal {
     // Only upgrades publish a new archive. Rollback reuses an already committed one.
     #[serde(default)]
     incoming_archive: Option<PathBuf>,
+    #[serde(default)]
+    incoming_archive_preexisting: bool,
     config_path: PathBuf,
     config_backup: PathBuf,
     config_had_previous: bool,
@@ -1270,6 +1272,7 @@ impl Lifecycle {
                 .version_root(app_id)
                 .join(format!("{}.app", old.version)),
             incoming_archive: incoming.map(|_| archive.to_owned()),
+            incoming_archive_preexisting: incoming.is_some() && artifact_exists(archive)?,
             config_path: paths.config.join(".generated"),
             config_backup: paths.config.join(".generated.previous"),
             config_had_previous: artifact_exists(&paths.config.join(".generated"))?,
@@ -1509,7 +1512,7 @@ impl Lifecycle {
                 let name = candidate.file_name();
                 if name
                     .to_str()
-                    .is_some_and(|n| n.starts_with('.') && n.contains(".retry-"))
+                    .is_some_and(|n| is_retry_directory_name(n))
                 {
                     let _lock = tx.recovery_lock(id)?;
                     recover_quarantine(&candidate.path(), &self.host_arch)?;
@@ -1681,6 +1684,13 @@ impl Lifecycle {
             }
             let journal = path.join("record.json");
             if !artifact_exists(&journal)? {
+                let mut contents = fs::read_dir(&path).map_err(|source| AppError::io(&path, source))?;
+                if contents.next().is_none() {
+                    remove_path(&path)?;
+                    sync_directory(&applications)?;
+                    recovered = true;
+                    continue;
+                }
                 continue;
             }
             validate_recovery_artifact(&journal, false)?;
@@ -2071,7 +2081,7 @@ impl Lifecycle {
         }
         if current.version == old.version {
             if let Some(archive) = &journal.incoming_archive {
-                if artifact_exists(archive)? {
+                if !journal.incoming_archive_preexisting && artifact_exists(archive)? {
                     write_marker(archive)?;
                     remove_durable(&archive.with_extension("committed"))?;
                 }
@@ -2648,6 +2658,16 @@ fn quarantine_failed_archive(
     sync_directory(parent)?;
     write_durable(&quarantine.join("pending"), expected.as_bytes())?;
     recover_quarantine(&quarantine, host_arch)
+}
+
+fn is_retry_directory_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else { return false };
+    let Some((version, suffix)) = rest.rsplit_once(".retry-") else { return false };
+    if crate::manifest::validate_version(version).is_err() { return false }
+    let mut parts = suffix.split('-');
+    parts.next().is_some_and(|value| value.chars().all(|c| c.is_ascii_digit()))
+        && parts.next().is_some_and(|value| value.chars().all(|c| c.is_ascii_digit()))
+        && parts.next().is_none()
 }
 
 fn recover_quarantine(dir: &Path, host_arch: &str) -> Result<(), AppError> {
@@ -3732,6 +3752,7 @@ mod tests {
             current_bundle: paths.bundle.clone(),
             old_archive: lifecycle.version_root(&old.app_id).join("1.0.0.app"),
             incoming_archive: None,
+            incoming_archive_preexisting: false,
             config_path: paths.config.join(".generated"),
             config_backup: paths.config.join(".generated.previous"),
             config_had_previous: true,
