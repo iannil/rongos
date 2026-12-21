@@ -66,12 +66,14 @@ for unit in "$generated"/*.service; do
   [[ -f $unit && ! -L $unit && $name =~ ^[a-zA-Z0-9._-]+\.service$ ]] || fail 'invalid generated declaration'
   target=$(unit_name "$id" "$name")
   if [[ -L $SYSTEMD_DIR/$target ]]; then
-    # A mask or admin link owns the destination. Never publish ownership.
-    continue
+    # Preserve administrator masks and links. Compatibility units may not point
+    # at a missing/blocked payload, so fail closed for those IDs.
+    [[ -n $compatibility ]] || continue
+    fail "administrator-owned compatibility payload collision: $target"
   fi
   if [[ -e $SYSTEMD_DIR/$target ]] && ! printf '%s\n' ${previous[@]+"${previous[@]}"} | grep -Fxq "$target"; then
-    # An unowned regular collision is likewise never overwritten.
-    continue
+    [[ -n $compatibility ]] || continue
+    fail "unowned compatibility payload collision: $target"
   fi
   mkdir -p "$SYSTEMD_DIR"
   tmp=$(mktemp "$SYSTEMD_DIR/.app-unit.XXXXXX")
