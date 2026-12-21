@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>org.rongos.toolsvc</string>
+  <key>CFBundleName</key>
+  <string>RongOS Tool Service</string>
+  <key>CFBundleVersion</key>
+  <string>1.0.0</string>
+  <key>CFBundlePackageType</key>
+  <string>RAPP</string>
+  <key>RongOSArchitectures</key>
+  <array>
+    <string>x86_64</string>
+    <string>aarch64</string>
+  </array>
+  <key>RongOSMainExecutable</key>
+  <string>Contents/MacOS/rongos-toolsvc</string>
+  <key>RongOSCapabilities</key>
+  <array>
+    <dict><key>name</key><string>filesystem.read</string><key>authorization</key><string>read_only</string></dict>
+    <dict><key>name</key><string>shared.assets.read</string><key>authorization</key><string>read_only</string></dict>
+    <dict><key>name</key><string>tool.proxy</string><key>authorization</key><string>gateway_only</string></dict>
+    <dict><key>name</key><string>network.gateway</string><key>authorization</key><string>gateway_only</string></dict>
+  </array>
+  <key>RongOSServices</key>
+  <array>
+    <dict>
+      <key>Name</key><string>toolsvc</string>
+      <key>Executable</key><string>Contents/MacOS/rongos-toolsvc</string>
+      <key>Mode</key><string>on-demand</string>
+      <key>User</key><string>rongos-toolsvc</string>
+    </dict>
+  </array>
+  <key>RongOSTools</key>
+  <array><string>kb.docs</string></array>
+  <key>RongOSKnowledgeDataRoot</key>
+  <string>/var/lib/rongos/apps/org.rongos.toolsvc/knowledge</string>
+  <key>RongOSDataDirectory</key>
+  <string>/var/lib/rongos/apps/org.rongos.toolsvc</string>
+  <key>RongOSHealthCheck</key>
+  <string>service_declared</string>
+  <key>RongOSContentDigest</key>
+  <dict/>
+</dict>
+</plist>

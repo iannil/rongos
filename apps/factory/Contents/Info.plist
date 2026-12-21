@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>org.rongos.factory</string>
+  <key>CFBundleName</key>
+  <string>RongOS Software Factory</string>
+  <key>CFBundleVersion</key>
+  <string>1.0.0</string>
+  <key>CFBundlePackageType</key>
+  <string>RAPP</string>
+  <key>RongOSArchitectures</key>
+  <array>
+    <string>x86_64</string>
+    <string>aarch64</string>
+  </array>
+  <key>RongOSMainExecutable</key>
+  <string>Contents/MacOS/factoryd</string>
+  <key>RongOSExecutables</key>
+  <array>
+    <string>factoryd</string>
+    <string>factoryctl</string>
+  </array>
+  <key>RongOSCapabilities</key>
+  <array>
+    <dict><key>name</key><string>agent.spawn</string><key>authorization</key><string>admin_approval</string></dict>
+    <dict><key>name</key><string>agent.observe</string><key>authorization</key><string>read_only</string></dict>
+    <dict><key>name</key><string>artifact.read</string><key>authorization</key><string>read_only</string></dict>
+    <dict><key>name</key><string>artifact.publish</string><key>authorization</key><string>user_confirmation</string></dict>
+    <dict><key>name</key><string>deployment.plan</string><key>authorization</key><string>admin_approval</string></dict>
+    <dict><key>name</key><string>deployment.apply</string><key>authorization</key><string>admin_approval</string></dict>
+    <dict><key>name</key><string>tool.proxy</string><key>authorization</key><string>gateway_only</string></dict>
+    <dict><key>name</key><string>workspace.read</string><key>authorization</key><string>read_only</string></dict>
+    <dict><key>name</key><string>workspace.write</string><key>authorization</key><string>user_confirmation</string></dict>
+  </array>
+  <key>RongOSServices</key>
+  <array>
+    <dict>
+      <key>Name</key><string>factoryd</string>
+      <key>Executable</key><string>Contents/MacOS/factoryd</string>
+      <key>Mode</key><string>on-demand</string>
+      <key>User</key><string>rongos-factory</string>
+    </dict>
+  </array>
+  <key>RongOSDataDirectory</key>
+  <string>/var/lib/rongos/apps/org.rongos.factory</string>
+  <key>RongOSHealthCheck</key>
+  <string>service_declared</string>
+  <key>RongOSContentDigest</key>
+  <dict/>
+</dict>
+</plist>

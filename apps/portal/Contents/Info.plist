@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>org.rongos.portal</string>
+  <key>CFBundleName</key>
+  <string>RongOS Portal</string>
+  <key>CFBundleVersion</key>
+  <string>1.0.0</string>
+  <key>CFBundlePackageType</key>
+  <string>RAPP</string>
+  <key>RongOSArchitectures</key>
+  <array>
+    <string>x86_64</string>
+    <string>aarch64</string>
+  </array>
+  <key>RongOSMainExecutable</key>
+  <string>Contents/MacOS/portal</string>
+  <key>RongOSCapabilities</key>
+  <array/>
+  <key>RongOSWebResources</key>
+  <array><string>Contents/Resources/index.html</string></array>
+  <key>RongOSDataDirectory</key>
+  <string>/var/lib/rongos/apps/org.rongos.portal</string>
+  <key>RongOSContentDigest</key>
+  <dict/>
+</dict>
+</plist>

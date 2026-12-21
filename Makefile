@@ -35,7 +35,7 @@ KARCH_aarch64 := arm64
   arm64-uefi-image arm64-uefi-image-full test-arm64-uefi \
   vm-image-x86_64 vm-image-aarch64 ova test-vm-x86_64 test-vm-aarch64 test-ova-qemu board-image board-image-min test-board test-board-full \
   test-nl-hvf test-x86-ready test-model-supply test-routes check-manifest \
-  packages-1.0 release-1.0 release-check
+  app-bundle app-image test-app-bundles packages-1.0 release-1.0 release-check
 
 all: kernel-bzImage
 
@@ -819,6 +819,37 @@ test-model-supply: build-pc/bzImage build/model.gguf build/llama-server-amd64
 test-routes: build-pc/bzImage build/model.gguf build/llama-server-amd64
 	sh tests/host/d2-routes.sh
 
+# ---- Task 5:可选应用 Bundle 与离线分发容器 ----
+APP ?= factory
+ARCH ?= x86_64
+VERSION ?= 1.0.0
+APP_BUILD_DIR ?= build-app
+APP_BUNDLE ?= $(APP_BUILD_DIR)/$(APP).app
+APP_IMAGE ?= $(APP_BUILD_DIR)/$(APP).rapp
+
+app-bundle:
+	@test "$(APP)" = factory || test "$(APP)" = toolsvc || test "$(APP)" = portal
+	@test "$(ARCH)" = x86_64 || test "$(ARCH)" = aarch64
+	mkdir -p $(APP_BUILD_DIR)
+	case "$(APP)" in \
+	  factory|toolsvc) $(MAKE) $(if $(filter aarch64,$(ARCH)),bins-aarch64,bins-in-container) ;; \
+	 esac
+	case "$(APP)" in \
+	  factory) ./packaging/build-rongos-app.sh --app factory --output "$(APP_BUNDLE)" --manifest apps/factory/Contents/Info.plist --version "$(VERSION)" --architecture "$(ARCH)" \
+	    --binary "$(RELEASE_$(ARCH))/factoryd" --binary "$(RELEASE_$(ARCH))/factoryctl" --resource apps/factory/README.md ;; \
+	  toolsvc) ./packaging/build-rongos-app.sh --app toolsvc --output "$(APP_BUNDLE)" --manifest apps/toolsvc/Contents/Info.plist --version "$(VERSION)" --architecture "$(ARCH)" \
+	    --binary "$(RELEASE_$(ARCH))/rongos-toolsvc" --resource apps/toolsvc/README.md ;; \
+	  portal) ./packaging/build-rongos-app.sh --app portal --output "$(APP_BUNDLE)" --manifest apps/portal/Contents/Info.plist --version "$(VERSION)" --architecture "$(ARCH)" \
+	    --binary factory/web/index.html --binary-name portal --resource factory/web/index.html --resource apps/portal/README.md ;; \
+	esac
+
+app-image: app-bundle
+	mkdir -p $(APP_BUILD_DIR)
+	./packaging/build-rongos-rapp.sh --output "$(APP_IMAGE)" --bundle "$(APP_BUNDLE)"
+
+test-app-bundles:
+	bash packaging/tests/app_bundle_smoke.sh
+
 # ---- 线 1:1.0 发布汇总与校验 ----
 packages-1.0: bins-in-container bins-aarch64 build/llama-server-amd64 build/llama-server-aarch64
 	./packaging/build-packages.sh 1.0.0 x86_64 build-pkgs
@@ -843,4 +874,4 @@ release-check:
 # M4:双架构产物目录一并清(x86 build/ 与 arm64 build-aarch64/ 同生命周期)
 # M5:model-disk 产物也在 build*/ 下,clean 天然覆盖;clean-model-disk 是"只清模型盘"的精准入口
 clean:
-	rm -rf build build-aarch64 build-pc
+	rm -rf build build-aarch64 build-pc build-app
