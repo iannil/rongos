@@ -12,7 +12,23 @@ fail() { echo "rongos: 安装前检查失败: $*" >&2; exit 1; }
 # can remain loaded and active after its source file has disappeared.
 if [ "$1" = upgrade ]; then
   for unit in rongos-factoryd.service rongos-toolsvc.service; do
-    state=$(systemctl show -p LoadState -p ActiveState "$unit") || fail "cannot inspect $unit"
+    state=$(systemctl show -p LoadState -p ActiveState -p FragmentPath "$unit") || fail "cannot inspect $unit"
+    # Existing Bundle compatibility units are administrator-managed. Replacing
+    # their files in postinst leaves enablement links and running services intact.
+    case "$unit" in
+      rongos-factoryd.service) target=rongos-app-org.rongos.factory-factoryd.service ;;
+      rongos-toolsvc.service) target=rongos-app-org.rongos.toolsvc-toolsvc.service ;;
+    esac
+    fragment=$(printf '%s\n' "$state" | sed -n 's/^FragmentPath=//p')
+    if printf '%s\n' "$state" | grep -Fxq LoadState=loaded &&
+       [ -f "$fragment" ] && grep -Fxq "Requires=$target" "$fragment" &&
+       grep -Fxq 'ExecStart=/bin/true' "$fragment"; then
+      continue
+    fi
+    if printf '%s\n' "$state" | grep -Fxq LoadState=masked; then
+      printf '%s\n' "$state" | grep -Fxq ActiveState=inactive || fail "$unit is masked but active"
+      continue
+    fi
     if printf '%s\n' "$state" | grep -Fxq LoadState=not-found; then
       if printf '%s\n' "$state" | grep -Fxq ActiveState=inactive; then continue; fi
       systemctl stop "$unit" || fail "cannot stop missing $unit"

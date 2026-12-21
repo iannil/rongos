@@ -43,7 +43,7 @@ sudo ./deploy/uninstall-app.sh org.rongos.factory
 
 `install-factory.sh` 使用 `packaging/build-rongos-app.sh` 构建 `factory.app` 和 `toolsvc.app`。tarball 安装需要 Bash 和 Python 3。deb 与 rpm 将组装输入放在 `/usr/share/rongos`，并在安装时调用相同的脚本。已有 App ID 走 `rongos-app upgrade`，失败时脚本返回非零。两个应用各自提交升级，后一个失败时前一个可能已经升级。`agentd`、`gateway` 和 `llama-server` 仍由系统包管理。
 
-首次导入前脚本会停用旧服务，临时屏蔽两个旧单元并核实其已停止，无法确认时中止。原有本地单元保留为 `.legacy`；导入失败后保持屏蔽，重试成功后由兼容单元替换。快照与 WAL 成对迁移或成对保留在备份中。首次安装会保留旧文件并复制工厂状态、审计日志、空间、工作区、共享资源、工具清单、身份和令牌到 `/var/lib/rongos/apps/org.rongos.factory`。`factoryd.env` 原文保留为 `legacy-factoryd.env`，门户监听设置写入 `/etc/rongos/apps/org.rongos.factory/service.env`。工厂按状态文件所在目录查找 `audit.jsonl` 和 `spaces/`。`gateway-ledger.json` 是旧账本的迁移快照，后续不会同步网关的新记账。知识库和令牌也复制到 `org.rongos.toolsvc` 的数据目录，各应用读取本地副本。已有数据冲突时保留应用副本，首次导入的旧工具清单优先，另一份存入 `legacy-backups/`。升级保留管理员设置和已编辑清单。
+首次导入前脚本会停用旧服务，临时屏蔽两个旧单元并核实其已停止，无法确认时中止。原有本地单元保留为 `.legacy`；导入失败后保持屏蔽，重试成功后仅替换安装器创建的屏蔽链接。卸载核实服务已停止后可清理这些链接，管理员创建或替换的屏蔽保持不变。快照与 WAL 成对迁移或成对保留在备份中。首次安装会保留旧文件并复制工厂状态、审计日志、空间、工作区、共享资源、工具清单、身份和令牌到 `/var/lib/rongos/apps/org.rongos.factory`。`factoryd.env` 原文保留为 `legacy-factoryd.env`，门户监听设置写入 `/etc/rongos/apps/org.rongos.factory/service.env`。工厂按状态文件所在目录查找 `audit.jsonl` 和 `spaces/`。`gateway-ledger.json` 是旧账本的迁移快照，后续不会同步网关的新记账。知识库和令牌也复制到 `org.rongos.toolsvc` 的数据目录，各应用读取本地副本。已有数据冲突时保留应用副本，首次导入的旧工具清单优先，另一份存入 `legacy-backups/`。升级保留管理员设置和已编辑清单。
 
 安装后服务**不自动启动**（`rongos-llama.service` 是例外：它随包启用，没有模型时空转，见下节）。没有外网 key 也能启动，只是外网 LLM 调用不可用（网关会打一行警告）；放好密钥再启动：
 
@@ -58,7 +58,7 @@ sudo systemctl enable --now rongos-toolsvc
 
 管理员授权文件为 `/etc/rongos/app-approvals/<app-id>.json`，由 root 持有，权限 0600。文件中列出管理员同意的能力。toolsvc 的 HTTP 监听需要 `["network.external"]`。工厂连接本机 HTTP 服务和使用门户也需要此能力，并要求审核 `agent.spawn`、`agent.observe`、`deployment.plan` 和 `deployment.apply`。安装脚本不签发授权。兼容单元使用 `rongos-app is-enabled`，实际服务使用 `rongos-app check-service` 同时复核授权、服务名、包含版本的 Bundle 摘要及渲染声明摘要。启动检查在锁内准备以摘要命名的只读副本，服务只挂载这份副本；升级、回滚后必须重新发布匹配的单元，旧单元不能用于启动新版本。旧副本随版本历史在卸载时清除。
 
-安装器为工厂和工具服务分别使用 `rongos-factory` 和 `rongos-toolsvc` 系统账户，不向普通 worker 账号授予读取凭据或工厂状态的权限。离线安装需要先在目标环境中准备好这两个独立账户。Debian 升级在 `preinst` 阶段先核实旧服务已停止，不依赖解包之后才出现的新安装器。
+安装器为工厂和工具服务分别使用 `rongos-factory` 和 `rongos-toolsvc` 系统账户，不向普通 worker 账号授予读取凭据或工厂状态的权限。离线安装需要先在目标环境中准备好这两个独立账户。`--migrate-legacy` 可先于安装执行；后续安装会核对并修复已导入文件的服务账户归属。Debian 升级在 `preinst` 阶段核实旧服务已停止，已迁移的兼容单元保留管理员的启用状态。
 
 **工厂控制面当前禁止启动。** 独立 UID 用于保护文件，不代表有权控制 agentd 的其他进程。即便管理员批准全部能力，`rongos-app enable org.rongos.factory` 及服务启动检查也会拒绝，直至提供可验证且受限的 agentd 控制身份。未向应用挂载通用 agentd 套接字，toolsvc 可独立启用。
 

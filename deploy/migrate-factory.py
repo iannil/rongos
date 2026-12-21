@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -172,7 +173,34 @@ for path in (factory, tools, config, factory / 'tools.d', factory / 'workspaces'
 # Serialize concurrent installers through the manager-owned configuration directory.
 lock = os.open(config, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 fcntl.flock(lock, fcntl.LOCK_EX)
+def reconcile_import(data):
+    # A standalone migration may predate account provisioning. Only transfer
+    # manager-owned entries, using pinned directories and no-follow descriptors.
+    identity = identities[data]
+    if identity[0] == os.geteuid():
+        return
+    for _, dirs, files, fd in os.fwalk(data, topdown=False, follow_symlinks=False):
+        for name in dirs + files:
+            metadata = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if metadata.st_uid != os.geteuid():
+                continue
+            if not (stat.S_ISDIR(metadata.st_mode) or
+                    (stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1)):
+                raise SystemExit('unsafe entry in standalone migration')
+            child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            try:
+                if not os.path.samestat(metadata, os.fstat(child)):
+                    raise SystemExit('migration entry changed during ownership transfer')
+                os.fchown(child, *identity)
+                os.fsync(child)
+            finally:
+                os.close(child)
+
+
 check(marker)
+if marker.exists() and not (config / '.service-owners').exists():
+    for data in (factory, tools):
+        reconcile_import(data)
 if not marker.exists():
     migrate(etc / 'factory/actors.toml', factory / 'actors.toml')
     migrate(etc / 'factory/tokens.toml', factory / 'tokens.toml')
@@ -238,3 +266,6 @@ if old != new:
     publish(env, new.encode())
 if not marker.exists():
     publish(marker, b'1\n')
+
+if all(identity[0] != os.geteuid() for identity in identities.values()):
+    publish(config / '.service-owners', b'1\n')

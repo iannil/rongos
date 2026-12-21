@@ -20,6 +20,38 @@ cleanup() {
 }
 trap cleanup EXIT
 
+provision_accounts() {
+  local account uid
+  # Only trusted, fixed system identities are provisioned. Never create a user
+  # from an incoming manifest, nor modify the host account database for staging.
+  if [[ $APP_ROOT == / ]]; then
+    for account in rongos-factory rongos-toolsvc; do
+      if ! id -u "$account" >/dev/null 2>&1; then
+        useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$account"
+      fi
+    done
+  fi
+  for account in rongos-factory rongos-toolsvc; do
+    uid=$(id -u "$account") || fail "unprovisioned service account: $account"
+    [[ $uid != 0 && $uid != $(id -u rongos-agent) ]] || fail 'service must not share a worker UID'
+  done
+  [[ $(id -u rongos-factory) != $(id -u rongos-toolsvc) ]] || fail 'service identities must be distinct'
+}
+
+# The second hard link pins the exact symlink inode. An administrator's
+# replacement may also point to /dev/null but is not our inode.
+installer_mask() {
+  python3 -I - "$1" "$1.rongos-mask" <<'PY'
+import os, sys
+try:
+    current, saved = (os.lstat(path) for path in sys.argv[1:])
+except FileNotFoundError:
+    sys.exit(1)
+sys.exit(0 if os.path.samestat(current, saved) else 1)
+PY
+}
+is_mask() { [[ -L $1 && $(readlink "$1") == /dev/null ]]; }
+
 # Do not copy live state. Mask both old names until the compatibility units
 # replace them. A failed import leaves the old inputs intact and quiesced.
 quiesce_legacy() {
@@ -48,6 +80,7 @@ quiesce_legacy() {
       cp -pP "$file" "$file.legacy"
     fi
     ln -s /dev/null "$file.mask.$$"
+    python3 -I -c 'import os,sys; os.link(sys.argv[1],sys.argv[2],follow_symlinks=False)' "$file.mask.$$" "$file.rongos-mask"
     mv -f "$file.mask.$$" "$file"
   done
   systemctl daemon-reload
@@ -70,6 +103,7 @@ if [[ $APP_ROOT == / ]]; then
 fi
 if [[ ${1:-} == --migrate-legacy ]]; then
   [[ $# == 1 ]] || fail 'usage: install-factory.sh --migrate-legacy'
+  if [[ $APP_ROOT == / ]]; then provision_accounts; fi
   migrate_legacy_data
   exit 0
 fi
@@ -77,9 +111,18 @@ if [[ ${1:-} == --uninstall ]]; then
   [[ $# == 1 ]] || fail 'usage: install-factory.sh --uninstall'
   compat=()
   for name in rongos-factoryd.service rongos-toolsvc.service; do
-    if [[ -e $SYSTEMD_DIR/$name ]]; then compat+=("$name"); fi
+    file=${SYSTEMD_DIR:?}/${name:?}
+    if is_mask "$file"; then
+      if ! installer_mask "$file"; then continue; fi
+      [[ $SKIP_SYSTEMD == 0 && -d $SYSTEMD_RUNTIME_DIR ]] || fail 'cannot confirm mask state'
+      state=$(systemctl show -p LoadState -p ActiveState "$name") || fail "cannot inspect $name"
+      grep -Fxq LoadState=masked <<< "$state" && grep -Fxq ActiveState=inactive <<< "$state" || fail "mask is not inactive: $name"
+      compat+=("$name")
+    elif [[ -e $file ]]; then
+      stop_units "$name"
+      compat+=("$name")
+    fi
   done
-  if (( ${#compat[@]} )); then stop_units "${compat[@]}"; fi
   for id in org.rongos.factory org.rongos.toolsvc; do
     if registered "$id" || [[ -f $VAR/apps/.published-units/$id ]]; then
       RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
@@ -87,7 +130,11 @@ if [[ ${1:-} == --uninstall ]]; then
     fi
   done
   if (( ${#compat[@]} )); then
-    for name in "${compat[@]}"; do rm -f "$SYSTEMD_DIR/$name"; done
+    for name in "${compat[@]}"; do
+      file=${SYSTEMD_DIR:?}/${name:?}
+      if is_mask "$file" && ! installer_mask "$file"; then continue; fi
+      rm -f "$file" "$file.rongos-mask"
+    done
     systemctl daemon-reload
   fi
   printf 'Factory Bundles were uninstalled. Application data remains in %s/apps.\n' "$VAR"
@@ -150,20 +197,7 @@ ARCH="$(uname -m)"
   --binary "$BIN_DIR/rongos-toolsvc" \
   --resource "$ROOT/apps/toolsvc/README.md" >/dev/null
 
-# Only trusted, fixed system identities are provisioned. Never create a user
-# from an incoming manifest, nor modify the host account database for staging.
-if [[ $APP_ROOT == / ]]; then
-  for account in rongos-factory rongos-toolsvc; do
-    if ! id -u "$account" >/dev/null 2>&1; then
-      useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$account"
-    fi
-  done
-fi
-for account in rongos-factory rongos-toolsvc; do
-  uid=$(id -u "$account") || fail "unprovisioned service account: $account"
-  [[ $uid != 0 && $uid != $(id -u rongos-agent) ]] || fail 'service must not share a worker UID'
-done
-[[ $(id -u rongos-factory) != $(id -u rongos-toolsvc) ]] || fail 'service identities must be distinct'
+provision_accounts
 
 install_one() {
   RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
@@ -175,10 +209,14 @@ install_one "$BUILD_ROOT/toolsvc.app"
 migrate_legacy_data
 
 mkdir -p "$SYSTEMD_DIR"
-sed "s|@RONGOS_APP_MANAGER@|$APP_MANAGER|g" "$ROOT/deploy/systemd/rongos-factoryd.service" > "$SYSTEMD_DIR/.rongos-factoryd.service.$$"
-sed "s|@RONGOS_APP_MANAGER@|$APP_MANAGER|g" "$ROOT/deploy/systemd/rongos-toolsvc.service" > "$SYSTEMD_DIR/.rongos-toolsvc.service.$$"
-chmod 0644 "$SYSTEMD_DIR/.rongos-factoryd.service.$$" "$SYSTEMD_DIR/.rongos-toolsvc.service.$$"
-mv -f "$SYSTEMD_DIR/.rongos-factoryd.service.$$" "$SYSTEMD_DIR/rongos-factoryd.service"
-mv -f "$SYSTEMD_DIR/.rongos-toolsvc.service.$$" "$SYSTEMD_DIR/rongos-toolsvc.service"
+for name in rongos-factoryd.service rongos-toolsvc.service; do
+  file=${SYSTEMD_DIR:?}/${name:?}
+  if is_mask "$file" && ! installer_mask "$file"; then continue; fi
+  tmp=$(mktemp "$SYSTEMD_DIR/.$name.XXXXXX")
+  sed "s|@RONGOS_APP_MANAGER@|$APP_MANAGER|g" "$ROOT/deploy/systemd/$name" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$file"
+  rm -f "$file.rongos-mask"
+done
 if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then systemctl daemon-reload; fi
 printf 'Factory and toolsvc configured. Use rongos-app enable after administrator approval.\n'

@@ -10,14 +10,12 @@ if (( !present )) && [[ ! -e $VAR/apps/.published-units/$id ]]; then
   exit 0
 fi
 collect_units
-if (( present && ! ${#previous[@]} )) && [[ ! -e $inventory ]]; then
+registered_only=0
+if (( present )); then
   event=$(manager --jsonl info "$id")
-  if [[ $event == *'"service_state":"registered"'* ]]; then
-    manager remove "$id"
-    exit 0
-  fi
+  if [[ $event == *'"service_state":"registered"'* ]]; then registered_only=1; fi
 fi
-[[ -d $ETC/apps/$id/.generated || -f $inventory ]] || fail 'missing service inventory'
+[[ $registered_only == 1 || -d $ETC/apps/$id/.generated || -f $inventory ]] || fail 'missing service inventory'
 units=()
 if (( ${#previous[@]} )); then
   save_inventory "${previous[@]}"
@@ -25,7 +23,7 @@ if (( ${#previous[@]} )); then
   stop_units "${units[@]}"
 fi
 if (( present )); then
-  manager disable "$id" >/dev/null
+  if (( !registered_only )); then manager disable "$id" >/dev/null; fi
   manager remove "$id" >/dev/null
 fi
 if (( ${#units[@]} )); then

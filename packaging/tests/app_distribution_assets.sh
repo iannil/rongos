@@ -128,7 +128,12 @@ EOF
 #!/bin/sh
 printf '%s\n' "$*" >> "$PRETRACE"
 case $1 in
-  show) printf 'LoadState=not-found\nActiveState=%s\n' "${ACTIVE:-inactive}" ;;
+  show) if [ -n "${MIGRATED:-}" ]; then
+          for unit in "$@"; do :; done
+          printf 'LoadState=loaded\nActiveState=active\nFragmentPath=%s/%s\n' "$MIGRATED" "$unit"
+          exit 0
+        fi
+        printf 'LoadState=not-found\nActiveState=%s\n' "${ACTIVE:-inactive}" ;;
   stop) exit 0 ;;
   disable) exit 1 ;;
   *) exit 9 ;;
@@ -142,11 +147,14 @@ EOF
   PATH="$WORK/bin:$PATH" "$preinst" upgrade 1.0.0
   grep -Fq 'rongos-toolsvc.service' "$PRETRACE"
   mkdir -p "$RONGOS_APP_ROOT/etc/rongos/factory" "$RONGOS_APP_ROOT/var/lib/rongos/factory"
+  printf protected > "$RONGOS_APP_ROOT/etc/rongos/factory/actors.toml"
   printf protected > "$RONGOS_APP_ROOT/etc/rongos/factory/tokens.toml"
   printf protected > "$RONGOS_APP_ROOT/var/lib/rongos/factory/factory.state.json"
   printf protected > "$RONGOS_APP_ROOT/var/lib/rongos/factory/factory.state.wal.jsonl"
   export SKIP_SYSTEMD=0 SYSTEMD_DIR=$RONGOS_APP_ROOT/etc/systemd/system RONGOS_SYSTEMD_RUNTIME_DIR=$RONGOS_APP_ROOT/run/systemd/system
   mkdir -p "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR"
+  mkdir -p "$WORK/preinst-bin"
+  cp "$WORK/bin/systemctl" "$WORK/preinst-bin/systemctl"
   cat > "$WORK/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 case "$1" in
@@ -162,14 +170,28 @@ EOF
   config=$RONGOS_APP_ROOT/etc/rongos/apps/$fac/service.env
   data=$RONGOS_APP_ROOT/var/lib/rongos/apps/$fac
   units=$RONGOS_APP_ROOT/etc/systemd/system
+  "$app/deploy/install-factory.sh" --migrate-legacy
+  test -f "$data/.legacy-imported"
+  ln -s /dev/null "$units/admin-mask.tmp"
+  mv -f "$units/admin-mask.tmp" "$units/rongos-factoryd.service"
   RONGOS_APP_VERSION=2.3.3 "$app/deploy/install-factory.sh" "$app/bin"
   chmod 755 "$WORK" "$RONGOS_APP_ROOT"
   worker=$(grep -oE '^getent passwd [^ ]+' "$ROOT/packaging/deb/rongos/DEBIAN/postinst" | cut -d' ' -f3)
-  for secret in "$data"/{tokens.toml,factory.state.json,factory.state.wal.jsonl,toolsvc.token} "$RONGOS_APP_ROOT/var/lib/rongos/apps/$tool/toolsvc.token"; do
+  for secret in "$data"/{actors.toml,tokens.toml,factory.state.json,factory.state.wal.jsonl,toolsvc.token} "$RONGOS_APP_ROOT/var/lib/rongos/apps/$tool/toolsvc.token"; do
     test -s "$secret"
     test "$(stat -c %u "$secret")" != "$(id -u "$worker")"
     runuser -u "$worker" -- test ! -r "$secret"
+    account=rongos-factory
+    if [[ $secret != "$data/"* ]]; then account=rongos-toolsvc; fi
+    runuser -u "$account" -- test -r "$secret"
+    runuser -u "$account" -- /bin/cat "$secret" >/dev/null
   done
+  test -L "$units/rongos-factoryd.service"
+  mv "$units/rongos-factoryd.service" "$WORK/admin-mask"
+  RONGOS_APP_VERSION=2.3.3 "$app/deploy/install-factory.sh" "$app/bin"
+  : > "$PRETRACE"
+  MIGRATED="$units" PATH="$WORK/preinst-bin:$PATH" /bin/sh "$preinst" upgrade 2.3.3
+  if grep -Eq '^(disable|stop) ' "$PRETRACE"; then exit 1; fi
   printf 'ADMIN_SETTING=keep\n' >> "$config"
   printf kept > "$data/custom"
   RONGOS_APP_VERSION=2.3.4 "$app/deploy/install-factory.sh" "$app/bin"
