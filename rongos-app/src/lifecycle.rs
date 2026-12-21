@@ -2579,6 +2579,10 @@ fn reject_existing_archive(
     let committed = archive.with_extension("committed");
     if artifact_exists(archive)? || artifact_exists(&committed)? {
         if let Some(expected) = expected {
+            if !artifact_exists(archive)? && artifact_exists(&committed)? {
+                remove_durable(&committed)?;
+                return Ok(());
+            }
             if artifact_exists(archive)?
                 && verified_bundle_digest(&Bundle::open(archive)?.verify(host_arch)?)? == expected.as_str()
             {

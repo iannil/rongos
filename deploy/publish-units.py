@@ -220,13 +220,8 @@ def compatibility_declarations():
 
 
 def declarations():
-    if command == 'remove':
+    if command in ('remove', 'remove-wrapper'):
         return {}
-    if command == 'remove-wrapper':
-        target = wrappers.get(args[0])
-        require(target is not None, 'invalid compatibility App ID')
-        return {name: content for name, content in compatibility_declarations().items()
-                if name != target}
     if command == 'mask':
         return dict.fromkeys(wrappers.values())
     if compat:
@@ -248,7 +243,13 @@ def declarations():
 
 
 def plan():
-    previous = read_inventory()
+    all_previous = read_inventory()
+    previous = dict(all_previous)
+    carry = []
+    if command == 'remove-wrapper' and compat:
+        target = wrappers[args[0]]
+        previous = {target: all_previous[target]} if target in all_previous else {}
+        carry = [line for name, line in all_previous.items() if name != target]
     if command in ('remove', 'remove-wrapper') and compat:
         for name in wrappers.values():
             pin = identity(units / (name + '.rongos-mask'))
@@ -259,11 +260,15 @@ def plan():
             require(skip == '0' and runtime.is_dir(), 'cannot verify compatibility service state')
             names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
             for name in names:
+                path = units / name
+                current = identity(path)
+                proof = all_previous.get(name)
+                if current is not None and current == proof:
+                    continue
                 state = inspect(name)
                 require('ActiveState=inactive' in state,
                         'compatibility service is active: ' + name)
-                path = units / name
-                if os.path.lexists(path) and (identity(path) or [])[-1:] != ['mask']:
+                if current is not None and current[-1:] != ['mask']:
                     require('UnitFileState=disabled' in state,
                             'compatibility service is enabled: ' + name)
             observed_names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
@@ -328,7 +333,7 @@ def plan():
     sync(stage)
     sync(units)
     return dict(app_id=app, operation=command, stage=str(stage), entries=entries,
-                reload=reload, phase='intended')
+                carry=carry, reload=reload, phase='intended')
 
 
 def persist(tx):
@@ -509,7 +514,8 @@ def finish(tx):
                 state = inspect(name)
                 require('LoadState=masked' in state and 'ActiveState=inactive' in state,
                         'legacy service not quiescent: ' + name)
-        records = ['\t'.join([e['unit']] + e['result']) + '\n' for e in entries if e['result']]
+        records = list(tx.get('carry', []))
+        records += ['\t'.join([e['unit']] + e['result']) + '\n' for e in entries if e['result']]
         if tx['operation'] == 'remove':
             inventory.unlink(missing_ok=True)
             sync(inventory.parent)
@@ -556,24 +562,13 @@ def main():
     if command == 'preflight-incoming':
         preflight_incoming()
         return
-    if command == 'remove' and compat and not os.path.lexists(inventory):
-        require(skip == '0' and runtime.is_dir(), 'cannot verify compatibility service state')
-        for name in wrappers.values():
-            path = units / name
-            state = inspect(name)
-            require('ActiveState=inactive' in state, 'compatibility service is active: ' + name)
-            if os.path.lexists(path) and (identity(path) or [])[-1:] != ['mask']:
-                require('UnitFileState=disabled' in state,
-                        'compatibility replacement is enabled: ' + name)
-        if not any(os.path.lexists(units / (name + '.rongos-mask')) for name in wrappers.values()):
-            sync(units)
-            return
     if command != 'replay':
         tx = plan()
         persist(tx)
         finish(tx)
         if command in ('remove', 'remove-wrapper') and compat:
-            for name in wrappers.values():
+            names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
+            for name in names:
                 pin = units / (name + '.rongos-mask')
                 if os.path.lexists(pin):
                     pin.unlink()

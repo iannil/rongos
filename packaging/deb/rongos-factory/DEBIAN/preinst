@@ -47,6 +47,9 @@ if [ "$1" = upgrade ]; then
        [ "$legacy_unit" -eq 0 ]; then
       continue
     fi
+    if ! printf '%s\n' "$state" | grep -Eq '^(LoadState=(loaded|masked|not-found))$'; then
+      fail "$unit has unexpected load state"
+    fi
     if printf '%s\n' "$state" | grep -Fxq LoadState=masked; then
       printf '%s\n' "$state" | grep -Fxq ActiveState=inactive || fail "$unit is masked but active"
       continue
