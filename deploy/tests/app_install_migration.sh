@@ -260,8 +260,10 @@ ln -s "$VAR/apps/$id/keep" "$root/run/rongos/apps/$id/linked"
 manager register "$bundle"
 printf '%s\t0\t0\t0\t0\t600\tdeadbeef\n' "${exact##*/}" > "$VAR/apps/.published-units/$id"
 if FAIL=reload "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
-test ! -e "$root/Applications/$id.app"
+test -e "$root/Applications/$id.app"
 test "$(<"$VAR/apps/$id/keep")" = keep
+rm "$VAR/apps/.published-units/$id"
+manager remove "$id"
 
 # A failed archive retry in another process must never reuse a diagnostic directory.
 manifest 2.0.0 bundle_integrity
