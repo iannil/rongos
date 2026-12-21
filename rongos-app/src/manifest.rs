@@ -120,9 +120,9 @@ pub(crate) fn validate_version(version: &str) -> Result<(), AppError> {
         || version.len() > 96
         || version == "."
         || version == ".."
-        || version
-            .chars()
-            .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+        || !version.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-' | '+')
+        })
     {
         return Err(AppError::InvalidField {
             field: "CFBundleVersion".to_string(),

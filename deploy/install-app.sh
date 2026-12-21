@@ -14,6 +14,7 @@ event=$(manager --jsonl verify "$bundle") || fail 'Bundle verification failed'
 id=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["app_id"])' <<< "$event")
 [[ $id =~ ^[a-zA-Z0-9_][a-zA-Z0-9._-]*$ && $id != *. ]] || fail 'invalid App ID'
 publication replay "$id"
+if registered "$id"; then publication recover "$id"; fi
 upgraded=0
 if registered "$id"; then
   manager verify "$id" >/dev/null

@@ -283,12 +283,11 @@ def plan():
                 if current is not None and current[-1:] != ['mask']:
                     require('UnitFileState=disabled' in state,
                             'compatibility service is enabled: ' + name)
-            if os.path.lexists(inventory):
-                observed_names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
-                observed = {name for name in observed_names
-                            if os.path.lexists(units / name)
-                            and not (identity(units / name) or [])[-1:] == ['mask']}
-                require(observed <= previous.keys(), 'missing or incomplete compatibility inventory')
+            observed_names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
+            observed = {name for name in observed_names
+                        if os.path.lexists(units / name)
+                        and not (identity(units / name) or [])[-1:] == ['mask']}
+            require(observed <= previous.keys(), 'missing or incomplete compatibility inventory')
         else:
             if not registered_only():
                 expected = generated_names()
@@ -516,6 +515,9 @@ def finish(tx):
                 require(identity(units / name) == e['old'], 'legacy unit changed: ' + name)
                 state = inspect(name)
                 if 'LoadState=not-found' not in state:
+                    fragment = next((line.split('=', 1)[1] for line in state if line.startswith('FragmentPath=')), '')
+                    require(fragment == str(units / name) or identity(units / name) == e['old'],
+                            'unowned effective fragment blocks masking: ' + name)
                     stop(name, True)
                 elif 'ActiveState=inactive' not in state:
                     control('stop', name)
@@ -593,6 +595,13 @@ def main():
     pending = state_file(journal)
     if pending is not None:
         finish(json.loads(pending))
+    if command == 'recover':
+        if not os.path.lexists(inventory) and not compat:
+            generated = root / 'etc/rongos/apps' / app / '.generated'
+            expected = generated_names() if generated.is_dir() else set()
+            if all(not os.path.lexists(units / name) for name in expected):
+                atomic(inventory, '')
+        return
     if command == 'preflight':
         preflight_current()
         return

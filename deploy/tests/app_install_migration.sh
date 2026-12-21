@@ -26,7 +26,7 @@ case "$1" in
     if [[ -n ${CONTROL_LINK_ACTIVE:-} && -L $SYSTEMD_DIR/${@: -1} ]]; then printf "LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n"; exit; fi
     if [[ ! -e $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'; exit; fi
     if [[ -L $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=masked\nActiveState=%s\nUnitFileState=masked\n' "${MASK_ACTIVE:-inactive}"; exit; fi
-    printf 'LoadState=loaded\nActiveState=%s\nUnitFileState=%s\n' "${ACTIVE:-inactive}" "${ENABLED:-disabled}" ;;
+    printf 'LoadState=loaded\nActiveState=%s\nUnitFileState=%s\nFragmentPath=%s\n' "${ACTIVE:-inactive}" "${ENABLED:-disabled}" "$SYSTEMD_DIR/${@: -1}" ;;
   *) exit 99 ;;
 esac
 EOF
