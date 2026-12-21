@@ -183,16 +183,21 @@ def preflight_current():
 
 def preflight_incoming():
     previous = preflight_current()
+    incoming = set()
     for service in args:
         require(re.fullmatch(r'[A-Za-z0-9._-]+', service), 'invalid incoming service name')
         name = 'rongos-app-' + app + '-' + service.replace('-', ':') + '.service'
         validate_name(name)
+        incoming.add(name)
         current = identity(units / name)
         if current is None:
             continue
         proof = previous.get(name)
         if current != proof and not (current[-1] == 'mask' and app not in wrappers):
             raise SystemExit('unowned unit collision: ' + name)
+    retiring = set(previous) - incoming
+    require(not retiring or (skip == '0' and runtime.is_dir()),
+            'service retirement requires systemd')
 
 
 def compatibility_declarations():
@@ -424,6 +429,12 @@ def finish(tx):
         for e in entries:
             if e['phase'] == 'intended':
                 e['result'] = apply_entry(e, stage, masking)
+                if e['result'] is None and e['action'] in ('publish', 'retire'):
+                    # Keep a durable ownership record when an administrator
+                    # replaced the destination during the interruption. The
+                    # next retirement verifies the live replacement state and
+                    # preserves it without losing inventory completeness.
+                    e['result'] = e.get('proof') or e.get('staged')
                 e['phase'] = 'retired' if e['action'] == 'retire' else 'published'
                 persist(tx)
         if tx['reload']:
@@ -489,8 +500,6 @@ def main():
                 state = inspect(name)
                 require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
                         'unverified administrator replacement: ' + name)
-                if path.is_file() and path.read_bytes() == compatibility_declarations()[name]:
-                    path.unlink()
             sync(units)
             return
     if command != 'replay':
