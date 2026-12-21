@@ -30,6 +30,7 @@
       <key>Name</key><string>toolsvc</string>
       <key>Executable</key><string>Contents/MacOS/rongos-toolsvc</string>
       <key>Mode</key><string>on-demand</string>
+      <key>User</key><string>rongos-toolsvc</string>
       <key>Arguments</key>
       <array>
         <string>--listen</string><string>127.0.0.1:9200</string>

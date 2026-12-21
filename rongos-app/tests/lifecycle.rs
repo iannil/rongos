@@ -1922,3 +1922,31 @@ fn reboot_provisions_missing_runtime_for_activation_doctor_and_versions() {
     make_writable(&root);
     cleanup(&root);
 }
+
+#[test]
+fn service_arguments_are_never_help_or_global_options() {
+    let root = root("service-arguments");
+    let binary = env!("CARGO_BIN_EXE_rongos-app");
+    for name in [
+        "--help", "-h", "--root", "--jsonl", "worker", "worker-2", "_api", "worker.1",
+    ] {
+        let out = std::process::Command::new(binary)
+            .arg("--root")
+            .arg(&root)
+            .args([
+                "check-service",
+                "org.example.missing",
+                name,
+                "digest",
+                "hash",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+        if !name.starts_with('-') {
+            assert_eq!(out.status.code(), Some(1));
+        }
+    }
+    cleanup(&root);
+}

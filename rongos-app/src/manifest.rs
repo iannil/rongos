@@ -298,7 +298,7 @@ fn validate_service_name(name: &str) -> Result<(), AppError> {
     if name.is_empty()
         || name == "."
         || name == ".."
-        || name.starts_with('.')
+        || name.starts_with(['.', '-'])
         || name.ends_with('.')
         || !name
             .bytes()

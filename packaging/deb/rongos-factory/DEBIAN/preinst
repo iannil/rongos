@@ -7,4 +7,20 @@ fail() { echo "rongos: 安装前检查失败: $*" >&2; exit 1; }
 # DPKG_MAINTSCRIPT_ARCH 是正在安装的这个包的架构。不能查 dpkg-query:它返回的是库里已登记的同名包的架构,
 # 本机架构的 rongos 已装时,错架构的包会借它恒通过,被解包覆盖。
 [ "$(dpkg --print-architecture)" = "${DPKG_MAINTSCRIPT_ARCH:-}" ] || fail "CPU 架构与包不匹配"
+# The old prerm has already run, and the new helper is not unpacked yet.
+# Stop the old names now while dpkg still has their unit files. A service
+# can remain loaded and active after its source file has disappeared.
+if [ "$1" = upgrade ]; then
+  for unit in rongos-factoryd.service rongos-toolsvc.service; do
+    state=$(systemctl show -p LoadState -p ActiveState "$unit") || fail "cannot inspect $unit"
+    if printf '%s\n' "$state" | grep -Fxq LoadState=not-found; then
+      if printf '%s\n' "$state" | grep -Fxq ActiveState=inactive; then continue; fi
+      systemctl stop "$unit" || fail "cannot stop missing $unit"
+    else
+      systemctl disable --now "$unit" || fail "cannot disable $unit"
+    fi
+    state=$(systemctl show -p ActiveState "$unit") || fail "cannot recheck $unit"
+    printf '%s\n' "$state" | grep -Fxq ActiveState=inactive || fail "$unit still active"
+  done
+fi
 exit 0

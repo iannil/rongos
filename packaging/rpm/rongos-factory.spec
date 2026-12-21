@@ -12,6 +12,7 @@ Requires:       rongos = @VERSION@
 Requires:       systemd
 Requires:       bash
 Requires:       python3
+Requires:       shadow-utils
 Source0:        rootfs-rongos-factory
 
 %description

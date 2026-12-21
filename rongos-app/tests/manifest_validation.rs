@@ -307,3 +307,13 @@ fn capability_grants_match_requested_names_and_authorization() {
     assert!(!grant.allows(&CapabilityName::parse("filesystem.write").unwrap()));
     assert!(CapabilityName::parse("../escape").is_err());
 }
+
+#[test]
+fn rejects_option_shaped_service_names() {
+    for name in ["--help", "-h", "--root", "-worker"] {
+        let fields = format!("<key>RongOSServices</key><array><dict><key>Name</key><string>{name}</string></dict></array>");
+        let root = temp_bundle("option-name.app", &valid_plist(&fields), b"app");
+        assert!(Bundle::open(&root).is_err(), "{name}");
+        remove(&root);
+    }
+}

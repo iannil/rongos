@@ -56,9 +56,11 @@ sudo rongos-app enable org.rongos.toolsvc
 sudo systemctl enable --now rongos-toolsvc
 ```
 
-管理员授权文件为 `/etc/rongos/app-approvals/<app-id>.json`，由 root 持有，权限 0600。文件中列出管理员同意的能力。toolsvc 的 HTTP 监听需要 `["network.external"]`。工厂连接本机 HTTP 服务和使用门户也需要此能力，并要求审核 `agent.spawn`、`agent.observe`、`deployment.plan` 和 `deployment.apply`。安装脚本不签发授权。兼容单元使用 `rongos-app is-enabled`，实际服务使用 `rongos-app check-service` 同时复核授权、服务名、包含版本的 Bundle 摘要及渲染声明摘要。升级、回滚后必须重新发布匹配的单元，旧单元不能用于启动新版本。
+管理员授权文件为 `/etc/rongos/app-approvals/<app-id>.json`，由 root 持有，权限 0600。文件中列出管理员同意的能力。toolsvc 的 HTTP 监听需要 `["network.external"]`。工厂连接本机 HTTP 服务和使用门户也需要此能力，并要求审核 `agent.spawn`、`agent.observe`、`deployment.plan` 和 `deployment.apply`。安装脚本不签发授权。兼容单元使用 `rongos-app is-enabled`，实际服务使用 `rongos-app check-service` 同时复核授权、服务名、包含版本的 Bundle 摘要及渲染声明摘要。启动检查在锁内准备以摘要命名的只读副本，服务只挂载这份副本；升级、回滚后必须重新发布匹配的单元，旧单元不能用于启动新版本。旧副本随版本历史在卸载时清除。
 
-**工厂控制面当前禁止启动。** 现有应用服务与其他 worker 共享 UID，不能据此让它控制 agentd 的其他进程。即便管理员批准全部能力，`rongos-app enable org.rongos.factory` 及服务启动检查也会拒绝，直至提供可验证且受限的 agentd 控制身份。未向应用挂载通用 agentd 套接字，toolsvc 可独立启用。
+安装器为工厂和工具服务分别使用 `rongos-factory` 和 `rongos-toolsvc` 系统账户，不向普通 worker 账号授予读取凭据或工厂状态的权限。离线安装需要先在目标环境中准备好这两个独立账户。Debian 升级在 `preinst` 阶段先核实旧服务已停止，不依赖解包之后才出现的新安装器。
+
+**工厂控制面当前禁止启动。** 独立 UID 用于保护文件，不代表有权控制 agentd 的其他进程。即便管理员批准全部能力，`rongos-app enable org.rongos.factory` 及服务启动检查也会拒绝，直至提供可验证且受限的 agentd 控制身份。未向应用挂载通用 agentd 套接字，toolsvc 可独立启用。
 
 工厂加载应用数据时在 WAL 重放后按类型迁移工单和工具授权中的旧工作区路径，写入新快照后才恢复授权；不会替换描述或审计文本。`install-host.sh` 独立安装 `rongos-app`，无需安装工厂即可注册其他 Bundle。首次安装中断在注册之后可用相同内容重试；重装同版本时校验已装内容，拒绝同版本不同内容。升级保留旧服务清单直至停止并移除废弃单元。卸载时配置、缓存、日志在各自目录内暂存，`/run` 下的临时文件在提交后就地清理。
 

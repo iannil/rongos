@@ -827,8 +827,40 @@ impl Lifecycle {
             {
                 return Err(config_error("stale or retired service declaration"));
             }
+            self.pin_launch(&record, &verified)?;
         }
         Ok(record)
+    }
+
+    // ExecStartPre and ExecStart are separate processes. Under the same lock
+    // as authorization, publish a sealed, digest-addressed mount source. A
+    // switch may replace the active tree but never repurposes this pathname.
+    fn pin_launch(&self, record: &AppRecord, verified: &VerifiedBundle) -> Result<(), AppError> {
+        let target = launch_source(&paths_for_record(record), &record.digest)?;
+        let directory = target.parent().unwrap();
+        validate_transaction_roots(&self.root, directory)?;
+        fs::create_dir_all(directory).map_err(|e| AppError::io(directory, e))?;
+        for parent in directory.ancestors().take_while(|p| *p != self.root) {
+            let metadata = DirectoryMetadata::capture(parent)?;
+            #[cfg(unix)]
+            if metadata.uid != unsafe { libc::geteuid() } || metadata.mode & 0o022 != 0 {
+                return Err(config_error("untrusted launch directory"));
+            }
+        }
+        if !artifact_exists(&target)? {
+            let stage = directory.join(".staging.app");
+            if artifact_exists(&stage)? {
+                validate_recovery_artifact(&stage, true)?;
+                remove_durable(&stage)?;
+            }
+            self.copy_verified(verified, &record.digest, &stage)?;
+            make_tree_read_only(&stage)?;
+            rename_durable(&stage, &target)?;
+        }
+        validate_recovery_artifact(&target, true)?;
+        verify_installed_modes(&target)?;
+        revalidate_registration_bundle(&target, record, &self.host_arch)?;
+        Ok(())
     }
 
     fn check_activation(&self, record: &AppRecord) -> Result<VerifiedBundle, AppError> {
@@ -2212,11 +2244,30 @@ fn load_approvals(
     }
 }
 
+fn launch_source(paths: &AppPaths, digest: &str) -> Result<PathBuf, AppError> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| config_error("invalid launch digest"))?;
+    Ok(paths
+        .bundle
+        .parent()
+        .unwrap()
+        .join(".rongos-versions")
+        .join(paths.data.file_name().unwrap())
+        .join(".launch")
+        .join(format!("{hex}.app")))
+}
+
 fn authorized_services(
     bundle: &VerifiedBundle,
     paths: &AppPaths,
 ) -> Result<Vec<(String, String)>, AppError> {
     validate_declared_capabilities(&bundle.manifest)?;
+    if bundle.manifest.services.is_empty() {
+        return Ok(Vec::new());
+    }
+    let source = launch_source(paths, &verified_bundle_digest(bundle)?)?;
     let identities: std::collections::BTreeSet<_> = bundle
         .manifest
         .services
@@ -2244,7 +2295,13 @@ fn authorized_services(
         .map(|service| {
             Ok((
                 service.name.clone(),
-                ServiceUnit::render_for_bundle(&bundle.manifest, service, paths, &bundle.root)?,
+                ServiceUnit::render_for_bundle_at(
+                    &bundle.manifest,
+                    service,
+                    paths,
+                    &bundle.root,
+                    &source,
+                )?,
             ))
         })
         .collect()
@@ -3398,6 +3455,46 @@ mod tests {
         )
         .unwrap();
         (root, lifecycle, old, input)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_rollback_cannot_replace_an_authorized_launch_source() {
+        use sha2::{Digest, Sha256};
+        let (root, lifecycle, old, next) = service_transition();
+        fs::write(next.join("Contents/MacOS/app"), b"new payload").unwrap();
+        lifecycle.upgrade(&next).unwrap();
+        lifecycle.enable(&old.app_id).unwrap();
+        let current = lifecycle.record(&old.app_id).unwrap();
+        let unit = fs::read_to_string(old.config_path.join(".generated/worker.service")).unwrap();
+        let source = unit
+            .lines()
+            .filter_map(|s| s.strip_prefix("BindReadOnlyPaths="))
+            .find_map(|s| s.split_once(':'))
+            .unwrap()
+            .0;
+        let hash = format!("{:x}", Sha256::digest(unit.as_bytes()));
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                lifecycle
+                    .check_service(&old.app_id, "worker", &current.digest, &hash)
+                    .unwrap();
+                barrier.wait(); // authorization returned; systemd has not mounted the source yet
+                barrier.wait();
+                assert_eq!(
+                    fs::read(Path::new(source).join("Contents/MacOS/app")).unwrap(),
+                    b"new payload"
+                );
+            });
+            barrier.wait();
+            lifecycle.rollback(&old.app_id).unwrap();
+            barrier.wait();
+        });
+        assert!(lifecycle
+            .check_service(&old.app_id, "worker", &current.digest, &hash)
+            .is_err());
+        remove_path(&root).unwrap();
     }
 
     #[cfg(unix)]

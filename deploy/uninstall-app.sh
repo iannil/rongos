@@ -10,6 +10,13 @@ if (( !present )) && [[ ! -e $VAR/apps/.published-units/$id ]]; then
   exit 0
 fi
 collect_units
+if (( present && ! ${#previous[@]} )) && [[ ! -e $inventory ]]; then
+  event=$(manager --jsonl info "$id")
+  if [[ $event == *'"service_state":"registered"'* ]]; then
+    manager remove "$id"
+    exit 0
+  fi
+fi
 [[ -d $ETC/apps/$id/.generated || -f $inventory ]] || fail 'missing service inventory'
 units=()
 if (( ${#previous[@]} )); then

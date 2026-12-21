@@ -17,6 +17,16 @@ impl ServiceUnit {
         paths: &AppPaths,
         bundle_root: &Path,
     ) -> Result<String, AppError> {
+        Self::render_for_bundle_at(app, service, paths, bundle_root, &paths.bundle)
+    }
+
+    pub(crate) fn render_for_bundle_at(
+        app: &AppManifest,
+        service: &AppService,
+        paths: &AppPaths,
+        bundle_root: &Path,
+        source: &Path,
+    ) -> Result<String, AppError> {
         let executable = property_string(service, &["executable", "Executable"])?
             .unwrap_or_else(|| app.main_executable.clone());
         let resolved = Bundle::resolve_executable_path(bundle_root, &executable)?;
@@ -28,13 +38,22 @@ impl ServiceUnit {
                 reason: "service executable must be a regular file inside the Bundle".to_string(),
             });
         }
-        Self::render(app, service, paths)
+        Self::render_at(app, service, paths, source)
     }
 
     pub fn render(
         app: &AppManifest,
         service: &AppService,
         paths: &AppPaths,
+    ) -> Result<String, AppError> {
+        Self::render_at(app, service, paths, &paths.bundle)
+    }
+
+    fn render_at(
+        app: &AppManifest,
+        service: &AppService,
+        paths: &AppPaths,
+        source: &Path,
     ) -> Result<String, AppError> {
         validate_value("app.id", &app.id)?;
         validate_value("service.name", &service.name)?;
@@ -171,7 +190,7 @@ impl ServiceUnit {
         let config = paths.config.display();
         unit.push_str(&format!(
             "EnvironmentFile={config}/service.env\nEnvironment=RONGOS_CONFIG_DIR={config}\nEnvironment=RONGOS_LOG_DIR={}\nEnvironment=RONGOS_RUNTIME_DIR={}\nExecStart={exec_start}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nBindPaths={writable_paths}\nBindReadOnlyPaths={config}\nBindReadOnlyPaths={}:{}\nReadOnlyPaths={}\nReadWritePaths={writable_paths}\n",
-            paths.log.display(), paths.runtime.display(), paths.bundle.display(),
+            paths.log.display(), paths.runtime.display(), source.display(),
             bundle_mount.display(), bundle_mount.display(),
         ));
 

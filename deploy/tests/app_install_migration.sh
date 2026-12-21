@@ -105,6 +105,12 @@ PY
 install_fixture() { SKIP_SYSTEMD=1 "$repo/deploy/install-app.sh" "$bundle"; }
 manifest 1.0.0 bundle_integrity
 manager register "$bundle"
+mkdir -p "$VAR/apps/$id"
+printf saved > "$VAR/apps/$id/legacy"
+SKIP_SYSTEMD=1 "$repo/deploy/uninstall-app.sh" "$id"
+test ! -e "$root/Applications/$id.app"
+test "$(<"$VAR/apps/$id/legacy")" = saved
+manager register "$bundle"
 install_fixture
 install_fixture
 cp "$bundle/Contents/MacOS/worker" "$work/original"

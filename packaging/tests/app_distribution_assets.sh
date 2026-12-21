@@ -119,6 +119,43 @@ if [[ -n ${RONGOS_PACKAGE_TEST_MANAGER:-} ]]; then
   test ! -e "$WORK/base-root/usr/local/bin/rongos-app"
   export RONGOS_APP_ROOT=$WORK/root SKIP_SYSTEMD=1 RONGOS_APP_BIN=$RONGOS_PACKAGE_TEST_MANAGER
   mkdir -p "$RONGOS_APP_ROOT"
+  # Run the packaged preinst with a missing but still-active legacy unit before unpack.
+  cat > "$WORK/bin/cat" <<'EOF'
+#!/bin/sh
+if [ "$1" = /proc/1/comm ]; then printf 'systemd\n'; else /bin/cat "$@"; fi
+EOF
+  cat > "$WORK/bin/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$PRETRACE"
+case $1 in
+  show) printf 'LoadState=not-found\nActiveState=%s\n' "${ACTIVE:-inactive}" ;;
+  stop) exit 0 ;;
+  disable) exit 1 ;;
+  *) exit 9 ;;
+esac
+EOF
+  chmod +x "$WORK/bin/cat" "$WORK/bin/systemctl"
+  export PRETRACE=$WORK/pretrace DPKG_MAINTSCRIPT_ARCH=$(dpkg --print-architecture)
+  preinst=$CAPTURE/deb/rongos-factory/DEBIAN/preinst
+  if ACTIVE=active PATH="$WORK/bin:$PATH" "$preinst" upgrade 1.0.0; then exit 1; fi
+  grep -Fq 'stop rongos-factoryd.service' "$PRETRACE"
+  PATH="$WORK/bin:$PATH" "$preinst" upgrade 1.0.0
+  grep -Fq 'rongos-toolsvc.service' "$PRETRACE"
+  mkdir -p "$RONGOS_APP_ROOT/etc/rongos/factory" "$RONGOS_APP_ROOT/var/lib/rongos/factory"
+  printf protected > "$RONGOS_APP_ROOT/etc/rongos/factory/tokens.toml"
+  printf protected > "$RONGOS_APP_ROOT/var/lib/rongos/factory/factory.state.json"
+  printf protected > "$RONGOS_APP_ROOT/var/lib/rongos/factory/factory.state.wal.jsonl"
+  export SKIP_SYSTEMD=0 SYSTEMD_DIR=$RONGOS_APP_ROOT/etc/systemd/system RONGOS_SYSTEMD_RUNTIME_DIR=$RONGOS_APP_ROOT/run/systemd/system
+  mkdir -p "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR"
+  cat > "$WORK/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  show) if [[ -L $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=masked\nActiveState=inactive\n'; else printf 'LoadState=not-found\nActiveState=inactive\n'; fi ;;
+  daemon-reload) exit 0 ;;
+  *) exit 9 ;;
+esac
+EOF
+  export PATH="$WORK/bin:$PATH"
   for bin in factoryd factoryctl rongos-toolsvc; do cp /bin/false "$app/bin/$bin"; done
   fac=org.rongos.factory
   tool=org.rongos.toolsvc
@@ -126,6 +163,13 @@ if [[ -n ${RONGOS_PACKAGE_TEST_MANAGER:-} ]]; then
   data=$RONGOS_APP_ROOT/var/lib/rongos/apps/$fac
   units=$RONGOS_APP_ROOT/etc/systemd/system
   RONGOS_APP_VERSION=2.3.3 "$app/deploy/install-factory.sh" "$app/bin"
+  chmod 755 "$WORK" "$RONGOS_APP_ROOT"
+  worker=$(grep -oE '^getent passwd [^ ]+' "$ROOT/packaging/deb/rongos/DEBIAN/postinst" | cut -d' ' -f3)
+  for secret in "$data"/{tokens.toml,factory.state.json,factory.state.wal.jsonl,toolsvc.token} "$RONGOS_APP_ROOT/var/lib/rongos/apps/$tool/toolsvc.token"; do
+    test -s "$secret"
+    test "$(stat -c %u "$secret")" != "$(id -u "$worker")"
+    runuser -u "$worker" -- test ! -r "$secret"
+  done
   printf 'ADMIN_SETTING=keep\n' >> "$config"
   printf kept > "$data/custom"
   RONGOS_APP_VERSION=2.3.4 "$app/deploy/install-factory.sh" "$app/bin"

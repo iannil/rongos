@@ -33,18 +33,18 @@ fn main() {
 }
 
 fn run(args: Vec<String>) -> i32 {
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        print_help();
-        return 0;
-    }
     let mut jsonl = false;
     let mut root = PathBuf::from(env::var_os("RONGOS_APP_ROOT").unwrap_or_else(|| "/".into()));
     let mut positional = Vec::new();
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
-            "--jsonl" => jsonl = true,
-            "--root" => {
+            "--help" | "-h" if positional.is_empty() && index + 1 == args.len() => {
+                print_help();
+                return 0;
+            }
+            "--jsonl" if positional.is_empty() => jsonl = true,
+            "--root" if positional.is_empty() => {
                 index += 1;
                 if index >= args.len() {
                     return usage_error(jsonl, "--root requires a path");

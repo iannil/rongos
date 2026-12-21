@@ -2,6 +2,7 @@
 import filecmp
 import fcntl
 import os
+import pwd
 from pathlib import Path
 import re
 import secrets
@@ -28,11 +29,25 @@ def check(path):
             raise SystemExit(f'refusing symlink in migration path {current}')
 
 
+# Never derive access to credentials or imported state from the owner of a
+# pre-existing data directory. Standalone offline imports stay manager-owned.
+identities = {}
+for data, account in ((factory, 'rongos-factory'), (tools, 'rongos-toolsvc')):
+    check(data)
+    if not data.exists() or data.stat().st_uid == os.geteuid():
+        identities[data] = (os.geteuid(), os.getegid())
+        continue
+    service = pwd.getpwnam(account)
+    worker = pwd.getpwnam('rongos-agent')
+    if service.pw_uid in (0, worker.pw_uid) or data.stat().st_uid != service.pw_uid:
+        raise SystemExit('untrusted application data owner')
+    identities[data] = (service.pw_uid, service.pw_gid)
+
+
 def owner(path):
     for app in (factory, tools):
         if app in path.parents:
-            st = app.stat()
-            return st.st_uid, st.st_gid
+            return identities[app]
     return os.geteuid(), os.getegid()
 
 

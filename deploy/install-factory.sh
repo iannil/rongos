@@ -37,7 +37,11 @@ quiesce_legacy() {
     if ! grep -Fxq LoadState=not-found <<< "$state"; then
       stop_units "$name"
     else
-      grep -Fxq ActiveState=inactive <<< "$state" || fail "cannot confirm $name is absent"
+      if ! grep -Fxq ActiveState=inactive <<< "$state"; then
+        systemctl stop "$name" || fail "cannot stop missing $name"
+        state=$(systemctl show -p ActiveState "$name") || fail "cannot inspect $name"
+        grep -Fxq ActiveState=inactive <<< "$state" || fail "cannot confirm $name is stopped"
+      fi
     fi
     if [[ -e $file || -L $file ]]; then
       [[ ! -e $file.legacy && ! -L $file.legacy ]] || fail "legacy backup already exists for $name"
@@ -145,6 +149,21 @@ ARCH="$(uname -m)"
   --version "$VERSION" --architecture "$ARCH" \
   --binary "$BIN_DIR/rongos-toolsvc" \
   --resource "$ROOT/apps/toolsvc/README.md" >/dev/null
+
+# Only trusted, fixed system identities are provisioned. Never create a user
+# from an incoming manifest, nor modify the host account database for staging.
+if [[ $APP_ROOT == / ]]; then
+  for account in rongos-factory rongos-toolsvc; do
+    if ! id -u "$account" >/dev/null 2>&1; then
+      useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$account"
+    fi
+  done
+fi
+for account in rongos-factory rongos-toolsvc; do
+  uid=$(id -u "$account") || fail "unprovisioned service account: $account"
+  [[ $uid != 0 && $uid != $(id -u rongos-agent) ]] || fail 'service must not share a worker UID'
+done
+[[ $(id -u rongos-factory) != $(id -u rongos-toolsvc) ]] || fail 'service identities must be distinct'
 
 install_one() {
   RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
