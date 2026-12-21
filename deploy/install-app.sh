@@ -17,6 +17,7 @@ publication replay "$id"
 upgraded=0
 if registered "$id"; then
   manager verify "$id" >/dev/null
+  previous_version=$(manager --jsonl info "$id" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["version"])')
   action=$(manager --jsonl info "$id" | python3 -I -c '
 import json,sys
 current=json.load(sys.stdin)
@@ -66,7 +67,7 @@ fi
 digest=$(manager --jsonl info "$id" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
 if ! publication publish "$id" "$digest"; then
   if [[ $upgraded == 1 && ! -e $(publication_path "$id") ]]; then
-    manager rollback "$id" >/dev/null || fail 'cannot restore application after service publication failure'
+    RONGOS_ROLLBACK_VERSION="$previous_version" manager rollback "$id" >/dev/null || fail 'cannot restore application after service publication failure'
   fi
   fail 'service publication failed'
 fi

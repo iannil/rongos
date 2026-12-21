@@ -252,7 +252,8 @@ def plan():
         carry = ['\t'.join([name] + fields) + '\n'
                  for name, fields in all_previous.items() if name != target]
     if command in ('remove', 'remove-wrapper') and compat:
-        for name in wrappers.values():
+        pin_names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
+        for name in pin_names:
             pin = identity(units / (name + '.rongos-mask'))
             if pin and pin[-1] == 'mask' and name not in previous:
                 previous[name] = pin
@@ -413,14 +414,17 @@ def reconcile_replay_entries(tx, stage):
         destination = units / name
         if entry['action'] == 'retire' and entry['phase'] == 'intended':
             current = identity(destination)
-            if current is not None:
-                state = inspect(name)
-                if current[-1] == 'mask':
-                    require('ActiveState=inactive' in state and 'LoadState=masked' in state,
-                            'retirement mask became active: ' + name)
-                else:
-                    require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
-                            'retirement unit became active or enabled: ' + name)
+            state = inspect(name)
+            if current is None:
+                require('ActiveState=inactive' in state and
+                        ('LoadState=not-found' in state or 'UnitFileState=disabled' in state),
+                        'missing retirement unit remains active: ' + name)
+            elif current[-1] == 'mask':
+                require('ActiveState=inactive' in state and 'LoadState=masked' in state,
+                        'retirement mask became active: ' + name)
+            else:
+                require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
+                        'retirement unit became active or enabled: ' + name)
         if entry['phase'] == 'published':
             expected = entry.get('result')
             current = identity(destination)

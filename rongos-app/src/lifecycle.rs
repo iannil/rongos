@@ -1398,8 +1398,10 @@ impl Lifecycle {
                 }
             }
         }
+        let rollback_target = std::env::var("RONGOS_ROLLBACK_VERSION").ok();
         let (previous_version, previous_path, previous_verified, previous_digest) = candidates
             .into_iter()
+            .filter(|candidate| rollback_target.as_deref().is_none_or(|target| candidate.0 == target))
             .max_by(|left, right| compare_versions(&left.0, &right.0))
             .ok_or_else(|| AppError::NoRollbackVersion {
                 app_id: app_id.to_string(),
