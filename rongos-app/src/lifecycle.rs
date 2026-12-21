@@ -1175,7 +1175,7 @@ impl Lifecycle {
         let version = verified.manifest.version.clone();
         let archive = versions.join(format!("{version}.app"));
         quarantine_failed_archive(&archive, &input_digest, &self.host_arch)?;
-        reject_existing_archive(&archive)?;
+        reject_existing_archive(&archive, Some(&input_digest), &self.host_arch)?;
         // Retain diagnostics even if a later process reuses the same PID.
         let staging = loop {
             let path = versions.join(format!(
@@ -1304,7 +1304,7 @@ impl Lifecycle {
         if incoming.is_some() {
             // Staging and health evaluation can take time. Check again before
             // creating a journal that would claim this archive during replay.
-            reject_existing_archive(archive)?;
+            reject_existing_archive(archive, Some(&expected.to_owned()), &self.host_arch)?;
         }
         journal.persist(&journal_path, "pre_archive")?;
         let result = (|| {
@@ -2571,8 +2571,22 @@ fn write_marker(bundle: &Path) -> Result<(), AppError> {
     write_durable(&bundle.with_extension("failed"), b"uncommitted upgrade")
 }
 
-fn reject_existing_archive(archive: &Path) -> Result<(), AppError> {
-    if artifact_exists(archive)? || artifact_exists(&archive.with_extension("committed"))? {
+fn reject_existing_archive(
+    archive: &Path,
+    expected: Option<&String>,
+    host_arch: &str,
+) -> Result<(), AppError> {
+    let committed = archive.with_extension("committed");
+    if artifact_exists(archive)? || artifact_exists(&committed)? {
+        if let Some(expected) = expected {
+            if artifact_exists(archive)?
+                && verified_bundle_digest(&Bundle::open(archive)?.verify(host_arch)?)? == expected.as_str()
+            {
+                remove_durable(archive)?;
+                remove_durable(&committed)?;
+                return Ok(());
+            }
+        }
         return Err(AppError::Duplicate {
             kind: "version",
             name: archive

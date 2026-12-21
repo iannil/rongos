@@ -247,6 +247,15 @@ def plan():
                 previous[name] = pin
     if command == 'remove':
         if compat:
+            require(skip == '0' and runtime.is_dir(), 'cannot verify compatibility service state')
+            for name in wrappers.values():
+                state = inspect(name)
+                require('ActiveState=inactive' in state,
+                        'compatibility service is active: ' + name)
+                path = units / name
+                if os.path.lexists(path) and (identity(path) or [])[-1:] != ['mask']:
+                    require('UnitFileState=disabled' in state,
+                            'compatibility service is enabled: ' + name)
             observed = {name for name in wrappers.values()
                         if os.path.lexists(units / name)
                         and not (identity(units / name) or [])[-1:] == ['mask']}
@@ -417,10 +426,10 @@ def reconcile_replay_entries(tx, stage):
                 sync(units)
                 changed = True
             else:
-                # Preserve an administrator replacement after proving it is
-                # inactive and disabled. The inventory remains complete until
-                # the committed transaction records the preserve result.
-                entry['result'] = current
+                # Preserve the original ownership evidence for completeness,
+                # while the identity mismatch keeps the replacement protected
+                # from later removal.
+                entry['result'] = proof
                 changed = True
     return changed
 
@@ -468,6 +477,8 @@ def finish(tx):
                     # next retirement verifies the live replacement state and
                     # preserves it without losing inventory completeness.
                     e['result'] = e.get('proof') or e.get('staged')
+                if e['action'] == 'retire' and e['result'] is None and identity(units / e['unit']) is not None:
+                    e['result'] = e.get('proof')
                 e['phase'] = 'retired' if e['action'] == 'retire' else 'published'
                 persist(tx)
         if tx['reload']:
