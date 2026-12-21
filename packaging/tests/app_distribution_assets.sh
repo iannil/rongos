@@ -142,12 +142,36 @@ case $1 in
 esac
 EOF
   chmod +x "$WORK/bin/cat" "$WORK/bin/systemctl"
-  export PRETRACE=$WORK/pretrace DPKG_MAINTSCRIPT_ARCH=$(dpkg --print-architecture)
+  export PRETRACE=$WORK/pretrace DISABLED=$WORK/disabled DPKG_MAINTSCRIPT_ARCH=$(dpkg --print-architecture)
   preinst=$CAPTURE/deb/rongos-factory/DEBIAN/preinst
   if ACTIVE=active PATH="$WORK/bin:$PATH" "$preinst" upgrade 1.0.0; then exit 1; fi
   grep -Fq 'stop rongos-factoryd.service' "$PRETRACE"
   PATH="$WORK/bin:$PATH" "$preinst" upgrade 1.0.0
   grep -Fq 'rongos-toolsvc.service' "$PRETRACE"
+  legacy="$WORK/legacy"
+  mkdir -p "$legacy"
+  for legacy_unit in "$source_root"/deploy/tests/legacy/*.service; do
+    sed 's#/usr/local/bin/#/usr/bin/#g' "$legacy_unit" > "$legacy/$(basename "$legacy_unit")"
+  done
+  cat > "$WORK/bin/systemctl-legacy" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$PRETRACE"
+case $1 in
+  show)
+    unit=
+    for arg do unit=$arg; done
+    active=active
+    test -e "$DISABLED" && active=inactive
+    printf 'LoadState=loaded\nActiveState=%s\nFragmentPath=%s/%s\n' "$active" "$MIGRATED" "$unit" ;;
+  disable|stop) : > "$DISABLED"; exit 0 ;;
+  *) exit 9 ;;
+esac
+EOF
+  chmod +x "$WORK/bin/systemctl-legacy"
+  cp "$WORK/bin/systemctl-legacy" "$WORK/bin/systemctl"
+  MIGRATED="$legacy" PATH="$WORK/bin:$PATH" "$preinst" upgrade 1.0.0
+  grep -Fq 'disable --now rongos-factoryd.service' "$PRETRACE"
+  grep -Fq 'disable --now rongos-toolsvc.service' "$PRETRACE"
   mkdir -p "$RONGOS_APP_ROOT/etc/rongos/factory" "$RONGOS_APP_ROOT/var/lib/rongos/factory"
   printf protected > "$RONGOS_APP_ROOT/etc/rongos/factory/actors.toml"
   printf protected > "$RONGOS_APP_ROOT/etc/rongos/factory/tokens.toml"
@@ -180,6 +204,7 @@ EOF
   test -f "$data/.legacy-imported"
   # Simulate interruption after the credential copy but before the import marker.
   mv "$data/.legacy-imported" "$WORK/interrupted-marker"
+  printf '1\n' > "$RONGOS_APP_ROOT/etc/rongos/apps/$fac/.importing-state"
   ln -s /dev/null "$units/admin-mask.tmp"
   mv -f "$units/admin-mask.tmp" "$units/rongos-factoryd.service"
   RONGOS_APP_VERSION=2.3.3 "$app/deploy/install-factory.sh" "$app/bin"

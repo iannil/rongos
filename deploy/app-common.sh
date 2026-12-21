@@ -99,16 +99,7 @@ PY
 }
 publication_clear() { rm -f "$(publication_path "$1")"; }
 publication_replay() {
-  local app=$1 log=$(publication_path "$1") line destination
-  [[ -f $log ]] || return 0
-  while IFS= read -r line; do
-    destination=$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1]).get("destination", ""))' "$line")
-    destination=${destination%%$'\t'*}
-    [[ -z $destination || -e $destination || -L $destination ]] || fail "pending publication destination disappeared: $destination"
-    if [[ -n $destination && -L $destination ]]; then
-      publication_event "$app" replaced "$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1]).get("unit", ""))' "$line")" "$destination"
-    fi
-  done < "$log"
+  publication replay "$1"
 }
 
 publication() {

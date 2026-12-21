@@ -14,6 +14,7 @@ event=$(manager --jsonl verify "$bundle") || fail 'Bundle verification failed'
 id=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["app_id"])' <<< "$event")
 [[ $id =~ ^[a-zA-Z0-9_][a-zA-Z0-9._-]*$ && $id != *. ]] || fail 'invalid App ID'
 publication replay "$id"
+upgraded=0
 if registered "$id"; then
   manager verify "$id" >/dev/null
   action=$(manager --jsonl info "$id" | python3 -I -c '
@@ -24,7 +25,27 @@ if current["service_state"] == "registered": print("resume")
 elif current["version"] == incoming["version"]: print("identical")
 else: print("upgrade")' "$event")
   if [[ $action == upgrade ]]; then
+    incoming_services_file=$(mktemp "${TMPDIR:-/tmp}/rongos-services.XXXXXX")
+    if ! python3 -I - "$bundle/Contents/Info.plist" > "$incoming_services_file" <<'PY'
+import plistlib, sys
+manifest = plistlib.loads(open(sys.argv[1], 'rb').read())
+for service in manifest.get('RongOSServices', []):
+    print(service.get('Name', service.get('name')))
+PY
+    then
+      rm -f "$incoming_services_file"
+      fail 'cannot inspect incoming service declarations'
+    fi
+    incoming_services=()
+    while IFS= read -r service; do incoming_services+=("$service"); done < "$incoming_services_file"
+    rm -f "$incoming_services_file"
+    if ((${#incoming_services[@]})); then
+      publication preflight-incoming "$id" "${incoming_services[@]}"
+    else
+      publication preflight-incoming "$id"
+    fi
     manager upgrade "$bundle" >/dev/null
+    upgraded=1
     result=upgraded
   else
     diff -qr "$bundle" "${APP_ROOT%/}/Applications/$id.app" >/dev/null || fail 'same ID requires identical registered content or a new version'
@@ -43,5 +64,10 @@ else
 fi
 
 digest=$(manager --jsonl info "$id" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
-publication publish "$id" "$digest"
+if ! publication publish "$id" "$digest"; then
+  if [[ $upgraded == 1 && ! -e $(publication_path "$id") ]]; then
+    manager rollback "$id" >/dev/null || fail 'cannot restore application after service publication failure'
+  fi
+  fail 'service publication failed'
+fi
 printf '%s %s\n' "$id" "$result"

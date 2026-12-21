@@ -133,11 +133,22 @@ def import_factory_state():
     # already written files match the quiesced source byte for byte.
     source = var / 'factory'
     check(source)
-    if not source.is_dir():
-        return
     pair = ('factory.state.json', 'factory.state.wal.jsonl')
-    pending = config / '.importing-state'
+    # Keep the recovery marker in persistent App data. The Bundle removal path
+    # intentionally deletes config, so a config-side marker would be lost before
+    # the next migration attempt could replay the state pair.
+    pending = factory / '.importing-state'
+    legacy_pending = config / '.importing-state'
     check(pending)
+    check(legacy_pending)
+    if not source.is_dir():
+        if pending.exists() or legacy_pending.exists():
+            raise SystemExit('state import is pending but legacy source is unavailable')
+        return
+    if legacy_pending.exists() and not pending.exists():
+        publish(pending, legacy_pending.read_bytes())
+        legacy_pending.unlink()
+        sync_directory(config)
     for name in pair:
         for path in (source / name, factory / name):
             check(path)
@@ -161,7 +172,7 @@ def import_factory_state():
             migrate(source / name, factory / name)
         sync_directory(factory)
         pending.unlink()
-        sync_directory(config)
+        sync_directory(factory)
     for child in sorted(source.iterdir()):
         if child.name not in pair:
             migrate(child, factory / child.name)

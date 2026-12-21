@@ -94,7 +94,7 @@ def read_inventory():
         name, *fields = line.split('\t')
         validate_name(name)
         require(name not in records and len(fields) == 6 and all(x.isdecimal() for x in fields[:5])
-                and (re.fullmatch('[a-f0-9]{64}', fields[5]) or (compat and fields[5] == 'mask')),
+                and (re.fullmatch('[a-f0-9]{64}', fields[5]) or fields[5] == 'mask'),
                 'missing or invalid ownership evidence for ' + name)
         records[name] = fields
     return records
@@ -130,16 +130,85 @@ def stop(name, owned):
         require('UnitFileState=disabled' in state, 'unit still enabled: ' + name)
 
 
+def manifest_names():
+    manifest = root / 'Applications' / (app + '.app') / 'Contents' / 'Info.plist'
+    if not manifest.is_file() or manifest.is_symlink():
+        return set()
+    import plistlib
+    try:
+        data = plistlib.loads(manifest.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException) as error:
+        raise SystemExit(f'invalid installed manifest: {error}')
+    names = set()
+    for service in data.get('RongOSServices', []):
+        name = service.get('Name', service.get('name'))
+        require(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9._-]+', name),
+                'invalid installed service declaration')
+        names.add('rongos-app-' + app + '-' + name.replace('-', ':') + '.service')
+    return names
+
+
+def generated_names():
+    expected = manifest_names()
+    generated = root / 'etc/rongos/apps' / app / '.generated'
+    if not generated.is_dir() or generated.is_symlink():
+        require(not expected, 'missing generated service declarations')
+        return set()
+    names = set()
+    for path in generated.glob('*.service'):
+        require(re.fullmatch(r'[A-Za-z0-9._-]+\.service', path.name) and path.is_file()
+                and not path.is_symlink(), 'invalid generated declaration')
+        names.add('rongos-app-' + app + '-' + path.name.replace('-', ':'))
+    require(names == expected, 'generated declarations do not match installed manifest')
+    return names
+
+
+def registered_only():
+    require(re.fullmatch(r'/[a-zA-Z0-9_./-]+', manager), 'invalid manager path')
+    result = subprocess.run([manager, '--root', str(root), '--jsonl', 'info', app],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if result.returncode:
+        return False
+    try:
+        return json.loads(result.stdout).get('service_state') == 'registered'
+    except (TypeError, ValueError):
+        return False
+
+
+def preflight_current():
+    previous = read_inventory()
+    require(generated_names() <= previous.keys(), 'missing or incomplete service inventory')
+    return previous
+
+
+def preflight_incoming():
+    previous = preflight_current()
+    for service in args:
+        require(re.fullmatch(r'[A-Za-z0-9._-]+', service), 'invalid incoming service name')
+        name = 'rongos-app-' + app + '-' + service.replace('-', ':') + '.service'
+        validate_name(name)
+        current = identity(units / name)
+        if current is None:
+            continue
+        proof = previous.get(name)
+        if current != proof and not (current[-1] == 'mask' and app not in wrappers):
+            raise SystemExit('unowned unit collision: ' + name)
+
+
+def compatibility_declarations():
+    require(re.fullmatch(r'/[a-zA-Z0-9_./-]+', manager), 'invalid manager path')
+    templates = Path(__file__).parent / 'systemd'
+    return {name: (templates / name).read_bytes().replace(b'@RONGOS_APP_MANAGER@', manager.encode())
+            for name in wrappers.values()}
+
+
 def declarations():
     if command == 'remove':
         return {}
     if command == 'mask':
         return dict.fromkeys(wrappers.values())
-    require(re.fullmatch(r'/[a-zA-Z0-9_./-]+', manager), 'invalid manager path')
     if compat:
-        templates = Path(__file__).parent / 'systemd'
-        return {name: (templates / name).read_bytes().replace(b'@RONGOS_APP_MANAGER@', manager.encode())
-                for name in wrappers.values()}
+        return compatibility_declarations()
     generated = root / 'etc/rongos/apps' / app / '.generated'
     require(generated.is_dir() and not generated.is_symlink(), 'missing generated declarations')
     wrapper = wrappers.get(app)
@@ -158,6 +227,21 @@ def declarations():
 
 def plan():
     previous = read_inventory()
+    if command == 'remove' and compat and not os.path.lexists(inventory):
+        for name in wrappers.values():
+            pin = identity(units / (name + '.rongos-mask'))
+            if pin and pin[-1] == 'mask':
+                previous[name] = pin
+    if command == 'remove':
+        if compat:
+            observed = {name for name in wrappers.values()
+                        if os.path.lexists(units / name)
+                        and not (identity(units / name) or [])[-1:] == ['mask']}
+            require(observed <= previous.keys(), 'missing or incomplete compatibility inventory')
+        else:
+            if not registered_only():
+                expected = generated_names()
+                require(expected <= previous.keys(), 'missing or incomplete service inventory')
     desired = declarations()
     entries = []
     for name in sorted(previous.keys() | desired.keys()):
@@ -172,7 +256,9 @@ def plan():
             proof = None
         owned = old is not None and old == proof
         action = 'retire'
-        if name in desired:
+        if proof and proof[-1] == 'mask' and old == proof and not compat:
+            action = 'preserve'
+        if name in desired and action != 'preserve':
             action = 'publish'
             if old and old[-1] in ('link', 'mask') and not owned:
                 require(app not in wrappers and old[-1] == 'mask',
@@ -225,8 +311,8 @@ def remove_bundle():
         require(event.get('error_code') == 'unknown_app', 'cannot query application')
         return
     if event['service_state'] != 'registered':
-        require(inventory.is_file() or (root / 'etc/rongos/apps' / app / '.generated').is_dir(),
-                'missing service inventory')
+        require(inventory.is_file(), 'missing service inventory')
+        require(generated_names() <= read_inventory().keys(), 'missing or incomplete service inventory')
         subprocess.run(cli + ['disable', app], stdout=subprocess.DEVNULL, check=True)
     subprocess.run(cli + ['remove', app], stdout=subprocess.DEVNULL, check=True)
 
@@ -237,7 +323,9 @@ def apply_entry(entry, stage, masking):
     old, new, proof = entry['old'], entry['staged'], entry['proof']
     current = identity(dest)
     if entry['action'] == 'preserve':
-        return proof
+        return proof or old
+    if current is not None and current != old and current != new:
+        return None  # administrator replacement after the journal was written
     if entry['action'] == 'retire' and old != proof:
         return None  # administrator replacement
     # Move the old inode aside and verify it before disposal. link() publishes
@@ -268,6 +356,35 @@ def apply_entry(entry, stage, masking):
     sync(stage)
     sync(units)
     return new
+
+
+def reconcile_replay_entries(tx, stage):
+    changed = False
+    for entry in tx['entries']:
+        name = entry['unit']
+        destination = units / name
+        if entry['phase'] == 'published':
+            expected = entry.get('result')
+            current = identity(destination)
+            if entry['action'] == 'publish' and expected and current is None:
+                entry['result'] = apply_entry(entry, stage, tx['operation'] == 'mask')
+                changed = True
+            elif expected and current != expected:
+                # Keep the pre-publication identity as evidence that this name
+                # was published. A later uninstall will verify the live unit is
+                # inactive and disabled, then preserve the administrator's
+                # replacement instead of losing the ownership record entirely.
+                entry['result'] = entry.get('proof') or expected
+                changed = True
+        elif entry['phase'] == 'retired' and entry['action'] == 'retire':
+            current = identity(destination)
+            if current == entry.get('proof'):
+                stop(name, True)
+                require(identity(destination) == current, 'unit changed while replaying retirement: ' + name)
+                destination.unlink()
+                sync(units)
+                changed = True
+    return changed
 
 
 def finish(tx):
@@ -302,6 +419,8 @@ def finish(tx):
         tx['phase'] = 'publishing'
         persist(tx)
     if tx['phase'] == 'publishing':
+        if reconcile_replay_entries(tx, stage):
+            persist(tx)
         for e in entries:
             if e['phase'] == 'intended':
                 e['result'] = apply_entry(e, stage, masking)
@@ -336,8 +455,9 @@ def finish(tx):
                     actual = identity(path)
                     # The staged file can still alias a published unit edited
                     # during a failed reload. Release only our private link.
-                    alias = (not suffix and actual[:2] == expected[:2] and
-                             actual == identity(units / e['unit']))
+                    live = identity(units / e['unit'])
+                    alias = (not suffix and live is not None and
+                             actual is not None and actual[:2] == live[:2])
                     require(actual == expected or alias, 'changed publication artifact')
                     path.unlink()
         stage.rmdir()
@@ -354,12 +474,35 @@ def main():
     pending = state_file(journal)
     if pending is not None:
         finish(json.loads(pending))
-    if command != 'replay':
-        if command == 'remove' and compat and not os.path.lexists(inventory):
+    if command == 'preflight':
+        preflight_current()
+        return
+    if command == 'preflight-incoming':
+        preflight_incoming()
+        return
+    if command == 'remove' and compat and not os.path.lexists(inventory):
+        if not any(os.path.lexists(units / (name + '.rongos-mask')) for name in wrappers.values()):
+            for name in wrappers.values():
+                path = units / name
+                if not os.path.lexists(path) or (identity(path) or [])[-1:] == ['mask']:
+                    continue
+                state = inspect(name)
+                require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
+                        'unverified administrator replacement: ' + name)
+                if path.is_file() and path.read_bytes() == compatibility_declarations()[name]:
+                    path.unlink()
+            sync(units)
             return
+    if command != 'replay':
         tx = plan()
         persist(tx)
         finish(tx)
+        if command == 'remove' and compat:
+            for name in wrappers.values():
+                pin = units / (name + '.rongos-mask')
+                if os.path.lexists(pin):
+                    pin.unlink()
+            sync(units)
 
 
 try:

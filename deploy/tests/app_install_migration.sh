@@ -162,7 +162,8 @@ PY
   test "$status" = 75
   test -s "$journal"
   test -s "$exact"
-  "$repo/deploy/install-app.sh" "$bundle"
+  RONGOS_APP_ROOT="$root" RONGOS_APP_SYSTEMCTL="$RONGOS_APP_SYSTEMCTL" RONGOS_APP_BIN="$RONGOS_APP_BIN" \
+    bash -c 'source "$1/deploy/app-common.sh"; publication_replay "$2"' _ "$repo" "$id"
   test ! -e "$journal"
   cp "$inventory" "$work/before"
   if FAIL=reload "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
@@ -213,11 +214,35 @@ PY
   manager disable "$id"
   manifest 1.4.0 bundle_integrity
   install_fixture
+  cp "$inventory" "$work/inventory-backup"
+  : > "$inventory"
+  manifest 1.5.0 bundle_integrity
+  if install_fixture; then exit 1; fi
+  manager info "$id" | grep -Fq '1.4.0 ok'
+  cp "$work/inventory-backup" "$inventory"
+  manifest 1.4.0 bundle_integrity
+  install_fixture
+  ACTIVE=active ENABLED=enabled
+  : > "$inventory"
+  if "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
+  test -e "$root/Applications/$id.app"
+  test -s "$exact"
+  cp "$work/inventory-backup" "$inventory"
+  unset ACTIVE ENABLED
   printf other > "$collision"
   if RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
   test ! -e "$HOST_TRACE"
   test -s "$exact"
   test -d "$root/Applications/$id.app"
+  mv "$exact" "$work/pre-upgrade-unit"
+  printf admin > "$exact"
+  manifest 1.5.0 bundle_integrity
+  if install_fixture; then exit 1; fi
+  manager info "$id" | grep -Fq '1.4.0 ok'
+  test "$(<"$exact")" = admin
+  rm "$exact"
+  manifest 1.4.0 bundle_integrity
+  install_fixture
   mkdir -p "$root/run/rongos/apps/$id"
   ln -s "$VAR/apps/$id/keep" "$root/run/rongos/apps/$id/linked"
   if FAIL=reload "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
@@ -234,8 +259,10 @@ PY
   printf admin > "$exact"
   if install_fixture; then exit 1; fi
   test "$(<"$exact")" = admin
-  RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/uninstall-app.sh" "$id"
+  if RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
   test "$(<"$exact")" = admin
+  test -e "$root/Applications/$id.app"
+  manager remove "$id"
   test ! -e "$root/Applications/$id.app"
   rm "$exact"
   if FAIL=reload "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
@@ -299,4 +326,36 @@ test ! -L "$SYSTEMD_DIR/rongos-toolsvc.service"
 test -L "$SYSTEMD_DIR/rongos-factoryd.service"
 test ! -e "$compat"
 test "$(<"$fac/factory.state.json")" = managed-state
+replay_id=org.example.shell-replay
+mkdir -p "$ETC/apps/$replay_id/.generated"
+printf '[Service]\n' > "$ETC/apps/$replay_id/.generated/worker.service"
+replay_journal=$VAR/apps/.publication-transactions/$replay_id.jsonl
+if RONGOS_APP_ROOT="$root" RONGOS_APP_SYSTEMCTL="$RONGOS_APP_SYSTEMCTL" RONGOS_APP_BIN="$RONGOS_APP_BIN" FAIL=reload \
+    bash -c 'source "$1/deploy/app-common.sh"; publication publish "$2" deadbeef' _ "$repo" "$replay_id"; then exit 1; fi
+test -s "$replay_journal"
+RONGOS_APP_ROOT="$root" RONGOS_APP_SYSTEMCTL="$RONGOS_APP_SYSTEMCTL" RONGOS_APP_BIN="$RONGOS_APP_BIN" \
+  bash -c 'source "$1/deploy/app-common.sh"; publication_replay "$2"' _ "$repo" "$replay_id"
+test ! -e "$replay_journal"
+stale_id=org.example.stale-publication
+mkdir -p "$ETC/apps/$stale_id/.generated"
+printf '[Service]\n' > "$ETC/apps/$stale_id/.generated/worker.service"
+stale_journal=$VAR/apps/.publication-transactions/$stale_id.jsonl
+stale_inventory=$VAR/apps/.published-units/$stale_id
+if RONGOS_APP_ROOT="$root" RONGOS_APP_SYSTEMCTL="$RONGOS_APP_SYSTEMCTL" RONGOS_APP_BIN="$RONGOS_APP_BIN" FAIL=reload \
+    bash -c 'source "$1/deploy/app-common.sh"; publication publish "$2" deadbeef' _ "$repo" "$stale_id"; then exit 1; fi
+stale_unit=$SYSTEMD_DIR/rongos-app-$stale_id-worker.service
+printf edited > "$stale_unit"
+RONGOS_APP_ROOT="$root" RONGOS_APP_SYSTEMCTL="$RONGOS_APP_SYSTEMCTL" RONGOS_APP_BIN="$RONGOS_APP_BIN" \
+  bash -c 'source "$1/deploy/app-common.sh"; publication_replay "$2"' _ "$repo" "$stale_id"
+test ! -e "$stale_journal"
+test -s "$stale_inventory"
+missing_id=org.example.missing-inventory
+mkdir -p "$ETC/apps/$missing_id/.generated"
+printf '[Service]\n' > "$ETC/apps/$missing_id/.generated/worker.service"
+missing_manager=$work/missing-manager
+printf '%s\n' '#!/bin/sh' 'case "$*" in *--jsonl*info*) printf '\''{"service_state":"installed"}\n'\''; exit 0;; esac' 'touch "'"$work"'/manager-called"' > "$missing_manager"
+chmod +x "$missing_manager"
+if python3 -I "$repo/deploy/publish-units.py" "$root" "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR" \
+    0 "$RONGOS_APP_SYSTEMCTL" "$missing_manager" remove "$missing_id"; then exit 1; fi
+test ! -e "$work/manager-called"
 printf 'app install migration passed\n'

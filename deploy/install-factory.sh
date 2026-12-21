@@ -63,6 +63,8 @@ fi
 if [[ ${1:-} == --uninstall ]]; then
   [[ $# == 1 ]] || fail 'usage: install-factory.sh --uninstall'
   publication remove .compatibility
+  rm -f "$SYSTEMD_DIR/rongos-factoryd.service.rongos-mask" \
+    "$SYSTEMD_DIR/rongos-toolsvc.service.rongos-mask"
   for id in org.rongos.factory org.rongos.toolsvc; do
     RONGOS_APP_ROOT="$APP_ROOT" RONGOS_APP_BIN="$APP_MANAGER" SYSTEMD_DIR="$SYSTEMD_DIR" \
       "$ROOT/deploy/uninstall-app.sh" "$id" >/dev/null
