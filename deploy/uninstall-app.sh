@@ -51,18 +51,47 @@ if [ ! -x "$APP_MANAGER" ]; then
   exit 1
 fi
 
-# A regular uninstall never removes the persistent data root. Only unit files
-# created by install-app.sh for this App ID are considered for service cleanup.
+# A regular uninstall never removes the persistent data root. Read the exact
+# service declarations from the manager-owned generated directory. This avoids
+# a prefix glob deleting another App ID's unit.
+GENERATED="$APP_ROOT/etc/rongos/apps/$APP_ID/.generated"
+if [ ! -d "$GENERATED" ]; then
+  printf 'error: generated service declarations are missing for %s\n' "$APP_ID" >&2
+  exit 1
+fi
 shopt -s nullglob
-units=("$SYSTEMD_DIR/rongos-app-$APP_ID-"*.service)
+units=("$GENERATED"/*.service)
 shopt -u nullglob
 if [ "${#units[@]}" -gt 0 ]; then
   for unit in "${units[@]}"; do
-    service="$(basename "$unit")"
-    if [ "$SKIP_SYSTEMD" != 1 ] && command -v systemctl >/dev/null 2>&1; then
-      systemctl disable --now "$service" >/dev/null 2>&1 || true
+    name="$(basename "$unit")"
+    service="${name%.service}"
+    case "$name" in
+      *.service) ;;
+      *) printf 'error: unsafe generated service declaration: %s\n' "$name" >&2; exit 1 ;;
+    esac
+    case "$service" in
+      ''|*[!A-Za-z0-9._-]*)
+        printf 'error: unsafe generated service name: %s\n' "$service" >&2
+        exit 1
+        ;;
+    esac
+    installed="$SYSTEMD_DIR/rongos-app-$APP_ID-$service.service"
+    if [ -e "$installed" ]; then
+      if [ "$SKIP_SYSTEMD" != 1 ] && command -v systemctl >/dev/null 2>&1; then
+        if ! systemctl disable --now "$(basename "$installed")" >/dev/null 2>&1; then
+          listing="$(systemctl list-unit-files --no-legend "$(basename "$installed")" 2>/dev/null)" || {
+            printf 'error: unable to determine state of active service %s\n' "$installed" >&2
+            exit 1
+          }
+          if [ -n "$listing" ]; then
+            printf 'error: refusing to remove active service %s\n' "$installed" >&2
+            exit 1
+          fi
+        fi
+      fi
+      rm -f "$installed"
     fi
-    rm -f "$unit"
   done
 fi
 if [ "$SKIP_SYSTEMD" != 1 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then

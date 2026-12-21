@@ -22,7 +22,7 @@
     <dict><key>name</key><string>filesystem.read</string><key>authorization</key><string>read_only</string></dict>
     <dict><key>name</key><string>shared.assets.read</string><key>authorization</key><string>read_only</string></dict>
     <dict><key>name</key><string>tool.proxy</string><key>authorization</key><string>gateway_only</string></dict>
-    <dict><key>name</key><string>network.gateway</string><key>authorization</key><string>gateway_only</string></dict>
+    <dict><key>name</key><string>network.external</string><key>authorization</key><string>admin_approval</string></dict>
   </array>
   <key>RongOSServices</key>
   <array>

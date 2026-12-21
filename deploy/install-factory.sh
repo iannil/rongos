@@ -39,6 +39,39 @@ cleanup() {
 }
 trap cleanup EXIT
 
+migrate_legacy_data() {
+  FACTORY_DATA="$APP_ROOT/var/lib/rongos/apps/org.rongos.factory"
+  TOOLS_DATA="$FACTORY_DATA/tools.d"
+  TOOL_DATA="$APP_ROOT/var/lib/rongos/apps/org.rongos.toolsvc"
+  TOKEN="$TOOL_DATA/toolsvc.token"
+  mkdir -p "$TOOLS_DATA" "$TOOL_DATA/knowledge"
+  marker="$TOOL_DATA/.legacy-data-migrated"
+  if [ ! -e "$marker" ]; then
+    if [ -f "$ETC/toolsvc.token" ] && [ ! -e "$TOKEN" ]; then
+      install -m600 "$ETC/toolsvc.token" "$TOKEN"
+    fi
+    if [ -d "$VAR/shared/kb" ]; then
+      cp -a "$VAR/shared/kb/." "$TOOL_DATA/knowledge/"
+    fi
+    : > "$marker"
+    chmod 0600 "$marker"
+  fi
+  for manifest in "$TOOLS_DATA"/*.toml; do
+    [ -f "$manifest" ] || continue
+    migrated="${manifest}.migration.$$"
+    sed 's|/etc/rongos/toolsvc.token|/var/lib/rongos/apps/org.rongos.toolsvc/toolsvc.token|g' \
+      "$manifest" > "$migrated"
+    chmod 0644 "$migrated"
+    mv -f "$migrated" "$manifest"
+  done
+}
+
+if [ "${1:-}" = "--migrate-legacy" ]; then
+  [ "$#" -eq 1 ] || { printf 'usage: %s --migrate-legacy\n' "$0" >&2; exit 2; }
+  migrate_legacy_data
+  exit 0
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
   printf 'error: please run install-factory.sh as root or with sudo\n' >&2
   exit 1
@@ -168,6 +201,7 @@ for manifest in "$ROOT"/deploy/tools.d/*.toml; do
   mkdir -p "$TOOLS_DATA"
   install -m644 "$manifest" "$TOOLS_DATA/$(basename "$manifest")"
 done
+migrate_legacy_data
 cat > "$FACTORY_CONFIG/service.env" <<EOF
 RONGOS_FACTORY_STATE=/var/lib/rongos/apps/org.rongos.factory/factory.state.json
 RONGOS_FACTORY_ACTORS=/var/lib/rongos/apps/org.rongos.factory/actors.toml

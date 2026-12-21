@@ -84,22 +84,27 @@ run_manager install "$APP_ID" >/dev/null
 # This step never enables a unit or executes an application payload.
 GENERATED="$APP_ROOT/etc/rongos/apps/$APP_ID/.generated"
 if [ -d "$GENERATED" ]; then
-  while IFS= read -r -d '' unit; do
-    name="$(basename "$unit")"
-    case "$name" in
-      *.service) ;;
-      *) printf 'error: unexpected generated service name: %s\n' "$name" >&2; exit 1 ;;
-    esac
-    service="${name%.service}"
-    case "$service" in
-      ''|*[!A-Za-z0-9._-]*)
-        printf 'error: unsafe generated service name: %s\n' "$service" >&2
-        exit 1
-        ;;
-    esac
-    mkdir -p "$SYSTEMD_DIR"
-    install -m644 "$unit" "$SYSTEMD_DIR/rongos-app-$APP_ID-$service.service"
-  done < <(find "$GENERATED" -maxdepth 1 -type f -name '*.service' -print | LC_ALL=C sort)
+  shopt -s nullglob
+  generated_units=("$GENERATED"/*.service)
+  shopt -u nullglob
+  if [ "${#generated_units[@]}" -gt 0 ]; then
+    for unit in "${generated_units[@]}"; do
+      name="$(basename "$unit")"
+      case "$name" in
+        *.service) ;;
+        *) printf 'error: unexpected generated service name: %s\n' "$name" >&2; exit 1 ;;
+      esac
+      service="${name%.service}"
+      case "$service" in
+        ''|*[!A-Za-z0-9._-]*)
+          printf 'error: unsafe generated service name: %s\n' "$service" >&2
+          exit 1
+          ;;
+      esac
+      mkdir -p "$SYSTEMD_DIR"
+      install -m644 "$unit" "$SYSTEMD_DIR/rongos-app-$APP_ID-$service.service"
+    done
+  fi
 fi
 if [ "$SKIP_SYSTEMD" != 1 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   systemctl daemon-reload </dev/null || printf 'warning: systemctl daemon-reload failed, run it manually\n' >&2

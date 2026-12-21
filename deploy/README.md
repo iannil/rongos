@@ -41,7 +41,7 @@ sudo ./deploy/install-app.sh ./factory.app
 sudo ./deploy/uninstall-app.sh org.rongos.factory
 ```
 
-`install-factory.sh` 是旧版系统安装入口的兼容包装器。它现在组装并注册 `factory.app` 与 `toolsvc.app`，保留 `factoryd`、`toolsvc` 的旧 systemd 名称作为受控兼容单元，不再把应用二进制直接复制到通用系统路径。`agentd`、`gateway` 和 `llama-server` 仍由 `install-host.sh` 和系统包管理。
+`install-factory.sh` 是旧版系统安装入口的兼容包装器。它现在组装并注册 `factory.app` 与 `toolsvc.app`，保留 `factoryd`、`toolsvc` 的旧 systemd 名称作为受控兼容单元，不再把应用二进制直接复制到通用系统路径。首次迁移会把旧的 `/etc/rongos/toolsvc.token` 和 `/var/lib/rongos/shared/kb` 复制到 Bundle 管理的应用目录，并把已安装工具清单改写为新的令牌路径。`agentd`、`gateway` 和 `llama-server` 仍由 `install-host.sh` 和系统包管理。
 
 安装后服务**不自动启动**（`rongos-llama.service` 是例外：它随包启用，没有模型时空转，见下节）。没有外网 key 也能启动，只是外网 LLM 调用不可用（网关会打一行警告）；放好密钥再启动：
 
