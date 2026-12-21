@@ -174,7 +174,7 @@ assert_rejected build_app --app factory --output "$work_root/output/hook.app" --
 test ! -e "$work_root/output/hook.app"
 
 old_digest=$(shasum -a 256 "$work_root/output/factory.app/Contents/MacOS/factoryd" | cut -d ' ' -f 1)
-assert_rejected build_app \
+build_app \
     --app factory \
     --output "$work_root/output/factory.app" \
     --manifest "$repo_root/apps/factory/Contents/Info.plist" \
@@ -185,6 +185,59 @@ assert_rejected build_app \
     --resource "$repo_root/apps/factory/README.md"
 test -d "$work_root/output/factory.app"
 test "$(shasum -a 256 "$work_root/output/factory.app/Contents/MacOS/factoryd" | cut -d ' ' -f 1)" = "$old_digest"
+
+make APP_BUILD_DIR="$work_root/make-output" APP=portal ARCH="$smoke_arch" VERSION=9.8.7 app-bundle >/dev/null
+make_digest=$(shasum -a 256 "$work_root/make-output/portal.app/Contents/MacOS/portal" | cut -d ' ' -f 1)
+make APP_BUILD_DIR="$work_root/make-output" APP=portal ARCH="$smoke_arch" VERSION=9.8.7 app-bundle >/dev/null
+test "$(shasum -a 256 "$work_root/make-output/portal.app/Contents/MacOS/portal" | cut -d ' ' -f 1)" = "$make_digest"
+make APP_BUILD_DIR="$work_root/make-image-output" APP=portal ARCH="$smoke_arch" VERSION=9.8.7 app-image >/dev/null
+rapp_digest=$(shasum -a 256 "$work_root/make-image-output/portal.rapp" | cut -d ' ' -f 1)
+make APP_BUILD_DIR="$work_root/make-image-output" APP=portal ARCH="$smoke_arch" VERSION=9.8.7 app-image >/dev/null
+test "$(shasum -a 256 "$work_root/make-image-output/portal.rapp" | cut -d ' ' -f 1)" = "$rapp_digest"
+
+mv_wrapper="$work_root/mv-wrapper"
+mkdir -p "$mv_wrapper"
+cat >"$mv_wrapper/mv" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+count_file=${RONGOS_MV_COUNT:?}
+count=0
+if [[ -f $count_file ]]; then
+    count=$(cat "$count_file")
+fi
+count=$((count + 1))
+printf '%s\n' "$count" >"$count_file"
+if [[ $count -eq 2 ]]; then
+    exit 42
+fi
+exec /bin/mv "$@"
+EOF
+chmod 0755 "$mv_wrapper/mv"
+printf '%s\n' 0 >"$work_root/mv-count"
+assert_rejected env PATH="$mv_wrapper:$PATH" RONGOS_MV_COUNT="$work_root/mv-count" "$repo_root/packaging/build-rongos-app.sh" \
+    --app factory \
+    --output "$work_root/output/factory.app" \
+    --manifest "$repo_root/apps/factory/Contents/Info.plist" \
+    --version 9.8.7 \
+    --architecture "$smoke_arch" \
+    --binary "$work_root/bin/factoryd" \
+    --binary "$work_root/bin/factoryctl" \
+    --resource "$repo_root/apps/factory/README.md"
+test -d "$work_root/output/factory.app"
+test "$(shasum -a 256 "$work_root/output/factory.app/Contents/MacOS/factoryd" | cut -d ' ' -f 1)" = "$old_digest"
+stale_backup="$work_root/output/factory.app.previous.crash"
+mv "$work_root/output/factory.app" "$stale_backup"
+build_app \
+    --app factory \
+    --output "$work_root/output/factory.app" \
+    --manifest "$repo_root/apps/factory/Contents/Info.plist" \
+    --version 9.8.7 \
+    --architecture "$smoke_arch" \
+    --binary "$work_root/bin/factoryd" \
+    --binary "$work_root/bin/factoryctl" \
+    --resource "$repo_root/apps/factory/README.md"
+test -d "$work_root/output/factory.app"
+test ! -e "$stale_backup"
 
 mkdir -p "$work_root/alternate"
 cp -a "$work_root/output/factory.app" "$work_root/alternate/factory.app"

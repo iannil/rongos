@@ -141,6 +141,24 @@ if [[ -L $output ]]; then
     exit 2
 fi
 
+recover_backup() {
+    local backups=()
+    shopt -s nullglob
+    backups=("$output".previous.*)
+    shopt -u nullglob
+    if [[ ! -e $output && ! -L $output ]]; then
+        if [[ ${#backups[@]} -eq 1 ]]; then
+            mv "${backups[0]}" "$output"
+        elif [[ ${#backups[@]} -gt 1 ]]; then
+            printf 'multiple stale Bundle backups require manual recovery: %s\n' "$output" >&2
+            exit 1
+        fi
+    elif [[ ${#backups[@]} -gt 0 ]]; then
+        rm -rf "${backups[@]}"
+    fi
+}
+recover_backup
+
 tmp_dir=$(mktemp -d "$output_parent/.${app}.app.tmp.XXXXXX")
 cleanup() {
     rm -rf "$tmp_dir"
@@ -349,17 +367,31 @@ for path in sorted(stage.rglob("*")):
             os.chmod(path, 0o644)
 PY
 
+backup=""
+restore_output() {
+    local status=$?
+    trap - EXIT
+    rm -rf "$tmp_dir"
+    if [[ -n $backup && ! -e $output && -e $backup ]]; then
+        mv "$backup" "$output" || status=1
+    fi
+    exit "$status"
+}
+trap restore_output EXIT
 if [[ -e $output || -L $output ]]; then
-    printf 'refusing to replace existing Bundle destination: %s\n' "$output" >&2
-    exit 2
+    backup="$output.previous.$$"
+    [[ ! -e $backup && ! -L $backup ]] || { printf 'Bundle backup already exists: %s\n' "$backup" >&2; exit 1; }
+    if ! mv "$output" "$backup"; then
+        printf 'unable to stage existing Bundle for replacement: %s\n' "$output" >&2
+        exit 1
+    fi
 fi
-if ! mv -n "$tmp_dir" "$output"; then
+if ! mv "$tmp_dir" "$output"; then
     printf 'unable to publish Bundle atomically: %s\n' "$output" >&2
     exit 1
 fi
-if [[ -e $tmp_dir ]]; then
-    printf 'Bundle destination appeared during publication: %s\n' "$output" >&2
-    exit 1
+if [[ -n $backup ]]; then
+    rm -rf "$backup"
 fi
 trap - EXIT
 printf '%s\n' "$output"
