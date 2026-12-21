@@ -374,8 +374,6 @@ def apply_entry(entry, stage, masking):
         sync(units)
         return None
     if current is not None and current != old and current != new:
-        if entry['action'] == 'publish' and current[2:] == new[2:]:
-            return current
         return None  # administrator replacement after the journal was written
     if entry['action'] == 'retire' and old != proof:
         return None  # administrator replacement
@@ -397,14 +395,7 @@ def apply_entry(entry, stage, masking):
                 if not os.path.lexists(backup):
                     os.link(saved, backup)
                 require(identity(backup) == old, 'legacy backup changed')
-            if masking:
-                os.link(source, dest, follow_symlinks=False)
-            else:
-                data = source.read_bytes()
-                with dest.open('xb') as published:
-                    published.write(data)
-                    published.flush()
-                    os.fsync(published.fileno())
+            os.link(source, dest, follow_symlinks=False)
     actual = identity(dest)
     require(actual is not None and actual[2:] == new[2:], 'unexpected publication destination: ' + name)
     if masking:
@@ -414,7 +405,7 @@ def apply_entry(entry, stage, masking):
         require(identity(pin) == new, 'mask pin changed: ' + name)
     sync(stage)
     sync(units)
-    return new
+    return actual
 
 
 def reconcile_replay_entries(tx, stage):

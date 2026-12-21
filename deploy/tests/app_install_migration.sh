@@ -153,20 +153,12 @@ if [[ $(uname -s) == Linux && $EUID == 0 ]]; then
 import os, runpy, sys
 from pathlib import Path
 units = Path(sys.argv[3])
-original = Path.open
-class Interrupt:
-    def __init__(self, file): self.file = file
-    def __enter__(self): return self.file.__enter__()
-    def __exit__(self, *args):
-        result = self.file.__exit__(*args)
+link = os.link
+def interrupt(source, destination, *args, **kwargs):
+    link(source, destination, *args, **kwargs)
+    if Path(destination).parent == units and Path(destination).name.endswith('.service'):
         os._exit(75)
-        return result
-def open_interrupt(self, *args, **kwargs):
-    file = original(self, *args, **kwargs)
-    if self.parent == units and self.name.endswith('.service'):
-        return Interrupt(file)
-    return file
-Path.open = open_interrupt
+os.link = interrupt
 sys.argv.pop(0)
 runpy.run_path(sys.argv[0])
 PY
