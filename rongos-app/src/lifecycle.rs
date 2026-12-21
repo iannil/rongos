@@ -1184,6 +1184,9 @@ impl Lifecycle {
         sync_directory(&self.root.join("Applications/.rongos-versions"))?;
         sync_directory(&self.root.join("Applications"))?;
         let version = verified.manifest.version.clone();
+        if old.version != version && old.version.eq_ignore_ascii_case(&version) {
+            return Err(config_error("version collides on case-insensitive filesystem"));
+        }
         let archive = versions.join(format!("{version}.app"));
         if versions.is_dir() {
             for entry in fs::read_dir(&versions).map_err(|source| AppError::io(&versions, source))? {
@@ -1768,6 +1771,15 @@ impl Lifecycle {
                 if journal_state.local_staging {
                     cleanup_local_removal(&paths)?;
                 }
+                for child in fs::read_dir(&path).map_err(|source| AppError::io(&path, source))? {
+                    let child = child.map_err(|source| AppError::io(&path, source))?;
+                    if child.file_name() != "record.json" {
+                        remove_path(&child.path())?;
+                    }
+                }
+                sync_directory(&path)?;
+                remove_path(&journal)?;
+                sync_directory(&path)?;
                 remove_path(&path)?;
                 sync_directory(&applications)?;
                 recovered = true;

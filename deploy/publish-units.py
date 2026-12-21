@@ -181,6 +181,16 @@ def preflight_current():
     return previous
 
 
+def preflight_fresh():
+    for service in args:
+        require(re.fullmatch(r'[A-Za-z0-9._-]+', service), 'invalid incoming service name')
+        name = 'rongos-app-' + app + '-' + service.replace('-', ':') + '.service'
+        validate_name(name)
+        current = identity(units / name)
+        if current is not None and current[-1] != 'mask':
+            raise SystemExit('unowned unit collision: ' + name)
+
+
 def preflight_incoming():
     previous = preflight_current()
     incoming = set()
@@ -588,6 +598,9 @@ def main():
         return
     if command == 'preflight-incoming':
         preflight_incoming()
+        return
+    if command == 'preflight-fresh':
+        preflight_fresh()
         return
     if command == 'remove' and compat and not os.path.lexists(inventory):
         require(skip == '0' and runtime.is_dir(), 'cannot verify compatibility service state')

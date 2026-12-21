@@ -58,6 +58,21 @@ PY
     result=configured
   fi
 else
+  incoming_services_file=$(mktemp "${TMPDIR:-/tmp}/rongos-services.XXXXXX")
+  python3 -I - "$bundle/Contents/Info.plist" > "$incoming_services_file" <<'PY'
+import plistlib, sys
+manifest = plistlib.loads(open(sys.argv[1], 'rb').read())
+for service in manifest.get('RongOSServices', []):
+    print(service.get('Name', service.get('name')))
+PY
+  incoming_services=()
+  while IFS= read -r service; do incoming_services+=("$service"); done < "$incoming_services_file"
+  rm -f "$incoming_services_file"
+  if ((${#incoming_services[@]})); then
+    publication preflight-fresh "$id" "${incoming_services[@]}"
+  else
+    publication preflight-fresh "$id"
+  fi
   manager register "$bundle" >/dev/null
   manager verify "$id" >/dev/null
   manager install "$id" >/dev/null
