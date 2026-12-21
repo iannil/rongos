@@ -3,6 +3,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/app-common.sh"
 [[ $# == 1 && $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9._-]*$ && $1 != *. ]] || fail 'usage: uninstall-app.sh APP_ID'
 id=$1
+publication_replay "$id"
 present=0
 if registered "$id"; then present=1; fi
 if (( !present )) && [[ ! -e $VAR/apps/.published-units/$id ]]; then

@@ -78,6 +78,15 @@ fd=os.open(os.path.dirname(out),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW); os.fs
 PY
 }
 publication_clear() { rm -f "$(publication_path "$1")"; }
+publication_replay() {
+  local app=$1 log=$(publication_path "$1") line destination
+  [[ -f $log ]] || return 0
+  while IFS= read -r line; do
+    destination=$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1]).get("destination", ""))' "$line")
+    destination=${destination%%$'\t'*}
+    [[ -z $destination || -e $destination || -L $destination ]] || fail "pending publication destination disappeared: $destination"
+  done < "$log"
+}
 
 
 # Stored separately from both manager-removed config and service-writable data.
@@ -149,6 +158,7 @@ stop_units() {
   [[ $SKIP_SYSTEMD == 0 && -d $SYSTEMD_RUNTIME_DIR ]] || fail 'cannot verify service state without systemd'
   local unit state
   for unit in "$@"; do
+    unit=${unit%%$'\t'*}
     if [[ -L $SYSTEMD_DIR/$unit ]]; then
       # Never disable an administrator's link or operate on its target.
       state=$(app_systemctl show -p LoadState -p ActiveState -p UnitFileState "$unit") || fail "cannot verify $unit"

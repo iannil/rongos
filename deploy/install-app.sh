@@ -5,6 +5,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/app-common.sh"
 [[ $# == 1 && $1 == *.app && -d $1 && ! -L $1 ]] || fail 'usage: install-app.sh PATH.app'
 bundle=$1
 [[ $bundle == /* ]] || bundle=$PWD/$bundle
+publication_replay "$(basename "$bundle" .app)" || true
 case $(uname -m) in
   x86_64|amd64|arm64|aarch64) ;;
   *) fail 'unsupported host architecture' ;;
@@ -54,6 +55,7 @@ pending="$(publication_path "$id")"
 publication_event "$id" planned "" "$SYSTEMD_DIR"
 if (( ${#previous[@]} )); then
   while IFS= read -r name; do
+    name=${name%%$'\t'*}
     if ! printf '%s\n' ${current[@]+"${current[@]}"} | grep -Fxq "$name"; then
       stop_units "$name"
       remove_published_unit "$name"
