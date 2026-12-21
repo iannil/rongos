@@ -26,18 +26,25 @@ if [ "$1" = upgrade ]; then
       continue
     fi
     fragment=$(printf '%s\n' "$state" | sed -n 's/^FragmentPath=//p')
+    legacy_unit=0
     if printf '%s\n' "$state" | grep -Fxq LoadState=loaded &&
        [ -n "$fragment" ] && [ -f "$fragment" ] &&
        ! grep -Fxq 'ExecStart=/bin/true' "$fragment"; then
       case "$unit" in
-        rongos-factoryd.service) legacy_hash=77b50ba05ae66bbf7564db43045893d4e43ccc1c1a0e4a03d824e59e1dfba2e4 ;;
+        rongos-factoryd.service) legacy_hash=77b50ba05ae66bbf7564db43045893d4e43ccc1c0e4a03d824e59e1dfba2e4 ;;
         rongos-toolsvc.service) legacy_hash=b1657dad40f1905d6eb38e98800f9868a142fa5b45db4af3095fe5e825f85e96 ;;
       esac
-      [ "$(sha256sum "$fragment" | awk '{print $1}')" = "$legacy_hash" ] || continue
+      if [ "$(sha256sum "$fragment" | awk '{print $1}')" = "$legacy_hash" ]; then
+        legacy_unit=1
+      fi
     fi
     if printf '%s\n' "$state" | grep -Fxq LoadState=loaded &&
-       [ -n "$fragment" ] && [ -f "$fragment" ] &&
-       grep -Fxq 'ExecStart=/bin/true' "$fragment"; then
+       [ "$legacy_unit" -eq 0 ] &&
+       ! printf '%s\n' "$state" | grep -Fxq ActiveState=inactive; then
+      fail "$unit is active but is not a recognized legacy unit"
+    fi
+    if printf '%s\n' "$state" | grep -Fxq LoadState=loaded &&
+       [ "$legacy_unit" -eq 0 ]; then
       continue
     fi
     if printf '%s\n' "$state" | grep -Fxq LoadState=masked; then

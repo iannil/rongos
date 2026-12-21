@@ -196,6 +196,7 @@ def preflight_incoming():
         if current != proof and not (current[-1] == 'mask' and app not in wrappers):
             raise SystemExit('unowned unit collision: ' + name)
     retiring = set(previous) - incoming
+    require((skip != '0' or runtime.is_dir()), 'publication requires systemd')
     require(not retiring or (skip == '0' and runtime.is_dir()),
             'service retirement requires systemd')
 
@@ -232,10 +233,10 @@ def declarations():
 
 def plan():
     previous = read_inventory()
-    if command == 'remove' and compat and not os.path.lexists(inventory):
+    if command == 'remove' and compat:
         for name in wrappers.values():
             pin = identity(units / (name + '.rongos-mask'))
-            if pin and pin[-1] == 'mask':
+            if pin and pin[-1] == 'mask' and name not in previous:
                 previous[name] = pin
     if command == 'remove':
         if compat:
@@ -329,6 +330,12 @@ def apply_entry(entry, stage, masking):
     current = identity(dest)
     if entry['action'] == 'preserve':
         return proof or old
+    if entry['action'] == 'retire' and proof is not None and current == proof:
+        stop(name, True)
+        require(identity(dest) == current, 'unit changed while replaying retirement: ' + name)
+        dest.unlink()
+        sync(units)
+        return None
     if current is not None and current != old and current != new:
         return None  # administrator replacement after the journal was written
     if entry['action'] == 'retire' and old != proof:
