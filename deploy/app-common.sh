@@ -60,6 +60,25 @@ registered() {
 
 # ':' cannot occur in an ID. Reserve '-' for the ID/service separator.
 unit_name() { printf 'rongos-app-%s-%s' "$1" "${2//-/:}"; }
+publication_root() { printf '%s/apps/.publication-transactions' "$VAR"; }
+publication_path() { printf '%s/%s.json' "$(publication_root)" "$1"; }
+publication_event() {
+  local app=$1 phase=$2 unit=$3 path=$4
+  mkdir -p "$(publication_root)"
+  python3 -I - "$app" "$phase" "$unit" "$path" "$(publication_path "$app")" <<'PY'
+import json, os, sys, tempfile
+app,phase,unit,path,out=sys.argv[1:]
+record={'app_id':app,'phase':phase,'unit':unit,'destination':path}
+if os.path.isfile(path) and not os.path.islink(path):
+    st=os.stat(path); record.update(dev=st.st_dev,ino=st.st_ino)
+    import hashlib
+    record['sha256']=hashlib.sha256(open(path,'rb').read()).hexdigest()
+fd,tmp=tempfile.mkstemp(dir=os.path.dirname(out)); os.write(fd,(json.dumps(record,sort_keys=True)+'\n').encode()); os.fsync(fd); os.close(fd); os.replace(tmp,out)
+fd=os.open(os.path.dirname(out),os.O_RDONLY|os.O_DIRECTORY); os.fsync(fd); os.close(fd)
+PY
+}
+publication_clear() { rm -f "$(publication_path "$1")"; }
+
 
 # Stored separately from both manager-removed config and service-writable data.
 collect_units() {
@@ -79,7 +98,7 @@ collect_units() {
     [[ -f $source && ! -L $source && -r $source ]] || fail 'invalid service inventory'
     while IFS= read -r name || [[ -n $name ]]; do
       [[ $name == "rongos-app-$id-"* && ${name#"rongos-app-$id-"} =~ ^[a-zA-Z0-9._:]+\.service$ ]] || fail 'invalid service inventory entry'
-      previous+=("$name")
+      previous+=("${name%%$'\t'*}")
     done < "$source"
   done
   # Current declarations are not ownership proof. Only the durable inventory

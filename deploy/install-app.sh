@@ -50,8 +50,8 @@ collect_units
 published=()
 mkdir -p "${inventory%/*}"
 chmod 700 "${inventory%/*}"
-pending="$inventory.pending"
-if (( ${#previous[@]} )); then printf '%s\n' "${previous[@]}" > "$pending"; else : > "$pending"; fi
+pending="$(publication_path "$id")"
+publication_event "$id" planned "" "$SYSTEMD_DIR"
 if (( ${#previous[@]} )); then
   while IFS= read -r name; do
     if ! printf '%s\n' ${current[@]+"${current[@]}"} | grep -Fxq "$name"; then
@@ -98,16 +98,23 @@ header = (f'[Unit]\n{part}\n'
 sys.stdout.buffer.write(header.encode() + unit)
 PY
   chmod 0644 "$tmp"
+  publication_event "$id" intended "$target" "$SYSTEMD_DIR/$target"
+  if [[ -L $SYSTEMD_DIR/$target ]]; then
+    fail "publication target changed before commit: $target"
+  fi
   mv -f "$tmp" "$SYSTEMD_DIR/$target"
+  publication_event "$id" published "$target" "$SYSTEMD_DIR/$target"
   published+=("$target")
   trap - EXIT
 done
-if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then app_systemctl daemon-reload; fi
 next=()
 if (( ${#published[@]} )); then next+=("${published[@]}"); fi
 for name in ${previous[@]+"${previous[@]}"}; do
   if printf '%s\n' ${current[@]+"${current[@]}"} | grep -Fxq "$name" && ! printf '%s\n' ${next[@]+"${next[@]}"} | grep -Fxq "$name"; then next+=("$name"); fi
 done
 save_inventory ${next[@]+"${next[@]}"}
-rm -f "$pending"
+if [[ $SKIP_SYSTEMD != 1 && -d $SYSTEMD_RUNTIME_DIR ]]; then app_systemctl daemon-reload; fi
+publication_event "$id" reloaded "" "$SYSTEMD_DIR"
+save_inventory ${next[@]+"${next[@]}"}
+publication_clear "$id"
 printf '%s %s\n' "$id" "$result"

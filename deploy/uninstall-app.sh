@@ -27,8 +27,13 @@ if (( present )); then
   manager remove "$id" >/dev/null
 fi
 if (( ${#units[@]} )); then
-  for name in "${units[@]}"; do remove_published_unit "$name"; done
+  for name in "${units[@]}"; do
+    publication_event "$id" retiring "$name" "$SYSTEMD_DIR/$name"
+    remove_published_unit "$name"
+    publication_event "$id" retired "$name" "$SYSTEMD_DIR/$name"
+  done
   app_systemctl daemon-reload
 fi
 if [[ -f $inventory ]]; then save_inventory --delete; fi
+publication_clear "$id"
 printf 'Removed %s. Persistent data remains in %s/apps/%s.\n' "$id" "$VAR" "$id"
