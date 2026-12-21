@@ -74,11 +74,35 @@ const WAIT_RETRY_CAP_MS: u64 = 5_000;
 /// 同时等待健康探测门闩的探测数上限。超出立即返回 `EAGAIN`，不让健康探测占满监听器的连接名额。
 const MAX_HEALTH_WAITERS: usize = 4;
 
+#[test]
+fn client_socket_uses_a_real_bundle_socket_and_keeps_the_legacy_fallback() {
+    let dir = std::env::temp_dir().join(format!("fs-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let socket = dir.join("factoryd.sock");
+    let path = socket.to_str().unwrap();
+    assert_eq!(default_factory_socket(path), FACTORY_SOCK_PATH);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert_eq!(default_factory_socket(path), path);
+    drop(listener);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 pub fn factory_sock_path() -> String {
     std::env::var("RONGOS_FACTORY_SOCK")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| FACTORY_SOCK_PATH.to_string())
+        .unwrap_or_else(|| {
+            default_factory_socket("/run/rongos/apps/org.rongos.factory/factoryd.sock").to_owned()
+        })
+}
+
+fn default_factory_socket(app_socket: &str) -> &str {
+    use std::os::unix::fs::FileTypeExt;
+    if std::fs::symlink_metadata(app_socket).is_ok_and(|m| m.file_type().is_socket()) {
+        app_socket
+    } else {
+        FACTORY_SOCK_PATH
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

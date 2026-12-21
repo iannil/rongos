@@ -491,11 +491,25 @@ fn tool_error_text(result: &Value) -> String {
     text.chars().take(200).collect()
 }
 
-/// 从 root:root 0600 的密钥文件读 Bearer 令牌；不合规一律报错，不降级为匿名。
+// The Bundle sandbox cannot see the system credential. Its private copy must
+// belong to the service UID. All other token paths retain the root-only policy.
+fn factory_token_owner(path: &Path, uid: u32, service: u32, mode: u32, links: u64) -> bool {
+    path == Path::new("/var/lib/rongos/apps/org.rongos.factory/toolsvc.token")
+        && service != 0
+        && uid == service
+        && mode == 0o600
+        && links == 1
+}
+
 pub fn load_bearer_token(path: &Path) -> Result<String, String> {
-    use std::os::unix::fs::MetadataExt;
-    let md = std::fs::metadata(path)
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
         .map_err(|e| format!("读取令牌文件失败 ({}): {e}", path.display()))?;
+    let md = file.metadata().map_err(|e| e.to_string())?;
     if !md.is_file() {
         return Err(format!("令牌文件不是普通文件: {}", path.display()));
     }
@@ -506,7 +520,9 @@ pub fn load_bearer_token(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
-    if md.uid() != 0 || md.gid() != 0 {
+    if (md.uid() != 0 || md.gid() != 0)
+        && !factory_token_owner(path, md.uid(), unsafe { libc::geteuid() }, mode, md.nlink())
+    {
         return Err(format!(
             "令牌文件必须属于 root:root: {}（当前 uid={} gid={}）",
             path.display(),
@@ -517,8 +533,13 @@ pub fn load_bearer_token(path: &Path) -> Result<String, String> {
     if md.len() == 0 || md.len() > 4096 {
         return Err(format!("令牌文件为空或超过 4096 字节: {}", path.display()));
     }
-    let text = std::fs::read_to_string(path)
+    let mut text = String::new();
+    file.take(4097)
+        .read_to_string(&mut text)
         .map_err(|e| format!("读取令牌文件失败 ({}): {e}", path.display()))?;
+    if text.len() > 4096 {
+        return Err("令牌文件超过 4096 字节".into());
+    }
     let token = text.trim();
     if token.is_empty() || token.chars().any(char::is_control) {
         return Err(format!("令牌文件内容非法: {}", path.display()));
@@ -1194,6 +1215,16 @@ mod tests {
             3,
             "没有会话号就不发 DELETE"
         );
+    }
+
+    #[test]
+    fn bundled_token_accepts_only_the_private_factory_copy() {
+        let token = Path::new("/var/lib/rongos/apps/org.rongos.factory/toolsvc.token");
+        assert!(factory_token_owner(token, 501, 501, 0o600, 1));
+        assert!(!factory_token_owner(token, 501, 502, 0o600, 1));
+        assert!(!factory_token_owner(token, 501, 501, 0o644, 1));
+        assert!(!factory_token_owner(token, 501, 501, 0o600, 2));
+        assert!(!factory_token_owner(Path::new("/etc/rongos/toolsvc.token"), 501, 501, 0o600, 1));
     }
 
     #[test]

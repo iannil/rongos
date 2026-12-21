@@ -3,7 +3,7 @@ Version: @VERSION@
 Section: admin
 Priority: optional
 Architecture: @ARCH@
-Depends: rongos (= @VERSION@), systemd
+Depends: rongos (= @VERSION@), systemd, bash, python3
 Maintainer: rongos maintainers <noreply@rongos.invalid>
 Homepage: https://github.com/zhurong/rongos
 Description: rongos software factory control plane (factoryd, factoryctl, toolsvc)

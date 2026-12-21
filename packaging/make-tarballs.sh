@@ -58,6 +58,7 @@ for a in $AGENTS; do
   install -m644 "$ROOT/agents/$a/manifest.toml" "$stage/agents/$a/manifest.toml"
 done
 install -m755 "$ROOT/deploy/install-host.sh" "$ROOT/deploy/install-app.sh" "$ROOT/deploy/uninstall-app.sh" "$stage/deploy/"
+install -m644 "$ROOT/deploy/app-common.sh" "$stage/deploy/"
 install -m755 "$ROOT/packaging/build-rongos-app.sh" "$stage/packaging/build-rongos-app.sh"
 install -m644 "$ROOT/deploy/systemd/rongos-agentd.service" "$ROOT/deploy/systemd/rongos-gateway.service" "$ROOT/deploy/systemd/rongos-llama.service" "$ROOT/deploy/systemd/rongos-app@.service" "$stage/deploy/systemd/"
 install -m644 "$ROOT/deploy/config/agentd.env.example" "$ROOT/deploy/config/gateway.env.example" "$stage/deploy/config/"
@@ -75,8 +76,14 @@ install -m755 "$REL/factoryd" "$stage/bin/factoryd"
 install -m755 "$REL/factoryctl" "$stage/bin/factoryctl"
 install -m755 "$REL/rongos-toolsvc" "$stage/bin/rongos-toolsvc"
 install -m644 "$ROOT/factory/web/index.html" "$stage/factory/web/index.html"
-cp -a "$ROOT/apps/factory" "$ROOT/apps/toolsvc" "$ROOT/apps/portal" "$stage/apps/"
+for app in factory toolsvc portal; do
+  install -d "$stage/apps/$app/Contents"
+  install -m644 "$ROOT/apps/$app/Contents/Info.plist" "$stage/apps/$app/Contents/"
+  install -m644 "$ROOT/apps/$app/README.md" "$stage/apps/$app/"
+done
+install -m644 "$ROOT/deploy/migrate-factory.py" "$stage/deploy/"
 install -m755 "$ROOT/deploy/install-factory.sh" "$ROOT/deploy/install-app.sh" "$ROOT/deploy/uninstall-app.sh" "$stage/deploy/"
+install -m644 "$ROOT/deploy/app-common.sh" "$stage/deploy/"
 install -m755 "$ROOT/packaging/build-rongos-app.sh" "$stage/packaging/build-rongos-app.sh"
 install -m644 "$ROOT/deploy/systemd/rongos-factoryd.service" "$ROOT/deploy/systemd/rongos-toolsvc.service" "$ROOT/deploy/systemd/rongos-app@.service" "$stage/deploy/systemd/"
 install -m644 "$ROOT/deploy/config/factoryd.env.example" "$stage/deploy/config/"

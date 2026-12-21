@@ -4,8 +4,8 @@
 
 | 包 | 内容 | 依赖 |
 |---|---|---|
-| `rongos` | 底座：`rongos-agentd`、`rongos-gateway`、`agsh`、11 个内置 Agent、`rongos-model`、`/usr/lib/rongos/llama-server` 与三个 systemd 单元（`rongos-agentd`、`rongos-gateway`、`rongos-llama`） | `systemd`（deb 另需 `adduser`，rpm 另需 `shadow-utils`） |
-| `rongos-factory` | 应用层：`factoryd`、`factoryctl`、`rongos-toolsvc`、Web 门户、工具清单与两个 systemd 单元 | `rongos (= 1.0.0)` |
+| `rongos` | 底座：`rongos-agentd`、`rongos-gateway`、`agsh`、`rongos-app`、11 个内置 Agent、`rongos-model`、`/usr/lib/rongos/llama-server` 与三个 systemd 单元（`rongos-agentd`、`rongos-gateway`、`rongos-llama`） | `systemd`（deb 另需 `adduser`，rpm 另需 `shadow-utils`） |
+| `rongos-factory` | 应用层：`factoryd`、`factoryctl`、`rongos-toolsvc`、Web 门户、工具清单与两个 systemd 单元 | `rongos (= 1.0.0)`、Bash、Python 3 |
 
 > **应用层状态**：`rongos-factory` 随 1.0 交付是用户已批准的裁定，但它的 P1–P6 生产门禁尚未全部通过，状态仍是 alpha
 > （见 [REQUIREMENTS.md](../REQUIREMENTS.md) §8）。装上并启用它不等于它已可生产使用；镜像形态里应用层同样随开机自启。
@@ -41,7 +41,9 @@ sudo ./deploy/install-app.sh ./factory.app
 sudo ./deploy/uninstall-app.sh org.rongos.factory
 ```
 
-`install-factory.sh` 是旧版系统安装入口的兼容包装器。它现在组装并注册 `factory.app` 与 `toolsvc.app`，保留 `factoryd`、`toolsvc` 的旧 systemd 名称作为受控兼容单元，不再把应用二进制直接复制到通用系统路径。首次迁移会把旧的 `/etc/rongos/toolsvc.token` 和 `/var/lib/rongos/shared/kb` 复制到 Bundle 管理的应用目录，并把已安装工具清单改写为新的令牌路径。`agentd`、`gateway` 和 `llama-server` 仍由 `install-host.sh` 和系统包管理。
+`install-factory.sh` 使用 `packaging/build-rongos-app.sh` 构建 `factory.app` 和 `toolsvc.app`。tarball 安装需要 Bash 和 Python 3。deb 与 rpm 将组装输入放在 `/usr/share/rongos`，并在安装时调用相同的脚本。已有 App ID 走 `rongos-app upgrade`，失败时脚本返回非零。两个应用各自提交升级，后一个失败时前一个可能已经升级。`agentd`、`gateway` 和 `llama-server` 仍由系统包管理。
+
+首次安装会保留旧文件并复制工厂状态、审计日志、空间、工作区、共享资源、工具清单、身份和令牌到 `/var/lib/rongos/apps/org.rongos.factory`。`factoryd.env` 原文保留为 `legacy-factoryd.env`，门户监听设置写入 `/etc/rongos/apps/org.rongos.factory/service.env`。工厂按状态文件所在目录查找 `audit.jsonl` 和 `spaces/`。`gateway-ledger.json` 是旧账本的迁移快照，后续不会同步网关的新记账。知识库和令牌也复制到 `org.rongos.toolsvc` 的数据目录，各应用读取本地副本。已有数据冲突时保留应用副本，首次导入的旧工具清单优先，另一份存入 `legacy-backups/`。升级保留管理员设置和已编辑清单。
 
 安装后服务**不自动启动**（`rongos-llama.service` 是例外：它随包启用，没有模型时空转，见下节）。没有外网 key 也能启动，只是外网 LLM 调用不可用（网关会打一行警告）；放好密钥再启动：
 
@@ -49,10 +51,15 @@ sudo ./deploy/uninstall-app.sh org.rongos.factory
 printf '%s' "$YOUR_API_KEY" | sudo tee /etc/rongos/secrets/llm_key >/dev/null
 sudo chmod 600 /etc/rongos/secrets/llm_key
 sudo systemctl enable --now rongos-agentd rongos-gateway
+# 管理员审核授权后，再分别启用应用和服务
+sudo rongos-app enable org.rongos.toolsvc
+sudo rongos-app enable org.rongos.factory
 sudo systemctl enable --now rongos-toolsvc rongos-factoryd
 ```
 
-前两项是系统层服务。后两项是应用 Bundle 的兼容服务名，只有明确启用后才会拉起对应的 Bundle 声明。按需改 `/etc/rongos/gateway.env`，应用配置位于 `/etc/rongos/apps/<app-id>/service.env`。
+管理员授权文件为 `/etc/rongos/app-approvals/<app-id>.json`，由 root 持有，权限 0600。文件中列出管理员同意的能力。toolsvc 的 HTTP 监听需要 `["network.external"]`。工厂连接本机 HTTP 服务和使用门户也需要此能力，并要求审核 `agent.spawn`、`agent.observe`、`deployment.plan` 和 `deployment.apply`。安装脚本不签发授权。兼容单元和实际服务在启动时都通过 `rongos-app is-enabled` 复核当前授权。
+
+`factoryctl` 和客户端优先读取 `RONGOS_FACTORY_SOCK`，默认检测 `/run/rongos/apps/org.rongos.factory/factoryd.sock`，没有应用套接字时使用旧路径。示例命令为 `sudo /Applications/org.rongos.factory.app/Contents/MacOS/factoryctl space ls`。
 
 ## 模型供给（线 2）
 
@@ -122,11 +129,10 @@ sudo dpkg -r rongos-factory rongos          # 或 sudo dnf remove rongos-factory
 tarball 形态（在解压目录里）：
 
 ```sh
-sudo ./deploy/uninstall-app.sh org.rongos.toolsvc
-sudo ./deploy/uninstall-app.sh org.rongos.factory
+sudo ./deploy/install-factory.sh --uninstall
 sudo ./deploy/install-host.sh --uninstall
 ```
 
-`install-factory.sh --uninstall` 仍可作为旧入口使用。它会先禁用并移除两个应用 Bundle，再删除兼容服务单元和旧版应用二进制。应用数据目录 `/var/lib/rongos/apps/<app-id>`、旧 `/var/lib/rongos` 数据、`/etc/rongos` 配置与密钥都会保留。彻底删除某个应用数据必须单独执行明确的 `rm -rf /var/lib/rongos/apps/<app-id>` 命令。
+卸载前脚本逐项确认应用服务已经停止且已禁用。`SKIP_SYSTEMD=1` 仅适合离线安装，会写入单元文件但不启用。存在服务声明时，跳过 systemd、查询失败或停止失败都会阻止卸载。卸载保留 `/var/lib/rongos/apps/<app-id>` 和旧版文件，移除 Bundle 及应用专用配置、缓存和日志。请提前备份 `service.env`。彻底删除数据需要另行确认目录并单独操作。
 
 `deploy/install-host.sh --uninstall` 删模型供给两件（`/usr/bin/rongos-model`、`/usr/lib/rongos/llama-server`）时按安装记录 `/var/lib/rongos/install-host.files` 来：只在是本脚本装的时才删，属于 deb / rpm 包的不碰；安装时跳过了模型供给的，没有旧记录就写一个空记录，卸载时一个都不删（有旧记录则保留，仍按旧记录删）；修复前的旧安装没有记录，按老办法删（不属于 deb / rpm 包的才删）。

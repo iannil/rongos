@@ -6,6 +6,8 @@ After=rongos-agentd.service rongos-gateway.service rongos-app-org.rongos.factory
 
 [Service]
 Type=oneshot
+ExecCondition=@RONGOS_APP_MANAGER@ --root / is-enabled org.rongos.factory
+Environment=RONGOS_FACTORY_SOCK=/run/rongos/apps/org.rongos.factory/factoryd.sock
 ExecStart=/bin/true
 RemainAfterExit=yes
 

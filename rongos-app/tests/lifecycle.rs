@@ -1049,6 +1049,63 @@ fn cli_rejects_missing_arguments_without_creating_registry_state() {
 }
 
 #[test]
+fn cli_is_enabled_is_false_until_manager_enable() {
+    let root = root("cli-is-enabled");
+    let bundle_path = bundle(&root, "1.0.0", None);
+    let lifecycle = Lifecycle::new(&root);
+    let record = lifecycle.register(&bundle_path).unwrap();
+    lifecycle.install(&record.app_id).unwrap();
+    let binary =
+        std::env::var_os("CARGO_BIN_EXE_rongos-app").expect("cargo exposes the app binary");
+
+    let disabled = std::process::Command::new(&binary)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "is-enabled",
+            &record.app_id,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(disabled.status.code(), Some(1));
+
+    lifecycle.enable(&record.app_id).unwrap();
+    let enabled = std::process::Command::new(&binary)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "is-enabled",
+            &record.app_id,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(enabled.status.code(), Some(0));
+    cleanup(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn service_gate_rechecks_admin_approval_after_enable() {
+    let (root, lifecycle, record, approvals) = approval_fixture();
+    let allowed = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rongos-app"))
+            .arg("--root")
+            .arg(&root)
+            .args(["is-enabled", &record.app_id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    lifecycle.enable(&record.app_id).unwrap();
+    assert!(allowed());
+    fs::remove_file(approvals).unwrap();
+    assert!(!allowed());
+    make_writable(&root);
+    cleanup(&root);
+}
+
+#[test]
 fn cli_list_info_and_doctor_have_deterministic_jsonl_events() {
     let root = root("cli-inspect");
     let bundle_path = bundle(&root, "1.0.0", None);

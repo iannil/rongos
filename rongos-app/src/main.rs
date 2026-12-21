@@ -63,7 +63,7 @@ fn run(args: Vec<String>) -> i32 {
     let expected_args = match command {
         "list" => 0,
         "register" | "verify" | "install" | "enable" | "disable" | "launch" | "stop" | "remove"
-        | "upgrade" | "rollback" | "info" | "doctor" => 1,
+        | "upgrade" | "rollback" | "info" | "doctor" | "is-enabled" => 1,
         _ => return usage_error(jsonl, "unknown command"),
     };
     if positional.len() != expected_args + 1 {
@@ -177,6 +177,9 @@ fn run(args: Vec<String>) -> i32 {
                 .record(argument)
                 .map(|record| (record.app_id, record.version))
         }),
+        "is-enabled" => lifecycle
+            .check_enabled(argument)
+            .map(|record| (record.app_id, record.version)),
         _ => unreachable!(),
     };
     match result {
@@ -332,8 +335,20 @@ fn print_help() {
     println!();
     println!("Commands:");
     for command in [
-        "list", "info", "register", "verify", "install", "enable", "disable", "launch", "stop",
-        "remove", "upgrade", "rollback", "doctor",
+        "list",
+        "info",
+        "register",
+        "verify",
+        "install",
+        "enable",
+        "disable",
+        "launch",
+        "stop",
+        "remove",
+        "upgrade",
+        "rollback",
+        "doctor",
+        "is-enabled",
     ] {
         println!("  {command:<10} Bundle path or App ID");
     }

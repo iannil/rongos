@@ -25,7 +25,8 @@
   <key>RongOSCapabilities</key>
   <array>
     <dict><key>name</key><string>agent.spawn</string><key>authorization</key><string>admin_approval</string></dict>
-    <dict><key>name</key><string>agent.observe</string><key>authorization</key><string>read_only</string></dict>
+    <dict><key>name</key><string>agent.observe</string><key>authorization</key><string>admin_approval</string></dict>
+    <dict><key>name</key><string>network.external</string><key>authorization</key><string>admin_approval</string></dict>
     <dict><key>name</key><string>artifact.read</string><key>authorization</key><string>read_only</string></dict>
     <dict><key>name</key><string>artifact.publish</string><key>authorization</key><string>user_confirmation</string></dict>
     <dict><key>name</key><string>deployment.plan</string><key>authorization</key><string>admin_approval</string></dict>

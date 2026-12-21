@@ -10,6 +10,8 @@ URL:            https://github.com/zhurong/rongos
 ExclusiveArch:  x86_64 aarch64
 Requires:       rongos = @VERSION@
 Requires:       systemd
+Requires:       bash
+Requires:       python3
 Source0:        rootfs-rongos-factory
 
 %description
@@ -26,12 +28,13 @@ exit 0
 
 %post
 set -e
-/usr/share/rongos/deploy/install-factory.sh /usr/share/rongos/bin
+RONGOS_APP_BIN=/usr/bin/rongos-app RONGOS_APP_VERSION=@VERSION@ /usr/share/rongos/deploy/install-factory.sh /usr/share/rongos/bin
 exit 0
 
 %preun
+set -e
 if [ "$1" -eq 0 ]; then
-  /usr/share/rongos/deploy/install-factory.sh --uninstall
+  RONGOS_APP_BIN=/usr/bin/rongos-app /usr/share/rongos/deploy/install-factory.sh --uninstall
 fi
 exit 0
 

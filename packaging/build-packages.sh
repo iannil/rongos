@@ -52,16 +52,23 @@ stage_base() {
 stage_factory() {
   local r="$1"
   install -d "$r/usr/share/rongos/bin" "$r/usr/share/rongos/apps" "$r/usr/share/rongos/packaging" "$r/usr/share/rongos/deploy/systemd" "$r/usr/share/rongos/deploy/config" "$r/usr/share/rongos/deploy/tools.d"
+  install -m755 "$REL/rongos-app" "$r/usr/share/rongos/bin/rongos-app"
   install -m755 "$REL/factoryd" "$r/usr/share/rongos/bin/factoryd"
   install -m755 "$REL/factoryctl" "$r/usr/share/rongos/bin/factoryctl"
   install -m755 "$REL/rongos-toolsvc" "$r/usr/share/rongos/bin/rongos-toolsvc"
-  install -m644 "$ROOT/factory/web/index.html" "$r/usr/share/rongos/factory-web-index.html"
+  install -d "$r/usr/share/rongos/factory/web"
+  install -m644 "$ROOT/factory/web/index.html" "$r/usr/share/rongos/factory/web/index.html"
+  install -m644 "$ROOT/deploy/app-common.sh" "$ROOT/deploy/migrate-factory.py" "$r/usr/share/rongos/deploy/"
   install -m755 "$ROOT/deploy/install-factory.sh" "$ROOT/deploy/install-app.sh" "$ROOT/deploy/uninstall-app.sh" "$r/usr/share/rongos/deploy/"
   install -m755 "$ROOT/packaging/build-rongos-app.sh" "$r/usr/share/rongos/packaging/"
   install -m644 "$ROOT/deploy/systemd/rongos-factoryd.service" "$ROOT/deploy/systemd/rongos-toolsvc.service" "$ROOT/deploy/systemd/rongos-app@.service" "$r/usr/share/rongos/deploy/systemd/"
   install -m644 "$ROOT/deploy/config/factoryd.env.example" "$r/usr/share/rongos/deploy/config/"
   install -m644 "$ROOT"/deploy/tools.d/*.toml "$r/usr/share/rongos/deploy/tools.d/"
-  cp -a "$ROOT/apps/factory" "$ROOT/apps/toolsvc" "$ROOT/apps/portal" "$r/usr/share/rongos/apps/"
+  for app in factory toolsvc portal; do
+    install -d "$r/usr/share/rongos/apps/$app/Contents"
+    install -m644 "$ROOT/apps/$app/Contents/Info.plist" "$r/usr/share/rongos/apps/$app/Contents/"
+    install -m644 "$ROOT/apps/$app/README.md" "$r/usr/share/rongos/apps/$app/"
+  done
 }
 
 stage_deb() {
@@ -74,6 +81,9 @@ stage_deb() {
   for s in preinst postinst prerm postrm; do
     install -m755 "$ROOT/packaging/deb/$pkg/DEBIAN/$s" "$r/DEBIAN/$s"
   done
+  if [ "$pkg" = rongos-factory ]; then
+    sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/deb/$pkg/DEBIAN/postinst" > "$r/DEBIAN/postinst"
+  fi
 }
 stage_deb rongos
 stage_deb rongos-factory

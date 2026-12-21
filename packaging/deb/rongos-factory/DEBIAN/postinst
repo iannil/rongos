@@ -4,5 +4,5 @@ case "$1" in configure) ;; *) exit 0 ;; esac
 
 # The package carries the Bundle manager inputs and performs the same controlled
 # registration/rendering path as the tarball installer. It never enables app units.
-/usr/share/rongos/deploy/install-factory.sh /usr/share/rongos/bin
+RONGOS_APP_BIN=/usr/bin/rongos-app RONGOS_APP_VERSION=@VERSION@ /usr/share/rongos/deploy/install-factory.sh /usr/share/rongos/bin
 exit 0

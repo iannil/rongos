@@ -67,6 +67,7 @@ cp -a %{_sourcedir}/rootfs-rongos/. %{buildroot}/
 /usr/bin/rongos-agentd
 /usr/bin/rongos-gateway
 /usr/bin/agsh
+/usr/bin/rongos-app
 /usr/bin/rongos-model
 %dir /usr/lib/rongos
 /usr/lib/rongos/llama-server

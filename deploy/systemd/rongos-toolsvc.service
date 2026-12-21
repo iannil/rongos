@@ -7,6 +7,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+ExecCondition=@RONGOS_APP_MANAGER@ --root / is-enabled org.rongos.toolsvc
 ExecStart=/bin/true
 RemainAfterExit=yes
 

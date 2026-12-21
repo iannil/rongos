@@ -783,6 +783,30 @@ impl Lifecycle {
         self.update_state(app_id, true, "enabled")
     }
 
+    /// Revalidate the current grant and installation under one registry lock.
+    pub fn check_enabled(&self, app_id: &str) -> Result<AppRecord, AppError> {
+        let tx = Transaction::begin(&self.root, Some(app_id))?;
+        let record = self.record_locked(&tx, app_id)?;
+        ensure_installed(&record)?;
+        if !record.enabled {
+            return Err(AppError::NotEnabled {
+                app_id: app_id.into(),
+            });
+        }
+        self.check_activation(&record)?;
+        Ok(record)
+    }
+
+    fn check_activation(&self, record: &AppRecord) -> Result<(), AppError> {
+        let verified = self.validate_committed_config(record)?;
+        self.check_mutable_directories(
+            &paths_for_record(record),
+            &verified.manifest,
+            DirectoryAction::Verify,
+        )?;
+        authorize_enabled_capabilities(&self.root, record, &verified.manifest)
+    }
+
     /// Check one protected operation. The trusted caller supplies its current
     /// context; neither user confirmation nor sandbox membership is persisted.
     pub fn authorize_operation(
@@ -1968,13 +1992,7 @@ impl Lifecycle {
             })?;
         ensure_installed(current)?;
         if enabled {
-            let verified = self.validate_committed_config(current)?;
-            self.check_mutable_directories(
-                &paths_for_record(current),
-                &verified.manifest,
-                DirectoryAction::Verify,
-            )?;
-            authorize_enabled_capabilities(&self.root, current, &verified.manifest)?;
+            self.check_activation(current)?;
         }
         current.enabled = enabled;
         current.service_state = state.to_string();

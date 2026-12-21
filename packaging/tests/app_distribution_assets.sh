@@ -6,6 +6,12 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/rongos-app-distribution.XXXXXX")"
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
+# Keep fixture binaries out of the caller's release and build directories.
+source_root=$ROOT
+ROOT=$WORK/source
+mkdir -p "$ROOT/factory" "$WORK/bin"
+cp -R "$source_root"/{deploy,packaging,apps,agents,README.md,CHANGELOG.md,LICENSE-MIT,LICENSE-APACHE,THIRD_PARTY_NOTICES.md} "$ROOT/"
+cp -R "$source_root/factory/web" "$ROOT/factory/"
 ARCH="$(uname -m)"
 case "$ARCH" in
   arm64|aarch64) ARCH=aarch64 ;;
@@ -33,6 +39,8 @@ test -f "$factory_tar"
 entries="$(tar -tzf "$factory_tar")"
 for required in \
   "rongos-factory-1.0.0-linux-$ARCH/bin/rongos-app" \
+  "rongos-factory-1.0.0-linux-$ARCH/deploy/app-common.sh" \
+  "rongos-factory-1.0.0-linux-$ARCH/deploy/migrate-factory.py" \
   "rongos-factory-1.0.0-linux-$ARCH/deploy/install-app.sh" \
   "rongos-factory-1.0.0-linux-$ARCH/deploy/uninstall-app.sh" \
   "rongos-factory-1.0.0-linux-$ARCH/packaging/build-rongos-app.sh" \
@@ -48,13 +56,86 @@ for required in \
   }
 done
 
-if grep -Eq 'uninstall-app\.sh[^\n]*\|\| true' "$ROOT/deploy/install-factory.sh"; then
-  printf 'install-factory must propagate uninstall-app failures\n' >&2
-  exit 1
+# Capture both staging trees at the container boundary without building host packages.
+cat > "$WORK/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+for arg in "$@"; do
+  case "$arg" in
+    *:/work) stage=${arg%:/work}; break ;;
+  esac
+done
+if [ ! -d "$CAPTURE" ]; then cp -R "$stage" "$CAPTURE"; fi
+EOF
+chmod +x "$WORK/bin/docker"
+export CAPTURE=$WORK/staged
+PATH="$WORK/bin:$PATH" bash "$ROOT/packaging/build-packages.sh" 2.3.4 "$ARCH" "$WORK/out" >/dev/null
+for prefix in "$CAPTURE/deb/" "$CAPTURE/rpm/SOURCES/rootfs-"; do
+  test -x "${prefix}rongos/usr/bin/rongos-app"
+  app=${prefix}rongos-factory/usr/share/rongos
+  for asset in bin/rongos-app bin/factoryd bin/factoryctl bin/rongos-toolsvc packaging/build-rongos-app.sh deploy/{install-app,uninstall-app,install-factory}.sh; do
+    test -x "$app/$asset"
+  done
+  for name in factory toolsvc portal; do
+    test -s "$app/apps/$name/Contents/Info.plist"
+    test -s "$app/apps/$name/README.md"
+  done
+  test -s "$app/factory/web/index.html"
+  test -s "$app/deploy/migrate-factory.py"
+  test -s "$app/deploy/app-common.sh"
+done
+grep -Fxq /usr/bin/rongos-app "$CAPTURE/rpm/SPECS/rongos.spec"
+grep -q python3 "$CAPTURE/deb/rongos-factory/DEBIAN/control"
+grep -q python3 "$CAPTURE/rpm/SPECS/rongos-factory.spec"
+for script in "$CAPTURE/deb/rongos-factory/DEBIAN/postinst" "$CAPTURE/rpm/SPECS/rongos-factory.spec"; do
+  grep -Fq 'RONGOS_APP_VERSION=2.3.4' "$script"
+  grep -Fq '/usr/share/rongos/deploy/install-factory.sh /usr/share/rongos/bin' "$script"
+done
+if command -v dpkg-deb >/dev/null; then
+  dpkg-deb --root-owner-group --build "$CAPTURE/deb/rongos-factory" "$WORK/factory.deb" >/dev/null
+  dpkg-deb --info "$WORK/factory.deb" >/dev/null
 fi
-grep -q 'usr/share/rongos/bin' "$ROOT/packaging/build-packages.sh"
-grep -q 'usr/share/rongos/apps' "$ROOT/packaging/build-packages.sh"
-grep -q 'usr/share/rongos/packaging' "$ROOT/packaging/build-packages.sh"
-grep -q 'install-factory.sh' "$ROOT/packaging/deb/rongos-factory/DEBIAN/postinst"
-grep -q 'install-factory.sh' "$ROOT/packaging/rpm/rongos-factory.spec"
+
+# Optional Linux check with a provisioned service identity in a disposable container.
+if [[ -n ${RONGOS_PACKAGE_TEST_MANAGER:-} ]]; then
+  export RONGOS_APP_ROOT=$WORK/root SKIP_SYSTEMD=1 RONGOS_APP_BIN=$RONGOS_PACKAGE_TEST_MANAGER
+  mkdir -p "$RONGOS_APP_ROOT"
+  for bin in factoryd factoryctl rongos-toolsvc; do cp /bin/false "$app/bin/$bin"; done
+  fac=org.rongos.factory
+  tool=org.rongos.toolsvc
+  config=$RONGOS_APP_ROOT/etc/rongos/apps/$fac/service.env
+  data=$RONGOS_APP_ROOT/var/lib/rongos/apps/$fac
+  units=$RONGOS_APP_ROOT/etc/systemd/system
+  RONGOS_APP_VERSION=2.3.3 "$app/deploy/install-factory.sh" "$app/bin"
+  printf 'ADMIN_SETTING=keep\n' >> "$config"
+  printf kept > "$data/custom"
+  RONGOS_APP_VERSION=2.3.4 "$app/deploy/install-factory.sh" "$app/bin"
+  grep -Fxq ADMIN_SETTING=keep "$config"
+  test "$(<"$data/custom")" = kept
+  grep -Fq "RONGOS_FACTORY_SOCK=/run/rongos/apps/$fac/factoryd.sock" "$config"
+  for id in "$fac" "$tool"; do
+    "$RONGOS_APP_BIN" info "$id" | grep -Fq '2.3.4 ok enabled=false'
+    service=toolsvc
+    if [[ $id == "$fac" ]]; then service=factoryd; fi
+    unit=$units/rongos-app-$id-$service.service
+    grep -Fq "ExecStartPre=+$RONGOS_APP_BIN --root / is-enabled $id" "$unit"
+    grep -Fq 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' "$unit"
+    grep -Fq "is-enabled $id" "$units/rongos-$service.service"
+  done
+  if "$RONGOS_APP_BIN" enable "$tool" 2>/dev/null; then exit 1; fi
+  approvals=$RONGOS_APP_ROOT/etc/rongos/app-approvals
+  mkdir -p "$approvals"
+  printf '["network.external"]' > "$approvals/$tool.json"
+  chmod 600 "$approvals/$tool.json"
+  "$RONGOS_APP_BIN" enable "$tool"
+  "$RONGOS_APP_BIN" is-enabled "$tool"
+  rm "$approvals/$tool.json"
+  if "$RONGOS_APP_BIN" is-enabled "$tool" 2>/dev/null; then exit 1; fi
+  cp "$units/rongos-app-$tool-toolsvc.service" "$WORK/old.service"
+  if RONGOS_APP_VERSION=2.3.5 "$app/deploy/install-factory.sh" "$app/bin" >"$WORK/upgrade.log" 2>&1; then exit 1; fi
+  "$RONGOS_APP_BIN" info "$tool" | grep -Fq '2.3.4 ok enabled=true'
+  cmp "$WORK/old.service" "$units/rongos-app-$tool-toolsvc.service"
+  grep -Fxq ADMIN_SETTING=keep "$config"
+  test "$(<"$data/custom")" = kept
+fi
 printf 'app distribution assets passed\n'

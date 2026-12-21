@@ -1,0 +1,172 @@
+"""Import legacy state once. Never source an environment file or execute a payload."""
+import filecmp
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import sys
+import tempfile
+
+root, defaults = map(Path, sys.argv[1:])
+etc = root / 'etc/rongos'
+var = root / 'var/lib/rongos'
+factory = var / 'apps/org.rongos.factory'
+tools = var / 'apps/org.rongos.toolsvc'
+config = etc / 'apps/org.rongos.factory'
+marker = factory / '.legacy-imported'
+backup = None
+os.umask(0o077)
+
+
+def check(path):
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        if current.is_symlink():
+            raise SystemExit(f'refusing symlink in migration path {current}')
+
+
+def owner(path):
+    for app in (factory, tools):
+        if app in path.parents:
+            st = app.stat()
+            return st.st_uid, st.st_gid
+    return os.geteuid(), os.getegid()
+
+
+def directory(path):
+    check(path)
+    if not path.exists():
+        if path == root:
+            raise SystemExit('missing installation root')
+        directory(path.parent)
+        path.mkdir(mode=0o700)
+        if path not in (factory, tools, config) and factory not in path.parents and tools not in path.parents:
+            path.chmod(0o755)
+        os.chown(path, *owner(path))
+    elif not path.is_dir():
+        raise SystemExit(f'expected directory at {path}')
+
+
+def publish(path, contents):
+    check(path)
+    directory(path.parent)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            if isinstance(contents, Path):
+                with contents.open('rb') as source:
+                    shutil.copyfileobj(source, tmp)
+                if contents.stat().st_mode & 0o100:
+                    os.fchmod(tmp.fileno(), 0o700)
+            else:
+                tmp.write(contents)
+            tmp.flush()
+            os.fchown(tmp.fileno(), *owner(path))
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def preserve(source, relative):
+    global backup
+    if backup is None:
+        directory(factory / 'legacy-backups')
+        backup = Path(tempfile.mkdtemp(dir=factory / 'legacy-backups'))
+        print(f'Legacy migration conflicts saved under {backup}', file=sys.stderr)
+    publish(backup / relative, source)
+
+
+def migrate(src, dst, legacy_tools=False):
+    check(src)
+    check(dst)
+    if not src.exists():
+        return
+    if src.is_dir():
+        directory(dst)
+        for child in sorted(src.iterdir()):
+            migrate(child, dst / child.name, legacy_tools)
+        return
+    if not src.is_file() or (dst.exists() and not dst.is_file()):
+        raise SystemExit(f'unsupported migration entry {src}')
+    if dst.exists():
+        if filecmp.cmp(src, dst, shallow=False):
+            return
+        if legacy_tools and not marker.exists():
+            preserve(dst, Path('managed') / dst.relative_to(factory))
+        else:
+            preserve(src, Path('legacy') / src.relative_to(etc if etc in src.parents else var))
+            return
+    publish(dst, src)
+
+
+for path in (factory, tools, config, factory / 'tools.d', factory / 'workspaces',
+             factory / 'spaces', factory / 'shared/kb', tools / 'knowledge'):
+    directory(path)
+check(marker)
+if not marker.exists():
+    migrate(etc / 'factory/actors.toml', factory / 'actors.toml')
+    migrate(etc / 'factory/tokens.toml', factory / 'tokens.toml')
+    migrate(etc / 'factoryd.env', factory / 'legacy-factoryd.env')
+    migrate(var / 'factory', factory)
+    migrate(var / 'spaces', factory / 'spaces')
+    migrate(var / 'workspaces', factory / 'workspaces')
+    migrate(var / 'shared', factory / 'shared')
+    migrate(var / 'shared/kb', tools / 'knowledge')
+    migrate(var / 'gateway/ledger.json', factory / 'gateway-ledger.json')
+    migrate(etc / 'tools.d', factory / 'tools.d', legacy_tools=True)
+    migrate(etc / 'toolsvc.token', tools / 'toolsvc.token')
+    for src in defaults.glob('*.toml'):
+        dst = factory / 'tools.d' / src.name
+        if not dst.exists():
+            publish(dst, src)
+    # Each sandbox sees only its own data root.
+    token = tools / 'toolsvc.token'
+    check(token)
+    if not token.exists() or not token.stat().st_size:
+        publish(token, secrets.token_hex(32).encode())
+    local = factory / 'toolsvc.token'
+    check(local)
+    if local.exists() and not filecmp.cmp(local, token, shallow=False):
+        preserve(local, 'managed/toolsvc.token')
+    publish(local, token)
+    for path in (factory / 'tools.d').glob('*.toml'):
+        check(path)
+        before = path.read_bytes()
+        after = before.replace(b'/etc/rongos/toolsvc.token', b'/var/lib/rongos/apps/org.rongos.factory/toolsvc.token')
+        after = after.replace(b'/var/lib/rongos/apps/org.rongos.toolsvc/toolsvc.token', b'/var/lib/rongos/apps/org.rongos.factory/toolsvc.token')
+        if before != after:
+            publish(path, after)
+
+# Preserve administrator settings. Only import known non-path legacy keys.
+env = config / 'service.env'
+check(env)
+old = env.read_text() if env.exists() else ''
+base = '/var/lib/rongos/apps/org.rongos.factory'
+settings = {
+    'RONGOS_FACTORY_SOCK': '/run/rongos/apps/org.rongos.factory/factoryd.sock',
+    'RONGOS_FACTORY_STATE': base + '/factory.state.json',
+    'RONGOS_FACTORY_ACTORS': base + '/actors.toml',
+    'RONGOS_FACTORY_TOKENS': base + '/tokens.toml',
+    'RONGOS_TOOLS_DIR': base + '/tools.d',
+    'RONGOS_GATEWAY_LEDGER': base + '/gateway-ledger.json',
+    'RONGOS_SHARED_ROOT': base + '/shared',
+    'RONGOS_WORKSPACES_ROOT': base + '/workspaces',
+}
+lines = [line for line in old.splitlines() if line.partition('=')[0].strip() not in settings]
+legacy = etc / 'factoryd.env'
+check(legacy)
+if not marker.exists() and legacy.is_file():
+    for line in legacy.read_text().splitlines():
+        match = re.fullmatch(r'\s*(RONGOS_FACTORY_METRICS_ADDR|RONGOS_FACTORY_HTTP_PUBLIC)\s*=(.*)', line)
+        if match and not any(x.startswith(match[1] + '=') for x in lines):
+            lines.append(match[1] + '=' + match[2])
+lines.extend(f'{key}={value}' for key, value in settings.items())
+new = '\n'.join(lines) + '\n'
+if old != new:
+    if old:
+        preserve(env, 'managed/service.env')
+    publish(env, new.encode())
+if not marker.exists():
+    publish(marker, b'1\n')

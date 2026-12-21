@@ -1,6 +1,6 @@
 #!/bin/sh
 set -e
 if [ "$1" = remove ]; then
-  /usr/share/rongos/deploy/install-factory.sh --uninstall
+  RONGOS_APP_BIN=/usr/bin/rongos-app /usr/share/rongos/deploy/install-factory.sh --uninstall
 fi
 exit 0
