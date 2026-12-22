@@ -138,10 +138,18 @@ stateDiagram-v2
 
 在 v0.3.0 OS 原生 Agent 运行时底座（M1–M13）之上，RongOS 应用层定位为 **「标准化总厂 + 特色分厂」AI 原生软件研发与交付平台**，保持底座微内核化边界（应用层仅通过公开 `librongos` ABI / UDS 驱动 `agentd` 与 `gateway`，业务与治理逻辑不侵入底座）：
 
-- **当前真实状态（诚实基线）**：L1 底座已合入 `labels` / `ro_mounts` / `gateway` 空间记账增量；L2 `factory/*` 当前仅为 **原型骨架（Alpha，全走 Mock 测试）**，**严禁作为生产版本发布**。
+- **当前真实状态（诚实基线）**：L1 底座已合入 `labels` / `ro_mounts` / `gateway` 空间记账增量；L2 `factory/*` 处于 **Alpha**，已有真实进程与临时目录验收，系统服务控制仍使用隔离的测试控制器，**严禁作为生产版本发布**。
 - **生产级发版铁律**：必须按 [生产级演进规划与硬门禁（P1–P6）](docs/superpowers/plans/2026-12-17-rongos-app-production-roadmap.md) 逐阶段通过全真无 Mock 验收（P1 安全加固与真存储 → P2 全真 Agent+MCP 闭环 → P3 五态真工具链 → P4 量化定价与 Web 门户 → P5 双特色分厂真产线 → P6 24h 压测与红队攻防），全部门禁通过前绝不发布。
 - **完整架构蓝图**：[应用层架构设计文档（2026-12-17）](docs/superpowers/specs/2026-12-17-rongos-application-layer-design.md)。
 - **与 1.0 交付的关系**：线 1 按用户裁定把应用层打进镜像并打成 `rongos-factory` 包随 1.0 交付（见 §9）；这不改变本节的状态——应用层仍是 alpha，P1–P6 未全过，镜像默认自启它也不代表它已可生产使用。
+
+### 8.1 可选应用验收
+
+- `make test-system-layer-without-apps` 必须能在没有应用、注册表及 Portal 的情况下启动 `agentd` 和 `gateway`，由 `agsh` 完成一次 Agent 创建与等待。应用失败后两个进程仍须可用。
+- `make test-app-bundle-lifecycle` 验证默认禁用、显式授权与加载、版本切换、健康检查失败、回滚、禁用和保留数据的卸载。离线 `.rapp` 必须在注册前校验所有成员，逐个 Bundle 提交。版本最长 96 字节，仅使用 ASCII 字母、数字和 `._+-`，禁止单独使用 `.` 或 `..`。
+- `make test-factory-cli` 将 Portal 每个写操作映射到 `factoryctl --jsonl` 命令。新增写操作需要扩展 `tests/scenarios/app_acceptance.py`。成功返回 0，操作失败返回 1，命令用法错误返回 2。
+- 用户态 `rongos` 底座可独立安装。`rongos-factory` 作为现有包渠道的兼容入口调用 Bundle 安装器。应用初装不启动服务。独立安装与卸载不得改变其他应用或接管管理员文件。
+- 工厂服务仍缺少受限的 `agentd` 控制身份，禁止将独立进程验收视为已通过打包服务启动验收。D1-3 的工厂服务启动要求和 P1–P6 生产门禁继续保留。
 
 ---
 

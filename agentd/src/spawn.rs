@@ -229,11 +229,10 @@ pub fn fork_exec_with_options(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 mod tests {
     use super::*;
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn non_linux_spawn_uses_execve_entry_path() {
         let pid = fork_exec(
@@ -245,7 +244,7 @@ mod tests {
         .unwrap();
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(pid as i32, &mut status, 0) }, pid as i32);
-        assert!(unsafe { libc::WIFEXITED(status) });
-        assert_eq!(unsafe { libc::WEXITSTATUS(status) }, 0);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
     }
 }

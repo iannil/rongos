@@ -850,6 +850,17 @@ app-image: app-bundle
 test-app-bundles:
 	bash packaging/tests/app_bundle_smoke.sh
 
+# Task 8: standalone acceptance scenarios.
+.PHONY: test-system-layer-without-apps test-app-bundle-lifecycle test-factory-cli
+test-system-layer-without-apps:
+	bash tests/scenarios/system_layer_without_apps.sh
+
+test-app-bundle-lifecycle:
+	bash tests/scenarios/app_bundle_lifecycle.sh
+
+test-factory-cli:
+	bash tests/scenarios/app_bundle_lifecycle.sh --cli-only
+
 # ---- 线 1:1.0 发布汇总与校验 ----
 packages-1.0: bins-in-container bins-aarch64 build/llama-server-amd64 build/llama-server-aarch64
 	./packaging/build-packages.sh 1.0.0 x86_64 build-pkgs

@@ -21,7 +21,7 @@ const PORTAL_HTML: &str = include_str!("../../web/index.html");
 const VALID_MODEL_ROUTES: &[&str] = &["remote-first", "remote-only", "local-first", "local-only"];
 const VALID_TASK_MODELS: &[&str] = &["8b", "30b", "test", "none"];
 
-fn parse_model_use(body: &str) -> Result<&'static str, String> {
+pub fn parse_model_use(body: &str) -> Result<&'static str, String> {
     let v: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("模型切换 JSON 非法: {e}"))?;
     let id = v["id"]
@@ -34,7 +34,7 @@ fn parse_model_use(body: &str) -> Result<&'static str, String> {
         .ok_or_else(|| format!("非法模型档位 {id:?}（仅允许 8b/30b/test/none）"))
 }
 
-fn parse_model_upstream(body: &str) -> Result<(String, String, String), String> {
+pub fn parse_model_upstream(body: &str) -> Result<(String, String, String), String> {
     let v: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("上游配置 JSON 非法: {e}"))?;
     let provider = v["provider"].as_str().unwrap_or("").trim();
@@ -53,7 +53,7 @@ fn parse_model_upstream(body: &str) -> Result<(String, String, String), String> 
 }
 
 /// 解析并白名单校验模型路由设置请求体（绝不透传任意命令行参数）。
-fn parse_model_route(body: &str) -> Result<&'static str, String> {
+pub fn parse_model_route(body: &str) -> Result<&'static str, String> {
     let v: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("模型路由 JSON 非法: {e}"))?;
     let route = v["route"]
@@ -66,7 +66,7 @@ fn parse_model_route(body: &str) -> Result<&'static str, String> {
         .ok_or_else(|| format!("非法路由 {route:?}（仅允许 remote-first/remote-only/local-first/local-only）"))
 }
 
-fn rongos_model_bin() -> String {
+pub fn rongos_model_bin() -> String {
     std::env::var("RONGOS_MODEL_BIN")
         .ok()
         .filter(|s| !s.is_empty())
@@ -74,7 +74,7 @@ fn rongos_model_bin() -> String {
 }
 
 /// 读 `rongos-model status` 与 `list`（不读密钥文件内容，绝不回显明文密钥）。
-fn query_models_status() -> serde_json::Value {
+pub fn query_models_status() -> serde_json::Value {
     let bin = rongos_model_bin();
     let run = |arg: &str| {
         std::process::Command::new(&bin)

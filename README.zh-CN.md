@@ -95,7 +95,7 @@ exit aid=1 code=0 signal=none reason=Normal
 | `gateway/` | Token 账本与推理代理 | 经 `SO_PEERCRED` 反查 PID→AID，WAL 预扣/结算/释放、Anthropic/OpenAI SSE 与工具协议翻译、断连实时取消与 `:9109` 指标。 |
 | `agsh/` | 确定性 CLI + 自然语言 Shell | `do <任务>` 实时流式执行、`agent ls/info/logs -f/suspend/resume/kill`，独立 OS 形态支持本地模型 NL 解析。 |
 | `agents/worker` | 内置 ReAct 任务执行器 | 防逃逸工作区工具（`list_dir`/`read_file`/`write_file`）、只读 `os_agents`、opt-in `run_cmd`（15s 超时 + 16 KiB 上限）与 `DEEP` 续跑。 |
-| `rongos-app/` | 可选应用 Bundle 管理器 | 校验不可变 `.app` Bundle，隔离应用可变目录，执行能力授权，生成受限 `systemd` unit，并提供事务化的安装、启用、启动、升级、回滚与移除。 |
+| `rongos-app/` | 可选应用 Bundle 管理器 | 校验不可变 `.app` Bundle，隔离应用可变目录，执行能力授权，生成受限 `systemd` unit，并提供事务化的安装、启用、升级、回滚与移除。 |
 
 深入文档：[架构蓝图（`CONTEXT.md`）](CONTEXT.md) · [应用 Bundle 架构](docs/superpowers/specs/2026-12-20-rongos-unix-system-app-bundle-architecture.md) · [原始设计文档](docs/superpowers/specs/2026-11-18-rongos-agent-os-design.md) · [变更日志（`CHANGELOG.md`）](CHANGELOG.md)。
 
@@ -114,7 +114,16 @@ cargo test -p rongos-app --offline
 cargo run -p rongos-app --offline -- --help
 ```
 
-当前 Task 1–4 实现接受 `.app` 目录。离线 `.rapp` 解包、发布包集成和完整应用生产门禁仍属于后续工作。边界与命令语义见[应用 Bundle 架构](docs/superpowers/specs/2026-12-20-rongos-unix-system-app-bundle-architecture.md)和[实施计划](docs/superpowers/plans/2026-12-20-rongos-unix-system-app-bundle.md)。
+`rongos-app install` 和 `upgrade` 接受 `.app` 与离线 `.rapp`（需 Python 3）。安装位置为 `/Applications/<id>.app`，数据保存在 `/var/lib/rongos/apps/<id>`。有服务声明的应用请使用[部署脚本](deploy/README.md)发布和退休 systemd 单元。安装器默认禁用新应用，卸载保留数据。
+
+```sh
+make app-image APP=portal ARCH=aarch64
+sudo ./deploy/install-app.sh build-app/portal.rapp
+rongos-app --jsonl list
+make test-system-layer-without-apps test-app-bundle-lifecycle
+```
+
+`factoryctl --jsonl app reload` 显式刷新已启用应用，`factoryctl --jsonl app resources` 列出 Agent、Skill、Rule 和产线声明。`make test-factory-cli` 可在没有 Portal 时验证命令。工厂服务仍需受限的 `agentd` 控制身份，当前安装器会拒绝启用该服务。
 
 ---
 
@@ -131,7 +140,7 @@ cargo run -p rongos-app --offline -- --help
 | **源码编译与双架构回归** | CI 全绿（`x86_64` & `aarch64`） | `make test` / `make test-aarch64` / `cargo test` | 二次开发或定制 ABI、沙箱与系统 Agent |
 
 > **应用层状态**：底座运行时（`agentd`、`gateway`、`agsh`、内置 Agent）是稳定的执行路径。可选应用层仍处于 **alpha**。
-> 本分支新增了 `rongos-app` Bundle 管理器及其生命周期测试，但应用包、`.rapp` 解包和 P1–P6 生产门禁仍未完成（见 [REQUIREMENTS.md](REQUIREMENTS.md) §8）。
+> P1–P6 生产门禁仍未全部通过（见 [REQUIREMENTS.md](REQUIREMENTS.md) §8）。
 >
 > **aarch64 虚拟机镜像的启动前提**：`rongos-1.0.0-vm-aarch64.qcow2` 目前只在 QEMU `-M virt,acpi=off` + AAVMF 下验证过。
 > ACPI 开启时固件不把设备树交给 EFI stub，内核没有编 ACPI，于是没有控制台。宿主不能为客户机关掉 ACPI 时，

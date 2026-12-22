@@ -227,6 +227,7 @@ pub enum FactoryRequest {
     AssemblyExecute {
         plan: AssemblyPlan,
     },
+    AppResources,
 }
 
 fn default_true() -> bool {
@@ -272,7 +273,7 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::ToolRegister(p) => Some((Action::ToolManage, format!("tool:{}", p.id))),
         FactoryRequest::ToolReload => Some((Action::ToolManage, "tool:reload".into())),
         FactoryRequest::AppReload => Some((Action::ToolManage, "app:reload".into())),
-        FactoryRequest::ToolList | FactoryRequest::ToolHealthCheck => {
+        FactoryRequest::AppResources | FactoryRequest::ToolList | FactoryRequest::ToolHealthCheck => {
             Some((Action::MetricsRead, "tool:list".into()))
         }
         FactoryRequest::TokenAdd { actor, .. } => {
@@ -385,6 +386,7 @@ pub enum FactoryResponse {
         code: u16,
         message: String,
     },
+    AppResources(Vec<apps::AppResource>),
 }
 
 /// 入口的第一阶段结果：当场可答，或需要放到锁外执行的慢工作。
@@ -414,6 +416,7 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub gateway_ledger_path: PathBuf,
     pub tools_dir: PathBuf,
     pub app_registry_path: PathBuf,
+    app_resources: Vec<apps::AppResource>,
     pub shared_root: PathBuf,
     pub workspaces_root: PathBuf,
     pub tool_proxy_sock: Option<String>,
@@ -631,6 +634,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             tokens_path: None,
             tools,
             app_registry_path,
+            app_resources: Vec::new(),
             proxy,
             runtime: Arc::new(runtime),
             spaces_root,
@@ -1092,6 +1096,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let apps = AppDiscovery::load_registry(&self.app_registry_path)?;
         let mut next = ToolRegistry::load_dir(&self.tools_dir).map_err(ToolError::Registry)?;
         next.load_enabled_apps(&apps)?;
+        let resources = apps::load_resources(&apps, &next)?;
         for plugin in next.list() {
             let Some(metadata) = next.app_metadata_for_slot(&plugin.slot) else {
                 continue;
@@ -1100,6 +1105,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 return Err(FactoryError::Audit(error));
             }
         }
+        for resource in &resources {
+            if let Err(error) = self.record_audit(GovernanceAudit {
+                actor: "factoryd".into(), actor_role: None, action: Action::ToolManage,
+                target: format!("app:{}@{}:{}:{}", resource.app_id, resource.version, resource.kind, resource.id),
+                allowed: true, reason: "enabled App resource loaded".into(),
+            }) {
+                return Err(FactoryError::Audit(error));
+            }
+        }
+        self.app_resources = resources;
         self.tools = next;
         Ok(AppReloadReport {
             loaded_apps: apps.into_iter().map(|app| app.id).collect(),
@@ -1287,11 +1302,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             FactoryRequest::ToolReload => match ToolRegistry::load_dir(&self.tools_dir) {
                 Ok(reg) => {
+                    self.app_resources.clear();
                     self.tools = reg;
                     FactoryResponse::Ok
                 }
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
+            FactoryRequest::AppResources => FactoryResponse::AppResources(self.app_resources.clone()),
             FactoryRequest::AppReload => match self.reload_enabled_apps() {
                 Ok(report) => FactoryResponse::AppReload(report),
                 Err(error) => FactoryResponse::Err { code: abi::EINVAL, message: error.to_string() },

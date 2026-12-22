@@ -95,7 +95,7 @@ Got your first sandboxed task running? ⭐ [Star this repo](https://github.com/i
 | `gateway/` | Token ledger & inference proxy | Maps caller PID→AID via `SO_PEERCRED`, enforces WAL pre-reserve/settle/release, translates Anthropic/OpenAI SSE + tool calls, cancels in-flight streams, and exposes `:9109` metrics. |
 | `agsh/` | Deterministic CLI + natural-language shell | `do <task>` live-streaming runner, `agent ls/info/logs -f/suspend/resume/kill`, plus optional local-LLM NL parsing in standalone OS mode. |
 | `agents/worker` | Built-in ReAct task agent | Workspace-confined `list_dir`/`read_file`/`write_file`, read-only `os_agents`, opt-in `run_cmd` (15s timeout, 16 KiB cap), and `SIGUSR1` deep-checkpoint resume. |
-| `rongos-app/` | Optional application Bundle manager | Validates immutable `.app` Bundles, isolates mutable app paths, applies capability approvals, renders restricted `systemd` units, and provides transactional install, enable, launch, upgrade, rollback, and removal. |
+| `rongos-app/` | Optional application Bundle manager | Validates immutable `.app` Bundles, isolates mutable app paths, applies capability approvals, renders restricted `systemd` units, and provides transactional install, enable, upgrade, rollback, and removal. |
 
 Deep-dive docs: [Architecture Blueprint (`CONTEXT.md`)](CONTEXT.md) · [App Bundle architecture](docs/superpowers/specs/2026-12-20-rongos-unix-system-app-bundle-architecture.md) · [Original Design Spec](docs/superpowers/specs/2026-11-18-rongos-agent-os-design.md) · [Changelog](CHANGELOG.md).
 
@@ -114,7 +114,16 @@ cargo test -p rongos-app --offline
 cargo run -p rongos-app --offline -- --help
 ```
 
-The current Task 1–4 implementation accepts `.app` directories. Offline `.rapp` extraction, release-package inclusion, and the full application production gates remain follow-up work. See the [App Bundle architecture](docs/superpowers/specs/2026-12-20-rongos-unix-system-app-bundle-architecture.md) and [implementation plan](docs/superpowers/plans/2026-12-20-rongos-unix-system-app-bundle.md) for the boundary and command semantics.
+`rongos-app install` and `upgrade` accept `.app` directories and offline `.rapp` files (Python 3 required for archives). Bundles live in `/Applications/<id>.app`. Data in `/var/lib/rongos/apps/<id>` survives removal. Use the [deployment scripts](deploy/README.md) to publish and retire systemd units for service-bearing applications.
+
+```sh
+make app-image APP=portal ARCH=aarch64
+sudo ./deploy/install-app.sh build-app/portal.rapp
+rongos-app --jsonl list
+make test-system-layer-without-apps test-app-bundle-lifecycle
+```
+
+`factoryctl --jsonl app reload` refreshes enabled applications. `factoryctl --jsonl app resources` lists Agent, Skill, Rule and factory line declarations. Run `make test-factory-cli` to check commands without the Portal. The packaged factory service remains disabled pending a scoped `agentd` control identity.
 
 ---
 
@@ -130,7 +139,7 @@ The current Task 1–4 implementation accepts `.app` directories. Offline `.rapp
 | **ARM64 Boards (RPi5 / RK3588)** | Image builds; cold boot verified in QEMU only (`1.0.0`) | `make board-image` / `make board-image-min`; see [board/README.md](board/README.md) | Flash GPT 4-partition RO rootfs with 3-strike A/B automatic rollback |
 | **Build & Test from Source** | Verified CI (`x86_64` & `aarch64`) | `make test` / `make test-aarch64` / `cargo test` | Contributing or customizing the ABI, sandbox, or built-in agents |
 
-> **Application layer status.** The base runtime (`agentd`, `gateway`, `agsh`, built-in agents) is the stable execution path. The optional application layer is **alpha**. This branch adds the `rongos-app` Bundle manager and its lifecycle tests, while application packages, `.rapp` extraction, and the P1–P6 production gates remain unfinished (see [REQUIREMENTS.md](REQUIREMENTS.md) §8).
+> **Application layer status.** The base runtime (`agentd`, `gateway`, `agsh`, built-in agents) is the stable execution path. The optional application layer is **alpha**. The P1–P6 production gates remain open (see [REQUIREMENTS.md](REQUIREMENTS.md) §8).
 >
 > **aarch64 VM image prerequisite.** `rongos-1.0.0-vm-aarch64.qcow2` has only been verified under QEMU with
 > `-M virt,acpi=off` and AAVMF. With ACPI on, the firmware does not hand a device tree to the EFI stub and the

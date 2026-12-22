@@ -1,78 +1,145 @@
-//! factoryctl: RongOS 应用层控制面轻量 CLI 客户端（连接 factoryd.sock）
-//! 身份由内核给出的对端 uid 决定，客户端不再自带身份。
-
+//! Factory operations use the caller's Unix socket identity. Local utilities run as the caller.
 use abi::{read_msg, write_msg};
 use factory_core::governance::ActorRole;
 use factory_core::lines::LineKind;
 use factory_core::metrics::{Complexity, PricingRequest};
-use factoryd::{factory_sock_path, FactoryRequest, FactoryResponse};
+use factoryd::{factory_sock_path, http, FactoryRequest as Request, FactoryResponse as Response};
+use serde_json::{json, Value};
 use std::os::unix::net::UnixStream;
 
-fn parse_role(s: &str) -> Option<ActorRole> {
-    match s {
-        "admin" => Some(ActorRole::Admin),
-        "architect" => Some(ActorRole::Architect),
-        "developer" => Some(ActorRole::Developer),
-        "ops" | "ops_engineer" => Some(ActorRole::OpsEngineer),
-        "end_user" => Some(ActorRole::EndUser),
-        _ => None,
-    }
-}
+const USAGE: &str = "factoryctl [--jsonl] <command>
+  space ls | space create <department|project|release> <id> <name> <parent|-> <tokens>
+  tool ls | tool health | tool reload | app reload | app resources | audit ls
+  workflow ls | workflow approve <id> | workflow retry <id> | workflow reject <id> <reason>
+  asset search [keyword] | ticket ls | efficiency | sbom | req-specialists
+  compliance desensitize  (reads text from stdin)
+  model status | model route <route> | model use <id|none> | model upstream <provider> <url> <model>
+  price <simple|medium|complex> <main|embedded|component> [reusable_assets]
+  line load <embedded|component> | token add <actor> <admin|architect|developer|ops_engineer|end_user>";
 
-fn call(req: FactoryRequest) -> Result<FactoryResponse, String> {
+fn call(req: Request) -> Result<Response, String> {
     let sock = factory_sock_path();
-    let mut s = UnixStream::connect(&sock)
-        .map_err(|e| format!("无法连接 factoryd ({sock}): {e}"))?;
+    let mut s =
+        UnixStream::connect(&sock).map_err(|e| format!("无法连接 factoryd ({sock}): {e}"))?;
     write_msg(&mut s, &req).map_err(|e| format!("发送请求失败: {e}"))?;
-    read_msg::<FactoryResponse>(&mut s).map_err(|e| format!("读取响应失败: {e}"))
+    read_msg::<Response>(&mut s).map_err(|e| format!("读取响应失败: {e}"))
 }
 
-fn usage() {
-    eprintln!(
-        "用法:\n  factoryctl space ls\n  factoryctl tool ls\n  factoryctl tool reload\n  factoryctl app reload\n  factoryctl line load <embedded|component>\n  factoryctl workflow ls\n  factoryctl workflow approve <id>\n  factoryctl workflow retry <id>\n  factoryctl token add <actor> <admin|architect|developer|ops_engineer|end_user>\n  factoryctl workflow reject <id> <reason>\n  factoryctl asset search [keyword]\n  factoryctl price <simple|medium|complex> <main|embedded|component> [reusable_assets]\n  factoryctl efficiency\n  factoryctl ticket ls"
-    );
+// Use the Portal allowlists and rongos-model's exit 5 convention (saved, reload pending).
+fn model(args: &[&str]) -> Result<Value, String> {
+    let (argv, mut response) = match args {
+        ["status"] => return Ok(http::query_models_status()),
+        ["route", route] => {
+            let body = json!({"route":route});
+            let route = http::parse_model_route(&body.to_string())?;
+            (vec!["route".to_owned(), route.into()], body)
+        }
+        ["use", id] => {
+            let body = json!({"id":id});
+            let id = http::parse_model_use(&body.to_string())?;
+            (
+                vec![
+                    "use".to_owned(),
+                    if id == "none" { "--none" } else { id }.into(),
+                ],
+                body,
+            )
+        }
+        ["upstream", provider, url, model] => {
+            let body = json!({"provider":provider,"url":url,"model":model});
+            let (provider, url, model) = http::parse_model_upstream(&body.to_string())?;
+            (
+                vec![
+                    "upstream".into(),
+                    "set".into(),
+                    "--provider".into(),
+                    provider,
+                    "--url".into(),
+                    url,
+                    "--model".into(),
+                    model,
+                ],
+                body,
+            )
+        }
+        _ => return Err(USAGE.into()),
+    };
+    let output = std::process::Command::new(http::rongos_model_bin())
+        .args(argv)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let code = output.status.code().unwrap_or(-1);
+    response["ok"] = json!(matches!(code, 0 | 5));
+    response["exit_code"] = json!(code);
+    response["stdout"] = json!(String::from_utf8_lossy(&output.stdout).trim());
+    response["stderr"] = json!(String::from_utf8_lossy(&output.stderr).trim());
+    Ok(response)
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let req = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["space", "ls"] => FactoryRequest::SpaceList,
-        ["tool", "ls"] => FactoryRequest::ToolList,
-        ["tool", "reload"] => FactoryRequest::ToolReload,
-        ["app", "reload"] => FactoryRequest::AppReload,
-        ["line", "load", kind] => {
-            let k = match *kind {
+fn execute(args: &[&str]) -> Result<Value, String> {
+    let req = match args {
+        ["model", rest @ ..] => return model(rest),
+        ["compliance", "desensitize"] => {
+            use std::io::Read;
+            let mut text = String::new();
+            std::io::stdin()
+                .take(1_048_577)
+                .read_to_string(&mut text)
+                .map_err(|e| e.to_string())?;
+            if text.len() > 1_048_576 {
+                return Err("input exceeds 1 MiB".into());
+            }
+            let hits = factory_core::compliance::desensitize_check(&text);
+            return Ok(json!({"clean":hits.is_empty(),"hits":hits}));
+        }
+        ["req-specialists"] => {
+            use factory_core::compliance::{req_specialist_profile, ReqSpecialist::*};
+            let specialists = [Governance, Doc, Planner].map(req_specialist_profile);
+            return Ok(json!({"specialists": specialists}));
+        }
+        ["space", "create", kind, id, name, parent, tokens] => {
+            let tokens = tokens.parse::<u64>().map_err(|_| USAGE.to_string())?;
+            let space = serde_json::from_value(json!({"id":id,"kind":kind,"name":name,
+                "parent_id":(*parent != "-").then_some(parent),
+                "quota":{"cpu_ms":0,"mem_bytes":0,"wall_ms":0,"tokens":tokens,"pids_max":0,"disk_bytes":0}}))
+                .map_err(|_|USAGE.to_string())?;
+            Request::SpaceCreate(space)
+        }
+        ["space", "ls"] => Request::SpaceList,
+        ["audit", "ls"] => Request::AuditList,
+        ["tool", "health"] => Request::ToolHealthCheck,
+        ["tool", "ls"] => Request::ToolList,
+        ["tool", "reload"] => Request::ToolReload,
+        ["app", "reload"] => Request::AppReload,
+        ["app", "resources"] => Request::AppResources,
+        ["line", "load", kind] => Request::LineLoadPack {
+            kind: match *kind {
                 "embedded" => LineKind::Embedded,
                 "component" => LineKind::Component,
-                _ => {
-                    usage();
-                    std::process::exit(2);
-                }
-            };
-            FactoryRequest::LineLoadPack { kind: k }
-        }
-        ["workflow", "ls"] => FactoryRequest::WorkflowList,
-        ["workflow", "approve", id] => FactoryRequest::WorkflowApproveGate { id: (*id).to_string() },
-        ["workflow", "retry", id] => FactoryRequest::WorkflowRetryStage { id: (*id).to_string() },
-        ["token", "add", actor, role] => match parse_role(role) {
-            Some(role) => FactoryRequest::TokenAdd { actor: (*actor).to_string(), role },
-            None => {
-                eprintln!("未知角色: {role}");
-                std::process::exit(2);
-            }
+                _ => return Err(USAGE.into()),
+            },
         },
-        ["workflow", "reject", id, reason] => FactoryRequest::WorkflowRejectGate {
-            id: (*id).to_string(),
-            reason: (*reason).to_string(),
+        ["workflow", "ls"] => Request::WorkflowList,
+        ["workflow", "approve", id] => Request::WorkflowApproveGate { id: (*id).into() },
+        ["workflow", "retry", id] => Request::WorkflowRetryStage { id: (*id).into() },
+        ["workflow", "reject", id, reason] => Request::WorkflowRejectGate {
+            id: (*id).into(),
+            reason: (*reason).into(),
         },
-        ["asset", "search"] => FactoryRequest::AssetSearch {
+        ["token", "add", actor, role] => Request::TokenAdd {
+            actor: (*actor).into(),
+            role: match *role {
+                "admin" => ActorRole::Admin,
+                "architect" => ActorRole::Architect,
+                "developer" => ActorRole::Developer,
+                "ops" | "ops_engineer" => ActorRole::OpsEngineer,
+                "end_user" => ActorRole::EndUser,
+                _ => return Err(USAGE.into()),
+            },
+        },
+        ["asset", "search"] | ["asset", "search", _] | ["sbom"] => Request::AssetSearch {
             kind: None,
-            keyword: None,
-            verified_only: false,
-        },
-        ["asset", "search", kw] => FactoryRequest::AssetSearch {
-            kind: None,
-            keyword: Some((*kw).to_string()),
+            keyword: args.get(2).map(|kw| kw.to_string()),
             verified_only: false,
         },
         ["price", level, line, rest @ ..] => {
@@ -80,40 +147,62 @@ fn main() {
                 "simple" => Complexity::Simple,
                 "medium" => Complexity::Medium,
                 "complex" => Complexity::Complex,
-                _ => {
-                    usage();
-                    std::process::exit(2);
-                }
+                _ => return Err(USAGE.into()),
             };
-            let reusable_assets = rest
-                .first()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            FactoryRequest::PriceEstimate(PricingRequest {
+            let reusable_assets = match rest {
+                [] => 0,
+                [n] => n.parse::<usize>().map_err(|_| USAGE.to_string())?,
+                _ => return Err(USAGE.into()),
+            };
+            Request::PriceEstimate(PricingRequest {
                 complexity,
-                line: (*line).to_string(),
+                line: (*line).into(),
                 reusable_assets,
                 unit_price_per_1k_tokens_cny: 0.002,
             })
         }
-        ["efficiency"] => FactoryRequest::EfficiencyReport,
-        ["ticket", "ls"] => FactoryRequest::TicketList,
-        _ => {
-            usage();
-            std::process::exit(2);
+        ["efficiency"] => Request::EfficiencyReport,
+        ["ticket", "ls"] => Request::TicketList,
+        _ => return Err(USAGE.into()),
+    };
+    match call(req)? {
+        Response::Assets(assets) if args == ["sbom"] => Ok(json!(
+            factory_core::ontology::build_sbom("factory", &assets)?
+        )),
+        other => Ok(json!(other)),
+    }
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<_> = argv.iter().map(String::as_str).collect();
+    let jsonl = args.first() == Some(&"--jsonl");
+    let args = &args[usize::from(jsonl)..];
+    if args == ["--help"] || args == ["-h"] {
+        println!("{USAGE}");
+        return;
+    }
+    let (value, code) = match execute(args) {
+        Ok(value) => {
+            let failed =
+                value.get("Err").is_some() || value["ok"] == false || value["available"] == false;
+            (value, i32::from(failed))
+        }
+        Err(message) => {
+            let code = if message == USAGE { 2 } else { 1 };
+            if !jsonl {
+                eprintln!("{message}");
+                std::process::exit(code);
+            }
+            (json!({"Err":{"code":code,"message":message}}), code)
         }
     };
-
-    match call(req) {
-        Ok(FactoryResponse::Token { token }) => {
-            println!("令牌（仅显示一次，请妥善保存）:\n{token}");
-        }
-        Ok(resp) => {
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
+    if jsonl {
+        println!("{value}");
+    } else if let Some(token) = value["Token"]["token"].as_str() {
+        println!("令牌（仅显示一次，请妥善保存）:\n{token}");
+    } else {
+        println!("{value:#}");
     }
+    std::process::exit(code);
 }

@@ -7,3 +7,5 @@
 .DS_Store
 /build-arm64-uefi
 /build-pkgs
+
+/build-app/

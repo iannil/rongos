@@ -292,6 +292,21 @@ fn failed_atomic_write_leaves_existing_registry_bytes_unchanged() {
 fn failed_replacement_keeps_the_old_registry_bytes() {
     use std::os::unix::fs::PermissionsExt;
 
+    // Root can create a replacement even in a 0500 directory. Drop privileges
+    // in a child only, so the rest of this test binary can keep running.
+    if unsafe { libc::geteuid() } == 0 {
+        use std::os::unix::process::CommandExt;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "failed_replacement_keeps_the_old_registry_bytes"])
+            .env("TMPDIR", "/tmp")
+            .gid(65534)
+            .uid(65534)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
     let root = test_root();
     fs::create_dir_all(&root).unwrap();
     let path = root.join("registry.json");

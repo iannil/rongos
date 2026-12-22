@@ -38,6 +38,8 @@ cd rongos-factory-1.0.0-linux-x86_64 && sudo ./deploy/install-factory.sh ./bin &
 
 ```sh
 sudo ./deploy/install-app.sh ./factory.app
+# 离线安装也可使用下列入口
+sudo ./deploy/install-app.sh ./portal.rapp
 sudo ./deploy/uninstall-app.sh org.rongos.factory
 ```
 
@@ -65,6 +67,33 @@ sudo systemctl enable --now rongos-toolsvc
 工厂加载应用数据时在 WAL 重放后按类型迁移工单和工具授权中的旧工作区路径，写入新快照后才恢复授权；不会替换描述或审计文本。`install-host.sh` 独立安装 `rongos-app`，无需安装工厂即可注册其他 Bundle。首次安装中断在注册之后可用相同内容重试；重装同版本时校验已装内容，拒绝同版本不同内容。升级保留旧服务清单直至停止并移除废弃单元。卸载时配置、缓存、日志在各自目录内暂存，`/run` 下的临时文件在提交后就地清理。
 
 `factoryctl` 和客户端优先读取 `RONGOS_FACTORY_SOCK`，默认检测 `/run/rongos/apps/org.rongos.factory/factoryd.sock`，没有应用套接字时使用旧路径。示例命令为 `sudo /Applications/org.rongos.factory.app/Contents/MacOS/factoryctl space ls`。
+
+### 事务恢复与离线安装
+
+`install-app.sh` 在注册或切换版本前记录部署意图。若在管理器提交后中断，重试安装或卸载会先根据注册表完成待发布版本。服务重载失败时保留事务日志，恢复控制器后重试原命令。请保留 `/var/lib/rongos/apps/` 下的 `.publication-transactions`、`.published-units` 和 `.compatibility-units`。`.compatibility-preserved.json` 只记录上次保留的管理员文件，不能授权删除。
+
+- 若报告 `missing or incomplete compatibility inventory`，请保留 `.rongos-mask` 和对应服务链接，核对管理员变更，从同一次部署的可信备份恢复完整的 `.compatibility-units` 后再重试。仅凭同名文件或屏蔽链接无法确认所有权。
+- 若报告 `unowned effective fragment`，用 `systemctl show -p FragmentPath -p LoadState -p ActiveState -p UnitFileState <单元名>` 检查实际生效的服务。安装器不会停用来自其他路径的同名服务。
+- 若服务文件与清单同时缺失，卸载仍须向 systemd 确认每个声明的服务均已停止且未启用或不存在。控制器不可用时卸载中止，恢复连接后可重试。
+
+`.rapp` 是 gzip 压缩的 tar 文件。安装器要求 `manifest.json` 位于首项，最多 1 MiB，后续至多 100000 个成员、合计 4 GiB。仅接受普通文件和目录，先核对全部 Bundle 的 ID、版本、架构与摘要，再逐个安装。摘要用于完整性检查，来源可信度需要另行确认。命令行直接使用 `rongos-app install` 或 `upgrade` 时只处理生命周期，部署脚本另行管理 systemd。
+
+### 无 Portal 操作
+
+```sh
+factoryctl --jsonl space create department team Team - 5000
+factoryctl --jsonl workflow ls
+factoryctl --jsonl asset search
+factoryctl --jsonl tool health
+factoryctl --jsonl audit ls
+factoryctl --jsonl app reload
+factoryctl --jsonl app resources
+factoryctl --jsonl model status
+```
+
+空间、工作流、工具、审计和应用命令经本地套接字访问 `factoryd`。`model` 以当前用户权限调用 `rongos-model`，复用门户参数校验。`compliance desensitize` 从标准输入读取文本。`--jsonl` 每次输出一条 JSON，退出码 0 表示成功，1 表示操作失败，2 表示用法错误。
+
+`RongOSAgents` 指向 `Contents/Agents/` 下含 `manifest.toml` 的 Agent 目录。`RongOSSkills` 和 `RongOSRules` 分别指向 `Contents/Skills/` 和 `Contents/Rules/` 下的非空 UTF-8 文件。`RongOSFactoryLines` 指向 `Contents/PlugIns/` 下的 TOML 文件，其中 `id` 是产线标识，`slots` 是本应用提供的工具槽位列表。加载时验证这些声明并记录来源。启用、禁用、升级、回滚或卸载后，执行 `app reload` 以刷新工厂目录。
 
 ## 模型供给（线 2）
 
@@ -121,7 +150,9 @@ sudo systemctl enable --now rongos-toolsvc
 直接装新版本的包。升级**不重启**正在运行的服务；需要新版本生效时由你自己决定何时重启：
 
 ```sh
-sudo systemctl restart rongos-agentd rongos-gateway rongos-toolsvc rongos-factoryd
+sudo systemctl restart rongos-agentd rongos-gateway
+# 仅当已授权并启用 toolsvc 时执行
+sudo systemctl try-restart rongos-toolsvc
 ```
 - 升级前把 key 内联写在 `/etc/rongos/gateway.env` 里（`RONGOS_LLM_API_KEY=…` 或 `RONGOS_ANTHROPIC_KEY=…`）的：线 2 起单元不再把这个文件导进网关的进程环境，网关改为自己读它，这三个键仍然有效（环境变量优先，其次文件）。`gateway.env` 里的 `RONGOS_ANTHROPIC_KEY_FILE` 例外——单元钉死了同名环境变量 `/etc/rongos/secrets/anthropic_key`，请把 key 放到那个路径。
 

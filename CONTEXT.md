@@ -25,6 +25,16 @@
 
 ---
 
+## Unix 系统层与应用边界 `[observed]`
+
+内核负责进程、隔离和资源限制。`agentd` 管理 Agent 生命周期，`gateway` 管理模型路由与记账，`agsh` 和 `librongos` 使用公开的 Unix 套接字协议。系统健康检查和基础 Agent 的启动、等待不依赖应用注册表、工厂状态或 Portal。`make test-system-layer-without-apps` 在独立的临时目录中启动实际进程，验证 `/healthz`、`/metrics` 和应用校验失败后的系统可用性。该测试关闭 cgroup，不覆盖内核启动或 PID 1。
+
+应用使用 macOS 风格的 `.app` 目录。`rongos-app` 管理 `/Applications/<id>.app` 和 `/var/lib/rongos/apps/registry.json`，数据目录为 `/var/lib/rongos/apps/<id>`。配置、缓存、日志与运行态分别位于 `/etc`、`/var/cache`、`/var/log`、`/run` 下的 `rongos/apps/<id>`。Agent 的 `manifest.toml` 与应用的 `Contents/Info.plist` 是两份独立契约。
+
+`deploy/install-app.sh` 在修改注册表之前持久化版本、目标服务集合及原清单。再次安装或卸载会读取注册表，已提交的版本向前完成发布，未提交的版本取消意图。发布通过同一文件系统内的硬链接独占创建目标。服务停用须校验实际生效的文件，清单缺失时不得据此推断服务已退出。管理员保留文件的记录与安装器所有权分开存储。`systemd` 重载成功后才提交清单。
+
+`factoryctl app reload` 从已启用且架构、内容摘要均通过校验的应用构建工具及资源目录。`app resources` 返回 Agent、Skill、Rule 与产线声明的来源和相对路径。声明的载入不启动 Agent，也不执行规则。实际调用仍受运行时授权和 Tool Proxy 约束。详见[应用架构规格](docs/superpowers/specs/2026-12-20-rongos-unix-system-app-bundle-architecture.md)和[部署说明](deploy/README.md)。
+
 ## 核心数据字典 / Core Data Dictionary `[observed]`
 
 ### 1. `Quota`（`abi/src/lib.rs`）

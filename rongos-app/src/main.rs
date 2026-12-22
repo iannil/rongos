@@ -71,6 +71,47 @@ fn run(args: Vec<String>) -> i32 {
         return usage_error(jsonl, "wrong number of arguments");
     }
     let argument = positional.get(1).map(String::as_str).unwrap_or("");
+    if matches!(command, "install" | "upgrade")
+        && argument.ends_with(".rapp")
+        && std::path::Path::new(argument).is_file()
+    {
+        // The embedded reader verifies every Bundle before invoking the
+        // current executable on individual .app paths.
+        let result = env::current_exe().and_then(|manager| {
+            std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    include_str!("../../deploy/install-rapp.py"),
+                    argument,
+                ])
+                .arg(manager)
+                .arg(&root)
+                .arg(command)
+                .arg(if jsonl { "jsonl" } else { "text" })
+                .output()
+        });
+        return match result {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                print!("{text}");
+                if !output.status.success() && text.is_empty() {
+                    emit(jsonl, argument, "", command, "error", Some("validation"));
+                }
+                if !jsonl {
+                    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+                }
+                output.status.code().unwrap_or(1)
+            }
+            Err(error) => {
+                emit(jsonl, argument, "", command, "error", Some("io"));
+                if !jsonl {
+                    eprintln!("{error}");
+                }
+                1
+            }
+        };
+    }
     let lifecycle = Lifecycle::new(&root);
     if command == "list" {
         return match lifecycle.list() {
@@ -129,8 +170,7 @@ fn run(args: Vec<String>) -> i32 {
             }),
         "install" if argument.ends_with(".rapp") => Err(AppError::InvalidField {
             field: "bundle_path".to_string(),
-            reason: "RAPP extraction is outside Task 4 and must be performed before install"
-                .to_string(),
+            reason: "expected a regular .rapp file".to_string(),
         }),
         "install" => lifecycle.record(argument).and_then(|record| {
             lifecycle
@@ -357,6 +397,7 @@ fn print_help() {
         println!("  {command:<10} Bundle path or App ID");
     }
     println!();
+    println!("  install and upgrade also accept offline .rapp files (Python 3 required)");
     println!("  check-service APP_ID SERVICE BUNDLE_DIGEST UNIT_SHA256");
     println!("Options:");
     println!("  --root PATH  use an alternate RongOS application root");

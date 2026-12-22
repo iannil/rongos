@@ -2,6 +2,12 @@
 
 All notable changes to `rongos` are documented in this file.
 
+## [Unreleased]
+
+- 新增 `.app` 组装、`.rapp` 离线安装及升级。`rongos-app` 管理注册表、版本与能力授权，部署脚本负责服务发布、卸载及旧工厂数据迁移。
+- `factoryctl --jsonl` 覆盖 Portal 核心操作。`app reload` 校验已启用应用的工具与资源，`app resources` 显示资源来源。
+- 新增 `test-system-layer-without-apps`、`test-factory-cli` 和 `test-app-bundle-lifecycle`。工厂应用服务仍等待受限的 `agentd` 授权支持。
+
 ## [1.0.0] - 2026-12-19
 
 **生产级 1.0 交付与安装（线 1）**：四种交付形态、19 个发布产物、`rongos-install` 一条命令装到内置盘。
