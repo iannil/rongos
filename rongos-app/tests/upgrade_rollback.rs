@@ -963,9 +963,37 @@ fn quarantine_replays_either_move_before_processing_another_upgrade() {
         lifecycle.list().unwrap();
         assert!(!dir.join("pending").exists());
         assert!(dir.join("bundle.app").is_dir());
+        assert!(fs::metadata(dir.join("bundle.app")).unwrap().permissions().readonly());
         assert_eq!(fs::read(dir.join("failed")).unwrap(), b"diagnostic");
         lifecycle.upgrade(&bundle(&root, "2.0.0", None)).unwrap();
         make_writable(&root);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn retry_requires_proof_of_commit_and_preserves_the_previous_version() {
+    let root = root();
+    let lifecycle = Lifecycle::new(&root);
+    let old = lifecycle.register(&bundle(&root, "1.0.0", None)).unwrap();
+    lifecycle.install(&old.app_id).unwrap();
+    let next = bundle(&root, "2.0.0", None);
+    lifecycle.upgrade(&next).unwrap();
+    lifecycle.rollback(&old.app_id).unwrap();
+    let versions = root.join("Applications/.rongos-versions").join(&old.app_id);
+    let marker = versions.join("2.0.0.committed");
+    let proof = fs::read(&marker).unwrap();
+    fs::remove_file(&marker).unwrap();
+    assert!(lifecycle.upgrade(&next).is_err());
+    assert_eq!(lifecycle.record(&old.app_id).unwrap().version, "1.0.0");
+    fs::write(&marker, &proof).unwrap();
+    let backup = old.config_path.join(".generated.previous");
+    fs::create_dir(&backup).unwrap();
+    assert!(lifecycle.upgrade(&next).is_err());
+    fs::remove_dir(backup).unwrap();
+    assert_eq!(fs::read(&marker).unwrap(), proof);
+    lifecycle.upgrade(&next).unwrap();
+    assert_eq!(lifecycle.record(&old.app_id).unwrap().version, "2.0.0");
+    make_writable(&root);
+    fs::remove_dir_all(root).unwrap();
 }

@@ -14,6 +14,7 @@ skip, controller, manager, command, app, *args = sys.argv[4:]
 apps = root / 'var/lib/rongos/apps'
 compat = app == '.compatibility'
 inventory = apps / '.compatibility-units' if compat else apps / '.published-units' / app
+preserved = apps / '.compatibility-preserved.json'
 journal = apps / '.publication-transactions' / (app + '.jsonl')
 wrappers = {'org.rongos.factory': 'rongos-factoryd.service',
             'org.rongos.toolsvc': 'rongos-toolsvc.service'}
@@ -48,10 +49,11 @@ def ensure_dir(path, private=False):
                 f'untrusted directory {current}')
 
 
-def atomic(path, content):
+def atomic(path, content, mode=0o600):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp.write(content.encode())
         tmp.flush()
+        os.fchmod(tmp.fileno(), mode)
         os.fsync(tmp.fileno())
     os.replace(tmp.name, path)
     sync(path.parent)
@@ -110,46 +112,69 @@ def inspect(name):
     return control('show', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'UnitFileState', '-p', 'FragmentPath', name)
 
 
-def stop(name, owned):
-    # Never follow or disable an administrator's replacement. Missing fragments
-    # can still be active in PID 1. Confirm inactivity even for a mask.
+def check_fragment(name, state):
+    fragment = next((line.partition('=')[2] for line in state if line.startswith('FragmentPath=')), '')
+    require('LoadState=loaded' in state and fragment and Path(fragment) == units / name,
+            'unowned effective fragment: ' + name)
+
+
+def check_legacy(entry):
+    name = entry['unit']
+    current = identity(units / name)
+    require(current == entry['old'], 'legacy unit changed: ' + name)
+    state = inspect(name)
+    if 'LoadState=not-found' in state:
+        require(current is None and 'ActiveState=inactive' in state, 'unconfirmed legacy unit: ' + name)
+        return
+    check_fragment(name, state)
+    require(current and (current == entry['proof'] or current[-1] == legacy[name]),
+            'unowned legacy fragment: ' + name)
+
+
+def stop(name, proof):
     path = units / name
-    if owned and not path.is_symlink():
-        try:
-            control('disable', '--now', name)
-        except subprocess.CalledProcessError:
-            if os.path.lexists(path):
-                raise
+    if proof and proof[-1] != 'mask' and identity(path) == proof:
+        check_fragment(name, inspect(name))
+        require(identity(path) == proof, 'unit changed before disable: ' + name)
+        control('disable', '--now', name)
+    verify_stopped(name)
+
+
+def verify_stopped(name):
+    path = units / name
     state = inspect(name)
     require('ActiveState=inactive' in state, 'unit still active: ' + name)
     if not os.path.lexists(path):
-        require('LoadState=not-found' in state or 'UnitFileState=disabled' in state, 'unconfirmed missing unit')
+        require('UnitFileState=disabled' in state or
+                ('LoadState=not-found' in state and not any(
+                    line.startswith('UnitFileState=') and line != 'UnitFileState=' for line in state)),
+                'unconfirmed missing unit: ' + name)
     elif path.is_symlink() and os.readlink(path) == '/dev/null':
         require('LoadState=masked' in state, 'unconfirmed mask: ' + name)
     else:
         require('UnitFileState=disabled' in state, 'unit still enabled: ' + name)
 
 
-def manifest_names():
-    manifest = root / 'Applications' / (app + '.app') / 'Contents' / 'Info.plist'
-    if not manifest.is_file() or manifest.is_symlink():
-        return set()
+def manifest_names(bundle):
+    manifest = bundle / 'Contents' / 'Info.plist'
+    require(manifest.is_file() and not manifest.is_symlink(), 'missing application manifest')
     import plistlib
     try:
         data = plistlib.loads(manifest.read_bytes())
     except (OSError, ValueError, plistlib.InvalidFileException) as error:
         raise SystemExit(f'invalid installed manifest: {error}')
+    require(data['CFBundleIdentifier'] == app, 'unexpected bundle ID')
     names = set()
     for service in data.get('RongOSServices', []):
         name = service.get('Name', service.get('name'))
         require(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9._-]+', name),
                 'invalid installed service declaration')
         names.add('rongos-app-' + app + '-' + name.replace('-', ':') + '.service')
-    return names
+    return data['CFBundleVersion'], names
 
 
 def generated_names():
-    expected = manifest_names()
+    _, expected = manifest_names(root / 'Applications' / (app + '.app'))
     generated = root / 'etc/rongos/apps' / app / '.generated'
     if not generated.is_dir() or generated.is_symlink():
         require(not expected, 'missing generated service declarations')
@@ -163,63 +188,66 @@ def generated_names():
     return names
 
 
-def registered_only():
+def app_info():
     require(re.fullmatch(r'/[a-zA-Z0-9_./-]+', manager), 'invalid manager path')
-    result = subprocess.run([manager, '--root', str(root), '--jsonl', 'info', app],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    result = subprocess.run([manager, '--root', str(root), '--jsonl', 'info', app], stdout=subprocess.PIPE)
+    event = json.loads(result.stdout)
     if result.returncode:
-        return False
-    try:
-        return json.loads(result.stdout).get('service_state') == 'registered'
-    except (TypeError, ValueError):
-        return False
+        require(event.get('error_code') == 'unknown_app', 'cannot query application')
+        return None
+    return event
 
 
-def preflight_current():
+def check_missing(previous):
+    missing = generated_names() - previous.keys()
+    for name in missing:
+        require(not os.path.lexists(units / name), 'missing or incomplete service inventory')
+        verify_stopped(name)
+    return missing
+
+
+def prepare(bundle):
+    version, incoming = manifest_names(bundle)
+    info = app_info()
     previous = read_inventory()
-    require(generated_names() <= previous.keys(), 'missing or incomplete service inventory')
-    return previous
-
-
-def preflight_fresh():
-    for service in args:
-        require(re.fullmatch(r'[A-Za-z0-9._-]+', service), 'invalid incoming service name')
-        name = 'rongos-app-' + app + '-' + service.replace('-', ':') + '.service'
+    if info and info['service_state'] != 'registered':
+        check_missing(previous)
+    else:
+        require(not previous, 'unclaimed service inventory')
+    for name in incoming:
         validate_name(name)
         current = identity(units / name)
-        if current is not None and current[-1] != 'mask':
-            raise SystemExit('unowned unit collision: ' + name)
-
-
-def preflight_incoming():
-    previous = preflight_current()
-    incoming = set()
-    for service in args:
-        require(re.fullmatch(r'[A-Za-z0-9._-]+', service), 'invalid incoming service name')
-        name = 'rongos-app-' + app + '-' + service.replace('-', ':') + '.service'
-        validate_name(name)
-        incoming.add(name)
-        current = identity(units / name)
-        if current is None:
-            continue
-        proof = previous.get(name)
-        if current != proof and not (current[-1] == 'mask' and app not in wrappers):
-            raise SystemExit('unowned unit collision: ' + name)
-    retiring = set(previous) - incoming
-    require((skip != '0' or runtime.is_dir()), 'publication requires systemd')
+        if current and current != previous.get(name):
+            require(current[-1] == 'mask' and app not in wrappers, 'unowned unit collision: ' + name)
+    retiring = previous.keys() - incoming
+    if retiring or (incoming and skip == '0'):
+        require(skip == '0' and controller and runtime.is_dir(), 'publication requires systemd')
     for name in retiring:
         current = identity(units / name)
-        proof = previous.get(name)
-        if current is not None and current != proof:
-            state = inspect(name)
-            if current[-1] == 'mask':
-                require('ActiveState=inactive' in state and 'LoadState=masked' in state,
-                        'active administrator mask: ' + name)
-            else:
-                require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
-                        'active or enabled administrator replacement: ' + name)
-    require(not retiring or (skip == '0' and runtime.is_dir()),
-            'service retirement requires systemd')
+        if not current or current != previous[name] or current[-1] == 'mask':
+            verify_stopped(name)
+        else:
+            check_fragment(name, inspect(name))
+    persist(dict(phase='prepared', app_id=app, version=version, names=sorted(incoming),
+                 previous=previous, online=skip == '0'))
+
+
+def recover_prepared(tx):
+    # The lifecycle registry decides whether the switch committed. The
+    # publication journal replaces this intent atomically under the same lock.
+    require(not compat and tx['app_id'] == app, 'invalid deployment intent')
+    info = app_info()
+    if not info or info['service_state'] == 'registered' or info['version'] != tx['version']:
+        journal.unlink()
+        sync(journal.parent)
+        return
+    require(read_inventory() == tx['previous'], 'service inventory changed during deployment')
+    require(sorted(generated_names()) == tx['names'], 'service set changed during deployment')
+    require(not tx['online'] or skip == '0' or not tx['names'], 'pending deployment needs systemd')
+    subprocess.run([manager, '--root', str(root), 'doctor', app], check=True, stdout=subprocess.DEVNULL)
+    publication = plan('publish', info['digest'])
+    persist(publication)
+    finish(publication)
 
 
 def compatibility_declarations():
@@ -229,7 +257,7 @@ def compatibility_declarations():
             for name in wrappers.values()}
 
 
-def declarations():
+def declarations(command, digest):
     if command in ('remove', 'remove-wrapper'):
         return {}
     if command == 'mask':
@@ -246,13 +274,13 @@ def declarations():
                 and not path.is_symlink(), 'invalid generated declaration')
         unit = path.read_bytes()
         header = (f'[Unit]\n{part}\n[Service]\nExecStartPre=+{manager} --root / check-service '
-                  f'{app} {path.stem} {args[0]} {hashlib.sha256(unit).hexdigest()}\n'
+                  f'{app} {path.stem} {digest} {hashlib.sha256(unit).hexdigest()}\n'
                   f'RuntimeDirectory=rongos/apps/{app}\nRuntimeDirectoryMode=0700\nRuntimeDirectoryPreserve=yes\n')
         result[f'rongos-app-{app}-' + path.name.replace('-', ':')] = header.encode() + unit
     return result
 
 
-def plan():
+def plan(command, digest=None):
     all_previous = read_inventory()
     previous = dict(all_previous)
     carry = []
@@ -261,40 +289,31 @@ def plan():
         previous = {target: all_previous[target]} if target in all_previous else {}
         carry = ['\t'.join([name] + fields) + '\n'
                  for name, fields in all_previous.items() if name != target]
-    if command in ('remove', 'remove-wrapper') and compat:
-        pin_names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
-        for name in pin_names:
-            pin = identity(units / (name + '.rongos-mask'))
-            if pin and pin[-1] == 'mask' and name not in previous:
-                previous[name] = pin
     if command in ('remove', 'remove-wrapper'):
         if compat:
-            require(skip == '0' and runtime.is_dir(), 'cannot verify compatibility service state')
-            names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
+            names = wrappers.values() if command == 'remove' else [target]
+            # Receipts document an earlier preservation decision only. They
+            # can never authorize a disable, unlink, or ownership transfer.
+            receipts = json.loads(state_file(preserved) or '{}')
             for name in names:
-                path = units / name
-                current = identity(path)
-                proof = all_previous.get(name)
-                if current is not None and current == proof:
-                    continue
-                state = inspect(name)
-                require('ActiveState=inactive' in state,
-                        'compatibility service is active: ' + name)
-                if current is not None and current[-1:] != ['mask']:
-                    require('UnitFileState=disabled' in state,
-                            'compatibility service is enabled: ' + name)
-            observed_names = wrappers.values() if command == 'remove' else [wrappers[args[0]]]
-            observed = {name for name in observed_names
-                        if os.path.lexists(units / name)
-                        and not (identity(units / name) or [])[-1:] == ['mask']}
-            require(observed <= previous.keys(), 'missing or incomplete compatibility inventory')
+                current = identity(units / name)
+                proof = previous.get(name)
+                if not proof:
+                    # A migration pin is evidence of unfinished cleanup, never
+                    # sufficient proof to unlink a mask without the inventory.
+                    pin = identity(units / (name + '.rongos-mask'))
+                    require(not pin or pin[-1] != 'mask', 'missing or incomplete compatibility inventory')
+                    if current and current[-1] != 'mask':
+                        require(receipts.get(name) == current, 'missing or incomplete compatibility inventory')
+                if not proof or current != proof or proof[-1] == 'mask':
+                    verify_stopped(name)
+                previous.setdefault(name, None)
         else:
-            if not registered_only():
-                expected = generated_names()
-                if not expected <= previous.keys():
-                    require(not previous and all(not os.path.lexists(units / name) for name in expected),
-                            'missing or incomplete service inventory')
-    desired = declarations()
+            info = app_info()
+            if info and info['service_state'] != 'registered':
+                for name in check_missing(previous):
+                    previous[name] = None
+    desired = declarations(command, digest)
     entries = []
     for name in sorted(previous.keys() | desired.keys()):
         validate_name(name)
@@ -330,6 +349,10 @@ def plan():
     reload = bool(entries) and (skip == '0' or command == 'mask' or any(
         e['action'] == 'retire' for e in entries))
     require(not reload or (skip == '0' and runtime.is_dir()), 'publication requires systemd')
+    if command == 'mask':
+        for entry in entries:
+            if entry['action'] == 'publish':
+                check_legacy(entry)
     stage = Path(tempfile.mkdtemp(prefix='.rongos-', dir=units))
     for entry in entries:
         if entry['action'] != 'publish':
@@ -338,11 +361,9 @@ def plan():
         if command == 'mask':
             source.symlink_to('/dev/null')
         else:
-            with source.open('xb') as f:
-                f.write(desired[source.name])
-                f.flush()
-                os.fchmod(f.fileno(), 0o644)
-                os.fsync(f.fileno())
+            # Keep the original bytes independent of the public hard link.
+            entry['content'] = desired[source.name].decode('utf-8')
+            atomic(source, entry['content'], 0o644)
         entry.update(source=str(source), staged=identity(source))
     sync(stage)
     sync(units)
@@ -363,15 +384,7 @@ def remove_bundle():
         require(event.get('error_code') == 'unknown_app', 'cannot query application')
         return
     if event['service_state'] != 'registered':
-        expected = generated_names()
-        if inventory.is_file():
-            records = read_inventory()
-            if not expected <= records.keys():
-                require(not records and all(not os.path.lexists(units / name) for name in expected),
-                        'missing or incomplete service inventory')
-        else:
-            require(not expected or all(not os.path.lexists(units / name) for name in expected),
-                    'missing service inventory')
+        check_missing(read_inventory())
         subprocess.run(cli + ['disable', app], stdout=subprocess.DEVNULL, check=True)
     subprocess.run(cli + ['remove', app], stdout=subprocess.DEVNULL, check=True)
 
@@ -383,30 +396,15 @@ def apply_entry(entry, stage, masking):
     current = identity(dest)
     if entry['action'] == 'preserve':
         return proof or old
-    if entry['action'] == 'retire' and current is None and proof is not None:
-        state = inspect(name)
-        require('ActiveState=inactive' in state and
-                ('LoadState=not-found' in state or 'UnitFileState=disabled' in state),
-                'missing retired unit remains active: ' + name)
-        sync(units)
-        return None
-    if entry['action'] == 'retire' and current is None:
-        state = inspect(name)
-        require('ActiveState=inactive' in state and
-                ('LoadState=not-found' in state or 'UnitFileState=disabled' in state),
-                'missing retired unit remains active: ' + name)
-        sync(units)
-        return None
-    if entry['action'] == 'retire' and proof is not None and current == proof:
-        stop(name, True)
-        require(identity(dest) == current, 'unit changed while replaying retirement: ' + name)
-        dest.unlink()
+    if entry['action'] == 'retire':
+        verify_stopped(name)
+        if current is not None and current == proof:
+            require(identity(dest) == current, 'unit changed while retiring: ' + name)
+            dest.unlink()
         sync(units)
         return None
     if current is not None and current != old and current != new:
         return None  # administrator replacement after the journal was written
-    if entry['action'] == 'retire' and old != proof:
-        return None  # administrator replacement
     # Move the old inode aside and verify it before disposal. link() publishes
     # exclusively, so a concurrent administrator creation can never be clobbered.
     if current != new:
@@ -420,14 +418,14 @@ def apply_entry(entry, stage, masking):
             sync(units)
         if new:
             require(identity(source) == new, 'staged source changed: ' + name)
-            if masking and old:
+            if masking and old and old != proof:
                 backup = Path(str(dest) + '.legacy')
                 if not os.path.lexists(backup):
                     os.link(saved, backup)
                 require(identity(backup) == old, 'legacy backup changed')
             os.link(source, dest, follow_symlinks=False)
     actual = identity(dest)
-    require(actual is not None and actual[2:] == new[2:], 'unexpected publication destination: ' + name)
+    require(actual == new, 'unexpected publication destination: ' + name)
     if masking:
         pin = units / (name + '.rongos-mask')
         if not os.path.lexists(pin):
@@ -438,68 +436,31 @@ def apply_entry(entry, stage, masking):
     return actual
 
 
-def reconcile_replay_entries(tx, stage):
-    changed = False
+def commit_inventory(tx):
+    records = list(tx.get('carry', []))
+    receipts = json.loads(state_file(preserved) or '{}') if compat else {}
     for entry in tx['entries']:
         name = entry['unit']
-        destination = units / name
-        if entry['action'] == 'retire' and entry['phase'] == 'intended':
-            current = identity(destination)
-            state = inspect(name)
-            if current is None:
-                require('ActiveState=inactive' in state and
-                        ('LoadState=not-found' in state or 'UnitFileState=disabled' in state),
-                        'missing retirement unit remains active: ' + name)
-            elif current[-1] == 'mask':
-                require('ActiveState=inactive' in state and 'LoadState=masked' in state,
-                        'retirement mask became active: ' + name)
+        if entry['action'] == 'retire':
+            verify_stopped(name)
+            current = identity(units / name)
+            require(current is None or current != entry['proof'], 'managed unit reappeared: ' + name)
+            if compat and current and current[-1] != 'mask':
+                receipts[name] = current
             else:
-                require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
-                        'retirement unit became active or enabled: ' + name)
-        if entry['phase'] == 'published':
-            expected = entry.get('result')
-            current = identity(destination)
-            if entry['action'] == 'publish' and expected and current is None:
-                entry['result'] = apply_entry(entry, stage, tx['operation'] == 'mask')
-                changed = True
-            elif expected and current != expected:
-                # Keep the pre-publication identity as evidence that this name
-                # was published. A later uninstall will verify the live unit is
-                # inactive and disabled, then preserve the administrator's
-                # replacement instead of losing the ownership record entirely.
-                entry['result'] = entry.get('proof') or expected
-                changed = True
-        elif entry['phase'] == 'retired' and entry['action'] == 'retire':
-            current = identity(destination)
-            proof = entry.get('proof')
-            if current is None:
-                state = inspect(name)
-                require('ActiveState=inactive' in state and
-                        ('LoadState=not-found' in state or 'UnitFileState=disabled' in state),
-                        'missing retired unit remains active: ' + name)
-                changed = True
-                continue
-            state = inspect(name)
-            if current[-1] == 'mask':
-                require('ActiveState=inactive' in state and 'LoadState=masked' in state,
-                        'retired mask became active: ' + name)
-            else:
-                require('ActiveState=inactive' in state and 'UnitFileState=disabled' in state,
-                        'retired unit became active or enabled: ' + name)
-            if proof is not None and current == proof:
-                stop(name, True)
-                require(identity(destination) == current, 'unit changed while replaying retirement: ' + name)
-                destination.unlink()
-                sync(units)
-                changed = True
-            else:
-                # Preserve the original ownership evidence for completeness,
-                # while the identity mismatch keeps the replacement protected
-                # from later removal.
-                entry['result'] = proof
-                entry['preserved'] = True
-                changed = True
-    return changed
+                receipts.pop(name, None)
+            entry['result'] = None
+        else:
+            receipts.pop(name, None)
+            require(entry['result'], 'missing publication evidence: ' + name)
+            records.append('\t'.join([name] + entry['result']) + '\n')
+    if compat:
+        atomic(preserved, json.dumps(receipts, sort_keys=True))
+    if tx['operation'] == 'remove' or (compat and not records):
+        inventory.unlink(missing_ok=True)
+        sync(inventory.parent)
+    else:
+        atomic(inventory, ''.join(records))
 
 
 def finish(tx):
@@ -520,41 +481,36 @@ def finish(tx):
         for e in entries:
             name = e['unit']
             if masking and e['action'] == 'publish':
-                require(identity(units / name) == e['old'], 'legacy unit changed: ' + name)
-                state = inspect(name)
-                if 'LoadState=not-found' not in state:
-                    fragment = next((line.split('=', 1)[1] for line in state if line.startswith('FragmentPath=')), '')
-                    require(fragment == str(units / name) or identity(units / name) == e['old'],
-                            'unowned effective fragment blocks masking: ' + name)
-                    stop(name, True)
-                elif 'ActiveState=inactive' not in state:
-                    control('stop', name)
-                    require('ActiveState=inactive' in inspect(name), 'legacy service still active')
+                check_legacy(e)
+                if e['old']:
+                    stop(name, e['old'])
             elif e['action'] == 'retire':
-                stop(name, identity(units / name) == e['proof'])
+                stop(name, e['proof'])
         if tx['operation'] == 'remove' and not compat:
             remove_bundle()
         tx['phase'] = 'publishing'
         persist(tx)
     if tx['phase'] == 'publishing':
-        if reconcile_replay_entries(tx, stage):
-            persist(tx)
         for e in entries:
-            if e['phase'] == 'intended':
-                e['result'] = apply_entry(e, stage, masking)
-                if e['result'] is not None and e['action'] == 'publish':
-                    e['result'] = identity(units / e['unit'])
-                if e['result'] is None and e['action'] == 'publish':
-                    # Keep a durable ownership record when an administrator
-                    # replaced the destination during the interruption. The
-                    # next retirement verifies the live replacement state and
-                    # preserves it without losing inventory completeness.
-                    e['result'] = e.get('proof') or e.get('staged')
-                if e['action'] == 'retire' and e['result'] is None and identity(units / e['unit']) is not None:
-                    e['result'] = e.get('proof')
-                    e['preserved'] = True
-                e['phase'] = 'retired' if e['action'] == 'retire' else 'published'
-                persist(tx)
+            name = e['unit']
+            if e['action'] == 'retire':
+                # Same checks for intended and retired entries, including an
+                # unlink interrupted before its phase update was persisted.
+                apply_entry(e, stage, masking)
+                e.update(phase='retired', result=None)
+            elif e['phase'] == 'intended' or not os.path.lexists(units / name):
+                if e['action'] == 'publish' and not masking and not os.path.lexists(units / name):
+                    source = stage / name
+                    if identity(source) != e['staged']:
+                        content = e.get('content')
+                        require(content and hashlib.sha256(content.encode()).hexdigest() == e['staged'][-1],
+                                'invalid staged content: ' + name)
+                        atomic(source, content, 0o644)
+                        e['staged'] = identity(source)
+                        persist(tx)
+                result = apply_entry(e, stage, masking)
+                e.update(phase='published', result=result or e['proof'] or e['staged'])
+            persist(tx)
         if tx['reload']:
             control('daemon-reload')
         if masking:
@@ -562,14 +518,7 @@ def finish(tx):
                 state = inspect(name)
                 require('LoadState=masked' in state and 'ActiveState=inactive' in state,
                         'legacy service not quiescent: ' + name)
-        records = list(tx.get('carry', []))
-        records += ['\t'.join([e['unit']] + e['result']) + '\n' for e in entries if e['result']]
-        preserve = compat and any(e.get('preserved') for e in entries)
-        if tx['operation'] == 'remove' and not preserve:
-            inventory.unlink(missing_ok=True)
-            sync(inventory.parent)
-        else:
-            atomic(inventory, ''.join(records))
+        commit_inventory(tx)
         tx['phase'] = 'committed'
         persist(tx)
     require(tx['phase'] == 'committed', 'invalid publication phase')
@@ -586,9 +535,7 @@ def finish(tx):
                     actual = identity(path)
                     # The staged file can still alias a published unit edited
                     # during a failed reload. Release only our private link.
-                    live = identity(units / e['unit'])
-                    alias = (not suffix and live is not None and
-                             actual is not None and actual[:2] == live[:2])
+                    alias = not suffix and expected and actual[:2] == expected[:2]
                     require(actual == expected or alias, 'changed publication artifact')
                     path.unlink()
         stage.rmdir()
@@ -604,34 +551,16 @@ def main():
     ensure_dir(units)
     pending = state_file(journal)
     if pending is not None:
-        finish(json.loads(pending))
-    if command == 'recover':
-        if not os.path.lexists(inventory) and not compat:
-            generated = root / 'etc/rongos/apps' / app / '.generated'
-            expected = generated_names() if generated.is_dir() else set()
-            if all(not os.path.lexists(units / name) for name in expected):
-                atomic(inventory, '')
-        return
-    if command == 'preflight':
-        preflight_current()
-        return
-    if command == 'preflight-incoming':
-        preflight_incoming()
-        return
-    if command == 'preflight-fresh':
-        preflight_fresh()
-        return
-    if command == 'remove' and compat and not os.path.lexists(inventory):
-        require(skip == '0' and runtime.is_dir(), 'cannot verify compatibility service state')
-        if not any(os.path.lexists(units / name) or os.path.lexists(units / (name + '.rongos-mask'))
-                   for name in wrappers.values()):
-            for name in wrappers.values():
-                state = inspect(name)
-                require('ActiveState=inactive' in state,
-                        'compatibility service is active: ' + name)
-            return
-    if command != 'replay':
-        tx = plan()
+        tx = json.loads(pending)
+        if tx['phase'] == 'prepared':
+            recover_prepared(tx)
+        else:
+            finish(tx)
+    if command == 'prepare':
+        prepare(Path(args[0]))
+    elif command != 'replay':
+        require(command in ('remove', 'remove-wrapper', 'publish', 'mask'), 'invalid publication command')
+        tx = plan(command, args[0] if args else None)
         persist(tx)
         finish(tx)
 

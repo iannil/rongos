@@ -58,7 +58,7 @@ stage_factory() {
   install -m755 "$REL/rongos-toolsvc" "$r/usr/share/rongos/bin/rongos-toolsvc"
   install -d "$r/usr/share/rongos/factory/web"
   install -m644 "$ROOT/factory/web/index.html" "$r/usr/share/rongos/factory/web/index.html"
-  install -m644 "$ROOT/deploy/app-common.sh" "$ROOT/deploy/publish-units.py" "$ROOT/deploy/migrate-factory.py" "$r/usr/share/rongos/deploy/"
+  install -m644 "$ROOT/deploy/app-common.sh" "$ROOT/deploy/publish-units.py" "$ROOT/deploy/install-rapp.py" "$ROOT/deploy/migrate-factory.py" "$r/usr/share/rongos/deploy/"
   install -m755 "$ROOT/deploy/install-factory.sh" "$ROOT/deploy/install-app.sh" "$ROOT/deploy/uninstall-app.sh" "$r/usr/share/rongos/deploy/"
   install -m755 "$ROOT/packaging/build-rongos-app.sh" "$r/usr/share/rongos/packaging/"
   install -m644 "$ROOT/deploy/systemd/rongos-factoryd.service" "$ROOT/deploy/systemd/rongos-toolsvc.service" "$ROOT/deploy/systemd/rongos-app@.service" "$r/usr/share/rongos/deploy/systemd/"

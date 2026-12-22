@@ -22,28 +22,6 @@ if [[ $APP_ROOT != / ]]; then
        ! $RONGOS_APP_SYSTEMCTL -ef /usr/bin/systemctl && ! $RONGOS_APP_SYSTEMCTL -ef /bin/systemctl ]] || fail 'expected isolated service controller'
   fi
 fi
-app_systemctl() {
-  [[ $SKIP_SYSTEMD == 0 ]] || fail 'service control disabled'
-  if [[ $APP_ROOT == / ]]; then
-    command systemctl "$@"
-  else
-    RONGOS_APP_ROOT=$APP_ROOT "${RONGOS_APP_SYSTEMCTL:?}" "$@"
-  fi
-}
-
-is_mask() { [[ -L $1 && $(readlink "$1") == /dev/null ]]; }
-remove_published_unit() {
-  local name=${1:?} file=${SYSTEMD_DIR:?}/$1
-  [[ -L $file ]] && return 0
-  [[ -f $file ]] || return 0
-  [[ -f ${inventory:-} ]] && grep -Fq "$name" "$inventory" || return 0
-  if ! verify_owned_unit "$name"; then
-    state=$(app_systemctl show -p ActiveState -p UnitFileState "$name") || fail "cannot verify replacement: $name"
-    grep -Fxq ActiveState=inactive <<< "$state" && grep -Fxq UnitFileState=disabled <<< "$state" || fail "active replacement: $name"
-    return 0
-  fi
-  rm -f "$file"
-}
 APP_MANAGER=${RONGOS_APP_BIN:-$PREFIX/rongos-app}
 if [[ ! -x $APP_MANAGER && -z ${RONGOS_APP_BIN:-} ]]; then
   APP_MANAGER=$(command -v rongos-app || true)
@@ -79,25 +57,6 @@ then
 fi
 python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 
-# ':' cannot occur in an ID. Reserve '-' for the ID/service separator.
-unit_name() { printf 'rongos-app-%s-%s' "$1" "${2//-/:}"; }
-publication_root() { printf '%s/apps/.publication-transactions' "$VAR"; }
-publication_path() { printf '%s/%s.jsonl' "$(publication_root)" "$1"; }
-publication_event() {
-  local app=$1 phase=$2 unit=$3 path=$4
-  mkdir -p "$(publication_root)"
-  python3 -I - "$app" "$phase" "$unit" "$path" "$(publication_path "$app")" <<'PY'
-import hashlib, json, os, sys
-app,phase,unit,path,out=sys.argv[1:]
-record={'app_id':app,'phase':phase,'unit':unit,'destination':path}
-if os.path.isfile(path) and not os.path.islink(path):
-    st=os.stat(path); record.update(dev=st.st_dev,ino=st.st_ino,uid=st.st_uid,gid=st.st_gid,mode=st.st_mode & 0o7777,sha256=hashlib.sha256(open(path,'rb').read()).hexdigest())
-line=(json.dumps(record,sort_keys=True)+'\n').encode()
-fd=os.open(out,os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW,0o600); os.write(fd,line); os.fsync(fd); os.close(fd)
-fd=os.open(os.path.dirname(out),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW); os.fsync(fd); os.close(fd)
-PY
-}
-publication_clear() { rm -f "$(publication_path "$1")"; }
 publication_replay() {
   publication replay "$1"
 }

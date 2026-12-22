@@ -2650,10 +2650,12 @@ fn reject_existing_archive(
                     name: archive.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
                 });
             }
-            if artifact_exists(archive)?
-                && verified_bundle_digest(&Bundle::open(archive)?.verify(host_arch)?)? == expected.as_str()
-            {
-                return Ok(());
+            if artifact_exists(archive)? && !artifact_exists(&archive.with_extension("failed"))? {
+                let verified = Bundle::open(archive)?.verify(host_arch)?;
+                if committed_digest(archive, &verified)?.as_deref() == Some(expected.as_str()) {
+                    verify_installed_modes(archive)?;
+                    return Ok(());
+                }
             }
         }
         return Err(AppError::Duplicate {

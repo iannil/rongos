@@ -23,8 +23,12 @@ case "$1" in
   disable) [[ ${FAIL:-} != disable ]] ;;
   show)
     [[ ${FAIL:-} != bus ]] || exit 1
+    if [[ -n ${FOREIGN_UNIT:-} ]]; then
+      printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nFragmentPath=/run/systemd/system/%s\n' "${@: -1}"
+      exit 0
+    fi
     if [[ -n ${CONTROL_LINK_ACTIVE:-} && -L $SYSTEMD_DIR/${@: -1} ]]; then printf "LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n"; exit; fi
-    if [[ ! -e $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'; exit; fi
+    if [[ ! -e $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=not-found\nActiveState=%s\nUnitFileState=\n' "${MISSING_ACTIVE:-inactive}"; exit; fi
     if [[ -L $SYSTEMD_DIR/${@: -1} ]]; then printf 'LoadState=masked\nActiveState=%s\nUnitFileState=masked\n' "${MASK_ACTIVE:-inactive}"; exit; fi
     printf 'LoadState=loaded\nActiveState=%s\nUnitFileState=%s\nFragmentPath=%s\n' "${ACTIVE:-inactive}" "${ENABLED:-disabled}" "$SYSTEMD_DIR/${@: -1}" ;;
   *) exit 99 ;;
@@ -61,6 +65,16 @@ printf 'legacy-wal' > "$VAR/factory/factory.state.wal.jsonl"
 if RONGOS_APP_ROOT="$root" SKIP_SYSTEMD=1 "$factory" --migrate-legacy 2>"$work/error"; then exit 1; fi
 test ! -e "$HOST_TRACE"
 export RONGOS_APP_SYSTEMCTL=$work/isolated-control
+# A foreign fragment must not be disabled even when the local path is absent.
+(
+  export RONGOS_APP_ROOT=$work/foreign TRACE=$work/foreign.log
+  export ETC=$RONGOS_APP_ROOT/etc/rongos VAR=$RONGOS_APP_ROOT/var/lib/rongos
+  export SYSTEMD_DIR=$RONGOS_APP_ROOT/etc/systemd/system RONGOS_SYSTEMD_RUNTIME_DIR=$RONGOS_APP_ROOT/run/systemd/system
+  mkdir -p "$VAR/factory" "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR"
+  if FOREIGN_UNIT=1 "$factory" --migrate-legacy 2>"$work/foreign-error"; then exit 1; fi
+  grep -q FragmentPath "$TRACE"
+  if grep -Eq '^(stop|disable) ' "$TRACE"; then exit 1; fi
+)
 if FAIL=disable "$factory" --migrate-legacy 2>"$work/error"; then exit 1; fi
 test ! -e "$fac/audit.jsonl"
 if ACTIVE=active "$factory" --migrate-legacy 2>"$work/error"; then exit 1; fi
@@ -145,7 +159,7 @@ if [[ $(uname -s) == Linux && $EUID == 0 ]]; then
   test -s "$exact"
   inventory=$VAR/apps/.published-units/$id
   journal=$VAR/apps/.publication-transactions/$id.jsonl
-  # Interrupt after writing the destination copy and before recording publication.
+  # Interrupt after linking the journaled inode and before recording publication.
   digest=$(manager --jsonl info "$id" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
   status=0
   python3 -I - "$repo/deploy/publish-units.py" "$root" "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR" \
@@ -166,6 +180,12 @@ PY
   test -s "$journal"
   test -s "$exact"
   "$repo/deploy/install-app.sh" "$bundle"
+  test ! -e "$journal"
+  if FAIL=reload "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
+  printf edited > "$exact"
+  rm "$exact"
+  "$repo/deploy/install-app.sh" "$bundle"
+  grep -q ExecStartPre "$exact"
   test ! -e "$journal"
   cp "$inventory" "$work/before"
   if FAIL=reload "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
@@ -216,6 +236,15 @@ PY
   manager disable "$id"
   manifest 1.4.0 bundle_integrity
   install_fixture
+  mv "$inventory" "$work/lost-inventory"
+  mv "$exact" "$work/lost-fragment"
+  for setting in MISSING_ACTIVE=active FAIL=bus SKIP_SYSTEMD=1; do
+    if env "$setting" "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
+    test -d "$root/Applications/$id.app"
+    test ! -e "$inventory"
+  done
+  mv "$work/lost-fragment" "$exact"
+  mv "$work/lost-inventory" "$inventory"
   cp "$inventory" "$work/inventory-backup"
   : > "$inventory"
   manifest 1.5.0 bundle_integrity
@@ -224,7 +253,7 @@ PY
   cp "$work/inventory-backup" "$inventory"
   manifest 1.4.0 bundle_integrity
   install_fixture
-  ACTIVE=active ENABLED=enabled
+  export ACTIVE=active ENABLED=enabled
   : > "$inventory"
   if "$repo/deploy/uninstall-app.sh" "$id"; then exit 1; fi
   test -e "$root/Applications/$id.app"
@@ -261,10 +290,44 @@ PY
   printf admin > "$exact"
   if install_fixture; then exit 1; fi
   test "$(<"$exact")" = admin
-  RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/uninstall-app.sh" "$id" || true
+  RONGOS_APP_SYSTEMCTL= RONGOS_APP_ROOT="$root" "$repo/deploy/uninstall-app.sh" "$id"
   test "$(<"$exact")" = admin
   test ! -e "$root/Applications/$id.app"
   rm "$exact"
+  # Simulate power loss after lifecycle commit, before any unit was staged.
+  bash -c 'source "$1/deploy/app-common.sh"; publication prepare "$2" "$3"' _ "$repo" "$id" "$bundle"
+  manager register "$bundle"
+  manager install "$id"
+  test -s "$journal"
+  test ! -e "$inventory"
+  "$repo/deploy/uninstall-app.sh" "$id"
+  test ! -e "$root/Applications/$id.app"
+  test ! -e "$journal"
+  test ! -e "$exact"
+  # Commit a different service set and stop before publication. Uninstall
+  # must recover both the outgoing worker and the never-published service.
+  install_fixture
+  manifest 1.5.0 bundle_integrity
+  python3 -I - "$bundle/Contents/Info.plist" <<'PY'
+import plistlib, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+manifest = plistlib.loads(path.read_bytes())
+manifest['RongOSServices'][0]['Name'] = 'replacement'
+path.write_bytes(plistlib.dumps(manifest))
+PY
+  bash -c 'source "$1/deploy/app-common.sh"; publication prepare "$2" "$3"' _ "$repo" "$id" "$bundle"
+  manager upgrade "$bundle"
+  test -s "$journal"
+  test -s "$exact"
+  replacement=$SYSTEMD_DIR/rongos-app-$id-replacement.service
+  test ! -e "$replacement"
+  "$repo/deploy/uninstall-app.sh" "$id"
+  test ! -e "$journal"
+  test ! -e "$exact"
+  test ! -e "$replacement"
+  test ! -e "$root/Applications/$id.app"
+  manifest 1.4.0 bundle_integrity
   if FAIL=reload "$repo/deploy/install-app.sh" "$bundle"; then exit 1; fi
   test -s "$journal"
   # Uninstall must first replay an interrupted first publication.
@@ -312,6 +375,40 @@ for attempt in one two; do
 done
 manager upgrade "$bundle"
 manager info "$id" | grep -Fq '2.1.0 ok'
+# Individual removal must leave the sibling mask and its original TSV record intact.
+(
+  export RONGOS_APP_ROOT=$work/single
+  export ETC=$RONGOS_APP_ROOT/etc/rongos VAR=$RONGOS_APP_ROOT/var/lib/rongos
+  export SYSTEMD_DIR=$RONGOS_APP_ROOT/etc/systemd/system RONGOS_SYSTEMD_RUNTIME_DIR=$RONGOS_APP_ROOT/run/systemd/system
+  mkdir -p "$VAR/factory" "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR"
+  "$factory" --migrate-legacy
+  # A pin without its inventory record cannot grant deletion authority.
+  inventory=$VAR/apps/.compatibility-units
+  cp "$inventory" "$work/mask-inventory"
+  for mode in absent empty partial; do
+    case $mode in
+      absent) rm "$inventory" ;;
+      empty) : > "$inventory" ;;
+      partial) grep '^rongos-toolsvc.service' "$work/mask-inventory" > "$inventory" ;;
+    esac
+    if "$factory" --uninstall 2>"$work/mask-error"; then exit 1; fi
+    grep -q 'incomplete compatibility inventory' "$work/mask-error"
+    for name in rongos-toolsvc.service rongos-factoryd.service; do
+      test -L "$SYSTEMD_DIR/$name"
+      test -L "$SYSTEMD_DIR/$name.rongos-mask"
+    done
+  done
+  cp "$work/mask-inventory" "$inventory"
+  grep '^rongos-toolsvc.service' "$VAR/apps/.compatibility-units" > "$work/sibling"
+  "$repo/deploy/uninstall-app.sh" org.rongos.factory
+  cmp "$work/sibling" "$VAR/apps/.compatibility-units"
+  test -L "$SYSTEMD_DIR/rongos-toolsvc.service.rongos-mask"
+  test -L "$SYSTEMD_DIR/rongos-toolsvc.service"
+  test ! -L "$SYSTEMD_DIR/rongos-factoryd.service"
+  "$repo/deploy/uninstall-app.sh" org.rongos.toolsvc
+  test ! -e "$VAR/apps/.compatibility-units"
+  test ! -L "$SYSTEMD_DIR/rongos-factoryd.service"
+)
 # Only the migration masks are owned. A new administrator mask must survive.
 compat=$VAR/apps/.compatibility-units
 rm "$SYSTEMD_DIR/rongos-factoryd.service"
@@ -321,10 +418,10 @@ test -s "$compat"
 test -L "$SYSTEMD_DIR/rongos-toolsvc.service.rongos-mask"
 "$factory" --uninstall
 test ! -L "$SYSTEMD_DIR/rongos-toolsvc.service.rongos-mask"
-test -L "$SYSTEMD_DIR/rongos-factoryd.service.rongos-mask"
+test ! -L "$SYSTEMD_DIR/rongos-factoryd.service.rongos-mask"
 test ! -L "$SYSTEMD_DIR/rongos-toolsvc.service"
 test -L "$SYSTEMD_DIR/rongos-factoryd.service"
-test -s "$compat"
+test ! -e "$compat"
 test "$(<"$fac/factory.state.json")" = managed-state
 replay_id=org.example.shell-replay
 mkdir -p "$ETC/apps/$replay_id/.generated"
@@ -349,13 +446,35 @@ RONGOS_APP_ROOT="$root" RONGOS_APP_SYSTEMCTL="$RONGOS_APP_SYSTEMCTL" RONGOS_APP_
   bash -c 'source "$1/deploy/app-common.sh"; publication_replay "$2"' _ "$repo" "$stale_id"
 test ! -e "$stale_journal"
 test -s "$stale_inventory"
+# Missing files alone do not show whether PID 1 still has a live service.
+# Exercise both states on hosts without a provisioned service-owner fixture.
 missing_id=org.example.missing-inventory
-mkdir -p "$ETC/apps/$missing_id/.generated"
+mkdir -p "$ETC/apps/$missing_id/.generated" "$root/Applications/$missing_id.app/Contents"
+python3 -I - "$root/Applications/$missing_id.app/Contents/Info.plist" "$missing_id" <<'PLIST'
+import plistlib, sys
+with open(sys.argv[1], 'wb') as stream:
+    plistlib.dump(dict(CFBundleIdentifier=sys.argv[2], CFBundleVersion='1.0.0',
+                       RongOSServices=[dict(Name='worker')]), stream)
+PLIST
 printf '[Service]\n' > "$ETC/apps/$missing_id/.generated/worker.service"
 missing_manager=$work/missing-manager
-printf '%s\n' '#!/bin/sh' 'case "$*" in *--jsonl*info*) printf '\''{"service_state":"installed"}\n'\''; exit 0;; esac' 'touch "'"$work"'/manager-called"' > "$missing_manager"
+cat > "$missing_manager" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *--jsonl*info*) printf '{"service_state":"installed"}\n' ;;
+  *) printf '%s\n' "$*" >> "$MANAGER_TRACE" ;;
+esac
+STUB
 chmod +x "$missing_manager"
-if python3 -I "$repo/deploy/publish-units.py" "$root" "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR" \
-    0 "$RONGOS_APP_SYSTEMCTL" "$missing_manager" remove "$missing_id"; then exit 1; fi
-test ! -e "$work/manager-called"
+export MANAGER_TRACE=$work/manager-called
+missing_remove() {
+  python3 -I "$repo/deploy/publish-units.py" "$root" "$SYSTEMD_DIR" "$RONGOS_SYSTEMD_RUNTIME_DIR" \
+    0 "$RONGOS_APP_SYSTEMCTL" "$missing_manager" remove "$missing_id"
+}
+if MISSING_ACTIVE=active missing_remove 2>"$work/missing-error"; then exit 1; fi
+grep -Fq "unit still active: rongos-app-$missing_id-worker.service" "$work/missing-error"
+test ! -e "$MANAGER_TRACE"
+test ! -e "$VAR/apps/.publication-transactions/$missing_id.jsonl"
+missing_remove
+grep -Fq "remove $missing_id" "$MANAGER_TRACE"
 printf 'app install migration passed\n'
