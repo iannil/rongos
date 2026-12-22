@@ -45,6 +45,8 @@ macro_rules! object_only {
     };
 }
 
+pub(super) use object_only;
+
 object_only! {
     #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
     pub enum Request {
@@ -165,7 +167,7 @@ impl<'de> Deserialize<'de> for TaskState {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id.as_bytes()[0].is_ascii_alphanumeric()
         && id
@@ -184,7 +186,7 @@ impl TaskRef {
 }
 
 impl Limits {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         self.cpu_ms > 0 && self.mem_bytes > 0 && self.pids_max > 0 && self.wall_ms > 0
     }
 }
