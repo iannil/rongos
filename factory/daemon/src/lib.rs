@@ -17,7 +17,7 @@ use factory_core::metrics::{
     compute_efficiency, estimate_pricing_calibrated, read_gateway_space_tokens, EfficiencySnapshot,
     PricingEstimate, PricingRequest,
 };
-use factory_core::roles::{profile_for, RoleKind, Stage};
+use factory_core::roles::{profile_for, RoleKind, RoleProfile, Stage};
 use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
 use factory_core::budget::{self, BudgetStatus, BudgetStore};
 use factory_core::space::{cap_quota, Space, SpaceKind, SpaceStore};
@@ -1336,7 +1336,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 prompt,
                 extra_quota,
                 line,
-            } => self.dispatch_task(&space_id, role, &workspace, &prompt, extra_quota, line),
+            } => self.dispatch_task(&space_id, role, &workspace, &prompt, extra_quota, line, false),
 
             FactoryRequest::WorkflowCreate {
                 id,
@@ -1696,6 +1696,49 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
     }
 
+    /// 仅工单传入产线。版本须显式选择专属槽位，祖先仍可收窄授权。
+    fn dispatch_slots(
+        &self,
+        space_id: &str,
+        profile: &mut RoleProfile,
+        workflow_line: Option<&str>,
+    ) -> Result<Option<BTreeSet<String>>, FactoryResponse> {
+        let space_allowed = self.spaces.effective_allowed_slots(space_id)
+            .map_err(|message| FactoryResponse::Err { code: abi::EINVAL, message })?;
+        if let Some(line) = workflow_line {
+            let role_key = match profile.role {
+                RoleKind::AiDesign => "design",
+                RoleKind::AiCode => "code",
+                RoleKind::AiOps => "ops",
+                _ => "none",
+            };
+            let release = self.spaces.get(space_id).filter(|s| s.kind == SpaceKind::Release);
+            let slot = release.and_then(|s| factory_core::line_access::extra_slot(line, role_key, &s.allowed_slots));
+            if let Some(slot) = slot {
+                if !space_allowed.as_ref().is_some_and(|a| a.contains(slot)) {
+                    return Err(FactoryResponse::Err { code: abi::EPERM, message: format!("space denies {slot}") });
+                }
+                if !self.tools.get_slot(slot).is_some_and(|p| p.stage == profile.stage) {
+                    return Err(FactoryResponse::Err { code: abi::ESRCH, message: format!("missing stage tool {slot}") });
+                }
+                profile.allowed_slots.push(slot.to_owned());
+            }
+        }
+        Ok(space_allowed)
+    }
+
+    /// 在写入出口审批或吊销旧授权前，按实际派发的同一策略检查下一阶段。
+    fn preflight_next_stage(&self, id: &str) -> Result<(), FactoryResponse> {
+        let item = self.workflows.get(id).ok_or_else(|| FactoryResponse::Err {
+            code: abi::ESRCH, message: format!("工单不存在: {id}"),
+        })?;
+        if let Some(next) = next_stage(item.current_stage) {
+            let mut profile = profile_for(primary_role_for_stage(next));
+            self.dispatch_slots(&item.space_id, &mut profile, Some(&item.line))?;
+        }
+        Ok(())
+    }
+
     fn dispatch_task(
         &mut self,
         space_id: &str,
@@ -1704,12 +1747,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         prompt: &str,
         extra_quota: Option<Quota>,
         line: Option<String>,
+        from_workflow: bool,
     ) -> FactoryResponse {
         let space_quota = match self.spaces.effective_quota(space_id) {
             Ok(q) => q,
             Err(msg) => return FactoryResponse::Err { code: abi::ESRCH, message: msg },
         };
-        let profile = profile_for(role);
+        let mut profile = profile_for(role);
         let workspace_canon = match self.validate_workspace(workspace) {
             Ok(p) => p,
             Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
@@ -1770,9 +1814,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
         }
 
-        let space_allowed = match self.spaces.effective_allowed_slots(space_id) {
+        let workflow_line = from_workflow.then_some(line.as_deref().unwrap_or("main"));
+        let space_allowed = match self.dispatch_slots(space_id, &mut profile, workflow_line) {
             Ok(v) => v,
-            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            Err(err) => return err,
         };
         let resolved = self.tools.resolve_for_role(&profile, space_allowed.as_ref());
         let resolved_slots: Vec<String> = resolved.iter().map(|p| p.slot.clone()).collect();
@@ -1869,6 +1914,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             &prompt,
             None,
             Some(line_val.clone()),
+            true,
         ) {
             FactoryResponse::Dispatched { aid, .. } => aid,
             err => return err,
@@ -2011,7 +2057,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 true
             }
-            StageOutcome::Exited(ex) if exit_is_ok(&ex) => false,
+            StageOutcome::Exited(ex) if exit_is_ok(&ex) => {
+                if let Err(err) = self.preflight_next_stage(id) {
+                    return err;
+                }
+                false
+            }
             StageOutcome::Exited(ex) => {
                 return FactoryResponse::Err {
                     code: abi::EINVAL,
@@ -2118,6 +2169,17 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             },
             None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
         };
+        let outcome = match self.stage_outcome(id, prev_aid) {
+            Ok(o) => o,
+            Err(msg) => return FactoryResponse::Err { code: abi::EIO, message: msg },
+        };
+        let requires_approval = profile_for(primary_role_for_stage(cur_stage)).requires_approval;
+        // 仅正常退出且直接推进时先预检，避免产线拒绝后重送产物重复登记。门禁仍在审批时预检。
+        if !requires_approval && matches!(outcome, StageOutcome::Exited(ex) if exit_is_ok(&ex)) {
+            if let Err(err) = self.preflight_next_stage(id) {
+                return err;
+            }
+        }
         if let Some(art) = artifact {
             if let Err(msg) = self.workflows.record_artifact(id, cur_stage, art.clone()) {
                 return FactoryResponse::Err { code: abi::EINVAL, message: msg };
@@ -2130,10 +2192,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 return FactoryResponse::Err { code: abi::EIO, message: msg };
             }
         }
-        let outcome = match self.stage_outcome(id, prev_aid) {
-            Ok(o) => o,
-            Err(msg) => return FactoryResponse::Err { code: abi::EIO, message: msg },
-        };
         match outcome {
             StageOutcome::Running => {
                 return FactoryResponse::Err {
@@ -2165,7 +2223,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
             }
         }
-        if profile_for(primary_role_for_stage(cur_stage)).requires_approval {
+        if requires_approval {
             let gate_name = if cur_stage == Stage::OpsMaintain { "运维门禁" } else { "设计门禁" };
             let status = WorkItemStatus::AwaitingApproval {
                 aid: prev_aid,
@@ -2250,6 +2308,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             },
             None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
         };
+        let role = primary_role_for_stage(stage);
+        if let Err(err) = self.dispatch_slots(&space_id, &mut profile_for(role), Some(&line)) {
+            return err;
+        }
         let outcome = match self.stage_outcome(id, old_aid) {
             Ok(o) => o,
             Err(msg) => return FactoryResponse::Err { code: abi::EIO, message: msg },
@@ -2275,9 +2337,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
 
-        let role = primary_role_for_stage(stage);
         let prompt = self.stage_prompt(id, stage, Some((old_aid, "上一次尝试")));
-        let new_aid = match self.dispatch_task(&space_id, role, &workspace, &prompt, None, Some(line)) {
+        let new_aid = match self.dispatch_task(&space_id, role, &workspace, &prompt, None, Some(line), true) {
             FactoryResponse::Dispatched { aid, .. } => aid,
             err => return err,
         };
@@ -2330,6 +2391,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     &prompt,
                     None,
                     Some(line),
+                    true,
                 ) {
                     FactoryResponse::Dispatched { aid, .. } => aid,
                     err => return err,
@@ -2524,6 +2586,304 @@ mod tests {
             dir.join("workspaces"),
         )
         .expect("测试目录状态可加载")
+    }
+
+    type LineService = FactoryService<MockRuntimeClient, MockExec>;
+
+    fn line_env(slots: &[&str]) -> (PathBuf, LineService, String) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("line-work-{}-{}-{seq}", std::process::id(), now_ms()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut svc = mk_svc(&dir);
+        let ws = dir.join("workspaces/r");
+        std::fs::create_dir_all(&ws).unwrap();
+        for (id, kind, parent) in [
+            ("d", SpaceKind::Department, None),
+            ("p", SpaceKind::Project, Some("d")),
+            ("r", SpaceKind::Release, Some("p")),
+        ] {
+            svc.spaces.create(Space {
+                kind,
+                parent_id: parent.map(String::from),
+                quota: Quota::unspecified(),
+                allowed_slots: slots.iter().copied().map(String::from).collect(),
+                ..sample_space(id)
+            }).unwrap();
+        }
+        (dir, svc, ws.to_str().unwrap().into())
+    }
+
+    #[test]
+    fn line_workflow_only() {
+        let (dir, mut svc, ws) = line_env(&["comp.ai_dev"]);
+        svc.tools.register(stdio_plugin("dev", "comp.ai_dev", "repo_search")).unwrap();
+        for (wf, line, want) in [(false, "component", false), (true, "embedded", false),
+                                 (true, "component", true)] {
+            match svc.dispatch_task("r", RoleKind::AiCode, &ws, "probe", None, Some(line.into()), wf) {
+                FactoryResponse::Dispatched { resolved_tools, .. } =>
+                    assert_eq!(resolved_tools.iter().any(|s| s == "comp.ai_dev@dev"), want, "{line} wf={wf}"),
+                other => panic!("dispatch failed: {other:?}"),
+            }
+        }
+        let plugin = svc.tools.active_by_slot.remove("comp.ai_dev").unwrap();
+        let before = svc.runtime.spawned.lock().unwrap().len();
+        assert!(matches!(svc.dispatch_task("r", RoleKind::AiCode, &ws, "probe", None, Some("component".into()), true),
+            FactoryResponse::Err { code: abi::ESRCH, .. }));
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(), before);
+        svc.tools.register(plugin).unwrap();
+        svc.spaces.spaces.get_mut("d").unwrap().allowed_slots = vec!["scm.git".into()];
+        assert!(matches!(svc.dispatch_task("r", RoleKind::AiCode, &ws, "probe", None, Some("component".into()), true),
+            FactoryResponse::Err { code: abi::EPERM, .. }));
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn line_create(svc: &mut LineService, ws: &str, space: &str, line: &str) -> Aid {
+        let req = FactoryRequest::WorkflowCreate {
+            id: "w".into(), space_id: space.into(), title: "probe".into(), description: String::new(),
+            workspace: ws.into(), line: Some(line.into()),
+        };
+        line_running(svc.handle_uds(UdsCaller::root(None), req), Stage::ProjectMgmt)
+    }
+
+    fn line_running(response: FactoryResponse, stage: Stage) -> Aid {
+        match response {
+            FactoryResponse::Workflow(WorkItem { current_stage, status: WorkItemStatus::Running { aid }, .. }) => {
+                assert_eq!(current_stage, stage);
+                aid
+            }
+            other => panic!("expected {stage:?} running: {other:?}"),
+        }
+    }
+
+    fn line_advance(svc: &mut LineService, aid: Aid) -> FactoryResponse {
+        svc.runtime.exit(aid, 0);
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance { id: "w".into(), artifact: None })
+    }
+
+    fn line_approve(svc: &mut LineService) -> FactoryResponse {
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowApproveGate { id: "w".into() })
+    }
+
+    // 通过注册表加载四个标准插件，让派发快照包含 App 身份。实际执行由 MockExec 接管。
+    fn line_plugins(svc: &mut LineService, dir: &Path) {
+        use factory_toolbus::lines::{component_line_plugins, embedded_line_plugins};
+        use std::os::unix::fs::OpenOptionsExt;
+        let bundle = dir.join("Line.app");
+        std::fs::create_dir_all(bundle.join("Contents/Tools")).unwrap();
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o700)
+            .open(bundle.join("Contents/mock")).unwrap();
+        let mut manifest = rongos_app::manifest::AppManifest {
+            id: "org.example.line".into(), name: "Line".into(), version: "1.0.0".into(),
+            package_type: "RAPP".into(), architectures: vec![std::env::consts::ARCH.into()],
+            main_executable: "Contents/mock".into(), capabilities: vec![], dependencies: vec![],
+            conflicts: vec![], services: vec![], tools: vec![], agents: vec![], skills: vec![],
+            rules: vec![], factory_lines: vec![], config_schema: None, health_check: None,
+            default_quota: None, content_digest: None, signature: None,
+        };
+        for mut plugin in embedded_line_plugins().into_iter().chain(component_line_plugins()) {
+            let ToolTransport::McpStdio { command, .. } = &mut plugin.transport else { panic!() };
+            command.clone_from(&manifest.main_executable);
+            let path = format!("Contents/Tools/{}.toml", plugin.id);
+            std::fs::write(bundle.join(&path), toml::to_string(&plugin).unwrap()).unwrap();
+            manifest.tools.push(path);
+        }
+        svc.tools.load_enabled_apps(&[factory_toolbus::apps::EnabledApp {
+            id: manifest.id.clone(), version: manifest.version.clone(), architecture: std::env::consts::ARCH.into(),
+            digest: String::new(), bundle_path: bundle, manifest,
+        }]).unwrap();
+        svc.tools.register(stdio_plugin("git", "scm.git", "status")).unwrap();
+        svc.proc_dir = dir.join("proc");
+        std::fs::create_dir(&svc.proc_dir).unwrap();
+    }
+
+    fn line_invoke(svc: &mut LineService, aid: Aid, slot: &str) -> FactoryResponse {
+        let (method, arguments) = match slot {
+            "emb.codegen" => ("arch_validate", serde_json::json!({"path":"input"})),
+            "emb.sim" => ("emb_package_firmware", serde_json::json!({"binary_path":"input", "output_dir":"out"})),
+            "comp.ai_dev" => ("repo_search", serde_json::json!({"pattern":"probe"})),
+            "comp.observe" => ("health_probe", serde_json::json!({"url":"http://127.0.0.1:9110/healthz"})),
+            _ => panic!("unexpected slot {slot}"),
+        };
+        std::fs::write(svc.proc_dir.join(aid.to_string()), format!("aid={aid}\nparent=0\npid=5555\n")).unwrap();
+        svc.handle_uds(UdsCaller::root(Some(5555)), FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
+            aid, slot: slot.into(), method: method.into(), arguments,
+        }))
+    }
+
+    #[test]
+    fn line_workflows_bind_only_their_stage_tools_through_both_gates() {
+        for (line, design, code, ops, other_ops) in [
+            ("embedded", Some(("emb.codegen", "emb-arch-validate")), None,
+                ("emb.sim", "emb-firmware-packager"), "comp.observe"),
+            ("component", None, Some(("comp.ai_dev", "comp-repo-dev")),
+                ("comp.observe", "comp-runtime-observe"), "emb.sim"),
+        ] {
+            let (dir, mut svc, ws) = line_env(&["scm.git", "emb.codegen", "emb.sim", "comp.ai_dev", "comp.observe"]);
+            line_plugins(&mut svc, &dir);
+            std::fs::write(Path::new(&ws).join("input"), "probe").unwrap();
+            std::fs::create_dir(Path::new(&ws).join("out")).unwrap();
+            let mut response = {
+                let aid = line_create(&mut svc, &ws, "r", line);
+                assert!(svc.proxy.grants[&aid].slots.is_empty());
+                line_advance(&mut svc, aid)
+            };
+            for (stage, extra) in [(Stage::ArchDesign, design), (Stage::DevBuild, code),
+                                   (Stage::QualityVerify, None), (Stage::OpsMaintain, Some(ops))] {
+                let aid = line_running(response, stage);
+                let grant = &svc.proxy.grants[&aid];
+                let mut expected = BTreeSet::new();
+                if stage != Stage::OpsMaintain {
+                    expected.insert("scm.git".to_string());
+                    assert_eq!(grant.bound["scm.git"].id, "git");
+                }
+                if let Some((slot, id)) = extra {
+                    expected.insert(slot.to_string());
+                    assert_eq!(grant.bound[slot].id, id);
+                    assert_eq!(grant.bound[slot].stage, stage);
+                    assert_eq!(grant.bound_metadata[slot], AppPluginMetadata {
+                        app_id: "org.example.line".into(), app_version: "1.0.0".into(), plugin_id: id.into(),
+                    });
+                }
+                assert_eq!(grant.slots, expected, "{line} {stage:?}");
+                assert_eq!(grant.bound.len(), expected.len());
+                assert_eq!(grant.bound_metadata.len(), usize::from(extra.is_some()));
+                if let Some((slot, id)) = extra {
+                    let result = line_invoke(&mut svc, aid, slot);
+                    assert!(matches!(&result, FactoryResponse::ToolProxy(ToolProxyResponse::Result { ok: true, output })
+                        if output["plugin"] == id), "{result:?}");
+                }
+                if stage == Stage::OpsMaintain {
+                    assert!(matches!(line_invoke(&mut svc, aid, other_ops),
+                        FactoryResponse::ToolProxy(ToolProxyResponse::Err { code: abi::EPERM, .. })));
+                }
+                response = line_advance(&mut svc, aid);
+                if matches!(stage, Stage::ArchDesign | Stage::OpsMaintain) {
+                    assert!(matches!(&response, FactoryResponse::Workflow(w)
+                        if matches!(w.status, WorkItemStatus::AwaitingApproval { aid: a, .. } if a == aid)));
+                    response = line_approve(&mut svc);
+                }
+                assert!(!svc.proxy.grants.contains_key(&aid));
+            }
+            assert!(matches!(response, FactoryResponse::Workflow(w) if w.status == WorkItemStatus::Completed));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn line_direct_dispatch_and_inherited_slots_do_not_opt_in() {
+        for space in ["r", "p"] {
+            let (dir, mut svc, ws) = line_env(&["emb.codegen", "scm.git"]);
+            line_plugins(&mut svc, &dir);
+            let direct = svc.handle_uds(UdsCaller::root(None), FactoryRequest::DispatchTask {
+                space_id: "r".into(), role: RoleKind::AiDesign, workspace: ws.clone(),
+                prompt: "probe".into(), extra_quota: None, line: Some("embedded".into()),
+            });
+            let FactoryResponse::Dispatched { aid, resolved_tools, .. } = direct else { panic!("{direct:?}") };
+            assert_eq!(resolved_tools, ["scm.git@git"]);
+            assert_eq!(svc.runtime.spawned.lock().unwrap()[0].labels["rongos.line"], "embedded");
+            assert!(matches!(line_invoke(&mut svc, aid, "emb.codegen"),
+                FactoryResponse::ToolProxy(ToolProxyResponse::Err { code: abi::EPERM, .. })));
+            svc.spaces.spaces.get_mut("r").unwrap().allowed_slots.clear();
+            let first = line_create(&mut svc, &ws, space, "embedded");
+            let design = line_running(line_advance(&mut svc, first), Stage::ArchDesign);
+            assert_eq!(svc.proxy.grants[&design].slots, BTreeSet::from(["scm.git".into()]));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn line_rejected_advance_records_artifact_only_on_resend() {
+        let (dir, mut svc, ws) = line_env(&["emb.codegen", "scm.git"]);
+        let first = line_create(&mut svc, &ws, "r", "embedded");
+        svc.runtime.exit(first, 0);
+        let art = ArtifactRef { name: "A".into(), path: "/w/a.md".into(), kind: "markdown".into() };
+        let advance = |svc: &mut LineService| {
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::WorkflowAdvance {
+                id: "w".into(), artifact: Some(art.clone()),
+            })
+        };
+        assert!(matches!(advance(&mut svc), FactoryResponse::Err { code: abi::ESRCH, .. }));
+        assert!(svc.workflows.get("w").unwrap().artifacts.is_empty());
+        assert!(svc.wal.load().unwrap().workflows.get("w").unwrap().artifacts.is_empty());
+
+        line_plugins(&mut svc, &dir);
+        line_running(advance(&mut svc), Stage::ArchDesign);
+        let persisted = svc.wal.load().unwrap();
+        for store in [&svc.workflows, &persisted.workflows] {
+            assert_eq!(store.get("w").unwrap().artifacts["pm"].as_slice(), std::slice::from_ref(&art));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn line_wrong_stage_prevents_advance_before_revoke() {
+        let (dir, mut svc, ws) = line_env(&["emb.codegen", "scm.git"]);
+        let first = line_create(&mut svc, &ws, "r", "embedded");
+        svc.tools.register(stdio_plugin("design", "emb.codegen", "arch_validate")).unwrap(); // DevBuild
+        assert!(matches!(line_advance(&mut svc, first), FactoryResponse::Err { code: abi::ESRCH, .. }));
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(), 1);
+        assert!(svc.proxy.grants.contains_key(&first));
+        assert_eq!(svc.workflows.get("w").unwrap().status, WorkItemStatus::Running { aid: first });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn line_failed_retry_preserves_running_agent_and_grant() {
+        let (dir, mut svc, ws) = line_env(&["emb.codegen", "scm.git"]);
+        let first = line_create(&mut svc, &ws, "r", "embedded");
+        line_plugins(&mut svc, &dir);
+        let design = line_running(line_advance(&mut svc, first), Stage::ArchDesign);
+        svc.runtime.set_state(design, abi::AgentState::Running);
+        let old = svc.workflows.get("w").unwrap().clone();
+        let grant = svc.proxy.grants[&design].clone();
+        let retry = |svc: &mut LineService| svc.handle_uds(UdsCaller::root(None),
+            FactoryRequest::WorkflowRetryStage { id: "w".into() });
+        let assert_preserved = |svc: &mut LineService, expected| {
+            assert!(matches!(retry(svc), FactoryResponse::Err { code, .. } if code == expected));
+            assert!(svc.runtime.killed_trees.lock().unwrap().is_empty());
+            assert_eq!(svc.runtime.spawned.lock().unwrap().len(), 2);
+            assert_eq!(svc.workflows.get("w").unwrap(), &old);
+            assert_eq!(svc.proxy.grants[&design], grant);
+        };
+        let mut plugin = grant.bound["emb.codegen"].clone();
+        svc.tools.load_enabled_apps(&[]).unwrap();
+        assert_preserved(&mut svc, abi::ESRCH);
+        std::fs::write(Path::new(&ws).join("input"), "probe").unwrap();
+        assert!(matches!(line_invoke(&mut svc, design, "emb.codegen"),
+            FactoryResponse::ToolProxy(ToolProxyResponse::Result { ok: true, .. })));
+        svc.spaces.spaces.get_mut("p").unwrap().allowed_slots = vec!["scm.git".into()];
+        assert_preserved(&mut svc, abi::EPERM);
+        svc.spaces.spaces.get_mut("p").unwrap().allowed_slots.clear();
+        svc.tools.register(ToolPlugin { stage: Stage::DevBuild, ..plugin.clone() }).unwrap();
+        assert_preserved(&mut svc, abi::ESRCH);
+        plugin.id = "replacement".into();
+        svc.tools.register(plugin).unwrap();
+        let new = line_running(retry(&mut svc), Stage::ArchDesign);
+        assert_eq!(*svc.runtime.killed_trees.lock().unwrap(), vec![design]);
+        assert!(!svc.proxy.grants.contains_key(&design));
+        assert_eq!(svc.proxy.grants[&new].bound["emb.codegen"].id, "replacement");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn line_missing_code_plugin_keeps_design_awaiting_approval() {
+        let (dir, mut svc, ws) = line_env(&["comp.ai_dev", "scm.git"]);
+        svc.tools.register(stdio_plugin("git", "scm.git", "status")).unwrap();
+        let first = line_create(&mut svc, &ws, "r", "component");
+        let design = line_running(line_advance(&mut svc, first), Stage::ArchDesign);
+        let FactoryResponse::Workflow(gated) = line_advance(&mut svc, design) else { panic!() };
+        assert!(matches!(gated.status, WorkItemStatus::AwaitingApproval { .. }));
+        let old = svc.proxy.grants[&design].clone();
+        assert!(matches!(line_approve(&mut svc), FactoryResponse::Err { code: abi::ESRCH, .. }));
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(), 2);
+        assert_eq!(svc.workflows.get("w").unwrap(), &gated);
+        assert_eq!(svc.proxy.grants[&design], old);
+        svc.tools.register(stdio_plugin("dev", "comp.ai_dev", "repo_search")).unwrap();
+        let code = line_running(line_approve(&mut svc), Stage::DevBuild);
+        assert_eq!(svc.proxy.grants[&code].bound["comp.ai_dev"].id, "dev");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

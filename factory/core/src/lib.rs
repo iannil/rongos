@@ -16,6 +16,7 @@ pub mod compliance;
 pub mod dsl;
 pub mod governance;
 pub mod ids;
+pub mod line_access;
 pub mod lines;
 pub mod metrics;
 pub mod ontology;
