@@ -36,12 +36,58 @@ fn live(aid: Aid) -> RuntimeEntry {
         state: AgentState::Running,
         quota: Quota::default(),
         pid: 100,
-        cgroup: Some(format!("/cg/{aid}")),
+        cgroup: Some(format!("/sys/fs/cgroup/agents/{aid}")),
         args: vec![],
         bundle_path: "/agents/ordinary".into(),
         privileged: false,
         labels: BTreeMap::new(),
         ro_mounts: vec![],
+    }
+}
+
+#[test]
+fn runtime_paths_must_match_the_exact_ordinary_leaf_before_pid_or_cleanup() {
+    for path in [
+        "/sys/fs/cgroup/agents/task-0123456789abcdef",
+        "/sys/fs/cgroup/agents/task-0123456789abcdef/../7",
+        "/sys/fs/cgroup/agents/7/.",
+        "/sys/fs/cgroup/agents//7",
+        "/sys/fs/cgroup/agents/7/",
+        "/sys/fs/cgroup/agents/07",
+        "/sys/fs/cgroup/agents/8",
+        "/tmp/7",
+        "7",
+        "",
+    ] {
+        let mut t = Table::new();
+        let mut entry = live(7);
+        entry.cgroup = Some(path.into());
+        let result = t.adopt_live(
+            RuntimeSnapshot {
+                next_aid: 1,
+                entries: vec![entry],
+            },
+            |_| panic!("unexpected pid check for {path}"),
+        );
+        assert_eq!(result, (vec![], vec![]));
+        assert_eq!(t.alloc_aid(), Some(8));
+    }
+}
+
+#[test]
+fn invalid_runtime_pid_never_reaches_liveness_or_cleanup() {
+    for pid in [0, 1, u32::MAX] {
+        let mut t = Table::new();
+        let mut entry = live(8);
+        entry.pid = pid;
+        let result = t.adopt_live(
+            RuntimeSnapshot {
+                next_aid: 1,
+                entries: vec![entry],
+            },
+            |_| panic!("invalid pid {pid}"),
+        );
+        assert_eq!(result, (vec![], vec![]));
     }
 }
 
@@ -416,7 +462,7 @@ fn recovery_fences_scoped_ids_before_pid_gateway_and_cgroup_work() {
         registered.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(),
         vec![(3, 0)]
     );
-    assert_eq!(dead, vec![PathBuf::from("/cg/5")]);
+    assert_eq!(dead, vec![PathBuf::from("/sys/fs/cgroup/agents/5")]);
     assert_eq!(t.runtime_snapshot().next_aid, 6);
     assert_eq!(t.cgroup_keep_aids(), [1, 2, 3].into());
 }
@@ -451,4 +497,174 @@ fn ordinary_exports_do_not_include_scoped_rows() {
         }
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn saved(aid: Aid) -> TaskRef {
+    TaskRef {
+        aid,
+        instance_id: format!("old-{aid}"),
+    }
+}
+
+#[test]
+fn restored_exclusions_precede_deep_runtime_gateway_and_reaping() {
+    let mut t = Table::new();
+    let task = saved(7);
+    t.protect_scoped(&task, (4, 5), Some(301)).unwrap();
+    t.protect_scoped(&saved(2), (4, 6), None).unwrap();
+    assert_eq!(t.runtime_snapshot().next_aid, 8);
+    assert!(!t.ordinary_log(7, (1, 2)));
+    assert!(!t.prepare_output(8, 42, (4, 5)));
+    assert!(t.ordinary_log(8, (4, 7)));
+    assert!(!t.record_scoped_exit(301, 0));
+    assert_eq!(t.take_scoped_exit(&task, 301), Err(abi::EINVAL));
+    assert!(t.bind_scoped_child(&task, 302).is_err());
+    assert!(t.retire_scoped(&task).is_err());
+    let deep_rows = t.adopt_suspended(vec![
+        (7, deep()),
+        (
+            8,
+            Entry {
+                parent: 7,
+                ..deep()
+            },
+        ),
+        (9, deep()),
+    ]);
+    assert_eq!(deep_rows.iter().map(|r| r.0).collect::<Vec<_>>(), [9]);
+    let (rows, dead) = t.adopt_live(
+        RuntimeSnapshot {
+            next_aid: 1,
+            entries: vec![
+                live(2),
+                live(7),
+                RuntimeEntry {
+                    pid: 301,
+                    ..live(10)
+                },
+                RuntimeEntry {
+                    parent: 7,
+                    ..live(11)
+                },
+                RuntimeEntry {
+                    pid: 302,
+                    cgroup: None,
+                    ..live(12)
+                },
+                RuntimeEntry {
+                    pid: 303,
+                    ..live(13)
+                },
+            ],
+        },
+        |pid| {
+            assert!(matches!(pid, 302 | 303));
+            pid == 302
+        },
+    );
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [12]);
+    assert_eq!(dead, [PathBuf::from("/sys/fs/cgroup/agents/13")]);
+    assert_eq!(t.cgroup_keep_aids(), [2, 7, 8, 9, 12].into());
+    assert_eq!(t.alloc_aid(), Some(14));
+    let fresh = t.reserve_scoped("fresh").unwrap();
+    assert!(t.bind_scoped_child(&fresh, 301).is_err());
+}
+
+#[test]
+fn restored_reservations_reject_duplicates_and_ordinary_conflicts_atomically() {
+    let mut t = Table::new();
+    for pid in [0, 1, u32::MAX] {
+        assert!(t.protect_scoped(&saved(8), (4, 5), Some(pid)).is_err());
+    }
+    assert!(t.protect_scoped(&saved(0), (4, 5), None).is_err());
+    assert!(t.protect_scoped(&saved(8), (4, 0), None).is_err());
+    let invalid = TaskRef {
+        aid: 8,
+        instance_id: "bad/id".into(),
+    };
+    assert!(t.protect_scoped(&invalid, (4, 5), None).is_err());
+    t.protect_scoped(&saved(8), (4, 5), Some(301)).unwrap();
+    for (task, log, pid) in [
+        (TaskRef { aid: 8, ..saved(9) }, (4, 6), Some(302)),
+        (TaskRef { aid: 9, ..saved(8) }, (4, 6), Some(302)),
+        (saved(9), (4, 5), None),
+        (saved(9), (4, 6), Some(301)),
+    ] {
+        assert!(t.protect_scoped(&task, log, pid).is_err());
+    }
+    assert!(t.prepare_output(1, 42, (4, 6)));
+    assert!(t.protect_scoped(&saved(9), (4, 6), None).is_err());
+    t.cancel_output(42);
+    t.protect_scoped(&saved(9), (4, 6), Some(302)).unwrap();
+    assert!(t.reserve_probe("other", (4, 5)).is_err());
+    assert!(t.reserve_scoped("old-8").is_err());
+    let fresh = t.reserve_scoped("fresh").unwrap();
+    t.bind_scoped_child(&fresh, 303).unwrap();
+    assert!(t.protect_scoped(&saved(11), (4, 7), Some(303)).is_err());
+    t.adopt_suspended(vec![(12, deep())]);
+    assert!(t.protect_scoped(&saved(12), (4, 7), None).is_err());
+}
+
+#[test]
+fn restored_watermark_never_wraps_or_rewinds() {
+    for aid in [Aid::MAX - 1, Aid::MAX] {
+        let mut t = Table::new();
+        t.protect_scoped(&saved(aid), (1, 5), None).unwrap();
+        t.protect_scoped(&saved(1), (1, 6), None).unwrap();
+        t.adopt_live(RuntimeSnapshot::default(), |_| false);
+        assert_eq!(t.runtime_snapshot().next_aid, Aid::MAX);
+        assert_eq!(t.alloc_aid(), None);
+        assert_eq!(t.reserve_scoped("overflow"), Err(abi::EAGAIN));
+    }
+}
+
+#[test]
+fn quarantine_blocks_all_adoption_allocation_and_log_access_but_keeps_diagnostics() {
+    let mut t = Table::new();
+    t.adopt_suspended(vec![(1, deep())]);
+    t.quarantine_recovery();
+    assert!(t.adopt_suspended(vec![(2, deep())]).is_empty());
+    assert_eq!(
+        t.adopt_live(
+            RuntimeSnapshot {
+                next_aid: 1,
+                entries: vec![live(3)]
+            },
+            |_| panic!("quarantined pid")
+        ),
+        (vec![], vec![])
+    );
+    assert_eq!(t.alloc_aid(), None);
+    assert!(t.reserve_scoped("new").is_err());
+    assert!(t.protect_scoped(&saved(4), (1, 2), None).is_err());
+    assert!(!t.ordinary_log(1, (1, 2)));
+    assert!(!t.prepare_output(5, 42, (2, 3)));
+    assert_eq!(t.snapshot().len(), 1);
+    assert_eq!(t.get(1).unwrap().name, "saved");
+    assert!(!t.is_scoped(1));
+}
+
+#[test]
+fn excluded_deep_checkpoint_keeps_its_leaf_and_blocks_same_aid_runtime() {
+    let mut t = Table::new();
+    t.protect_scoped(&saved(7), (4, 5), Some(301)).unwrap();
+    assert!(t
+        .adopt_suspended(vec![(
+            8,
+            Entry {
+                parent: 7,
+                ..deep()
+            }
+        )])
+        .is_empty());
+    assert!(t.cgroup_keep_aids().contains(&8));
+    let (adopted, dead) = t.adopt_live(
+        RuntimeSnapshot {
+            next_aid: 1,
+            entries: vec![live(8)],
+        },
+        |_| panic!("DEEP collision"),
+    );
+    assert!(adopted.is_empty() && dead.is_empty());
+    assert_eq!(t.alloc_aid(), Some(9));
 }

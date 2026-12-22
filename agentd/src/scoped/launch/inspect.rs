@@ -10,7 +10,7 @@ use std::{
 
 // snapshot checks all four uid/gid columns and the capability sets. Unlike a
 // service, a worker may not have even non-root supplementary groups.
-fn restricted(status: &str) -> bool {
+pub(in crate::scoped) fn restricted(status: &str) -> bool {
     [("Groups:", ""), ("NoNewPrivs:", "1"), ("Seccomp:", "2")]
         .into_iter()
         .all(|(key, expected)| {
@@ -19,7 +19,7 @@ fn restricted(status: &str) -> bool {
         })
 }
 
-fn private_mounts(text: &str) -> bool {
+pub(in crate::scoped) fn private_mounts(text: &str) -> bool {
     let has = |opts: &str, flag: &str| opts.split(',').any(|v| v == flag);
     let mut root = None;
     let mut work = None;
@@ -53,7 +53,7 @@ fn private_mounts(text: &str) -> bool {
     root.is_some() && root == work
 }
 
-fn id(m: &Metadata) -> (u64, u64) {
+pub(in crate::scoped) fn id(m: &Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
 }
 

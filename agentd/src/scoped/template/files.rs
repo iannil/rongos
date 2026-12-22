@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
+pub(in crate::scoped) const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct Prepared {
     plan: Plan,
@@ -81,14 +81,43 @@ pub fn prepare(
         seen.push(key);
     }
     let [_, _, _, templates] = &dirs;
-    let dir = child(templates, &approval.template_id, true).map_err(|_| Error::Denied)?;
-    let m = dir.metadata().map_err(|_| Error::Denied)?;
-    if m.uid() != 0 || m.mode() & 0o7022 != 0 {
-        return Err(Error::Denied);
-    }
-    let raw = read(&dir, "manifest.json", None, MAX_MANIFEST_BYTES).map_err(|_| Error::Denied)?;
+    let (dir, raw) = manifest(templates, approval).map_err(|_| Error::Denied)?;
     let plan = preflight(ctx, approval, request, &raw)?;
     pin_inputs(plan, &dir, root, workspace_root).map_err(|_| Error::Denied)
+}
+
+fn manifest(templates: &File, approval: &Approval) -> io::Result<(File, Vec<u8>)> {
+    require(wire::valid_id(&approval.template_id))?;
+    let dir = child(templates, &approval.template_id, true)?;
+    let m = dir.metadata()?;
+    require(m.uid() == 0 && m.mode() & 0o7022 == 0)?;
+    let raw = read(&dir, "manifest.json", None, MAX_MANIFEST_BYTES)?;
+    Ok((dir, raw))
+}
+
+/// Recheck the installed inputs without granting launch authority or requiring
+/// the running worker's workspace to still be empty.
+pub(in crate::scoped) fn verify_installed(
+    templates: &File,
+    approval: &Approval,
+    limits: &wire::Limits,
+    entry: &str,
+    asset: Option<&str>,
+) -> io::Result<()> {
+    let (dir, raw) = manifest(templates, approval)?;
+    let m = super::manifest::parse(&raw, approval).map_err(|_| io::ErrorKind::PermissionDenied)?;
+    require(
+        super::bounded(limits, &m.limits)
+            && m.entry.sha256 == entry
+            && m.asset.as_ref().map(|a| a.sha256.as_str()) == asset,
+    )?;
+    let bytes = read(&dir, ENTRY_NAME, Some(0o555), MAX_OBJECT_BYTES)?;
+    require(native_static_probe(&bytes) && abi::sha256::sha256_hex(&bytes) == entry)?;
+    if let Some(hash) = asset {
+        let bytes = read(&dir, ASSET_NAME, Some(0o444), MAX_OBJECT_BYTES)?;
+        require(abi::sha256::sha256_hex(&bytes) == hash)?;
+    }
+    Ok(())
 }
 
 fn pin_inputs(plan: Plan, dir: &File, root: File, workspace_root: &Path) -> io::Result<Prepared> {

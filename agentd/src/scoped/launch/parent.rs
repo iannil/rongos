@@ -30,6 +30,7 @@ use std::{
 pub(super) struct Run<'a> {
     pub(super) table: &'a Mutex<Table>,
     pub(super) probe: &'a Arc<Probe>,
+    pub(super) registration: &'a crate::scoped::recovery::Registration,
     pub(super) peer: &'a ProcessIdentity,
     pub(super) cred: PeerCred,
     pub(super) request: &'a Request,
@@ -146,6 +147,7 @@ pub(super) fn run(
     let Run {
         table,
         probe,
+        registration,
         peer,
         cred,
         request,
@@ -177,6 +179,7 @@ pub(super) fn run(
     let rm = reader.metadata()?;
     require((rm.dev(), rm.ino()) == (m.dev(), m.ino()))?;
     let mut tx = probe.prepare_shared(
+        Some(registration.clone()),
         Input {
             plan: pre.files().plan(),
             peer,

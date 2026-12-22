@@ -71,6 +71,7 @@ pub fn project(
         table.lookup(aid, instance).filter(|row| {
             row.scope == grant.scope
                 && may_read(peer_uid, grant, &row.owner, instance, action, now_ms)
+                && super::recovery::visible(row, grant)
         })
     };
     let response = match request {
@@ -78,7 +79,11 @@ pub fn project(
             // BTreeMap 的过滤迭代器保留 aid 顺序，无需对全表做额外排序或计数。
             let tasks = table
                 .rows()
-                .filter(|row| row.scope == grant.scope && owns(peer_uid, grant, &row.owner, now_ms))
+                .filter(|row| {
+                    row.scope == grant.scope
+                        && owns(peer_uid, grant, &row.owner, now_ms)
+                        && super::recovery::visible(row, grant)
+                })
                 .map(|row| TaskSummary {
                     task: row.task.clone(),
                     state: row.state(),

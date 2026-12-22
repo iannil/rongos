@@ -81,6 +81,8 @@ pub struct Table {
     pub agents: HashMap<Aid, Agent>,
     next_aid: Aid,
     scoped: ScopedTasks,
+    recovery_quarantined: bool,
+    isolated_deep: std::collections::HashSet<Aid>,
     log_writers: HashMap<LogWriter, (u64, u64)>,
     // 每次 DEEP 都有独立回执。子进程尚未被 reaper 收走，PID 不会被复用。
     deep_reaps: HashMap<u32, Sender<()>>,
@@ -91,12 +93,16 @@ pub struct Table {
 impl Table {
     pub fn new() -> Self {
         Self { agents: HashMap::new(), next_aid: 1, scoped: ScopedTasks::default(),
+            recovery_quarantined: false, isolated_deep: Default::default(),
             log_writers: HashMap::new(), deep_reaps: HashMap::new(), starting: HashMap::new(),
             deep_groups: HashMap::new() }
     }
 
     /// MAX 是耗尽水位。分配后即使创建失败也不回退。
     pub fn alloc_aid(&mut self) -> Option<Aid> {
+        if self.recovery_quarantined {
+            return None;
+        }
         let aid = self.next_aid;
         self.next_aid = aid.checked_add(1)?;
         Some(aid)
@@ -204,11 +210,12 @@ impl Table {
     }
 
     pub(crate) fn ordinary_log(&self, aid: Aid, id: (u64, u64)) -> bool {
-        !self.is_scoped(aid) && !self.scoped.owns_log(id)
+        !self.recovery_quarantined && !self.is_scoped(aid) && !self.scoped.owns_log(id)
     }
 
     pub(crate) fn cgroup_keep_aids(&self) -> std::collections::HashSet<Aid> {
-        self.agents.keys().copied().chain(self.scoped.aids()).collect()
+        self.agents.keys().copied().chain(self.scoped.aids())
+            .chain(self.isolated_deep.iter().copied()).collect()
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "仅 Linux 事件循环读取"))]
@@ -304,12 +311,21 @@ impl Table {
     /// 父不在表(未活过重启)→ 挂靠 init;next_aid 越过最大已见 aid(alloc 避让)。
     /// 返回通过冲突检查的普通开户候选，供锁外通知 Gateway。
     pub fn adopt_suspended(&mut self, entries: Vec<(Aid, crate::checkpoint::Entry)>) -> Vec<Registration> {
+        if self.recovery_quarantined {
+            return Vec::new();
+        }
         let mut adopted = Vec::new();
         for (aid, mut e) in entries {
             if aid == 0 || self.is_scoped(aid) {
                 continue;
             }
             self.next_aid = self.next_aid.max(aid.saturating_add(1));
+            if self.scoped.protected(e.parent) {
+                // The checkpoint remains authoritative even though its parent
+                // prevents adoption. Preserve both the aid and the ordinary leaf.
+                self.isolated_deep.insert(aid);
+                continue;
+            }
             if self.is_scoped(e.parent) {
                 e.parent = 0;
             }
@@ -383,18 +399,28 @@ impl Table {
         snap: crate::runtime::RuntimeSnapshot,
         is_alive: impl Fn(u32) -> bool,
     ) -> (Vec<Registration>, Vec<PathBuf>) {
+        if self.recovery_quarantined {
+            return (Vec::new(), Vec::new());
+        }
         self.next_aid = self.next_aid.max(snap.next_aid);
         let mut adopted = Vec::new();
         let mut dead_cgroups = Vec::new();
         for mut e in snap.entries {
             self.next_aid = self.next_aid.max(e.aid.saturating_add(1));
-            if e.aid == 0 || self.is_scoped(e.aid) || self.scoped.owns_pid(e.pid) || self.agents.contains_key(&e.aid) {
+            if e.aid == 0 || self.is_scoped(e.aid) || self.isolated_deep.contains(&e.aid)
+                || self.scoped.owns_pid(e.pid) || self.agents.contains_key(&e.aid) {
                 continue;
             }
-            // 旧记录也可能以另一个 aid 指向受限或已恢复 DEEP 的目录，不能接管或销毁。
-            if e.cgroup.as_deref().and_then(|p| std::path::Path::new(p).file_name())
-                .and_then(|name| name.to_str()?.parse::<Aid>().ok())
-                .is_some_and(|aid| self.is_scoped(aid) || self.deep_groups.contains_key(&aid)) {
+            // 无 cgroup 的普通任务仍可恢复。按字节比较，拒绝 Path 会折叠的别名。
+            if !(2..=i32::MAX as u32).contains(&e.pid)
+                || self.deep_groups.contains_key(&e.aid)
+                || e.cgroup.as_deref().is_some_and(|path| {
+                    path != format!("{}/agents/{}", crate::cgroup::CGROUP_BASE, e.aid)
+                })
+            {
+                continue;
+            }
+            if self.scoped.protected(e.parent) {
                 continue;
             }
             if self.is_scoped(e.parent) {
@@ -445,6 +471,41 @@ impl Table {
 // 仅供系统侧创建事务接入，不对旧 RPC 或在线受限请求开放。
 #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code, reason = "仅 Linux 支持离线创建"))]
 impl Table {
+    /// 先于普通快照恢复。只保留身份，不凭持久记录发布查询行或登记子进程。
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn protect_scoped(
+        &mut self,
+        task: &TaskRef,
+        log: (u64, u64),
+        pid: Option<u32>,
+    ) -> Result<(), u16> {
+        if self.recovery_quarantined
+            || task.aid == 0
+            || self.agents.contains_key(&task.aid)
+            || self.deep_groups.contains_key(&task.aid)
+            || self.log_writers.values().any(|id| *id == log)
+            || pid.is_some_and(|p| self.ordinary_pid_conflict(p))
+        {
+            return Err(abi::EINVAL);
+        }
+        self.scoped.protect(task, log, pid)?;
+        self.next_aid = self.next_aid.max(task.aid.checked_add(1).unwrap_or(Aid::MAX));
+        Ok(())
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn publish_restored(&mut self, row: OwnedTask) -> Result<(), u16> {
+        if self.recovery_quarantined {
+            return Err(abi::EAGAIN);
+        }
+        self.scoped.publish_restored(row)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn quarantine_recovery(&mut self) {
+        self.recovery_quarantined = true;
+    }
+
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn reserve_probe(&mut self, instance: &str, log: (u64, u64)) -> Result<TaskRef, u16> {
         if self.log_writers.values().any(|v| *v == log) || self.scoped.owns_log(log) {
@@ -484,11 +545,16 @@ impl Table {
         Ok(task)
     }
 
+    fn ordinary_pid_conflict(&self, pid: u32) -> bool {
+        !(2..=i32::MAX as u32).contains(&pid)
+            || self.starting.contains_key(&pid)
+            || self.deep_reaps.contains_key(&pid)
+            || self.agents.values().any(|a| a.pid == Some(pid))
+    }
+
     /// A4 必须持表锁跨越 fork → 绑定，子进程仍在屏障内。禁止从 pending 认领。
     pub(crate) fn bind_scoped_child(&mut self, task: &TaskRef, pid: u32) -> Result<(), u16> {
-        if !(2..=i32::MAX as u32).contains(&pid) || self.starting.contains_key(&pid)
-            || self.deep_reaps.contains_key(&pid)
-            || self.agents.values().any(|a| a.pid == Some(pid)) {
+        if self.ordinary_pid_conflict(pid) {
             return Err(abi::EINVAL);
         }
         self.scoped.bind_child(task, pid)
@@ -628,7 +694,7 @@ mod tests {
                     state: AgentState::Running,
                     quota: Quota::default(),
                     pid: 100,
-                    cgroup: Some("/cg/2".into()),
+                    cgroup: Some("/sys/fs/cgroup/agents/2".into()),
                     args: vec![],
                     bundle_path: "/agents/counter".into(),
                     privileged: false,
@@ -642,7 +708,7 @@ mod tests {
                     state: AgentState::Running,
                     quota: Quota::default(),
                     pid: 200,
-                    cgroup: Some("/cg/3".into()),
+                    cgroup: Some("/sys/fs/cgroup/agents/3".into()),
                     args: vec![],
                     bundle_path: "/agents/counter".into(),
                     privileged: false,
@@ -654,7 +720,7 @@ mod tests {
         let (adopted, dead_cgs) = t.adopt_live(snap, |pid| pid == 100);
         assert_eq!(adopted.len(), 1);
         assert_eq!(adopted[0].0, 2);
-        assert_eq!(dead_cgs, vec![PathBuf::from("/cg/3")]);
+        assert_eq!(dead_cgs, vec![PathBuf::from("/sys/fs/cgroup/agents/3")]);
         assert!(t.agents[&2].adopted);
         assert_eq!(t.agents[&2].pid, Some(100));
         assert!(!t.agents.contains_key(&3));

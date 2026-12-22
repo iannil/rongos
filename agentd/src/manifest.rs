@@ -165,6 +165,13 @@ fn fd_path(file: &std::fs::File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
+pub(crate) fn load_excluding(bundle: &Path, template_dir: Option<&Path>, recovered: &[std::path::PathBuf]) -> Result<(Manifest, CheckedEntry), String> {
+    if recovered.is_empty() {
+        return load_ordinary(bundle, template_dir);
+    }
+    load_with_roots(bundle, template_dir, Path::new(DEFAULT_TEMPLATES), recovered)
+}
+
 pub(crate) fn load_ordinary(
     bundle: &Path,
     template_dir: Option<&Path>,
@@ -177,8 +184,14 @@ pub(crate) fn load_with_default(
     template_dir: Option<&Path>,
     default: &Path,
 ) -> Result<(Manifest, CheckedEntry), String> {
+    load_with_roots(bundle, template_dir, default, &[])
+}
+
+fn load_with_roots(
+    bundle: &Path, template_dir: Option<&Path>, default: &Path, recovered: &[PathBuf],
+) -> Result<(Manifest, CheckedEntry), String> {
     use std::io::Read;
-    let mut roots = Vec::new();
+    let mut roots = recovered.to_vec();
     let resolved = default.canonicalize();
     #[cfg(target_os = "linux")]
     let pin_default = !matches!(&resolved, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -248,7 +261,7 @@ pub(crate) fn load_with_default(
     }
     // 有受限根时，Linux spawn 只重新打开已核验的 fd，canonical 仅用于 argv[0]。
     #[cfg(target_os = "linux")]
-    let pinned = (pin_default || template_dir.is_some()).then(|| (fd_path(&file), file));
+    let pinned = (pin_default || template_dir.is_some() || !recovered.is_empty()).then(|| (fd_path(&file), file));
     Ok((
         m,
         CheckedEntry {

@@ -297,6 +297,11 @@ impl Store {
         clock(Some(now), state.last_ms)?;
         Ok(state)
     }
+    /// Includes revoked and expired epochs. Never infer this from current grants.
+    #[cfg(target_os = "linux")]
+    pub(super) fn high(&mut self, now: u64) -> io::Result<u64> {
+        Ok(self.checked(now)?.high)
+    }
     /// Read-only polling under the manager lock. Never advances the durable floor.
     #[cfg(target_os = "linux")]
     pub(super) fn inspect(

@@ -41,6 +41,9 @@ fn unavailable() {
 pub(crate) struct Pending(Config, Option<PathBuf>);
 
 impl Pending {
+    pub(crate) fn source(&self) -> Option<(&Config, &Path)> {
+        self.1.as_deref().map(|pin| (&self.0, pin))
+    }
     pub(crate) fn template_dir(&self) -> &Path {
         &self.0.template_dir
     }
@@ -50,7 +53,7 @@ impl Pending {
 /// an unreadable config must not enable the legacy unconditional unlink.
 pub(crate) fn bind_management(
     sock: &Path,
-    config: &Path,
+    config: Option<&Path>,
 ) -> io::Result<(UnixListener, File, Option<Pending>)> {
     // Clients use this exact pathname, not the shorter private fd path. Path
     // components alone would silently discard a trailing slash or dot.
@@ -60,7 +63,7 @@ pub(crate) fn bind_management(
     {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let cfg = preflight(Some(config.as_os_str())).unwrap_or_else(|reason| {
+    let cfg = preflight(config.map(Path::as_os_str)).unwrap_or_else(|reason| {
         let _ = writeln!(io::stderr(), "agentd: scoped: {reason}");
         None
     });
@@ -77,7 +80,7 @@ pub(crate) fn bind_management(
     let check = |root: &Path| -> io::Result<()> {
         let Some(cfg) = &cfg else { return Ok(()) };
         // A bogus pin path (e.g. `/`) cannot reserve the management tree.
-        let collision = root.join(name) == config
+        let collision = config.is_some_and(|p| root.join(name) == p)
             || [&cfg.socket_dir, &cfg.state_dir, &cfg.template_dir]
                 .iter()
                 .any(|path| root.starts_with(path) || path.starts_with(root.join(&private)))
@@ -187,14 +190,14 @@ fn bind_owned(dir: &File, name: &str, private: &str) -> io::Result<(UnixListener
     Ok((listener, lock))
 }
 
-pub(crate) fn start(Pending(cfg, path): Pending, table: ScopedView) {
-    let Some(path) = path else {
+pub(crate) fn start(Pending(cfg, _): Pending, authority: Option<Authority>, table: ScopedView) {
+    let Some(authority) = authority else {
         return unavailable();
     };
     let worker = std::thread::Builder::new()
         .name("scoped".into())
         .spawn(move || {
-            if run(cfg, path, table).is_err() {
+            if run(cfg, authority, table).is_err() {
                 unavailable();
             }
         });
@@ -203,8 +206,7 @@ pub(crate) fn start(Pending(cfg, path): Pending, table: ScopedView) {
     }
 }
 
-fn run(cfg: Config, path: PathBuf, table: ScopedView) -> io::Result<()> {
-    let authority = Authority::open(&cfg, &path)?;
+fn run(cfg: Config, authority: Authority, table: ScopedView) -> io::Result<()> {
     let (mut services, expected) = authority.with_current(|dir, grants| {
         let expected = grants.len();
         let services = grants

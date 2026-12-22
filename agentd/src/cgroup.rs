@@ -108,9 +108,15 @@ pub(crate) fn open_beneath(dir: &File, name: &str, flags: i32) -> std::io::Resul
 fn idle_group(_root: &Path, _name: &str) -> std::io::Result<Option<File>> {
     use std::io::ErrorKind;
     #[cfg(test)]
-    if TEST_ROOT.with_borrow(Option::is_some) {
+    if _root.starts_with(std::env::temp_dir())
+        || TEST_ROOT.with_borrow(|r| r.as_deref() == Some(_root))
+    {
+        let owned = |file: &File| -> std::io::Result<bool> {
+            let meta = file.metadata()?;
+            Ok(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0)
+        };
         let parent = open_dir(_root)?;
-        if parent.metadata()?.mode() & 0o022 != 0 {
+        if !owned(&parent)? {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let path = _root.join(_name);
@@ -118,7 +124,7 @@ fn idle_group(_root: &Path, _name: &str) -> std::io::Result<Option<File>> {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
-        if dir.metadata()?.mode() & 0o022 == 0 && fs::read_dir(path)?.next().is_none() {
+        if owned(&dir)? && fs::read_dir(path)?.next().is_none() {
             return Ok(Some(dir));
         }
         return Err(ErrorKind::PermissionDenied.into());
@@ -126,6 +132,9 @@ fn idle_group(_root: &Path, _name: &str) -> std::io::Result<Option<File>> {
     #[cfg(target_os = "linux")]
     {
         use std::{io::Read, os::fd::AsRawFd};
+        if _root.as_os_str() != Path::new(CGROUP_BASE).join("agents").as_os_str() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         let base = open_dir(Path::new(CGROUP_BASE))?;
         let mut stat = std::mem::MaybeUninit::uninit();
         // SAFETY: only inspect the output of a successful fstatfs.
@@ -369,22 +378,49 @@ fn prepare_dir(
     Ok(group)
 }
 
-/// 回收 cgroup(进程退出后才可成功;内核异步释放进程引用时短暂 EBUSY 重试 5 次防目录泄漏)
-pub fn destroy(dir: &Path) {
-    destroy_if(dir, || true);
+fn ordinary_aid(name: &str) -> Option<Aid> {
+    let aid = name.parse::<Aid>().ok()?;
+    (aid != 0 && aid.to_string() == name).then_some(aid)
 }
 
-fn destroy_if(dir: &Path, current: impl Fn() -> bool) {
+// 启动阶段只有一个写者。固定已核实的空叶，重试时也不按同名替换目录删除。
+fn destroy_idle(root: &Path, name: &str) -> bool {
+    let Ok(Some(dir)) = idle_group(root, name) else {
+        return false;
+    };
+    let Ok(meta) = dir.metadata() else {
+        return false;
+    };
+    let id = (meta.dev(), meta.ino());
+    let path = root.join(name);
+    destroy_if(&path, || directory_id(&path).ok() == Some(id))
+}
+
+/// 普通运行态只允许清理系统管理树下与编号完全匹配的叶目录。
+pub fn destroy(dir: &Path) {
+    let root = Path::new(CGROUP_BASE).join("agents");
+    #[cfg(test)]
+    let root = TEST_ROOT.with_borrow(Clone::clone).unwrap_or(root);
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if ordinary_aid(name).is_some() && dir.as_os_str() == root.join(name).as_os_str() {
+        destroy_idle(&root, name);
+    }
+}
+
+fn destroy_if(dir: &Path, current: impl Fn() -> bool) -> bool {
     for _ in 0..5 {
         if !current() {
-            return;
+            return false;
         }
         match fs::remove_dir(dir) {
-            Ok(()) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
         }
     }
+    false
 }
 
 /// 从 memory.events 判断是否发生 oom_kill
@@ -399,27 +435,19 @@ pub fn oom_killed(dir: &Path) -> bool {
 
 /// 启动恢复后清扫 agents cgroup 根下不再归属任何活体/接管 agent 的孤儿空目录
 /// (例如某 agent 在 Zombie 10s 宽限期内恰好遇到 agentd 重启)。
-/// 仅对纯数字 Aid 子目录执行非递归 rmdir: 若目录非空或仍有进程则内核返回 EBUSY/ENOTEMPTY 安全跳过。
+/// 非规范编号、保留项及无法核实所有权或空闲状态的目录一律保留。
 pub fn sweep_orphans_in(agents_root: &Path, keep_aids: &std::collections::HashSet<Aid>) -> usize {
-    let Ok(entries) = std::fs::read_dir(agents_root) else {
+    let Ok(entries) = fs::read_dir(agents_root) else {
         return 0;
     };
     let mut removed = 0;
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(aid) = ordinary_aid(name) else {
             continue;
         };
-        let Ok(aid) = name.parse::<Aid>() else {
-            continue;
-        };
-        if keep_aids.contains(&aid) {
-            continue;
-        }
-        if std::fs::remove_dir(&path).is_ok() {
+        if !keep_aids.contains(&aid) && destroy_idle(agents_root, name) {
             removed += 1;
         }
     }
@@ -450,6 +478,47 @@ mod tests {
         apply_pids_max(&dir, 32).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "32");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_requires_an_owned_root_and_canonical_idle_leaf() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("rongos-cg-owned-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let agents = root.join("agents");
+        fs::create_dir(&agents).unwrap();
+        let alias = root.join("alias");
+        symlink(&agents, &alias).unwrap();
+        let keep = [9].into();
+        fs::create_dir(agents.join("8")).unwrap();
+        let via_alias = sweep_orphans_in(&alias, &keep);
+        fs::set_permissions(&agents, fs::Permissions::from_mode(0o777)).unwrap();
+        let untrusted = sweep_orphans_in(&agents, &keep);
+        fs::set_permissions(&agents, fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["0", "+4", "05", "6", "9", "task-cafe", "4294967296"] {
+            fs::create_dir(agents.join(name)).unwrap();
+        }
+        symlink("task-cafe", agents.join("7")).unwrap();
+        fs::set_permissions(agents.join("6"), fs::Permissions::from_mode(0o777)).unwrap();
+        let removed = sweep_orphans_in(&agents, &keep);
+        let remaining = fs::read_dir(&agents).unwrap().count();
+        let gone = !agents.join("8").exists();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            (via_alias, untrusted, removed, remaining, gone),
+            (0, 0, 1, 8, true)
+        );
+    }
+
+    #[test]
+    fn destroy_refuses_untrusted_runtime_directories() {
+        let root = std::env::temp_dir().join(format!("rongos-cg-destroy-{}", std::process::id()));
+        let leaf = root.join("7");
+        fs::create_dir_all(&leaf).unwrap();
+        destroy(&leaf);
+        let kept = leaf.is_dir();
+        fs::remove_dir_all(root).unwrap();
+        assert!(kept);
     }
 
     #[test]

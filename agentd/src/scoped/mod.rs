@@ -10,6 +10,7 @@ pub(crate) mod launch;
 pub mod online;
 pub mod owned;
 pub mod query;
+pub mod recovery;
 #[cfg(any(test, target_os = "linux"))]
 mod replay;
 pub mod store;

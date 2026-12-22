@@ -10,7 +10,7 @@ use super::{
     wire::{self, Limits, Request, Response, TaskRef},
 };
 use crate::auth::PeerCred;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io,
@@ -70,7 +70,8 @@ pub(crate) struct Input<'a> {
     pub dir: &'a Path,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Child {
     pub pid: u32,
     pub start_ticks: u64,
@@ -79,7 +80,8 @@ pub(crate) struct Child {
     pub cgroup_id: (u64, u64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) enum Phase {
     Prepared,
     Bound,
@@ -90,53 +92,58 @@ pub(super) enum Phase {
 }
 
 /// Present only after the parent confirms cleanup. Status is the raw waitpid value.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(tag = "kind")]
-enum Cleanup {
+pub(super) enum Cleanup {
     NoFork,
     Reaped { status: i32 },
 }
 
 type CreateKey = (String, u64, String);
 
-#[derive(Serialize)]
-struct Audit {
-    phase: Phase,
-    time_ms: u64,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Audit {
+    pub(super) phase: Phase,
+    pub(super) time_ms: u64,
 }
 
 // Each phase timestamp is a completed transition in the enclosing record's
 // principal, epoch, request and instance. No raw parameters or log contents.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CreateRecord {
-    format: u8,
+    pub(super) format: u8,
     pub(super) key: CreateKey,
-    input_sha256: String,
-    grant_sha256: String,
-    uid: u32,
-    scope: String,
-    service: ProcessIdentity,
+    pub(super) input_sha256: String,
+    pub(super) grant_sha256: String,
+    pub(super) uid: u32,
+    pub(super) scope: String,
+    pub(super) service: ProcessIdentity,
     pub(super) task: TaskRef,
-    template_id: String,
-    manifest_sha256: String,
-    entry_sha256: String,
-    asset_sha256: Option<String>,
-    workspace_id: String,
-    worker_uid: u32,
-    worker_gid: u32,
-    limits: Limits,
+    pub(super) template_id: String,
+    pub(super) manifest_sha256: String,
+    pub(super) entry_sha256: String,
+    pub(super) asset_sha256: Option<String>,
+    pub(super) workspace_id: String,
+    pub(super) worker_uid: u32,
+    pub(super) worker_gid: u32,
+    pub(super) limits: Limits,
     pub(super) wall_ms: u64,
     pub(super) boot_ms: u64,
+    pub(super) request_wall_ms: u64,
+    pub(super) request_boot_ms: u64,
     pub(super) wall_deadline_ms: u64,
     pub(super) boot_deadline_ms: u64,
-    grant_expires_ms: u64,
-    grant_boot_deadline_ms: u64,
-    log_id: (u64, u64),
-    child: Option<Child>,
-    response: Option<Response>,
-    cleanup: Option<Cleanup>,
-    phase: Phase,
-    audit: Vec<Audit>,
+    pub(super) grant_expires_ms: u64,
+    pub(super) grant_boot_deadline_ms: u64,
+    pub(super) log_id: (u64, u64),
+    pub(super) child: Option<Child>,
+    pub(super) response: Option<Response>,
+    pub(super) cleanup: Option<Cleanup>,
+    pub(super) phase: Phase,
+    pub(super) audit: Vec<Audit>,
 }
 
 impl CreateRecord {
@@ -190,6 +197,7 @@ pub(super) struct Journal {
     writer: Writer,
     log: File,
     previous: Option<Vec<u8>>,
+    registration: Option<super::recovery::Registration>,
 }
 impl Journal {
     fn fresh(path: &Path, log: &File) -> io::Result<Self> {
@@ -207,6 +215,7 @@ impl Journal {
             writer,
             log: log.try_clone()?,
             previous: None,
+            registration: None,
         })
     }
     pub(super) fn check(&self, record: &CreateRecord) -> io::Result<()> {
@@ -237,6 +246,11 @@ impl Journal {
         self.check(record)?;
         let bytes = serde_json::to_vec(record)?;
         self.writer.begin_handoff()?;
+        // Seal the exclusion first. A crash between the two commits may leave
+        // an unpublishable intent, never a durable child missing from discovery.
+        if let Some(registration) = &self.registration {
+            registration.record(record, self.previous.as_deref(), &bytes)?;
+        }
         #[cfg(test)]
         if let Some((phase, fault)) = FAIL.get() {
             if phase == record.phase {
@@ -279,13 +293,14 @@ impl Probe {
         input: Input<'_>,
         verify: impl FnMut(&Grant) -> io::Result<()>,
     ) -> io::Result<Transaction> {
-        Arc::new(self).prepare_shared(input, verify)
+        Arc::new(self).prepare_shared(None, input, verify)
     }
 
     /// Verify the same real service by pidfd before and after the commit. The
     /// caller may only create resources and fork after successful return.
     pub(in crate::scoped) fn prepare_shared(
         self: &Arc<Self>,
+        registration: Option<super::recovery::Registration>,
         input: Input<'_>,
         verify: impl FnMut(&Grant) -> io::Result<()>,
     ) -> io::Result<Transaction> {
@@ -295,8 +310,21 @@ impl Probe {
         }
         let p = input.plan;
         let a = &p.approval;
+        // Sample both clocks BEFORE taking the remaining request budget. The
+        // persisted endpoints may be slightly earlier, never a fresh timeout.
+        let wall = super::launch::millis(libc::CLOCK_REALTIME).ok_or_else(invalid)?;
+        let boot = super::launch::millis(libc::CLOCK_BOOTTIME).ok_or_else(invalid)?;
+        let left = u64::try_from(
+            input
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .map_err(|_| invalid())?;
         let mut record = CreateRecord {
-            format: 2,
+            format: 3,
+            request_wall_ms: wall.checked_add(left).ok_or_else(invalid)?,
+            request_boot_ms: boot.checked_add(left).ok_or_else(invalid)?,
             key: (g.principal.clone(), g.epoch, p.request_id.clone()),
             input_sha256: fingerprint(input.request, a)?,
             grant_sha256: g.digest()?,
@@ -327,6 +355,11 @@ impl Probe {
         };
         record.advance(Phase::Prepared)?;
         let mut journal = Journal::fresh(input.dir, input.log)?;
+        #[cfg(not(test))]
+        if registration.is_none() {
+            return Err(invalid());
+        }
+        journal.registration = registration;
         self.authorized(&record, input.deadline, verify, &mut journal, || Ok(()))?;
         Ok(Transaction(Some(Active {
             probe: Arc::clone(self),

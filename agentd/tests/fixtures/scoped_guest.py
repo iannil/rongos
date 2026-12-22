@@ -1,4 +1,4 @@
-"""Run the A4.3 lib test on a disposable Linux/arm64 kernel, without host mounts.
+"""Run the scoped probe lib test on a disposable Linux/arm64 kernel, without host mounts.
 
 Supply a trusted Image, static BusyBox (with mount, sleep and poweroff), the
 agentd lib test executable and the audited fixture, all built for that guest.
@@ -27,7 +27,7 @@ fail() { printf 'guest failed\\n'; /bin/busybox poweroff -f; exit 1; }
 mount -t devtmpfs devtmpfs /dev || fail
 mount -t proc proc /proc || fail
 mount -t sysfs sysfs /sys || fail
-mkdir -p /sys/fs/cgroup || fail
+mkdir -p /sys/fs/cgroup /var/lib/rongos || fail
 mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail
 mount -t tmpfs -o mode=0700 tmpfs /root || fail
 printf '+cpu +memory +pids\\n' >/sys/fs/cgroup/cgroup.subtree_control || fail
@@ -60,7 +60,10 @@ def initramfs(args):
     add('bin/sh', stat.S_IFLNK | 0o777, b'busybox')
     add('guest-test', stat.S_IFREG | 0o555, args.test.read_bytes())
     add('scoped-probe', stat.S_IFREG | 0o555, args.probe.read_bytes())
-    add('init', stat.S_IFREG | 0o755, INIT)
+    init = INIT.replace(b'/guest-test --ignored', b'A51_TEST_ROLE=restart /guest-test --ignored') if args.recovery else INIT
+    if args.expired:
+        init = INIT.replace(b'/guest-test --ignored', b'A51_TEST_ROLE=late /guest-test --ignored')
+    add('init', stat.S_IFREG | 0o755, init)
     add('TRAILER!!!', 0)
     return gzip.compress(data, compresslevel=1)
 
@@ -69,6 +72,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('kernel', 'busybox', 'test', 'probe'):
         parser.add_argument(name, type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--expired', action='store_true', help='Restart after the request deadline (A5.1)')
+    mode.add_argument('--recovery', action='store_true', help='Restart the server with a live probe (A5.1)')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         image = Path(tmp) / 'initramfs.gz'
@@ -82,7 +88,10 @@ def main():
     output = result.stdout.decode(errors='replace')
     print(output)
     result.check_returncode()
-    if 'A43-PROBE-PASS' not in output or 'A43-GUEST-DONE' not in output:
+    evidence = 'A51-RECOVERY-PASS' if args.recovery else 'A43-PROBE-PASS'
+    if args.expired:
+        evidence = 'A51-LATE-PASS'
+    if evidence not in output or 'A43-GUEST-DONE' not in output:
         raise SystemExit('Missing probe or guest completion evidence')
 
 

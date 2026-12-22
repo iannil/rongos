@@ -103,7 +103,7 @@ fn leaf_matches(pid: Option<u32>, stat: &str, events: &str, pids: &str, procs: &
 }
 
 #[cfg(target_os = "linux")]
-fn sealed(flags: i32) -> bool {
+pub(in crate::scoped) fn sealed(flags: i32) -> bool {
     const REQUIRED: i32 = libc::F_SEAL_WRITE
         | libc::F_SEAL_GROW
         | libc::F_SEAL_SHRINK
@@ -625,6 +625,27 @@ mod linux {
                 && controllers(&setting(parent, "cgroup.subtree_control")?)
                 && setting(parent, "cgroup.procs")?.is_empty(),
         )
+    }
+
+    /// Verify an existing member without creating, locking or configuring a leaf.
+    pub(in crate::scoped) fn verify_member(
+        path: &str,
+        expected: (u64, u64),
+        q: &Limits,
+        pid: u32,
+    ) -> io::Result<()> {
+        let (relative, name) = path
+            .strip_prefix('/')
+            .and_then(|s| s.rsplit_once('/'))
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        require(delegated(relative))?;
+        let parent = directory(&File::open(cgroup::CGROUP_BASE)?, relative)?;
+        require(writable_cgroup2(&parent).is_ok())?;
+        check_parent(&parent, relative)?;
+        let leaf = directory(&parent, name)?;
+        require(id(&leaf)? == expected)?;
+        check_leaf(&leaf, q, Some(pid))?;
+        same(&leaf, &directory(&parent, name)?)
     }
 
     fn check_leaf(leaf: &File, q: &Limits, pid: Option<u32>) -> io::Result<File> {

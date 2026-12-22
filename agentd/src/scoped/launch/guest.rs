@@ -37,6 +37,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod restart;
 const TREE: &str = "/sys/fs/cgroup/scoped";
 
 // Watch the sealed inode before fork. The launcher only duplicates this fd.
@@ -74,7 +75,11 @@ fn attempt(
     mkdir("");
     let cfg = Config {
         version: 1,
-        socket_dir: mkdir("socket"),
+        socket_dir: if n == 51 {
+            "/svc".into()
+        } else {
+            mkdir("socket")
+        },
         state_dir: mkdir("state"),
         template_dir: mkdir("templates"),
         max_connections: 4,
@@ -82,6 +87,9 @@ fn attempt(
         request_timeout_ms: 15000,
         audit_max_bytes: 1048576,
     };
+    if n == 51 {
+        fs::write(root.join("config"), toml::to_string(&cfg).unwrap()).unwrap();
+    }
     let pin = mkdir("authority");
     let work = mkdir("work");
     chown(mkdir("work/ws"), Some(worker_uid), Some(worker_gid)).unwrap();
@@ -142,7 +150,13 @@ fn attempt(
         request_id: "same-request".into(),
         template_id: "probe".into(),
         workspace_id: "ws".into(),
-        run_ms: if n == 1 { 1800 } else { 120 },
+        run_ms: if n == 51 {
+            20000
+        } else if n == 1 {
+            1800
+        } else {
+            120
+        },
         limits: None,
     };
     let deadline =
@@ -167,6 +181,21 @@ fn attempt(
         observe: None,
         on_lookup: None,
     };
+    if n == 51 {
+        manager
+            .submit(call, |reply| {
+                fs::write(
+                    "/root/created",
+                    crate::scoped::wire::encode_response(&reply).unwrap(),
+                )
+                .unwrap();
+                // Exit without waiting for the worker. The restarted server derives
+                // ownership exclusively from its durable state and kernel evidence.
+                unsafe { libc::_exit(0) }
+            })
+            .unwrap();
+        panic!("missing first delivery");
+    }
     let retry = |call: Call<'_>| {
         let mut response = None;
         manager.submit(call, |r| {
@@ -556,6 +585,9 @@ fn isolated_probe_guest() {
         .unwrap()
         .split_ascii_whitespace()
         .any(|s| s == "rongos.a42=1"));
+    if let Ok(role) = std::env::var("A51_TEST_ROLE") {
+        return restart::role(&role);
+    }
     assert_eq!(unsafe { libc::geteuid() }, 0);
     let services = [("alpha", 1001, 1002), ("beta", 1101, 1102)].map(|(name, uid, gid)| {
         let dir = Path::new("/sys/fs/cgroup").join(name);

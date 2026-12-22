@@ -19,7 +19,7 @@ use filter::filter;
 #[cfg(test)]
 mod tests;
 
-fn require(ok: bool) -> io::Result<()> {
+pub(super) fn require(ok: bool) -> io::Result<()> {
     ok.then_some(())
         .ok_or(io::ErrorKind::PermissionDenied.into())
 }
@@ -163,7 +163,7 @@ const CLOCKS: [i32; 3] = [
     libc::CLOCK_BOOTTIME,
     libc::CLOCK_REALTIME,
 ];
-fn millis(clock: i32) -> Option<u64> {
+pub(super) fn millis(clock: i32) -> Option<u64> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -398,5 +398,5 @@ impl Ready {
 mod create;
 #[cfg(test)]
 mod guest;
-mod inspect;
+pub(super) mod inspect;
 mod parent;

@@ -56,6 +56,7 @@ fn fixture() -> Fixture {
         audit: None,
         agent_log_dir: Some(dir.clone()),
         template_dir: Some(dir.join("templates")),
+        recovered_templates: Vec::new(),
     });
     Fixture(dir, ctx)
 }

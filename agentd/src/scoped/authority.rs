@@ -7,6 +7,8 @@
 //! The launcher owns the unit/cgroup mapping and supplies real process records.
 //! The pinned Store is the sole source of these records, including on restart.
 #[cfg(test)]
+mod freeze_tests;
+#[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
 mod tests;
@@ -109,8 +111,14 @@ struct History {
     pin: Pin,
     boot_floor: u64,
     deadlines: BTreeMap<u64, u64>,
+    // Omit until the first explicit freeze to preserve the original checksum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frozen_through: Option<u64>,
 }
 impl History {
+    fn frozen(&self, epoch: u64) -> bool {
+        self.frozen_through.is_some_and(|high| epoch <= high)
+    }
     fn clock(&self) -> io::Result<Clock> {
         let now = Clock::read()?;
         if now.boot < self.boot_floor {
@@ -201,6 +209,19 @@ impl Locked {
         })
     }
 
+    fn current(&self, now: Clock) -> io::Result<Vec<Grant>> {
+        let h = &self.history;
+        let mut grants = Store::inspect(
+            self.state.try_clone()?,
+            h.settings.policy()?,
+            self.capacity,
+            h.pin.clone(),
+            now.wall,
+        )?;
+        grants.retain(|g| h.live(g.epoch, now));
+        Ok(grants)
+    }
+
     fn update<T>(
         &mut self,
         op: impl FnOnce(&mut Store, &mut History, Clock) -> io::Result<T>,
@@ -287,6 +308,7 @@ impl Authority {
             pin: store.pin().ok_or_else(invalid)?,
             boot_floor: now.boot,
             deadlines: BTreeMap::new(),
+            frozen_through: None,
         };
         history.publish(&writer)?;
         Ok(Self {
@@ -314,6 +336,51 @@ impl Authority {
             return Err(invalid());
         }
         Ok(locked)
+    }
+
+    /// Only daemon recovery freezes creation. Opening a management handle does not.
+    pub(in crate::scoped) fn freeze_for_restart(&self) -> io::Result<u64> {
+        self.lock()?.update(|store, h, now| {
+            let high = store.high(now.wall)?;
+            if h.frozen_through.is_some_and(|old| old > high) {
+                return Err(invalid());
+            }
+            h.frozen_through = Some(high);
+            Ok(high)
+        })
+    }
+
+    /// Recovery evidence only. The caller still verifies service and task identity.
+    pub(in crate::scoped) fn restored_grant(
+        &self,
+        epoch: u64,
+        grant_sha256: &str,
+        grant_boot_deadline_ms: u64,
+    ) -> io::Result<Grant> {
+        let mut locked = self.lock()?;
+        let (grant, floor) = locked.update(|store, h, now| {
+            if !h.frozen(epoch)
+                || !h.live(epoch, now)
+                || h.deadlines.get(&epoch) != Some(&grant_boot_deadline_ms)
+            {
+                return Err(invalid());
+            }
+            let grant = store
+                .grants(now.wall)?
+                .into_iter()
+                .find(|g| g.epoch == epoch)
+                .ok_or_else(invalid)?;
+            if grant.digest()? != grant_sha256 {
+                return Err(invalid());
+            }
+            Ok((grant, now.wall))
+        })?;
+        let _state = locked.recheck(self)?;
+        let now = locked.history.clock()?;
+        if now.wall < floor || now.wall >= grant.expires_ms || !locked.history.live(epoch, now) {
+            return Err(invalid());
+        }
+        Ok(grant)
     }
 
     /// Launcher input only. Store allocates the epoch. A running listener never
@@ -354,16 +421,7 @@ impl Authority {
         use_grants: impl FnOnce(&File, Vec<Grant>) -> T,
     ) -> io::Result<T> {
         let locked = self.lock()?;
-        let h = &locked.history;
-        let now = h.clock()?;
-        let mut grants = Store::inspect(
-            locked.state,
-            h.settings.policy()?,
-            locked.capacity,
-            h.pin.clone(),
-            now.wall,
-        )?;
-        grants.retain(|g| h.live(g.epoch, now));
+        let grants = locked.current(locked.history.clock()?)?;
         Ok(use_grants(&locked.socket, grants))
     }
 
@@ -439,6 +497,8 @@ impl Authority {
                     now.wall >= start.wall
                         && now.boot >= start.boot
                         && h.live(g.epoch, now)
+                        && (!h.frozen(g.epoch)
+                            || super::recovery::restored_action(action, &g.actions))
                         && Instant::now() < deadline
                 });
             let eligible =
@@ -466,6 +526,11 @@ impl Authority {
             return Ok(false);
         };
         verify(&grant)?;
+        let _state = locked.recheck(self)?;
+        // Reading both durable records also consumes the restored task's budget.
+        if !super::recovery::still_current(table, &grant, &bytes, target.as_ref()) {
+            return Ok(false);
+        }
         let now = locked.history.clock()?;
         if now.wall < floor
             || now.wall >= grant.expires_ms
@@ -577,6 +642,7 @@ impl Probe {
             && now.boot >= floor.boot
             && now.wall < self.grant.expires_ms
             && now.boot < self.end
+            && !h.frozen(self.grant.epoch)
             && h.deadlines.get(&self.grant.epoch) == Some(&self.end)
     }
 
@@ -733,8 +799,10 @@ impl Probe {
         peer: &'a ProcessIdentity,
         cred: PeerCred,
     ) -> io::Result<template::Context<'a>> {
-        let now = Clock::read()?;
-        if !self.authority.is_current(&self.grant)?
+        let locked = self.authority.lock()?;
+        let now = locked.history.clock()?;
+        if locked.history.frozen(self.grant.epoch)
+            || !locked.current(now)?.iter().any(|g| **g == *self.grant)
             || !authorize(&self.grant, peer, cred.uid, now.wall, 0)
             || cred.pid != peer.pid
         {

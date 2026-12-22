@@ -26,6 +26,8 @@ pub(super) struct Owner {
 }
 
 pub struct OwnedTask {
+    #[cfg(target_os = "linux")]
+    pub(super) evidence: Option<Arc<super::recovery::Evidence>>,
     pub(super) owner: Owner,
     pub(super) scope: String,
     pub(super) task: TaskRef,
@@ -85,6 +87,8 @@ impl OwnedTask {
             None
         };
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            evidence: None,
             owner: Owner {
                 principal: grant.principal.clone(),
                 uid: grant.uid,
@@ -179,6 +183,12 @@ struct Reservation {
 }
 
 enum ReservationState {
+    // 恢复保留不能转为本次启动的新任务，也不参与子进程回收。
+    #[cfg_attr(
+        not(any(test, target_os = "linux")),
+        allow(dead_code, reason = "仅 Linux 执行启动恢复")
+    )]
+    Protected,
     Pending,
     Registering {
         owner: Owner,
@@ -206,6 +216,7 @@ pub(crate) struct ScopedTasks {
     reserved: HashMap<abi::Aid, Reservation>,
     logs: HashSet<(u64, u64)>,
     view: ScopedView,
+    protected_pids: HashSet<u32>,
     children: HashMap<u32, (TaskRef, ChildState)>,
     rejected: HashMap<u32, std::sync::mpsc::Sender<()>>,
 }
@@ -232,6 +243,15 @@ impl ScopedTasks {
     }
 
     pub(crate) fn reserve(&mut self, task: &TaskRef, probe_log: Option<(u64, u64)>) {
+        self.reserve_as(task, probe_log, ReservationState::Pending);
+    }
+
+    fn reserve_as(
+        &mut self,
+        task: &TaskRef,
+        probe_log: Option<(u64, u64)>,
+        state: ReservationState,
+    ) {
         if let Some(id) = probe_log {
             self.logs.insert(id);
         }
@@ -240,9 +260,35 @@ impl ScopedTasks {
             Reservation {
                 instance: task.instance_id.clone(),
                 probe_log,
-                state: ReservationState::Pending,
+                state,
             },
         );
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn protect(
+        &mut self,
+        task: &TaskRef,
+        log: (u64, u64),
+        pid: Option<u32>,
+    ) -> Result<(), u16> {
+        if log.1 == 0
+            || self.contains(task.aid)
+            || !self.available(&task.instance_id)
+            || self.owns_log(log)
+            || pid.is_some_and(|p| self.owns_pid(p))
+        {
+            return Err(abi::EINVAL);
+        }
+        self.protected_pids.extend(pid);
+        self.reserve_as(task, Some(log), ReservationState::Protected);
+        Ok(())
+    }
+
+    pub(crate) fn protected(&self, aid: abi::Aid) -> bool {
+        self.reserved
+            .get(&aid)
+            .is_some_and(|r| matches!(r.state, ReservationState::Protected))
     }
 
     // 仅在系统保留后、登记前绑定一次。回收查询行不能遗失尚待收取的退出。
@@ -250,6 +296,7 @@ impl ScopedTasks {
         let reservation = self.reserved.get(&task.aid).ok_or(abi::EINVAL)?;
         if reservation.instance != task.instance_id
             || !matches!(reservation.state, ReservationState::Pending)
+            || self.protected_pids.contains(&pid)
             || self.rejected.contains_key(&pid)
             || self.children.get(&pid).is_some_and(|(old, state)| {
                 !matches!(
@@ -275,7 +322,9 @@ impl ScopedTasks {
     }
 
     pub(crate) fn owns_pid(&self, pid: u32) -> bool {
-        self.children.contains_key(&pid) || self.rejected.contains_key(&pid)
+        self.protected_pids.contains(&pid)
+            || self.children.contains_key(&pid)
+            || self.rejected.contains_key(&pid)
     }
 
     #[cfg(target_os = "linux")]
@@ -320,6 +369,20 @@ impl ScopedTasks {
             }
             _ => Ok(None),
         }
+    }
+
+    /// 父端已在表锁外核验进程和日志，这里只比对构造时从固定 fd 取得的身份。
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn publish_restored(&mut self, row: OwnedTask) -> Result<(), u16> {
+        let r = self.reserved.get(&row.task.aid).ok_or(abi::EINVAL)?;
+        if !matches!(r.state, ReservationState::Protected)
+            || r.instance != row.task.instance_id
+            || !row.log_readable
+            || r.probe_log != row.log_id
+        {
+            return Err(abi::EINVAL);
+        }
+        self.view.try_write()?.insert(row).map_err(|_| abi::EINVAL)
     }
 
     #[cfg(any(test, target_os = "linux"))]
@@ -414,7 +477,9 @@ impl ScopedTasks {
             .ok_or(abi::EINVAL)?;
         if r.probe_log.is_some() {
             match r.state {
-                ReservationState::ProbeRetired => return Err(abi::EINVAL),
+                ReservationState::Protected | ReservationState::ProbeRetired => {
+                    return Err(abi::EINVAL)
+                }
                 ReservationState::ProbePublished { .. } => {
                     self.view
                         .try_write()?
@@ -460,6 +525,8 @@ fn poisoned_view_is_io_failure_for_registration_and_retirement() {
     .is_err());
     assert!(view.0.is_poisoned());
     let row = OwnedTask {
+        #[cfg(target_os = "linux")]
+        evidence: None,
         owner: Owner {
             principal: "a".into(),
             uid: 1001,

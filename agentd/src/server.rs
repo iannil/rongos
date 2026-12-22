@@ -24,6 +24,7 @@ pub struct Ctx {
     /// M10:可选 per-agent stdout/stderr 日志目录(RONGOS_AGENT_LOG_DIR)
     pub agent_log_dir: Option<PathBuf>,
     template_dir: Option<PathBuf>,
+    recovered_templates: Vec<PathBuf>,
 }
 
 struct Management {
@@ -35,11 +36,15 @@ struct Management {
 
 fn bind_management(sock: &Path) -> Result<Management> {
     let config = std::env::var_os("RONGOS_SCOPED_CONFIG");
-    if let Some(path) = &config {
-        #[cfg(target_os = "linux")]
-        return crate::scoped::online::bind_management(sock, Path::new(path))
+    // Keep the same socket proof across missing-config restarts. Never
+    // unlink an unknown inode to switch back to configured management.
+    #[cfg(target_os = "linux")]
+    if config.is_some() || crate::scoped::recovery::enrolled() {
+        return crate::scoped::online::bind_management(sock, config.as_deref().map(Path::new))
             .map(|(listener, lock, scoped)| Management { listener, _lock: Some(lock), scoped });
-        #[cfg(not(target_os = "linux"))]
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(path) = &config {
         if let Err(reason) = crate::scoped::config::preflight(Some(path)) {
             use std::io::Write;
             let _ = writeln!(std::io::stderr(), "agentd: scoped: {reason}");
@@ -97,13 +102,35 @@ fn restore_deep_groups(ctx: &Ctx, aids: impl Iterator<Item = Aid>, snap: &crate:
 pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: Duration) -> Result<()> {
     let management = bind_management(sock)?;
     let runtime_path = crate::runtime::runtime_path_for(proc_dir);
+    // 启动扫描重建(spec §3.3):checkpoint 目录内有效 deep entry → SUSPENDED(DEEP)
+    let scanned = match crate::checkpoint::scan_suspended(Path::new(crate::checkpoint::CHECKPOINT_ROOT)) {
+        Ok(v) => v,
+        // 目录不可读:跳过重建(诚实降级,不崩 agentd;§10 单点语义不变)
+        Err(_) => Vec::new(),
+    };
+    let rt_snap = crate::runtime::load_runtime(&runtime_path);
+    let mut table = Table::new();
+    #[cfg(target_os = "linux")]
+    let recovery = crate::scoped::recovery::restore(
+        &mut table,
+        management.scoped.as_ref().and_then(|p| p.source()),
+        |task, pid| {
+            scanned.iter().any(|(aid, _)| *aid == task.aid)
+                || rt_snap.entries.iter().any(|e| e.aid == task.aid || Some(e.pid) == pid)
+        },
+    );
+    #[cfg(target_os = "linux")]
+    let sweep = recovery.sweep;
+    #[cfg(not(target_os = "linux"))]
+    let sweep = true;
+    let adopted_deep = table.adopt_suspended(scanned);
     let metrics = Arc::new(crate::telemetry::AgentdMetrics::default());
     let agent_log_dir = std::env::var("RONGOS_AGENT_LOG_DIR")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let ctx = Arc::new(Ctx {
-        table: Mutex::new(Table::new()),
+    let mut ctx = Ctx {
+        table: Mutex::new(table),
         cv: Condvar::new(),
         proc_dir: proc_dir.to_path_buf(),
         runtime_path: runtime_path.clone(),
@@ -116,7 +143,27 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         template_dir: management.scoped.as_ref().map(|p| p.template_dir().to_owned()),
         #[cfg(not(target_os = "linux"))]
         template_dir: None,
-    });
+        #[cfg(target_os = "linux")]
+        recovered_templates: recovery.templates,
+        #[cfg(not(target_os = "linux"))]
+        recovered_templates: Vec::new(),
+    };
+    // The table is still private. No table lock covers procfs I/O or cleanup.
+    restore_deep_groups(&ctx, adopted_deep.iter().map(|r| r.0), &rt_snap);
+    let (adopted_live, dead_cgroups) = ctx.table.get_mut().unwrap()
+        .adopt_live(rt_snap, crate::runtime::pid_alive);
+    let ctx = Arc::new(ctx);
+    for cg in dead_cgroups {
+        cgroup::destroy(&cg);
+    }
+    // F4: 清扫重启前处于 Zombie 宽限期而未落入 runtime.json 的孤儿空 cgroup 目录
+    if sweep && ctx.cgroup_enabled {
+        let keep_aids = ctx.table.lock().unwrap().cgroup_keep_aids();
+        let swept = cgroup::sweep_orphans(&keep_aids);
+        if swept > 0 {
+            eprintln!("agentd: swept {swept} orphan cgroup dir(s) on startup");
+        }
+    }
     if let Ok(addr) = std::env::var("RONGOS_METRICS_ADDR") {
         if !addr.is_empty() {
             let ctx_m = ctx.clone();
@@ -125,33 +172,6 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
                 move || ordinary_counts(&ctx_m),
                 metrics,
             );
-        }
-    }
-    // 启动扫描重建(spec §3.3):checkpoint 目录内有效 deep entry → SUSPENDED(DEEP)
-    let scanned = match crate::checkpoint::scan_suspended(Path::new(crate::checkpoint::CHECKPOINT_ROOT)) {
-        Ok(v) => v,
-        // 目录不可读:跳过重建(诚实降级,不崩 agentd;§10 单点语义不变)
-        Err(_) => Vec::new(),
-    };
-    let adopted_deep = ctx.table.lock().unwrap().adopt_suspended(scanned);
-
-    // M6:崩溃重启接管仍在运行的活体进程(runtime.json)
-    let rt_snap = crate::runtime::load_runtime(&runtime_path);
-    restore_deep_groups(&ctx, adopted_deep.iter().map(|r| r.0), &rt_snap);
-    let (adopted_live, dead_cgroups) = ctx
-        .table
-        .lock()
-        .unwrap()
-        .adopt_live(rt_snap, crate::runtime::pid_alive);
-    for cg in dead_cgroups {
-        cgroup::destroy(&cg);
-    }
-    // F4: 清扫重启前处于 Zombie 宽限期而未落入 runtime.json 的孤儿空 cgroup 目录
-    if ctx.cgroup_enabled {
-        let keep_aids = ctx.table.lock().unwrap().cgroup_keep_aids();
-        let swept = cgroup::sweep_orphans(&keep_aids);
-        if swept > 0 {
-            eprintln!("agentd: swept {swept} orphan cgroup dir(s) on startup");
         }
     }
     // 只为已接管的普通记录开户，DEEP 仍不启动 wall 定时器。
@@ -173,7 +193,7 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     #[cfg(target_os = "linux")]
     if let Some(pending) = management.scoped {
         let view = ctx.table.lock().unwrap().scoped_view();
-        crate::scoped::online::start(pending, view);
+        crate::scoped::online::start(pending, recovery.authority, view);
     }
     for stream in management.listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -315,7 +335,7 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
             // DEEP 重建(spec §3.4):bundle → cgroup → fork_exec(+RONGOS_CHECKPOINT)→ 入表
             // M3b:不发 Register——gateway 账本盘上恢复 + Register 幂等,DEEP 链的余额接续不依赖重发
             let bundle = PathBuf::from(&e.bundle_path);
-            let (m, entry) = match manifest::load_ordinary(&bundle, ctx.template_dir.as_deref()) {
+            let (m, entry) = match manifest::load_excluding(&bundle, ctx.template_dir.as_deref(), &ctx.recovered_templates) {
                 Ok(x) => x,
                 Err(msg) => {
                     // 失败回退:表条目原样保持 SUSPENDED(DEEP),checkpoint/entry 不删
@@ -600,7 +620,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
         return Response::Err { code: abi::EINVAL, message: msg };
     }
     // 1. 校验 bundle 与只读挂载(fail-fast,在分配 aid 与创建 cgroup 之前)
-    let (m, entry) = match manifest::load_ordinary(Path::new(&spec.bundle_path), ctx.template_dir.as_deref()) {
+    let (m, entry) = match manifest::load_excluding(Path::new(&spec.bundle_path), ctx.template_dir.as_deref(), &ctx.recovered_templates) {
         Ok(x) => x,
         Err(e) => return Response::Err { code: abi::EINVAL, message: e },
     };
@@ -1173,7 +1193,7 @@ mod tests {
             table: Mutex::new(table), cv: Condvar::new(),
             proc_dir: dir.join("proc"), runtime_path: dir.join("runtime.json"),
             cgroup_enabled: false, suspend_timeout: Duration::ZERO, metrics: Arc::default(),
-            audit: None, agent_log_dir: None, template_dir: None,
+            audit: None, agent_log_dir: None, template_dir: None, recovered_templates: Vec::new(),
         });
         let response = do_spawn(&ctx, AgentSpec {
             bundle_path: dir.to_string_lossy().into_owned(), parent: 0, quota: abi::Quota::default(),

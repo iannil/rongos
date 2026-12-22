@@ -1,12 +1,12 @@
 use super::{denied, process::Instance, socket_int, Connection, Grant, MAX_PACKET_BYTES};
 use crate::scoped::wire::valid_id;
 use std::{
-    fs::{self, File, Metadata, OpenOptions, Permissions},
+    fs::{self, File, Metadata, Permissions},
     io,
     mem::{size_of, zeroed},
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-        unix::fs::{chown, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{chown, FileTypeExt, MetadataExt, PermissionsExt},
     },
     path::PathBuf,
     ptr,
@@ -102,10 +102,19 @@ impl Endpoint {
             ))?;
         }
         // Without a pinned, matching inode leave any residue for the operator.
-        let inode = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-            .open(&path)?;
+        // The musl guest must pin the socket inode without attempting a
+        // regular open on a socket (ENXIO). Use the original directory fd.
+        let name = std::ffi::CString::new(format!("{principal}.sock"))?;
+        // SAFETY: valid single-component name, owned fd on success only.
+        let inode = unsafe {
+            let raw = libc::syscall(
+                libc::SYS_openat,
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
+            File::from_raw_fd(check(raw as i32)?)
+        };
         let initial_gid = if parent.mode() & 0o2000 != 0 {
             parent.gid()
         } else {

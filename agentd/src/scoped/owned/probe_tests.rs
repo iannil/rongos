@@ -92,6 +92,55 @@ fn check(t: &Table, task: &TaskRef, log: &File, state: TaskState) {
 }
 
 #[test]
+fn restored_publication_requires_protection_and_the_original_readable_log() {
+    let mut t = Table::new();
+    let [log, other] = logs();
+    let task = TaskRef {
+        aid: 17,
+        instance_id: "original".into(),
+    };
+    let attempt = || row(&task, Some(&log));
+    assert!(t.publish_restored(attempt()).is_err());
+    t.protect_scoped(&task, id(&log), Some(301)).unwrap();
+    let view = t.scoped_view();
+    assert!(view.read().unwrap().rows().next().is_none());
+    assert!(t.register_scoped(attempt()).is_err());
+    assert!(t.publish_probe(attempt(), 301).is_err());
+    let wrong = TaskRef {
+        instance_id: "replacement".into(),
+        ..task.clone()
+    };
+    assert!(t.publish_restored(row(&wrong, Some(&log))).is_err());
+    assert!(t.publish_restored(row(&task, None)).is_err());
+    assert!(t.publish_restored(row(&task, Some(&other))).is_err());
+    let held = view.read().unwrap();
+    assert!(held.rows().next().is_none());
+    assert_eq!(t.publish_restored(attempt()), Err(abi::EAGAIN));
+    drop(held);
+    t.publish_restored(attempt()).unwrap();
+    assert!(t.publish_restored(attempt()).is_err());
+    assert!(!t.record_scoped_exit(301, 0));
+    check(&t, &task, &log, TaskState::Running);
+
+    let fresh = t.reserve_probe("new", id(&other)).unwrap();
+    assert!(t.publish_restored(row(&fresh, Some(&other))).is_err());
+}
+
+#[test]
+fn quarantine_forbids_publication_even_after_protection() {
+    let mut t = Table::new();
+    let [log, _] = logs();
+    let task = TaskRef {
+        aid: 2,
+        instance_id: "task".into(),
+    };
+    t.protect_scoped(&task, id(&log), Some(300)).unwrap();
+    t.quarantine_recovery();
+    assert!(t.publish_restored(row(&task, Some(&log))).is_err());
+    assert!(t.scoped_view().read().unwrap().rows().next().is_none());
+}
+
+#[test]
 fn publish_requires_exact_bound_probe_and_reserved_log() {
     let mut t = Table::new();
     let [log, other] = logs();
@@ -151,6 +200,15 @@ fn write_only_log_is_not_a_query_handle() {
             .unwrap()
     };
     std::fs::remove_file(path).unwrap();
+    let mut t = Table::new();
+    let restored = TaskRef {
+        aid: 2,
+        instance_id: "restored".into(),
+    };
+    t.protect_scoped(&restored, id(&writer), Some(301)).unwrap();
+    assert!(t.publish_restored(row(&restored, Some(&writer))).is_err());
+    t.publish_restored(row(&restored, Some(&reader))).unwrap();
+
     let mut t = Table::new();
     let task = t.reserve_probe("writer", id(&writer)).unwrap();
     t.bind_scoped_child(&task, 42).unwrap();

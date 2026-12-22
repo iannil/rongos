@@ -52,6 +52,7 @@ pub(super) struct Manager<'a> {
     path: &'a Path,
     root: File,
     writer: Writer,
+    registration: crate::scoped::recovery::Registration,
     work: &'a Path,
     parent: File,
     book: Mutex<Book<ResultRef>>,
@@ -100,7 +101,9 @@ impl<'a> Manager<'a> {
         let root = private(path)?;
         require(fs::read_dir(path)?.next().is_none())?;
         let writer = Writer::acquire(root.try_clone()?, 0, true)?;
+        let registration = crate::scoped::recovery::Registration::enroll(cfg, pin, path)?;
         Ok(Self {
+            registration,
             probe: Arc::new(probe),
             table,
             path,
@@ -222,6 +225,7 @@ impl<'a> Manager<'a> {
             let input = Run {
                 table: self.table,
                 probe: &self.probe,
+                registration: &self.registration,
                 peer,
                 cred,
                 request,
