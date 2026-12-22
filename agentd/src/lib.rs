@@ -3,6 +3,8 @@
 pub mod auth;
 pub mod cgroup;
 pub mod checkpoint;
+pub mod control_action;
+pub mod control_scope;
 pub mod manifest;
 pub mod procexport;
 pub mod runtime;
