@@ -15,7 +15,7 @@ use std::{
 };
 
 mod listener;
-mod process;
+pub(super) mod process;
 #[cfg(test)]
 mod tests;
 

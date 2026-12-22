@@ -159,14 +159,17 @@ fn start_with_stderr(root: &Path, unavailable: bool, pin: &Path, stderr: Stdio) 
     let sock = root.join("private/admin");
     let daemon = start_at(root, &sock, pin, stderr);
     if unavailable {
-        until("unavailable diagnostic", || {
-            fs::read_to_string(root.join("private/err"))
-                .unwrap()
-                .contains("agentd: scoped: listener unavailable")
-        });
-        assert_eq!(fs::read_dir(root.join("s")).unwrap().count(), 0);
+        wait_unavailable(root);
     }
     daemon
+}
+fn wait_unavailable(root: &Path) {
+    until("unavailable diagnostic", || {
+        fs::read_to_string(root.join("private/err"))
+            .unwrap()
+            .contains("agentd: scoped: listener unavailable")
+    });
+    assert_eq!(fs::read_dir(root.join("s")).unwrap().count(), 0);
 }
 fn launch(root: &Path, sock: &Path, pin: &Path, stderr: Stdio) -> Process {
     Process(
@@ -381,7 +384,12 @@ fn scoped_identity() {
     let authority = Authority::provision(&cfg, &dir.join("pin"), 43000, &[]).unwrap();
     drop(start(dir, true)); // no implicit grants
     let max_path = sized_socket(&dir.join("ok"), 107);
-    drop(start_at(dir, &max_path, &dir.join("pin"), Stdio::null()));
+    // Management List can finish while the scoped thread is updating its pin.
+    // Wait for that thread's empty-grants outcome before killing this daemon.
+    let err = File::create(dir.join("private/err")).unwrap();
+    let daemon = start_at(dir, &max_path, &dir.join("pin"), err.into());
+    wait_unavailable(dir);
+    drop(daemon);
     eprintln!("I-1 Linux 107 bytes: List OK");
 
     let refuse = |occupied: &Path, config: &Path| {

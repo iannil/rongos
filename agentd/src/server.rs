@@ -909,7 +909,16 @@ fn route_exit(t: &mut Table, pid: u32, status: i32) -> ExitAction {
 
 /// 非阻塞回收和归属判定不可分割。返回时已释放表锁，调用方才能执行清理。
 fn reap_one(ctx: &Ctx) -> Option<ExitAction> {
-    let mut t = ctx.table.lock().unwrap();
+    reap_from(&ctx.table)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn reap_probe_for_test(table: &Mutex<Table>) -> bool {
+    reap_from(table).is_some()
+}
+
+fn reap_from(table: &Mutex<Table>) -> Option<ExitAction> {
+    let mut t = table.lock().unwrap();
     let mut status = 0;
     let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
     (pid > 0).then(|| route_exit(&mut t, pid as u32, status))

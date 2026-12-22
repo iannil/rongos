@@ -15,8 +15,10 @@ use super::{
     owned::OwnedTable,
     query::{project, Projection},
     store::{Decision, Pin, Store, Writer},
+    template::{self, Approval},
     wire::{Request, TaskRef},
 };
+use crate::auth::PeerCred;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -34,6 +36,12 @@ fn digest(value: &impl Serialize) -> io::Result<String> {
     Ok(abi::sha256::sha256_hex(&serde_json::to_vec(value)?))
 }
 
+#[cfg(test)]
+thread_local! {
+    static WALL_SAMPLES: std::cell::RefCell<std::collections::VecDeque<u64>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static PIN_FAULT: std::cell::Cell<Option<super::store::Fault>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Clone, Copy)]
 struct Clock {
     wall: u64,
@@ -48,6 +56,12 @@ impl Clock {
         })
     }
     fn millis(id: libc::clockid_t) -> io::Result<u64> {
+        #[cfg(test)]
+        if id == libc::CLOCK_REALTIME {
+            if let Some(wall) = WALL_SAMPLES.with_borrow_mut(|q| q.pop_front()) {
+                return Ok(wall);
+            }
+        }
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -70,10 +84,17 @@ struct Settings {
     binding: String,
     worker_uid: u32,
     reserved: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe: Option<String>,
 }
 impl Settings {
     fn policy(&self) -> io::Result<Policy> {
-        Policy::new(0, self.worker_uid, &self.reserved, &[]).map_err(|_| invalid())
+        let templates: &[&str] = if self.probe.is_some() {
+            &["probe"]
+        } else {
+            &[]
+        };
+        Policy::new(0, self.worker_uid, &self.reserved, templates).map_err(|_| invalid())
     }
 }
 
@@ -100,9 +121,16 @@ impl History {
             .get(&epoch)
             .is_some_and(|end| now.boot < *end)
     }
-    fn publish(&self, writer: &Writer) -> io::Result<()> {
+    fn bytes(&self) -> io::Result<Vec<u8>> {
         // A checksum detects damage to the independent record, not its rollback.
-        writer.commit(&serde_json::to_vec(&(self, digest(self)?))?)?;
+        Ok(serde_json::to_vec(&(self, digest(self)?))?)
+    }
+    fn publish(&self, writer: &Writer) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(fault) = PIN_FAULT.take() {
+            super::store::fail_next(fault);
+        }
+        writer.commit(&self.bytes()?)?;
         writer.finish_handoff()
     }
 }
@@ -131,8 +159,16 @@ struct Locked {
 
 fn acquire(cfg: &Config, path: &Path, first: bool) -> io::Result<(Writer, File, File, String)> {
     let files = directories(cfg, path).map_err(|_| invalid())?;
+    let ids = directory_ids(&files)?;
+    let [dir, state, socket, _] = files;
+    let writer = Writer::acquire(dir, 0, first)?;
+    let binding = digest(&("authority-v1", cfg, path, ids, writer.lock_id()?))?;
+    Ok((writer, state, socket, binding))
+}
+
+fn directory_ids(files: &[File; 4]) -> io::Result<Vec<(u64, u64)>> {
     let mut ids = Vec::new();
-    for file in &files {
+    for file in files {
         let m = file.metadata()?;
         let id = (m.dev(), m.ino());
         if ids.contains(&id) {
@@ -140,10 +176,7 @@ fn acquire(cfg: &Config, path: &Path, first: bool) -> io::Result<(Writer, File, 
         }
         ids.push(id);
     }
-    let [dir, state, socket, _] = files;
-    let writer = Writer::acquire(dir, 0, first)?;
-    let binding = digest(&("authority-v1", cfg, path, ids, writer.lock_id()?))?;
-    Ok((writer, state, socket, binding))
+    Ok(ids)
 }
 
 impl Locked {
@@ -203,12 +236,23 @@ impl Authority {
         worker_uid: u32,
         reserved: &[u32],
     ) -> io::Result<Self> {
+        Self::install(cfg, path, worker_uid, reserved, None)
+    }
+
+    fn install(
+        cfg: &Config,
+        path: &Path,
+        worker_uid: u32,
+        reserved: &[u32],
+        probe: Option<String>,
+    ) -> io::Result<Self> {
         Policy::new(0, worker_uid, reserved, &[]).map_err(|_| invalid())?;
         let (writer, state, _, binding) = acquire(cfg, path, true)?;
         let settings = Settings {
             binding,
             worker_uid,
             reserved: reserved.to_vec(),
+            probe,
         };
         writer.begin_handoff()?;
         let now = Clock::read()?;
@@ -255,7 +299,14 @@ impl Authority {
     /// Launcher input only. Store allocates the epoch. A running listener never
     /// follows a replacement epoch. New grants need listener startup again.
     pub fn issue(&self, record: GrantRecord) -> io::Result<u64> {
+        self.issue_bound(record, None)
+    }
+
+    fn issue_bound(&self, record: GrantRecord, approval: Option<&str>) -> io::Result<u64> {
         self.lock()?.update(|store, h, now| {
+            if h.settings.probe.as_deref() != approval {
+                return Err(invalid());
+            }
             let end = record
                 .expires_ms
                 .checked_sub(now.wall)
@@ -405,5 +456,241 @@ impl Authority {
         }
         send(&bytes)?;
         Ok(true)
+    }
+}
+
+/// Single-use offline capability. Authority::open only recovers management access.
+pub(crate) struct Probe {
+    authority: Authority,
+    grant: Grant,
+    approval: Approval,
+    manifest: Vec<u8>,
+    end: u64,
+}
+
+fn approval_digest(record: &GrantRecord, a: &Approval) -> io::Result<String> {
+    digest(&(
+        "probe-v1",
+        record,
+        &a.principal,
+        &a.scope,
+        a.epoch,
+        &a.template_id,
+        &a.workspace_id,
+        &a.manifest_sha256,
+        a.worker_uid,
+        a.worker_gid,
+    ))
+}
+
+impl Authority {
+    /// Disposable roots only. The root manager independently approves the static
+    /// probe, exclusive worker and first service. Never infer approval from a plan.
+    #[cfg_attr(not(test), allow(dead_code, reason = "offline probe manager only"))]
+    pub(crate) fn provision_probe(
+        cfg: &Config,
+        path: &Path,
+        reserved: &[u32],
+        record: GrantRecord,
+        approval: Approval,
+        manifest: &[u8],
+    ) -> io::Result<Probe> {
+        let a = &approval;
+        if unsafe { libc::geteuid() } != 0
+            || a.template_id != "probe"
+            || a.epoch != 1
+            || record.epoch != 1
+            || a.scope != record.scope
+            || a.principal != record.principal
+            || !super::wire::valid_id(&a.workspace_id)
+            || [0, u32::MAX].contains(&a.worker_gid)
+            || record.template_ids != ["probe"]
+            || !record.actions.iter().any(|s| s == "spawn")
+            || manifest.len() > template::MAX_MANIFEST_BYTES
+            || abi::sha256::sha256_hex(manifest) != a.manifest_sha256
+            || serde_json::from_slice::<serde_json::Value>(manifest)?["workspace_id"]
+                != a.workspace_id
+        {
+            return Err(invalid());
+        }
+        let seal = approval_digest(&record, a)?;
+        let authority = Self::install(cfg, path, a.worker_uid, reserved, Some(seal.clone()))?;
+        let epoch = authority.issue_bound(record.clone(), Some(&seal))?;
+        let grant = authority
+            .current()?
+            .into_iter()
+            .find(|g| **g == record)
+            .ok_or_else(invalid)?;
+        let end = *authority
+            .lock()?
+            .history
+            .deadlines
+            .get(&epoch)
+            .ok_or_else(invalid)?;
+        Ok(Probe {
+            authority,
+            grant,
+            approval,
+            manifest: manifest.to_vec(),
+            end,
+        })
+    }
+}
+
+impl Probe {
+    pub(crate) fn context<'a>(
+        &'a self,
+        peer: &'a ProcessIdentity,
+        cred: PeerCred,
+    ) -> io::Result<template::Context<'a>> {
+        let now = Clock::read()?;
+        if !self.authority.is_current(&self.grant)?
+            || !authorize(&self.grant, peer, cred.uid, now.wall, 0)
+            || cred.pid != peer.pid
+        {
+            return Err(invalid());
+        }
+        // Only epoch 1 can exist here. current excludes revoked records.
+        Ok(template::Context {
+            grant: &self.grant,
+            peer,
+            cred,
+            revoked_through: 0,
+            now_ms: now.wall,
+            boot_ms: now.boot,
+            grant_boot_deadline_ms: self.end,
+        })
+    }
+
+    pub(super) fn check_plan(&self, input: &super::journal::Input<'_>) -> io::Result<&Grant> {
+        let cfg = &self.authority.config;
+        let roots = [
+            &self.authority.path,
+            &cfg.state_dir,
+            &cfg.socket_dir,
+            &cfg.template_dir,
+        ];
+        if roots
+            .iter()
+            .any(|root| input.dir.starts_with(root) || root.starts_with(input.dir))
+        {
+            return Err(invalid());
+        }
+        let dir = super::config::private_directory(input.dir)
+            .map_err(|_| invalid())?
+            .metadata()?;
+        let files = directories(cfg, &self.authority.path).map_err(|_| invalid())?;
+        if directory_ids(&files)?.contains(&(dir.dev(), dir.ino())) {
+            return Err(invalid());
+        }
+        let p = input.plan;
+        let ctx = template::Context {
+            grant: &self.grant,
+            peer: input.peer,
+            cred: input.cred,
+            revoked_through: 0,
+            now_ms: p.now_ms,
+            boot_ms: p.boot_ms,
+            grant_boot_deadline_ms: self.end,
+        };
+        // Recompute omitted limits as well, from the independently approved bytes.
+        let expected = template::preflight(&ctx, &self.approval, input.request, &self.manifest)
+            .map_err(|_| invalid())?;
+        if p.approval != expected.approval
+            || p.request_id != expected.request_id
+            || p.run_ms != expected.run_ms
+            || p.limits != expected.limits
+            || p.entry_sha256 != expected.entry_sha256
+            || p.asset_sha256 != expected.asset_sha256
+            || p.wall_deadline_ms != expected.wall_deadline_ms
+            || p.boot_deadline_ms != expected.boot_deadline_ms
+            || p.grant_boot_deadline_ms != self.end
+            || p.grant_expires_ms != self.grant.expires_ms
+        {
+            return Err(invalid());
+        }
+        Ok(&self.grant)
+    }
+
+    /// Admission and release share the revoke lock. The commit falls between
+    /// the independent Pin handoff and the last live checks.
+    pub(super) fn authorized(
+        &self,
+        record: &super::journal::CreateRecord,
+        deadline: Instant,
+        mut verify: impl FnMut(&Grant) -> io::Result<()>,
+        journal: &mut super::journal::Journal,
+        deliver: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let g = &self.grant;
+        let mut locked = self.authority.lock()?;
+        let phase_floor = Clock {
+            wall: record.wall_floor()?,
+            boot: record.boot_ms,
+        };
+        // Carry the last accepted sample forward through update, Pin handoff
+        // and the final check. A subsequent clock recovery cannot undo a denial.
+        let live = |h: &History, now: Clock, floor: Clock| {
+            (unsafe { libc::geteuid() }) == 0
+                && Instant::now() < deadline
+                && now.wall >= floor.wall
+                && now.boot >= floor.boot
+                && now.wall < record.wall_deadline_ms
+                && now.boot < record.boot_deadline_ms
+                && now.wall < g.expires_ms
+                && now.boot < self.end
+                && h.deadlines.get(&g.epoch) == Some(&self.end)
+        };
+        let floor = locked.update(|store, h, now| {
+            let eligible = live(h, now, phase_floor)
+                && h.settings.probe.as_ref() == Some(&approval_digest(g, &self.approval)?)
+                && store
+                    .grants(now.wall)?
+                    .iter()
+                    .any(|current| **current == **g)
+                && verify(g).is_ok()
+                && Instant::now() < deadline;
+            let q = Decision {
+                request_id: &record.key.2,
+                principal: &g.principal,
+                expected_epoch: g.epoch,
+                peer: &g.service_instance,
+                uid: g.uid,
+                action: "spawn",
+                template_id: Some(&self.approval.template_id),
+                target: Some(&record.task),
+            };
+            if !store.decide_if(q, Some(now.wall), eligible)? {
+                return Err(invalid());
+            }
+            Ok(now)
+        })?;
+        // Verification, audit and Pin I/O all consume the original budget.
+        let before = locked.history.clock()?;
+        if !live(&locked.history, before, floor) {
+            return Err(invalid());
+        }
+        journal.save(record)?;
+        verify(g)?;
+        // Recheck both durable records, their directory binding and the live
+        // transaction after the last callback. Retain both locks through send.
+        let cfg = &self.authority.config;
+        let path = &self.authority.path;
+        let files = directories(cfg, path).map_err(|_| invalid())?;
+        let ids = directory_ids(&files)?;
+        let binding = digest(&("authority-v1", cfg, path, ids, locked.writer.lock_id()?))?;
+        let state = Writer::acquire(locked.state.try_clone()?, 0, false)?;
+        if binding != locked.history.settings.binding
+            || locked.writer.read()? != locked.history.bytes()?
+            || abi::sha256::sha256_hex(&state.read()?) != locked.history.pin.digest
+        {
+            return Err(invalid());
+        }
+        journal.check(record)?;
+        let now = locked.history.clock()?;
+        if !live(&locked.history, now, before) {
+            return Err(invalid());
+        }
+        deliver()
     }
 }

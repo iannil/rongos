@@ -96,6 +96,14 @@ fn clock(now: Option<u64>, floor: u64) -> io::Result<u64> {
         .ok_or_else(invalid)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn probe_instance(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn known_action(action: &str) -> bool {
     matches!(action, "list" | "info" | "logs" | "spawn")
 }
@@ -126,8 +134,15 @@ impl Snapshot {
                         || a.epoch == 0
                         || a.epoch > self.high
                         || a.action.is_none()
-                        || matches!(a.action.as_deref(), Some("info" | "logs"))
-                            != a.instance.is_some()))
+                        || match a.action.as_deref() {
+                            #[cfg(target_os = "linux")]
+                            Some("spawn") => {
+                                a.instance.as_deref().is_some_and(|id| !probe_instance(id))
+                            }
+                            action => {
+                                matches!(action, Some("info" | "logs")) != a.instance.is_some()
+                            }
+                        }))
             {
                 return Err(invalid());
             }
@@ -436,7 +451,8 @@ impl Store {
     }
     /// Both outcomes require a durable audit. An error is always fail-closed.
     pub fn decide(&mut self, q: Decision<'_>, now_ms: Option<u64>) -> io::Result<bool> {
-        self.decide_if(q, now_ms, true)
+        // Only the internal admission path supplies a server-assigned spawn target.
+        self.decide_if(q, now_ms, q.action != "spawn" || q.target.is_none())
     }
     /// An additional runtime restriction can only narrow the audited decision.
     pub(super) fn decide_if(
@@ -483,6 +499,8 @@ impl Decision<'_> {
         let now = state.last_ms;
         let shape = match (self.action, self.target) {
             ("list" | "spawn", None) => true,
+            #[cfg(target_os = "linux")]
+            ("spawn", Some(t)) => t.aid != 0 && probe_instance(&t.instance_id),
             ("info" | "logs", Some(t)) => t.aid != 0 && valid_id(&t.instance_id),
             _ => false,
         };

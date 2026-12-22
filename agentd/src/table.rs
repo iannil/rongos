@@ -443,8 +443,24 @@ impl Table {
 }
 
 // 仅供系统侧创建事务接入，不对旧 RPC 或在线受限请求开放。
-#[cfg_attr(not(test), allow(dead_code, reason = "A4 才接入受限创建"))]
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code, reason = "仅 Linux 支持离线创建"))]
 impl Table {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reserve_probe(&mut self, instance: &str, log: (u64, u64)) -> Result<TaskRef, u16> {
+        if self.log_writers.values().any(|v| *v == log) || self.scoped.owns_log(log) {
+            return Err(abi::EINVAL);
+        }
+        let task = self.reserve_scoped(instance)?;
+        self.scoped.reserve_log(log)?;
+        Ok(task)
+    }
+
+    /// Only after a fresh fork fails to bind, before releasing the reaper lock.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reject_scoped_child(&mut self, pid: u32) -> Receiver<()> {
+        self.scoped.reject_child(pid)
+    }
+
     pub(crate) fn reserve_scoped(&mut self, instance: &str) -> Result<TaskRef, u16> {
         if !self.scoped.available(instance) {
             return Err(abi::EINVAL);
@@ -469,6 +485,7 @@ impl Table {
         self.scoped.take_exit(task, pid)
     }
 
+    #[cfg_attr(not(test), allow(dead_code, reason = "离线探针不发布任务"))]
     pub(crate) fn register_scoped(&mut self, row: OwnedTask) -> Result<(), u16> {
         let conflict = row.log_id().is_some_and(|id| self.log_writers.values().any(|v| *v == id));
         self.scoped.register(row, conflict)

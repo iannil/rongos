@@ -838,3 +838,576 @@ fn missing_store_pin_preserves_operation_error() {
     assert_eq!(err.to_string(), "injected I/O failure");
     assert!(f.open().is_err());
 }
+
+#[test]
+#[ignore = "disposable Linux container root only"]
+fn probe_internal_spawn_audit_binds_instance_and_recovers() {
+    let f = Fixture::new();
+    let policy = || Policy::new(0, 2000, &[], &["probe"]).unwrap();
+    let dir = || File::open(&f.0.state_dir).unwrap();
+    let now = Clock::read().unwrap().wall;
+    let mut store = Store::initialize(dir(), policy(), 4096, Some(now)).unwrap();
+    let mut r = record();
+    r.actions.push("spawn".into());
+    r.template_ids.push("probe".into());
+    let epoch = store.issue(r.clone(), Some(now)).unwrap();
+    let target = TaskRef {
+        aid: 3,
+        instance_id: "ab".repeat(16),
+    };
+    let q = Decision {
+        request_id: "req",
+        principal: &r.principal,
+        expected_epoch: epoch,
+        peer: &r.service_instance,
+        uid: r.uid,
+        action: "spawn",
+        template_id: Some("probe"),
+        target: Some(&target),
+    };
+    assert!(!store.decide(q, Some(now)).unwrap());
+    assert!(store.decide_if(q, Some(now), true).unwrap());
+    assert_eq!(f.state()["audit"][1]["instance"], target.instance_id);
+    let pin = store.pin().unwrap();
+    drop(store);
+    Store::recover(dir(), policy(), 4096, Some(now), pin).unwrap();
+}
+
+#[cfg(test)]
+mod durable {
+    use super::*;
+    use crate::{
+        auth::PeerCred,
+        scoped::{
+            journal::*,
+            store::{fail_next, Fault},
+            template::{self, Approval, Plan},
+        },
+    };
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fn inputs() -> (GrantRecord, Approval, Vec<u8>) {
+        let mut r = record();
+        r.actions.push("spawn".into());
+        r.template_ids.push("probe".into());
+        r.epoch = 1;
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "version":1,"kind":"probe","template_id":"probe","workspace_id":"area",
+            "limits":r.limits,"entry":{"name":"scoped-probe","sha256":"a".repeat(64)},
+            "asset":{"name":"asset","sha256":"b".repeat(64)}
+        }))
+        .unwrap();
+        let a = Approval {
+            principal: "service".into(),
+            scope: "area".into(),
+            epoch: 1,
+            template_id: "probe".into(),
+            workspace_id: "area".into(),
+            worker_uid: 2000,
+            worker_gid: 2002,
+            manifest_sha256: abi::sha256::sha256_hex(&raw),
+        };
+        (r, a, raw)
+    }
+    fn target() -> TaskRef {
+        TaskRef {
+            aid: 4,
+            instance_id: "ab".repeat(16),
+        }
+    }
+    fn child() -> Child {
+        Child {
+            pid: 55,
+            start_ticks: 77,
+            boot_id: "boot".into(),
+            cgroup: format!("/test/task-{}", target().instance_id),
+            cgroup_id: (8, 99),
+        }
+    }
+    fn verify(_: &Grant, _: &Child) -> io::Result<()> {
+        Ok(())
+    }
+    fn never_release() -> io::Result<()> {
+        panic!("unexpected barrier release")
+    }
+    struct Case {
+        f: Fixture,
+        probe: Probe,
+        plan: Plan,
+        peer: ProcessIdentity,
+        cred: PeerCred,
+        request: Request,
+        path: PathBuf,
+        log: File,
+        task: TaskRef,
+        deadline: Instant,
+    }
+    impl Case {
+        fn new() -> Self {
+            let f = Fixture::new();
+            let (r, a, raw) = inputs();
+            let peer = r.service_instance.clone();
+            let cred = PeerCred {
+                pid: peer.pid,
+                uid: r.uid,
+                gid: 1001,
+            };
+            let probe =
+                Authority::provision_probe(&f.0, &f.1, &[2001], r, a.clone(), &raw).unwrap();
+            let request = Request::Spawn {
+                version: 1,
+                request_id: "req".into(),
+                template_id: "probe".into(),
+                workspace_id: "area".into(),
+                run_ms: 1,
+                limits: None,
+            };
+            let ctx = probe.context(&peer, cred).unwrap();
+            let plan = template::preflight(&ctx, &a, &request, &raw).unwrap();
+            let path = f.1.with_file_name("journal");
+            DirBuilder::new().mode(0o700).create(&path).unwrap();
+            let mut log = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(f.1.with_file_name("log"))
+                .unwrap();
+            std::io::Write::write_all(&mut log, b"private payload").unwrap();
+            Self {
+                f,
+                probe,
+                plan,
+                peer,
+                cred,
+                request,
+                path,
+                log,
+                task: target(),
+                deadline: deadline(),
+            }
+        }
+        fn prepare(self) -> io::Result<(Fixture, Transaction)> {
+            let t = self.probe.prepare(
+                Input {
+                    plan: &self.plan,
+                    peer: &self.peer,
+                    cred: self.cred,
+                    request: &self.request,
+                    task: self.task,
+                    deadline: self.deadline,
+                    log: &self.log,
+                    dir: &self.path,
+                },
+                |_| Ok(()),
+            )?;
+            Ok((self.f, t))
+        }
+    }
+    fn state(f: &Fixture) -> serde_json::Value {
+        let bytes = fs::read(f.1.with_file_name("journal/state")).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("private payload"));
+        serde_json::from_slice(&bytes).unwrap()
+    }
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn ordered_commits_hold_authority_through_single_release() {
+        let (f, mut t) = Case::new().prepare().unwrap();
+        let s = state(&f);
+        assert_eq!(s["phase"], "Prepared");
+        assert_eq!(s["key"], serde_json::json!(["service", 1, "req"]));
+        assert_eq!(s["task"], serde_json::json!(target()));
+        assert_eq!(s["asset_sha256"], "b".repeat(64));
+        assert_eq!(s["worker_gid"], 2002);
+        assert_eq!(s["limits"]["cpu_ms"], 50);
+        assert_eq!(s["input_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(s["audit"].as_array().unwrap().len(), 1);
+        assert_eq!(f.state()["audit"][0]["instance"], target().instance_id);
+        t.bind(child()).unwrap();
+        assert_eq!(state(&f)["phase"], "Bound");
+        assert_eq!(state(&f)["child"]["start_ticks"], 77);
+        let other = f.open().unwrap();
+        let pin = fs::read(f.1.join("state")).unwrap();
+        let mut checks = 0;
+        let released = t
+            .release(
+                |_, _| {
+                    checks += 1;
+                    Ok(())
+                },
+                || {
+                    assert_eq!(state(&f)["phase"], "Launching");
+                    assert_eq!(f.state()["audit"][1]["allowed"], true);
+                    assert_ne!(fs::read(f.1.join("state"))?, pin);
+                    assert_eq!(fs::metadata(f.1.join("writer.lock"))?.len(), 0);
+                    assert_eq!(
+                        other.revoke("service", 1).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(checks, 2);
+        assert!(t.release(verify, never_release).is_err());
+        other.revoke("service", 1).unwrap();
+        assert!(other.current().unwrap().is_empty());
+        assert_eq!(
+            released.confirm(|| Ok((target(), child()))).unwrap(),
+            target()
+        );
+        assert_eq!(state(&f)["phase"], "Started");
+        assert_eq!(state(&f)["audit"].as_array().unwrap().len(), 4);
+    }
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn mismatches_and_expiry_deny_preparation() {
+        for i in 0..15 {
+            let mut c = Case::new();
+            match i {
+                0 => c.task.aid = 0,
+                1 => c.task.instance_id = "A".repeat(32),
+                2 => c.task.instance_id.truncate(31),
+                3 => c.peer.start_ticks += 1,
+                4 => c.cred.uid = 2000,
+                5 => c.cred.gid = 2002,
+                6 => c.cred.pid += 1,
+                7 => c.request = spawn(),
+                8 => c.deadline = Instant::now(),
+                9 => c.f.open().unwrap().revoke("service", 1).unwrap(),
+                10 => {
+                    if let Request::Spawn { request_id, .. } = &mut c.request {
+                        request_id.push('a')
+                    }
+                }
+                11 => {
+                    if let Request::Spawn { run_ms, .. } = &mut c.request {
+                        *run_ms = 2
+                    }
+                }
+                12 => fs::write(c.path.join("old"), "existing").unwrap(),
+                13 => fs::write(c.path.join("state"), "damaged").unwrap(),
+                _ => c.path = c.f.0.socket_dir.clone(),
+            }
+            assert!(c.prepare().is_err(), "case {i}");
+        }
+    }
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn only_independent_approval_and_reserved_worker_are_accepted() {
+        for i in 0..8 {
+            let f = Fixture::new();
+            let (mut r, mut a, raw) = inputs();
+            match i {
+                0 => a.template_id = "worker".into(),
+                1 => a.epoch += 1,
+                2 => a.workspace_id = "other".into(),
+                3 => a.manifest_sha256 = "0".repeat(64),
+                4 => a.worker_gid = 0,
+                5 => r.uid = 2001,
+                6 => r.uid = 2000,
+                _ => a.scope = "other".into(),
+            }
+            assert!(
+                Authority::provision_probe(&f.0, &f.1, &[2001], r, a, &raw).is_err(),
+                "case {i}"
+            );
+        }
+        let f = Fixture::new();
+        assert!(f.provision().issue(inputs().0).is_err());
+    }
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn out_of_order_stale_or_damaged_transactions_are_terminal() {
+        for i in 0..9 {
+            let (f, mut t) = Case::new().prepare().unwrap();
+            if i == 0 {
+                assert!(t.release(verify, never_release).is_err());
+                assert!(t.bind(child()).is_err());
+                continue;
+            }
+            if i == 1 {
+                let mut b = child();
+                b.boot_id = "wrong".into();
+                assert!(t.bind(b).is_err());
+            } else {
+                t.bind(child()).unwrap();
+            }
+            match i {
+                2 => assert!(t.bind(child()).is_err()),
+                3 => fs::write(f.1.with_file_name("journal/state"), "damaged").unwrap(),
+                4 => f.open().unwrap().revoke("service", 1).unwrap(),
+                5 => fs::write(f.1.join("state"), "damaged").unwrap(),
+                6 => fs::write(f.0.state_dir.join("state"), "damaged").unwrap(),
+                7 => fail_next(Fault::AllowedDecisionWrite),
+                8 => fail_next(Fault::PendingSync(true)),
+                _ => {}
+            }
+            assert!(t.release(verify, never_release).is_err());
+            assert!(t.release(verify, never_release).is_err());
+        }
+    }
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn late_identity_failure_or_missing_ready_never_reports_success() {
+        for i in 0..5 {
+            let (f, mut t) = Case::new().prepare().unwrap();
+            t.bind(child()).unwrap();
+            let mut n = 0;
+            if i <= 1 {
+                assert!(t
+                    .release(
+                        |_, _| {
+                            n += 1;
+                            if n == i + 1 {
+                                Err(invalid())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        never_release
+                    )
+                    .is_err());
+            } else if i == 2 {
+                assert!(t.release(verify, || Err(invalid())).is_err());
+            } else {
+                let released = t.release(verify, || Ok(())).unwrap();
+                let mut wrong = child();
+                wrong.pid += 1;
+                assert!(released
+                    .confirm(|| if i == 3 {
+                        Err(io::ErrorKind::UnexpectedEof.into())
+                    } else {
+                        Ok((target(), wrong))
+                    })
+                    .is_err());
+            }
+            assert!(t.release(verify, never_release).is_err());
+            assert_eq!(
+                state(&f)["phase"],
+                if i == 0 { "Bound" } else { "Launching" }
+            );
+        }
+    }
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn final_check_rejects_late_damage_even_after_handoff() {
+        for object in [
+            "authority/state",
+            "store/state",
+            "journal/state",
+            "log",
+            "journal/writer.lock",
+        ] {
+            let (f, mut t) = Case::new().prepare().unwrap();
+            t.bind(child()).unwrap();
+            let mut checks = 0;
+            let result = t.release(
+                |_, _| {
+                    checks += 1;
+                    if checks == 2 {
+                        let path = f.1.with_file_name(object);
+                        if object == "log" {
+                            fs::remove_file(path)?;
+                        } else {
+                            fs::write(path, b"damaged")?;
+                        }
+                    }
+                    Ok(())
+                },
+                never_release,
+            );
+            assert_eq!(checks, 2);
+            assert!(result.is_err(), "{object}");
+            assert!(t.release(verify, never_release).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn original_grant_deadline_and_approval_cannot_be_replaced_by_preflight() {
+        for change_approval in [true, false] {
+            let mut c = Case::new();
+            let (_, mut approval, raw) = inputs();
+            let mut ctx = c.probe.context(&c.peer, c.cred).unwrap();
+            if change_approval {
+                approval.worker_gid += 1;
+            } else {
+                ctx.grant_boot_deadline_ms += 1;
+            }
+            c.plan = template::preflight(&ctx, &approval, &c.request, &raw).unwrap();
+            assert!(c.prepare().is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn deadline_elapsed_during_verification_cannot_commit_launching() {
+        let mut c = Case::new();
+        let end = Instant::now() + Duration::from_millis(300);
+        c.deadline = end;
+        let (f, mut t) = c.prepare().unwrap();
+        t.bind(child()).unwrap();
+        assert!(t
+            .release(
+                |_, _| {
+                    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                    Ok(())
+                },
+                never_release
+            )
+            .is_err());
+        assert_eq!(state(&f)["phase"], "Bound");
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn original_wall_and_boot_limits_expire_while_bound() {
+        let (f, mut t) = Case::new().prepare().unwrap();
+        t.bind(child()).unwrap();
+        let remaining = state(&f)["boot_deadline_ms"]
+            .as_u64()
+            .unwrap()
+            .saturating_sub(Clock::read().unwrap().boot);
+        std::thread::sleep(Duration::from_millis(remaining + 5));
+        assert!(t.release(verify, never_release).is_err());
+        assert_eq!(state(&f)["phase"], "Bound");
+        assert_eq!(f.state()["audit"][1]["allowed"], false);
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn release_rechecks_original_deadline_after_commit() {
+        let mut c = Case::new();
+        let end = Instant::now() + Duration::from_millis(300);
+        c.deadline = end;
+        let (f, mut t) = c.prepare().unwrap();
+        t.bind(child()).unwrap();
+        let mut checks = 0;
+        assert!(t
+            .release(
+                |_, _| {
+                    checks += 1;
+                    if checks == 2 {
+                        std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                    }
+                    Ok(())
+                },
+                never_release
+            )
+            .is_err());
+        assert_eq!(state(&f)["phase"], "Launching");
+        assert!(t.release(verify, never_release).is_err());
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn lock_sample_older_than_launching_audit_must_deny_even_if_clock_recovers() {
+        let (f, mut t) = Case::new().prepare().unwrap();
+        t.bind(child()).unwrap();
+        let old = Clock::read().unwrap().wall;
+        assert!(old >= f.state()["last_ms"].as_u64().unwrap());
+        assert!(old >= state(&f)["wall_ms"].as_u64().unwrap());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(Clock::read().unwrap().wall > old);
+        // Only the first locked sample rewinds. Later checks see real time.
+        WALL_SAMPLES.set(vec![old].into());
+        assert!(t.release(verify, never_release).is_err());
+        assert_eq!(state(&f)["phase"], "Bound");
+        assert_eq!(f.state()["audit"][1]["allowed"], false);
+        assert!(t.release(verify, never_release).is_err());
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn release_never_forgets_a_higher_wall_sample_seen_under_lock() {
+        for (samples, phase) in [([300, 200, 400], "Bound"), ([200, 400, 300], "Launching")] {
+            let (f, mut t) = Case::new().prepare().unwrap();
+            t.bind(child()).unwrap();
+            let base = Clock::read().unwrap().wall;
+            assert!(base + 400 < state(&f)["wall_deadline_ms"].as_u64().unwrap());
+            WALL_SAMPLES.set(samples.into_iter().map(|delta| base + delta).collect());
+            assert!(t.release(verify, never_release).is_err());
+            WALL_SAMPLES.set(Default::default());
+            assert_eq!(state(&f)["phase"], phase);
+            assert_eq!(f.state()["audit"][1]["allowed"], true);
+            assert!(t.release(verify, never_release).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn audited_release_stops_on_pin_publication_or_pending_clear_failure() {
+        for fault in [
+            Fault::Write,
+            Fault::FileSync,
+            Fault::Rename,
+            Fault::DirSync,
+            Fault::PendingSetLen(false),
+            Fault::PendingSync(false),
+        ] {
+            let (f, mut t) = Case::new().prepare().unwrap();
+            t.bind(child()).unwrap();
+            let old = fs::read(f.1.join("state")).unwrap();
+            PIN_FAULT.set(Some(fault));
+            assert!(t.release(verify, never_release).is_err(), "{fault:?}");
+            assert_eq!(PIN_FAULT.get(), None);
+            let store = f.state();
+            assert_eq!(store["audit"][1]["allowed"], true);
+            assert_eq!(store["audit"][1]["instance"], target().instance_id);
+            assert_eq!(
+                fs::metadata(f.0.state_dir.join("writer.lock"))
+                    .unwrap()
+                    .len(),
+                0
+            );
+            let pin = fs::read(f.1.join("state")).unwrap();
+            if matches!(fault, Fault::Write | Fault::FileSync | Fault::Rename) {
+                assert_eq!(old, pin);
+            } else {
+                let (history, _): (History, String) = serde_json::from_slice(&pin).unwrap();
+                assert_eq!(history.pin.revision, store["revision"].as_u64().unwrap());
+                assert_eq!(
+                    history.pin.digest,
+                    abi::sha256::sha256_hex(&fs::read(f.0.state_dir.join("state")).unwrap())
+                );
+            }
+            assert_ne!(fs::metadata(f.1.join("writer.lock")).unwrap().len(), 0);
+            assert_eq!(state(&f)["phase"], "Bound");
+            assert!(f.open().is_err());
+            assert!(t.release(verify, never_release).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn each_phase_fences_write_and_sync_failures() {
+        for phase in [
+            Phase::Prepared,
+            Phase::Bound,
+            Phase::Launching,
+            Phase::Started,
+        ] {
+            for fault in [Fault::Write, Fault::FileSync, Fault::Rename, Fault::DirSync] {
+                let c = Case::new();
+                fail_commit(phase, fault);
+                let prepared = c.prepare();
+                if phase == Phase::Prepared {
+                    assert!(prepared.is_err());
+                    continue;
+                }
+                let (_f, mut t) = prepared.unwrap();
+                let result = t.bind(child());
+                if phase == Phase::Bound {
+                    assert!(result.is_err());
+                } else {
+                    result.unwrap();
+                }
+                if phase == Phase::Started {
+                    let released = t.release(verify, || Ok(())).unwrap();
+                    assert!(released.confirm(|| Ok((target(), child()))).is_err());
+                }
+                assert!(t.release(verify, never_release).is_err());
+            }
+        }
+    }
+}

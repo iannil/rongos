@@ -3,6 +3,10 @@ pub mod authority;
 pub mod config;
 pub mod identity;
 #[cfg(target_os = "linux")]
+pub(crate) mod journal;
+#[cfg(target_os = "linux")]
+pub(crate) mod launch;
+#[cfg(target_os = "linux")]
 pub mod online;
 pub mod owned;
 pub mod query;

@@ -14,7 +14,7 @@ pub fn capture_process(pid: u32, uid: u32, unit_instance: &str) -> io::Result<Pr
     Ok(snapshot(pidfd.as_fd(), pid, uid, unit_instance)?.0)
 }
 
-fn pin(pid: u32) -> io::Result<OwnedFd> {
+pub(in crate::scoped) fn pin(pid: u32) -> io::Result<OwnedFd> {
     if !(1..=i32::MAX as u32).contains(&pid) {
         return Err(denied());
     }
@@ -47,7 +47,7 @@ fn probe_peer_pidfd() -> io::Result<()> {
     alive(peer_pidfd(pair[0].as_fd())?.as_fd())
 }
 
-fn alive(fd: BorrowedFd<'_>) -> io::Result<()> {
+pub(in crate::scoped) fn alive(fd: BorrowedFd<'_>) -> io::Result<()> {
     let mut pfd = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,
@@ -96,7 +96,7 @@ fn status_ids(status: &str, uid: u32) -> io::Result<u32> {
     ids("Gid:")
 }
 
-fn snapshot(
+pub(in crate::scoped) fn snapshot(
     pidfd: BorrowedFd<'_>,
     pid: u32,
     uid: u32,
@@ -136,14 +136,23 @@ fn snapshot(
     Ok((id, PeerCred { pid, uid, gid }))
 }
 
-pub(super) struct Instance {
+pub(in crate::scoped) struct Instance {
     pidfd: OwnedFd,
     grant: Grant,
-    pub(super) cred: PeerCred,
+    pub(in crate::scoped) cred: PeerCred,
 }
 
 impl Instance {
-    pub(super) fn verify(&self) -> io::Result<()> {
+    pub(in crate::scoped) fn alive(&self) -> io::Result<()> {
+        alive(self.pidfd.as_fd())
+    }
+
+    #[cfg(test)]
+    pub(in crate::scoped) fn pidfd_for_test(&self) -> BorrowedFd<'_> {
+        self.pidfd.as_fd()
+    }
+
+    pub(in crate::scoped) fn verify(&self) -> io::Result<()> {
         let expected = &self.grant.service_instance;
         let (actual, cred) = snapshot(
             self.pidfd.as_fd(),
@@ -157,7 +166,7 @@ impl Instance {
         Ok(())
     }
 
-    pub(super) fn open(grant: &Grant) -> io::Result<Self> {
+    pub(in crate::scoped) fn open(grant: &Grant) -> io::Result<Self> {
         probe_peer_pidfd()?;
         let expected = &grant.service_instance;
         let pidfd = pin(expected.pid)?;

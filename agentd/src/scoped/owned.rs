@@ -176,6 +176,7 @@ pub(crate) struct ScopedTasks {
     logs: HashSet<(u64, u64)>,
     view: ScopedView,
     children: HashMap<u32, (TaskRef, ChildState)>,
+    rejected: HashMap<u32, std::sync::mpsc::Sender<()>>,
 }
 
 impl ScopedTasks {
@@ -227,12 +228,29 @@ impl ScopedTasks {
     }
 
     pub(crate) fn owns_pid(&self, pid: u32) -> bool {
-        self.children.contains_key(&pid)
+        self.children.contains_key(&pid) || self.rejected.contains_key(&pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reject_child(&mut self, pid: u32) -> std::sync::mpsc::Receiver<()> {
+        // A fresh fork under the waitpid lock cannot reuse an unreaped PID.
+        let (done, receipt) = std::sync::mpsc::channel();
+        self.rejected.insert(pid, done);
+        receipt
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reserve_log(&mut self, id: (u64, u64)) -> Result<(), u16> {
+        self.logs.insert(id).then_some(()).ok_or(abi::EINVAL)
     }
 
     // waitpid 对每个子进程只成功一次。终态保留给原实例，后续真正回收的
     // 同号 PID 可属于普通新进程，绝不能覆盖旧记录或吞掉普通早退。
     pub(crate) fn record_exit(&mut self, pid: u32, status: i32) -> bool {
+        if let Some(done) = self.rejected.remove(&pid) {
+            let _ = done.send(());
+            return true;
+        }
         let Some((_, state)) = self.children.get_mut(&pid) else {
             return false;
         };

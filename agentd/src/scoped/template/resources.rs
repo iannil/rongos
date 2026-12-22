@@ -1,5 +1,6 @@
-//! L1 readiness only. The manager owns exclusive delegation, worker reservation,
-//! instance generation and serialization. No cgroup writes or launch authority.
+//! The manager owns exclusive cgroup delegation, worker reservation, instance
+//! generation and serialization, including mkdir-to-open and check-to-unlink.
+//! Only after durable Prepared may the manager create a leaf. No launch authority.
 //! Before release A4.2 must recheck live authorization, revocation, peer, approval
 //! and original deadlines, verify the actual child and membership, deny inheritance
 //! of all unrelated fds, clear groups and capabilities, and verify the worker IDs,
@@ -52,13 +53,22 @@ fn representable(q: &Limits, page: u64) -> bool {
     q.valid() && q.pids_max == 1 && q.cpu_ms >= 10 && page != 0 && q.mem_bytes % page == 0
 }
 
-fn exact_limits(q: &Limits, [cpu, memory, pids, burst]: [&str; 4]) -> bool {
+fn limit_settings(q: &Limits) -> [(&'static str, String); 4] {
+    [
+        ("cpu.max", cgroup::cpu_max_line(q.cpu_ms)),
+        ("memory.max", q.mem_bytes.to_string()),
+        ("pids.max", cgroup::pids_max_line(q.pids_max)),
+        ("cpu.max.burst", "0".into()),
+    ]
+}
+
+fn exact_limits(q: &Limits, actual: [&str; 4]) -> bool {
     q.valid()
-        && burst.trim_end() == "0"
         && q.pids_max == 1
-        && cpu.trim_end() == cgroup::cpu_max_line(q.cpu_ms)
-        && memory.trim_end() == q.mem_bytes.to_string()
-        && pids.trim_end() == cgroup::pids_max_line(q.pids_max)
+        && limit_settings(q)
+            .into_iter()
+            .zip(actual)
+            .all(|((_, expected), line)| line.strip_suffix('\n').unwrap_or(line) == expected)
 }
 
 fn controllers(text: &str) -> bool {
@@ -71,13 +81,35 @@ fn controlled(uid: u32, gid: u32, mode: u32, required: u32) -> bool {
     uid == 0 && gid == 0 && mode & 0o7022 == 0 && mode & required == required
 }
 
-fn empty_leaf(stat: &str, events: &str, pids: &str, procs: &str) -> bool {
-    procs.is_empty()
-        && pids.trim_end() == "0"
-        && stat.lines().any(|s| s == "nr_descendants 0")
-        && stat.lines().any(|s| s == "nr_dying_descendants 0")
-        && events.lines().any(|s| s == "populated 0")
-        && events.lines().any(|s| s == "frozen 0")
+fn field(text: &str, key: &str, value: &str) -> bool {
+    let mut rows = text
+        .lines()
+        .map(str::split_ascii_whitespace)
+        .filter(|row| row.clone().next() == Some(key));
+    rows.next().is_some_and(|row| row.eq([key, value])) && rows.next().is_none()
+}
+
+fn leaf_matches(pid: Option<u32>, stat: &str, events: &str, pids: &str, procs: &str) -> bool {
+    let count = match pid {
+        None if procs.is_empty() => "0",
+        Some(id) if id != 0 && procs == format!("{id}\n") => "1",
+        _ => return false,
+    };
+    pids.strip_suffix('\n').unwrap_or(pids) == count
+        && field(stat, "nr_descendants", "0")
+        && field(stat, "nr_dying_descendants", "0")
+        && field(events, "populated", count)
+        && field(events, "frozen", "0")
+}
+
+#[cfg(target_os = "linux")]
+fn sealed(flags: i32) -> bool {
+    const REQUIRED: i32 = libc::F_SEAL_WRITE
+        | libc::F_SEAL_GROW
+        | libc::F_SEAL_SHRINK
+        | libc::F_SEAL_EXEC
+        | libc::F_SEAL_SEAL;
+    flags >= 0 && flags & REQUIRED == REQUIRED
 }
 
 fn live(start: u64, now: u64, deadline: u64, grant: u64) -> bool {
@@ -120,8 +152,9 @@ mod linux {
     use super::super::files::Prepared;
     use super::*;
     use std::{
+        ffi::CString,
         fs::{self, File},
-        io::{self, Read},
+        io::{self, Read, Write},
         os::{
             fd::{AsFd, AsRawFd, BorrowedFd},
             unix::fs::{MetadataExt, OpenOptionsExt},
@@ -151,6 +184,43 @@ mod linux {
         preflight: Preflight,
         leaf: File,
         procs: File,
+    }
+
+    /// Dropping the fds never removes the leaf. Only the manager knows whether
+    /// fork was avoided or the sole reaper has confirmed exit.
+    #[must_use]
+    pub(crate) struct LeafGuard {
+        parent: File,
+        relative: String,
+        name: String,
+        leaf: File,
+    }
+
+    impl LeafGuard {
+        pub(crate) fn verify(&self, r: &Resources) -> io::Result<()> {
+            let p = &r.preflight;
+            require(self.relative == p.relative && self.name == p.leaf_name)?;
+            same(&self.parent, &p.parent)?;
+            same(&self.leaf, &r.leaf)?;
+            require(r.recheck_empty().is_ok())
+        }
+
+        /// Call only before fork or after confirmed exit, even on failure.
+        /// Expired deadlines and partially written limits must not block rollback.
+        pub(crate) fn cleanup(self) -> io::Result<()> {
+            let name = CString::new(self.name.as_str())?;
+            check_parent(&self.parent, &self.relative)?;
+            check_membership(&self.leaf, None)?;
+            same(&self.leaf, &directory(&self.parent, &self.name)?)?;
+            // SAFETY: both objects stay pinned. The sole writer serializes this
+            // name through unlinkat, which also refuses a populated cgroup.
+            if unsafe { libc::unlinkat(self.parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
+                != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
     }
 
     /// `reserved`, `marker` and `parent` come independently from the trusted
@@ -211,6 +281,43 @@ mod linux {
             check_files(&self.files)
         }
 
+        /// The system manager must have persisted Prepared and reserved this
+        /// unique name. Never adopt or roll back an existing or unpinned entry.
+        pub(crate) fn create_leaf(&self) -> io::Result<LeafGuard> {
+            require(self.recheck().is_ok())?;
+            let parent = self.parent.try_clone()?;
+            let name = CString::new(self.leaf_name.as_str())?;
+            // SAFETY: name is a validated single component and parent stays open.
+            if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let leaf = directory(&parent, &self.leaf_name)?;
+            let guard = LeafGuard {
+                parent,
+                relative: self.relative.clone(),
+                name: self.leaf_name.clone(),
+                leaf,
+            };
+            if let Err(err) = self.configure(&guard.leaf) {
+                guard.cleanup()?;
+                return Err(err);
+            }
+            Ok(guard)
+        }
+
+        fn configure(&self, leaf: &File) -> io::Result<()> {
+            check_membership(leaf, None)?;
+            let limits = &self.files.plan().limits;
+            for (name, value) in limit_settings(limits) {
+                let mut file = open(leaf, name, libc::O_WRONLY, 0o600)?;
+                // Each write is a separate cgroup command. Never retry a suffix.
+                require(file.write(value.as_bytes())? == value.len())?;
+            }
+            check_leaf(leaf, limits, None)?;
+            same(leaf, &directory(&self.parent, &self.leaf_name)?)?;
+            require(self.recheck().is_ok())
+        }
+
         /// Only after durable Prepared and exclusive creation by the manager.
         /// Hold the advisory lock across all subsequent empty-leaf checks.
         pub fn bind_empty(self) -> Result<Resources, Error> {
@@ -242,18 +349,37 @@ mod linux {
         /// Reopen only for comparison. Return the original membership fd to the
         /// trusted parent. After joining, A4.2 must verify actual membership instead.
         pub fn recheck_empty(&self) -> Result<BorrowedFd<'_>, Error> {
+            self.recheck(None)?;
+            Ok(self.procs.as_fd())
+        }
+
+        /// The parent must independently match the child's procfs cgroup and
+        /// process instance before release. A PID alone is not an identity.
+        pub(crate) fn member(&self, pid: u32) -> io::Result<(String, (u64, u64))> {
+            require(self.recheck(Some(pid)).is_ok())?;
+            let p = &self.preflight;
+            Ok((format!("/{}/{}", p.relative, p.leaf_name), id(&self.leaf)?))
+        }
+
+        fn recheck(&self, pid: Option<u32>) -> Result<(), Error> {
             let p = &self.preflight;
             let leaf = directory(&p.parent, &p.leaf_name).map_err(|_| Error::Leaf)?;
             same(&leaf, &self.leaf).map_err(|_| Error::Leaf)?;
-            let procs = check_leaf(&self.leaf, &p.files.plan().limits).map_err(|_| Error::Leaf)?;
+            let procs =
+                check_leaf(&self.leaf, &p.files.plan().limits, pid).map_err(|_| Error::Leaf)?;
             same(&procs, &self.procs).map_err(|_| Error::Leaf)?;
-            p.recheck()?;
-            Ok(self.procs.as_fd())
+            p.recheck()
         }
     }
 
     fn check_files(files: &Prepared) -> Result<(), Error> {
         files.workspace().map_err(|_| Error::Workspace)?;
+        // Prepared verified the digests on these same sealed snapshots.
+        for fd in [Some(files.entry()), files.asset()].into_iter().flatten() {
+            if !sealed(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) }) {
+                return Err(Error::Input);
+            }
+        }
         let p = files.plan();
         let boot = millis(libc::CLOCK_BOOTTIME)?;
         let wall = millis(libc::CLOCK_REALTIME)?;
@@ -434,9 +560,13 @@ mod linux {
         }
     }
 
+    fn id(file: &File) -> io::Result<(u64, u64)> {
+        let m = file.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+
     fn same(left: &File, right: &File) -> io::Result<()> {
-        let (l, r) = (left.metadata()?, right.metadata()?);
-        require((l.dev(), l.ino()) == (r.dev(), r.ino()))
+        require(id(left)? == id(right)?)
     }
 
     // All lookups stay on the same cgroup2 mount, including control files.
@@ -497,13 +627,7 @@ mod linux {
         )
     }
 
-    fn check_leaf(leaf: &File, q: &Limits) -> io::Result<File> {
-        require(
-            read(leaf, "cgroup.type")?.trim_end() == "domain"
-                && controllers(&read(leaf, "cgroup.controllers")?)
-                && read(leaf, "cgroup.subtree_control")?.trim().is_empty()
-                && read(leaf, "cgroup.freeze")?.trim_end() == "0",
-        )?;
+    fn check_leaf(leaf: &File, q: &Limits, pid: Option<u32>) -> io::Result<File> {
         require(exact_limits(
             q,
             [
@@ -513,8 +637,19 @@ mod linux {
                 &setting(leaf, "cpu.max.burst")?,
             ],
         ))?;
+        check_membership(leaf, pid)
+    }
+
+    fn check_membership(leaf: &File, pid: Option<u32>) -> io::Result<File> {
+        require(
+            read(leaf, "cgroup.type")?.trim_end() == "domain"
+                && controllers(&read(leaf, "cgroup.controllers")?)
+                && read(leaf, "cgroup.subtree_control")?.trim().is_empty()
+                && read(leaf, "cgroup.freeze")?.trim_end() == "0",
+        )?;
         let procs = open(leaf, "cgroup.procs", libc::O_RDWR, 0o600)?;
-        require(empty_leaf(
+        require(leaf_matches(
+            pid,
             &read(leaf, "cgroup.stat")?,
             &read(leaf, "cgroup.events")?,
             &read(leaf, "pids.current")?,
@@ -607,6 +742,15 @@ mod tests {
             pids_max: 1,
             wall_ms: 900,
         };
+        assert_eq!(
+            limit_settings(&q),
+            [
+                ("cpu.max", "4000 100000".into()),
+                ("memory.max", "67108864".into()),
+                ("pids.max", "1".into()),
+                ("cpu.max.burst", "0".into()),
+            ]
+        );
         let good = ["4000 100000\n", "67108864\n", "1\n", "0\n"];
         assert!(exact_limits(&q, good));
         for (i, bad) in [
@@ -667,19 +811,53 @@ mod tests {
     fn leaf_must_be_empty_unfrozen_and_without_descendants() {
         let stat = "nr_descendants 0\nnr_dying_descendants 0\n";
         let events = "populated 0\nfrozen 0\n";
-        assert!(empty_leaf(stat, events, "0\n", ""));
+        assert!(leaf_matches(None, stat, events, "0\n", ""));
         for bad in [
             "",
             "nr_descendants 1\nnr_dying_descendants 0",
             "nr_descendants 0\nnr_dying_descendants 1",
         ] {
-            assert!(!empty_leaf(bad, events, "0", ""));
+            assert!(!leaf_matches(None, bad, events, "0", ""));
         }
-        for bad in ["", "populated 1\nfrozen 0", "populated 0\nfrozen 1"] {
-            assert!(!empty_leaf(stat, bad, "0", ""));
+        for bad in [
+            "",
+            "populated 1\nfrozen 0",
+            "populated 0\nfrozen 1",
+            "populated 0\nfrozen 0\npopulated 1\n",
+            "populated 0\nfrozen 1\nfrozen 0\n",
+        ] {
+            assert!(!leaf_matches(None, stat, bad, "0", ""));
         }
-        assert!(!empty_leaf(stat, events, "1", ""));
-        assert!(!empty_leaf(stat, events, "0", "42\n"));
+        assert!(!leaf_matches(None, stat, events, "1", ""));
+        assert!(!leaf_matches(None, stat, events, "0", "42\n"));
+    }
+
+    #[test]
+    fn member_requires_exactly_one_expected_pid_and_a_live_unfrozen_leaf() {
+        let stat = "nr_descendants 0\nnr_dying_descendants 0\n";
+        let events = "populated 1\nfrozen 0\n";
+        let member = |stat, events, pids, procs| leaf_matches(Some(42), stat, events, pids, procs);
+        assert!(member(stat, events, "1\n", "42\n"));
+        for procs in ["", "0\n", "41\n", "042\n", "42\n42\n", "42\n43\n", "42\n\n"] {
+            assert!(!member(stat, events, "1\n", procs), "{procs:?}");
+        }
+        for pids in ["0", "2", "1\n1", ""] {
+            assert!(!member(stat, events, pids, "42\n"));
+        }
+        for bad in [
+            "populated 0\nfrozen 0",
+            "populated 1\nfrozen 1",
+            "populated 1",
+        ] {
+            assert!(!member(stat, bad, "1", "42\n"));
+        }
+        for bad in [
+            "nr_descendants 1\nnr_dying_descendants 0",
+            "nr_descendants 0\nnr_dying_descendants 1",
+        ] {
+            assert!(!member(bad, events, "1", "42\n"));
+        }
+        assert!(!leaf_matches(Some(0), stat, events, "1", "0\n"));
     }
 
     #[test]
@@ -711,6 +889,17 @@ mod tests {
         let s = p.sandbox;
         assert_eq!((s.uid, s.gid), (Some(2001), Some(2002)));
         assert!(s.isolate_net && s.isolate_mnt && s.isolate_uts_ipc && s.no_new_privs && s.seccomp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepared_inputs_require_all_snapshot_seals_and_successful_query() {
+        // Linux F_SEAL_{SEAL,SHRINK,GROW,WRITE,EXEC}.
+        assert!(sealed(0x2f));
+        assert!(!sealed(-1));
+        for missing in [1, 2, 4, 8, 32] {
+            assert!(!sealed(0x2f ^ missing));
+        }
     }
 
     #[test]

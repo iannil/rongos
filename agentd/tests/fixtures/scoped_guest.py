@@ -1,0 +1,90 @@
+"""Run the A4.2 lib test on a disposable Linux/arm64 kernel, without host mounts.
+
+Supply a trusted Image, static BusyBox (with mount, sleep and poweroff), the
+agentd lib test executable and the audited fixture, all built for that guest.
+The kernel needs cgroup2 (cpu, memory, pids), file locking, tmpfs with xattrs
+and POSIX ACL, memfd seals, inotify, devtmpfs, procfs, sysfs, AF_UNIX, mount,
+net, IPC and UTS namespaces and seccomp filters. No USER_NS dependency.
+
+  cargo test --locked --offline -p agentd --lib --no-run --target aarch64-unknown-linux-musl
+  rustc --edition=2021 --target aarch64-unknown-linux-musl -C relocation-model=static \
+      -C strip=symbols agentd/tests/fixtures/scoped_probe.rs -o scoped-probe
+  python3 -I agentd/tests/fixtures/scoped_guest.py Image busybox agentd-TEST scoped-probe
+"""
+import argparse
+import gzip
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+
+
+INIT = b'''#!/bin/sh
+export PATH=/bin
+fail() { printf 'guest failed\\n'; /bin/busybox poweroff -f; exit 1; }
+/bin/busybox chmod 0755 / || fail
+/bin/busybox --install -s /bin || fail
+mount -t devtmpfs devtmpfs /dev || fail
+mount -t proc proc /proc || fail
+mount -t sysfs sysfs /sys || fail
+mkdir -p /sys/fs/cgroup || fail
+mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail
+mount -t tmpfs -o mode=0700 tmpfs /root || fail
+printf '+cpu +memory +pids\\n' >/sys/fs/cgroup/cgroup.subtree_control || fail
+mkdir /sys/fs/cgroup/scoped || fail
+printf '+cpu +memory +pids\\n' >/sys/fs/cgroup/scoped/cgroup.subtree_control || fail
+export RONGOS_TEST_SCOPED_GUEST=1
+/guest-test --ignored --nocapture --exact scoped::launch::guest::isolated_probe_guest || fail
+printf 'A42-GUEST-DONE\\n'
+poweroff -f
+'''
+
+
+def initramfs(args):
+    # newc, including /dev/console without needing mknod on the host.
+    data = bytearray()
+
+    def add(name, mode, body=b'', device=(0, 0)):
+        label = name.encode() + b'\0'
+        fields = (len(data) + 1, mode, 0, 0, 1, 0, len(body), 0, 0, *device, len(label), 0)
+        data.extend(('070701' + ''.join(f'{n:08x}' for n in fields)).encode())
+        for part in (label, body):
+            data.extend(part)
+            data.extend(bytes(-len(data) % 4))
+
+    for directory in ('dev', 'bin', 'proc', 'sys', 'root', 'tmp'):
+        add(directory, stat.S_IFDIR | 0o755)
+    add('dev/console', stat.S_IFCHR | 0o600, device=(5, 1))
+    add('dev/null', stat.S_IFCHR | 0o666, device=(1, 3))
+    add('bin/busybox', stat.S_IFREG | 0o755, args.busybox.read_bytes())
+    add('bin/sh', stat.S_IFLNK | 0o777, b'busybox')
+    add('guest-test', stat.S_IFREG | 0o555, args.test.read_bytes())
+    add('scoped-probe', stat.S_IFREG | 0o555, args.probe.read_bytes())
+    add('init', stat.S_IFREG | 0o755, INIT)
+    add('TRAILER!!!', 0)
+    return gzip.compress(data, compresslevel=1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('kernel', 'busybox', 'test', 'probe'):
+        parser.add_argument(name, type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        image = Path(tmp) / 'initramfs.gz'
+        image.write_bytes(initramfs(args))
+        result = subprocess.run([
+            'qemu-system-aarch64', '-M', 'virt', '-accel', 'tcg', '-cpu', 'cortex-a72',
+            '-smp', '2', '-m', '768M', '-nodefaults', '-no-reboot', '-nographic',
+            '-monitor', 'none', '-serial', 'stdio', '-nic', 'none', '-kernel', args.kernel,
+            '-initrd', image, '-append', 'console=ttyAMA0 panic=1 quiet rdinit=/init rongos.a42=1',
+        ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+    output = result.stdout.decode(errors='replace')
+    print(output)
+    result.check_returncode()
+    if 'A42-PROBE-PASS' not in output or 'A42-GUEST-DONE' not in output:
+        raise SystemExit('Missing probe or guest completion evidence')
+
+
+if __name__ == '__main__':
+    main()
