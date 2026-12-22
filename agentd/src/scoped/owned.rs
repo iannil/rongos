@@ -3,12 +3,18 @@ use super::{
     identity::{self, Grant},
     wire::{self, Limits, TaskRef, TaskState},
 };
-use std::{collections::BTreeMap, fs::File, os::unix::fs::MetadataExt};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::File,
+    os::unix::fs::MetadataExt,
+    sync::{Arc, RwLock, RwLockReadGuard},
+};
 
 /// v1 最长列表头（含前缀及空数组）124 字节，每项含逗号至多 127 字节
 /// （10 位 aid、64 字节无转义实例 ID、running）。124 + 512 * 127 < 65536。
 pub const MAX_TASKS_PER_PRINCIPAL: usize = 512;
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Owner {
     pub principal: String,
     pub uid: u32,
@@ -34,6 +40,10 @@ pub(super) fn current_snapshot(grant: &Grant, uid: u32, now: u64) -> bool {
 }
 
 impl OwnedTask {
+    pub(crate) fn log_id(&self) -> Option<(u64, u64)> {
+        self.log_id
+    }
+
     /// 由系统提供已生效的模板、额度和实例独占的普通文件，不授予创建权限。
     pub fn new(
         grant: &Grant,
@@ -116,6 +126,231 @@ impl OwnedTable {
     }
 }
 
+/// 事件循环只取得读端，借用覆盖投影、授权和交付，不再回锁普通表。
+#[derive(Clone, Default)]
+pub(crate) struct ScopedView(Arc<RwLock<OwnedTable>>);
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "仅 Linux 事件循环读取")
+)]
+impl ScopedView {
+    fn try_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, OwnedTable>, u16> {
+        use std::sync::TryLockError;
+        self.0.try_write().map_err(|err| match err {
+            TryLockError::WouldBlock => abi::EAGAIN,
+            TryLockError::Poisoned(_) => abi::EIO,
+        })
+    }
+
+    pub(crate) fn read(&self) -> Result<RwLockReadGuard<'_, OwnedTable>, u16> {
+        self.0.read().map_err(|_| abi::EIO)
+    }
+}
+
+struct Reservation {
+    instance: String,
+    state: ReservationState,
+}
+
+enum ReservationState {
+    Pending,
+    Registering {
+        owner: Owner,
+        scope: String,
+        log_id: Option<(u64, u64)>,
+    },
+    Closed,
+}
+
+enum ChildState {
+    Bound,
+    Exited(i32),
+    Taken,
+}
+
+/// 由 Table 串行维护。实例及日志身份在本次 daemon 生命周期内不回收。
+#[derive(Default)]
+pub(crate) struct ScopedTasks {
+    reserved: HashMap<abi::Aid, Reservation>,
+    logs: HashSet<(u64, u64)>,
+    view: ScopedView,
+    children: HashMap<u32, (TaskRef, ChildState)>,
+}
+
+impl ScopedTasks {
+    pub(crate) fn view(&self) -> ScopedView {
+        self.view.clone()
+    }
+
+    pub(crate) fn contains(&self, aid: abi::Aid) -> bool {
+        self.reserved.contains_key(&aid)
+    }
+
+    pub(crate) fn owns_log(&self, id: (u64, u64)) -> bool {
+        self.logs.contains(&id)
+    }
+
+    pub(crate) fn aids(&self) -> impl Iterator<Item = abi::Aid> + '_ {
+        self.reserved.keys().copied()
+    }
+
+    pub(crate) fn available(&self, instance: &str) -> bool {
+        wire::valid_id(instance) && !self.reserved.values().any(|r| r.instance == instance)
+    }
+
+    pub(crate) fn reserve(&mut self, task: &TaskRef) {
+        self.reserved.insert(
+            task.aid,
+            Reservation {
+                instance: task.instance_id.clone(),
+                state: ReservationState::Pending,
+            },
+        );
+    }
+
+    // 仅在系统保留后、登记前绑定一次。回收查询行不能遗失尚待收取的退出。
+    pub(crate) fn bind_child(&mut self, task: &TaskRef, pid: u32) -> Result<(), u16> {
+        let reservation = self.reserved.get(&task.aid).ok_or(abi::EINVAL)?;
+        if reservation.instance != task.instance_id
+            || !matches!(reservation.state, ReservationState::Pending)
+            || self.children.contains_key(&pid)
+            || self
+                .children
+                .values()
+                .any(|(bound, _)| bound.aid == task.aid)
+        {
+            return Err(abi::EINVAL);
+        }
+        self.children.insert(pid, (task.clone(), ChildState::Bound));
+        Ok(())
+    }
+
+    pub(crate) fn owns_pid(&self, pid: u32) -> bool {
+        self.children.contains_key(&pid)
+    }
+
+    // waitpid 对每个子进程只成功一次。终态保留给原实例，后续真正回收的
+    // 同号 PID 可属于普通新进程，绝不能覆盖旧记录或吞掉普通早退。
+    pub(crate) fn record_exit(&mut self, pid: u32, status: i32) -> bool {
+        let Some((_, state)) = self.children.get_mut(&pid) else {
+            return false;
+        };
+        if !matches!(state, ChildState::Bound) {
+            return false;
+        }
+        *state = ChildState::Exited(status);
+        true
+    }
+
+    pub(crate) fn take_exit(&mut self, task: &TaskRef, pid: u32) -> Result<Option<i32>, u16> {
+        let (bound, state) = self.children.get_mut(&pid).ok_or(abi::EINVAL)?;
+        if bound != task {
+            return Err(abi::EINVAL);
+        }
+        match *state {
+            ChildState::Exited(status) => {
+                *state = ChildState::Taken;
+                Ok(Some(status))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn register(&mut self, row: OwnedTask, ordinary_writer: bool) -> Result<(), u16> {
+        if self.children.values().any(|(task, state)| {
+            *task == row.task
+                && matches!(state, ChildState::Bound) != (row.state == TaskState::Running)
+        }) {
+            return Err(abi::EINVAL);
+        }
+        let r = self
+            .reserved
+            .get_mut(&row.task.aid)
+            .filter(|r| r.instance == row.task.instance_id)
+            .ok_or(abi::EINVAL)?;
+        // 首次匹配即固定归属、作用域和日志身份。即使没有日志，重试也不能换绑。
+        match &r.state {
+            ReservationState::Pending => {
+                if ordinary_writer || row.log_id.is_some_and(|id| !self.logs.insert(id)) {
+                    r.state = ReservationState::Closed;
+                    return Err(abi::EINVAL);
+                }
+                r.state = ReservationState::Registering {
+                    owner: row.owner.clone(),
+                    scope: row.scope.clone(),
+                    log_id: row.log_id,
+                };
+            }
+            ReservationState::Registering {
+                owner,
+                scope,
+                log_id,
+            } if *owner == row.owner && *scope == row.scope && *log_id == row.log_id => (),
+            _ => return Err(abi::EINVAL),
+        }
+        // 普通表持锁期间绝不等待读者完成日志或授权 I/O。
+        let mut table = self.view.try_write()?;
+        r.state = ReservationState::Closed;
+        table.insert(row).map_err(|_| abi::EINVAL)
+    }
+
+    pub(crate) fn retire(&mut self, task: &TaskRef) -> Result<(), u16> {
+        let r = self
+            .reserved
+            .get_mut(&task.aid)
+            .filter(|r| r.instance == task.instance_id)
+            .ok_or(abi::EINVAL)?;
+        let mut table = self.view.try_write()?;
+        if matches!(r.state, ReservationState::Closed) && table.0.remove(&task.aid).is_none() {
+            return Err(abi::EINVAL);
+        }
+        r.state = ReservationState::Closed;
+        Ok(())
+    }
+}
+
 pub(super) fn same_task(task: &TaskRef, aid: abi::Aid, instance: &str) -> bool {
     task.aid == aid && task.instance_id == instance
+}
+
+#[test]
+fn poisoned_view_is_io_failure_for_registration_and_retirement() {
+    let mut tasks = ScopedTasks::default();
+    let task = TaskRef {
+        aid: 1,
+        instance_id: "test".into(),
+    };
+    tasks.reserve(&task);
+    let view = tasks.view();
+    assert!(std::panic::catch_unwind(|| {
+        let _writer = view.0.write().unwrap();
+        panic!("poison this isolated view");
+    })
+    .is_err());
+    assert!(view.0.is_poisoned());
+    let row = OwnedTask {
+        owner: Owner {
+            principal: "a".into(),
+            uid: 1001,
+            epoch: 7,
+            instance_id: "test".into(),
+        },
+        scope: "area-1".into(),
+        task: task.clone(),
+        state: TaskState::Running,
+        template_id: "probe".into(),
+        limits: Limits {
+            cpu_ms: 50,
+            mem_bytes: 67108864,
+            pids_max: 1,
+            wall_ms: 1000,
+        },
+        log: None,
+        log_id: None,
+    };
+    assert_eq!(
+        (tasks.register(row, false), tasks.retire(&task)),
+        (Err(abi::EIO), Err(abi::EIO))
+    );
 }

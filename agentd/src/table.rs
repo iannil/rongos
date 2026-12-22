@@ -1,8 +1,11 @@
 //! agent 表与运行时记录。线程共享:Arc<Mutex<Table>> + Condvar。
 
+use crate::scoped::{owned::{OwnedTask, ScopedTasks, ScopedView}, wire::TaskRef};
 use abi::{Aid, AgentInfo, AgentState, ExitReason, ExitStatus, MountSpec, Quota};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 僵尸兜底回收宽限(spec §10:长期无人回收由 agentd 兜底)。lifecycle.sh 等场景
@@ -41,21 +44,136 @@ pub struct Agent {
     pub ro_mounts: Vec<MountSpec>,
 }
 
+type Registration = (Aid, Aid, Quota, BTreeMap<String, String>);
+
+// 准备期间由父进程持有的 fd 标识，成功后转为子进程 PID。只保存活跃写者。
+#[derive(PartialEq, Eq, Hash)]
+enum LogWriter {
+    Preparing(std::os::fd::RawFd),
+    Child(u32),
+}
+
+/// 回执随本次 fork 返回。即使 PID 已被复用，等待入表的线程仍只读自己的状态。
+pub(crate) struct Launch {
+    pub(crate) pid: u32,
+    exit: Arc<OnceLock<i32>>,
+}
+
+impl Launch {
+    pub(crate) fn new(pid: u32) -> Self {
+        Self { pid, exit: Arc::default() }
+    }
+}
+
+enum Starting {
+    Pending(Arc<OnceLock<i32>>),
+    Failed, // 已收到 exec 错误，仍由唯一 reaper 收走
+}
+
 pub struct Table {
     pub agents: HashMap<Aid, Agent>,
-    pub next_aid: Aid,
+    next_aid: Aid,
+    scoped: ScopedTasks,
+    log_writers: HashMap<LogWriter, (u64, u64)>,
+    // 每次 DEEP 都有独立回执。子进程尚未被 reaper 收走，PID 不会被复用。
+    deep_reaps: HashMap<u32, Sender<()>>,
+    starting: HashMap<u32, Starting>,
 }
 
 impl Table {
     pub fn new() -> Self {
-        Self { agents: HashMap::new(), next_aid: 1 }
+        Self { agents: HashMap::new(), next_aid: 1, scoped: ScopedTasks::default(),
+            log_writers: HashMap::new(), deep_reaps: HashMap::new(), starting: HashMap::new() }
     }
 
-    /// aid 单调递增,不复用
-    pub fn alloc_aid(&mut self) -> Aid {
-        let a = self.next_aid;
-        self.next_aid += 1;
-        a
+    /// MAX 是耗尽水位。分配后即使创建失败也不回退。
+    pub fn alloc_aid(&mut self) -> Option<Aid> {
+        let aid = self.next_aid;
+        self.next_aid = aid.checked_add(1)?;
+        Some(aid)
+    }
+
+    pub(crate) fn is_scoped(&self, aid: Aid) -> bool {
+        self.scoped.contains(aid)
+    }
+
+    pub(crate) fn record_scoped_exit(&mut self, pid: u32, status: i32) -> bool {
+        self.scoped.record_exit(pid, status)
+    }
+
+    pub(crate) fn prepare_output(&mut self, aid: Aid, fd: std::os::fd::RawFd, id: (u64, u64)) -> bool {
+        if !self.ordinary_log(aid, id) {
+            return false;
+        }
+        self.log_writers.insert(LogWriter::Preparing(fd), id);
+        true
+    }
+
+    pub(crate) fn cancel_output(&mut self, fd: std::os::fd::RawFd) {
+        self.log_writers.remove(&LogWriter::Preparing(fd));
+    }
+
+    /// 与 fork、waitpid(WNOHANG) 共用表锁。PID 能重用时，前一份回执已写好。
+    pub(crate) fn begin_launch(&mut self, launch: &Launch, fd: Option<std::os::fd::RawFd>) {
+        self.starting.insert(launch.pid, Starting::Pending(launch.exit.clone()));
+        if let Some(id) = fd.and_then(|fd| self.log_writers.remove(&LogWriter::Preparing(fd))) {
+            self.log_writers.insert(LogWriter::Child(launch.pid), id);
+        }
+    }
+
+    /// 成功时在入表锁段对账。失败时若尚未收尸，保留 PID 和写者直到 reaper 到达。
+    pub(crate) fn finish_launch(&mut self, launch: Launch, failed: bool) -> Option<i32> {
+        let status = launch.exit.get().copied();
+        if matches!(self.starting.get(&launch.pid), Some(Starting::Pending(exit))
+            if Arc::ptr_eq(exit, &launch.exit)) {
+            if failed && status.is_none() {
+                self.starting.insert(launch.pid, Starting::Failed);
+            } else {
+                self.starting.remove(&launch.pid);
+            }
+        }
+        status
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_launches(&self) -> bool {
+        !self.starting.is_empty()
+    }
+
+    pub(crate) fn expect_deep_exit(&mut self, pid: u32) -> Receiver<()> {
+        let (done, receipt) = mpsc::channel();
+        self.deep_reaps.insert(pid, done);
+        receipt
+    }
+
+    /// 与 reaper 的非阻塞 waitpid 共用表锁。DEEP 旧进程不参与普通早退对账。
+    pub(crate) fn reap_ordinary_child(&mut self, pid: u32, status: i32) -> bool {
+        self.log_writers.remove(&LogWriter::Child(pid));
+        if let Some(start) = self.starting.get(&pid) {
+            match start {
+                Starting::Pending(exit) => { let _ = exit.set(status); }
+                Starting::Failed => { self.starting.remove(&pid); }
+            }
+            return true;
+        }
+        if let Some(done) = self.deep_reaps.remove(&pid) {
+            let _ = done.send(());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn ordinary_log(&self, aid: Aid, id: (u64, u64)) -> bool {
+        !self.is_scoped(aid) && !self.scoped.owns_log(id)
+    }
+
+    pub(crate) fn cgroup_keep_aids(&self) -> std::collections::HashSet<Aid> {
+        self.agents.keys().copied().chain(self.scoped.aids()).collect()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "仅 Linux 事件循环读取"))]
+    pub(crate) fn scoped_view(&self) -> ScopedView {
+        self.scoped.view()
     }
 
     pub fn get(&self, aid: Aid) -> Option<&Agent> {
@@ -102,6 +220,9 @@ impl Table {
     /// Zombie 后代视为已死:不可达其子(spec §6 级联沿活链传播)。
     /// 不变式:parent 只能指向已存在的更小 aid(aid 单调分配),故无环;root 不在表时调用方已先 ESRCH。
     pub fn subtree_live(&self, root: Aid) -> Vec<Aid> {
+        if self.is_scoped(root) {
+            return Vec::new();
+        }
         let mut out = vec![root];
         let mut i = 0;
         while i < out.len() {
@@ -141,9 +262,18 @@ impl Table {
 
     /// 启动扫描重建(spec §3.3):entry → SUSPENDED(DEEP) 条目,无 pid 无 cgroup;
     /// 父不在表(未活过重启)→ 挂靠 init;next_aid 越过最大已见 aid(alloc 避让)。
-    pub fn adopt_suspended(&mut self, entries: Vec<(Aid, crate::checkpoint::Entry)>) {
-        for (aid, e) in entries {
-            self.next_aid = self.next_aid.max(aid + 1);
+    /// 返回通过冲突检查的普通开户候选，供锁外通知 Gateway。
+    pub fn adopt_suspended(&mut self, entries: Vec<(Aid, crate::checkpoint::Entry)>) -> Vec<Registration> {
+        let mut adopted = Vec::new();
+        for (aid, mut e) in entries {
+            if aid == 0 || self.is_scoped(aid) {
+                continue;
+            }
+            self.next_aid = self.next_aid.max(aid.saturating_add(1));
+            if self.is_scoped(e.parent) {
+                e.parent = 0;
+            }
+            adopted.push((aid, e.parent, e.quota, e.labels.clone()));
             self.agents.insert(aid, Agent {
                 aid,
                 parent: e.parent,
@@ -171,6 +301,7 @@ impl Table {
                 a.parent = 0;
             }
         }
+        adopted
     }
 
     /// 导出当前活体进程运行时快照(M6:供 agentd 崩溃重启后 re-adopt)
@@ -211,14 +342,23 @@ impl Table {
         &mut self,
         snap: crate::runtime::RuntimeSnapshot,
         is_alive: impl Fn(u32) -> bool,
-    ) -> (Vec<(Aid, Aid, Quota, BTreeMap<String, String>)>, Vec<PathBuf>) {
+    ) -> (Vec<Registration>, Vec<PathBuf>) {
         self.next_aid = self.next_aid.max(snap.next_aid);
         let mut adopted = Vec::new();
         let mut dead_cgroups = Vec::new();
-        for e in snap.entries {
-            self.next_aid = self.next_aid.max(e.aid + 1);
-            if self.agents.contains_key(&e.aid) {
+        for mut e in snap.entries {
+            self.next_aid = self.next_aid.max(e.aid.saturating_add(1));
+            if e.aid == 0 || self.is_scoped(e.aid) || self.scoped.owns_pid(e.pid) || self.agents.contains_key(&e.aid) {
                 continue;
+            }
+            // 旧记录也可能以另一个 aid 指向保留的数字 cgroup，不能接管或销毁。
+            if e.cgroup.as_deref().and_then(|p| std::path::Path::new(p).file_name())
+                .and_then(|name| name.to_str()?.parse::<Aid>().ok())
+                .is_some_and(|aid| self.is_scoped(aid)) {
+                continue;
+            }
+            if self.is_scoped(e.parent) {
+                e.parent = 0;
             }
             if is_alive(e.pid) {
                 let wall_deadline = (e.quota.wall_ms > 0)
@@ -261,6 +401,46 @@ impl Table {
         (adopted, dead_cgroups)
     }
 }
+
+// 仅供系统侧创建事务接入，不对旧 RPC 或在线受限请求开放。
+#[cfg_attr(not(test), allow(dead_code, reason = "A4 才接入受限创建"))]
+impl Table {
+    pub(crate) fn reserve_scoped(&mut self, instance: &str) -> Result<TaskRef, u16> {
+        if !self.scoped.available(instance) {
+            return Err(abi::EINVAL);
+        }
+        let aid = self.alloc_aid().ok_or(abi::EAGAIN)?;
+        let task = TaskRef { aid, instance_id: instance.into() };
+        self.scoped.reserve(&task);
+        Ok(task)
+    }
+
+    /// A4 必须持表锁跨越 fork → 绑定，子进程仍在屏障内。禁止从 pending 认领。
+    pub(crate) fn bind_scoped_child(&mut self, task: &TaskRef, pid: u32) -> Result<(), u16> {
+        if !(2..=i32::MAX as u32).contains(&pid) || self.starting.contains_key(&pid)
+            || self.deep_reaps.contains_key(&pid)
+            || self.agents.values().any(|a| a.pid == Some(pid)) {
+            return Err(abi::EINVAL);
+        }
+        self.scoped.bind_child(task, pid)
+    }
+
+    pub(crate) fn take_scoped_exit(&mut self, task: &TaskRef, pid: u32) -> Result<Option<i32>, u16> {
+        self.scoped.take_exit(task, pid)
+    }
+
+    pub(crate) fn register_scoped(&mut self, row: OwnedTask) -> Result<(), u16> {
+        let conflict = row.log_id().is_some_and(|id| self.log_writers.values().any(|v| *v == id));
+        self.scoped.register(row, conflict)
+    }
+
+    pub(crate) fn retire_scoped(&mut self, task: &TaskRef) -> Result<(), u16> {
+        self.scoped.retire(task)
+    }
+}
+
+#[cfg(test)]
+mod allocator_tests;
 
 #[cfg(test)]
 mod tests {
@@ -362,7 +542,7 @@ mod tests {
         assert_eq!(t.agents[&3].parent, 0, "父 9 不在表 → 挂靠 init");
         assert_eq!(t.agents[&7].parent, 3, "父 3 在表 → 保持挂靠");
         assert_eq!(t.next_aid, 8, "alloc_aid 避让:越过最大已见 aid");
-        assert_eq!(t.alloc_aid(), 8);
+        assert_eq!(t.alloc_aid(), Some(8));
     }
 
     #[test]

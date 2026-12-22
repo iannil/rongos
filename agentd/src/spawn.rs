@@ -13,6 +13,7 @@
 //! getpid/_exit);argv/envp/路径 CString 全部预构建于 fork 之前;子进程内不做任何
 //! 分配(pid 十进制手写进栈缓冲)。
 
+use crate::table::{Launch, Table};
 use std::ffi::{CString, OsStr};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -47,6 +48,27 @@ pub fn fork_exec_with_options(
     log_path: Option<&Path>,
     ro_mounts: &[crate::sandbox::PreparedMount],
 ) -> io::Result<u32> {
+    fork_exec_named(entry, entry, args, env, cgroup_procs, sandbox, log_path.map(LogTarget::Path), ro_mounts, None)
+        .map(|child| child.pid)
+}
+
+pub(crate) enum LogTarget<'a> {
+    Path(&'a Path), // 保留公开 fork_exec_with_options 的原调用契约
+    Pinned(&'a std::fs::File),
+}
+
+/// argv0 仅用于进程参数。打开和执行始终使用 entry，不能按显示名重开。
+pub(crate) fn fork_exec_named(
+    entry: &Path,
+    argv0: &Path,
+    args: &[String],
+    env: &[(&str, String)],
+    cgroup_procs: Option<&Path>,
+    sandbox: &crate::sandbox::SandboxPolicy,
+    log: Option<LogTarget<'_>>,
+    ro_mounts: &[crate::sandbox::PreparedMount],
+    managed: Option<&std::sync::Mutex<Table>>,
+) -> io::Result<Launch> {
     // M7:fork 前预构建 seccomp BPF 程序(子进程内零堆分配)
     #[cfg(target_os = "linux")]
     let seccomp_prog = sandbox.seccomp.then(crate::sandbox::SeccompProg::default_blacklist);
@@ -60,7 +82,11 @@ pub fn fork_exec_with_options(
         ));
     }
     // M10:fork 前预构建日志路径 CString(如父目录不存在先创建)
-    let log_c = if let Some(lp) = log_path {
+    let log_fd = match &log {
+        Some(LogTarget::Pinned(file)) => Some(std::os::fd::AsRawFd::as_raw_fd(*file)),
+        _ => None,
+    };
+    let log_c = if let Some(LogTarget::Path(lp)) = log {
         if let Some(dir) = lp.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -73,7 +99,8 @@ pub fn fork_exec_with_options(
     let entry_c = CString::new(entry.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "入口路径含 NUL"))?;
     let mut argv: Vec<CString> = Vec::with_capacity(args.len() + 1);
-    argv.push(entry_c.clone());
+    argv.push(CString::new(argv0.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "argv[0] 含 NUL"))?);
     for a in args {
         argv.push(CString::new(a.as_str()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "参数含 NUL"))?);
     }
@@ -140,6 +167,8 @@ pub fn fork_exec_with_options(
     envp_p.push(std::ptr::null());
     #[cfg(target_os = "linux")]
     let empty = b"\0";
+    // 仅串行 fork 和父进程登记。子进程只 exec/_exit，不触碰继承的锁。
+    let registration = managed.map(|table| table.lock().unwrap());
     let pid = unsafe { libc::fork() };
     match pid {
         -1 => {
@@ -168,7 +197,11 @@ pub fn fork_exec_with_options(
                 }
             }
             // M10:per-agent stdout/stderr 重定向到日志文件(在降权/seccomp 之前打开 fd,再 dup2 至 1/2)
-            if let Some(lp) = &log_c {
+            if let Some(fd) = log_fd {
+                // 管理路径只复制已固定文件，不再按可变路径打开。原 fd 带 CLOEXEC。
+                libc::dup2(fd, 1);
+                libc::dup2(fd, 2);
+            } else if let Some(lp) = &log_c {
                 let lfd = libc::open(
                     lp.as_ptr(),
                     libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
@@ -209,22 +242,35 @@ pub fn fork_exec_with_options(
             libc::_exit(127);
         },
         pid => {
+            let child = Launch::new(pid as u32);
+            if let Some(mut table) = registration {
+                table.begin_launch(&child, log_fd);
+            }
+            // 表锁已释放，管道读取和独立调用方的阻塞等待均在锁外。
             unsafe {
                 libc::close(pipe_w);
                 #[cfg(target_os = "linux")]
                 libc::close(fd_entry);
                 let mut b = [0u8; 1];
-                let n = libc::read(pipe_r, b.as_mut_ptr() as *mut libc::c_void as *mut libc::c_void, 1);
+                let n = loop {
+                    let n = libc::read(pipe_r, b.as_mut_ptr().cast(), 1);
+                    if n >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                        break n;
+                    }
+                };
                 libc::close(pipe_r);
                 if n == 1 {
-                    // exec 失败:子进程 _exit(127),此处收尸并回传 errno(子进程已回收,
-                    // 调用方只见 Err,与 Command::spawn 失败的下游语义一致)
-                    let mut st = 0i32;
-                    let _ = libc::waitpid(pid, &mut st, 0);
+                    if let Some(table) = managed {
+                        table.lock().unwrap().finish_launch(child, true);
+                    } else {
+                        // 公开 fork_exec_* 无 daemon reaper，仍负责收取失败子进程。
+                        while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0
+                            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+                    }
                     return Err(io::Error::from_raw_os_error(b[0] as i32));
                 }
             }
-            Ok(pid as u32)
+            Ok(child)
         }
     }
 }

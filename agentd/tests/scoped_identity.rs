@@ -170,19 +170,24 @@ fn start_with_stderr(root: &Path, unavailable: bool, pin: &Path, stderr: Stdio) 
 }
 fn launch(root: &Path, sock: &Path, pin: &Path, stderr: Stdio) -> Process {
     Process(
-        Command::new(env!("CARGO_BIN_EXE_agentd"))
-            .env_clear()
-            .env("RONGOS_SOCK", sock)
-            .env("RONGOS_PROC_DIR", root.join("private/proc"))
-            .env("RONGOS_RUNTIME_STATE", root.join("private/runtime"))
-            .env("RONGOS_GATEWAY_SOCK", root.join("private/gateway"))
-            .env("RONGOS_CGROUP", "off")
-            .env("RONGOS_SCOPED_CONFIG", root.join("config"))
+        daemon_command(root, sock)
             .env("RONGOS_SCOPED_AUTHORITY_DIR", pin)
             .stderr(stderr)
             .spawn()
             .unwrap(),
     )
+}
+fn daemon_command(root: &Path, sock: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentd"));
+    command
+        .env_clear()
+        .env("RONGOS_SOCK", sock)
+        .env("RONGOS_PROC_DIR", root.join("private/proc"))
+        .env("RONGOS_RUNTIME_STATE", root.join("private/runtime"))
+        .env("RONGOS_GATEWAY_SOCK", root.join("private/gateway"))
+        .env("RONGOS_CGROUP", "off")
+        .env("RONGOS_SCOPED_CONFIG", root.join("config"));
+    command
 }
 fn start_at(root: &Path, sock: &Path, pin: &Path, stderr: Stdio) -> Process {
     let mut daemon = launch(root, sock, pin, stderr);
@@ -332,6 +337,46 @@ fn scoped_identity() {
         audit_max_bytes: 1048576,
     };
     fs::write(dir.join("config"), toml::to_string(&cfg).unwrap()).unwrap();
+    // Valid configuration protects templates even without a pin or usable authority.
+    let protected = dir.join("templates/probe");
+    fs::create_dir(&protected).unwrap();
+    fs::write(
+        protected.join("manifest.toml"),
+        "name='probe'\nentry='worker'\n",
+    )
+    .unwrap();
+    fs::write(protected.join("worker"), b"").unwrap();
+    let sock = dir.join("private/admin");
+    for pin in [None, Some(dir.join("pin"))] {
+        let mut command = daemon_command(dir, &sock);
+        if let Some(pin) = pin {
+            command.env("RONGOS_SCOPED_AUTHORITY_DIR", pin);
+        }
+        let _daemon = Process(command.stderr(Stdio::null()).spawn().unwrap());
+        until("management without authority", || {
+            UnixStream::connect(&sock).is_ok()
+        });
+        management_list(&sock);
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        abi::write_msg(
+            &mut stream,
+            &abi::Request::Spawn(abi::AgentSpec {
+                bundle_path: protected.to_str().unwrap().into(),
+                parent: 999,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            abi::read_msg(&mut stream).unwrap(),
+            abi::Response::Err {
+                code: abi::EINVAL,
+                ..
+            }
+        ));
+    }
+    eprintln!("A3.2b protected template rejected without pin or authority");
     drop(start(dir, true)); // no implicit provision
     let authority = Authority::provision(&cfg, &dir.join("pin"), 43000, &[]).unwrap();
     drop(start(dir, true)); // no implicit grants

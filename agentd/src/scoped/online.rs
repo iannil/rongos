@@ -1,9 +1,9 @@
-//! One Linux worker owns the scoped table and fds. No ordinary task state or RPCs.
+//! One Linux worker owns the socket fds and borrows the daemon’s scoped rows.
 use super::{
     authority::{Authority, Query},
     config::{directories, preflight, Config},
     identity::Grant,
-    owned::OwnedTable,
+    owned::ScopedView,
     transport::{send_packet, try_recv_packet, Connection, Listener},
     wire::{decode_request, encode_response, Request, Response},
 };
@@ -38,9 +38,20 @@ fn unavailable() {
     let _ = writeln!(io::stderr(), "agentd: scoped: listener unavailable");
 }
 
+pub(crate) struct Pending(Config, Option<PathBuf>);
+
+impl Pending {
+    pub(crate) fn template_dir(&self) -> &Path {
+        &self.0.template_dir
+    }
+}
+
 /// Resolve conflicts and bind management before any scoped publication. Even
 /// an unreadable config must not enable the legacy unconditional unlink.
-pub(crate) fn bind_management(sock: &Path, config: &Path) -> io::Result<(UnixListener, File)> {
+pub(crate) fn bind_management(
+    sock: &Path,
+    config: &Path,
+) -> io::Result<(UnixListener, File, Option<Pending>)> {
     // Clients use this exact pathname, not the shorter private fd path. Path
     // components alone would silently discard a trailing slash or dot.
     SocketAddr::from_pathname(sock)?;
@@ -87,15 +98,10 @@ pub(crate) fn bind_management(sock: &Path, config: &Path) -> io::Result<(UnixLis
     }
     let dir = open_dir(parent)?;
     check(&fd_path(&dir).read_link()?)?;
-    let bound = bind_owned(&dir, name, &private)?;
-    if let Some(cfg) = cfg {
-        if let Some(path) = pin {
-            start(cfg, path);
-        } else {
-            unavailable();
-        }
-    }
-    Ok(bound)
+    let (listener, lock) = bind_owned(&dir, name, &private)?;
+    // A valid template root remains reserved even if the listener cannot start.
+    let pending = cfg.map(|cfg| Pending(cfg, pin));
+    Ok((listener, lock, pending))
 }
 
 /// Resolve existing aliases before creating anything. Only normal, absent
@@ -181,11 +187,14 @@ fn bind_owned(dir: &File, name: &str, private: &str) -> io::Result<(UnixListener
     Ok((listener, lock))
 }
 
-fn start(cfg: Config, path: PathBuf) {
+pub(crate) fn start(Pending(cfg, path): Pending, table: ScopedView) {
+    let Some(path) = path else {
+        return unavailable();
+    };
     let worker = std::thread::Builder::new()
         .name("scoped".into())
         .spawn(move || {
-            if run(cfg, path).is_err() {
+            if run(cfg, path, table).is_err() {
                 unavailable();
             }
         });
@@ -194,9 +203,8 @@ fn start(cfg: Config, path: PathBuf) {
     }
 }
 
-fn run(cfg: Config, path: PathBuf) -> io::Result<()> {
+fn run(cfg: Config, path: PathBuf, table: ScopedView) -> io::Result<()> {
     let authority = Authority::open(&cfg, &path)?;
-    let table = OwnedTable::default();
     let (mut services, expected) = authority.with_current(|dir, grants| {
         let expected = grants.len();
         let services = grants
@@ -327,7 +335,7 @@ impl Client {
     fn pending(
         &self,
         authority: &Authority,
-        table: &OwnedTable,
+        table: &ScopedView,
         grant: &Grant,
         busy: bool,
     ) -> bool {
@@ -346,7 +354,7 @@ impl Client {
     fn respond(
         &self,
         authority: &Authority,
-        table: &OwnedTable,
+        table: &ScopedView,
         grant: &Grant,
         request: Request,
         busy: bool,
@@ -385,8 +393,12 @@ impl Client {
         // Once final verification starts, never turn its failure or a failed
         // send into a second attempt or an observable log error.
         let mut final_check = false;
+        let table = match table.read() {
+            Ok(guard) => guard,
+            Err(code) => return error(code),
+        };
         let result = authority.decide_and_send(
-            table,
+            &table,
             q,
             self.deadline,
             |g| {

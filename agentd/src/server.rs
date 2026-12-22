@@ -2,8 +2,8 @@
 
 use crate::{cgroup, manifest, procexport, state, table::{Agent, Table}};
 use abi::{read_msg, write_msg, Aid, AgentSpec, AgentState, ExitReason, ExitStatus, GatewayRequest, Request, Response};
-use std::collections::HashMap;
 use std::io::Result;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,10 +11,6 @@ use std::time::Duration;
 
 pub struct Ctx {
     pub table: Mutex<Table>,
-    /// 收尸对账:pid → (waitpid 原始 status, 预留)。
-    /// 子进程在 do_spawn 的 spawn→insert 窗口内退出时,reaper 在表里找不到它,
-    /// 状态暂存于此;do_spawn 入表后(同一次表锁内)取出并直接收尸。
-    pub pending_exits: Mutex<HashMap<u32, (i32, i32)>>,
     pub cv: Condvar,
     pub proc_dir: PathBuf,
     /// M6:运行时快照路径(崩溃重启 re-adopt 依据)
@@ -27,14 +23,22 @@ pub struct Ctx {
     pub audit: Option<crate::telemetry::AuditLogger>,
     /// M10:可选 per-agent stdout/stderr 日志目录(RONGOS_AGENT_LOG_DIR)
     pub agent_log_dir: Option<PathBuf>,
+    template_dir: Option<PathBuf>,
 }
 
-fn bind_management(sock: &Path) -> Result<(UnixListener, Option<std::fs::File>)> {
+struct Management {
+    listener: UnixListener,
+    _lock: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    scoped: Option<crate::scoped::online::Pending>,
+}
+
+fn bind_management(sock: &Path) -> Result<Management> {
     let config = std::env::var_os("RONGOS_SCOPED_CONFIG");
     if let Some(path) = &config {
         #[cfg(target_os = "linux")]
         return crate::scoped::online::bind_management(sock, Path::new(path))
-            .map(|(listener, lock)| (listener, Some(lock)));
+            .map(|(listener, lock, scoped)| Management { listener, _lock: Some(lock), scoped });
         #[cfg(not(target_os = "linux"))]
         if let Err(reason) = crate::scoped::config::preflight(Some(path)) {
             use std::io::Write;
@@ -51,11 +55,20 @@ fn bind_management(sock: &Path) -> Result<(UnixListener, Option<std::fs::File>)>
     // M10:允许非 root 托管 agent 连接 UDS(越权由 SO_PEERCRED 严格拦截)
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o666));
-    Ok((listener, None))
+    Ok(Management {
+        listener, _lock: None,
+        #[cfg(target_os = "linux")]
+        scoped: None,
+    })
+}
+
+fn ordinary_counts(ctx: &Ctx) -> crate::telemetry::StateCounts {
+    let t = ctx.table.lock().unwrap();
+    crate::telemetry::StateCounts::from_states(t.agents.values().map(|a| &a.state))
 }
 
 pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: Duration) -> Result<()> {
-    let (listener, _management_lock) = bind_management(sock)?;
+    let management = bind_management(sock)?;
     let runtime_path = crate::runtime::runtime_path_for(proc_dir);
     let metrics = Arc::new(crate::telemetry::AgentdMetrics::default());
     let agent_log_dir = std::env::var("RONGOS_AGENT_LOG_DIR")
@@ -64,7 +77,6 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         .map(PathBuf::from);
     let ctx = Arc::new(Ctx {
         table: Mutex::new(Table::new()),
-        pending_exits: Mutex::new(HashMap::new()),
         cv: Condvar::new(),
         proc_dir: proc_dir.to_path_buf(),
         runtime_path: runtime_path.clone(),
@@ -73,16 +85,17 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         metrics: metrics.clone(),
         audit: crate::telemetry::AuditLogger::from_env(),
         agent_log_dir,
+        #[cfg(target_os = "linux")]
+        template_dir: management.scoped.as_ref().map(|p| p.template_dir().to_owned()),
+        #[cfg(not(target_os = "linux"))]
+        template_dir: None,
     });
     if let Ok(addr) = std::env::var("RONGOS_METRICS_ADDR") {
         if !addr.is_empty() {
             let ctx_m = ctx.clone();
             crate::telemetry::spawn_http_server(
                 addr,
-                move || {
-                    let t = ctx_m.table.lock().unwrap();
-                    crate::telemetry::StateCounts::from_states(t.agents.values().map(|a| &a.state))
-                },
+                move || ordinary_counts(&ctx_m),
                 metrics,
             );
         }
@@ -93,16 +106,7 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         // 目录不可读:跳过重建(诚实降级,不崩 agentd;§10 单点语义不变)
         Err(_) => Vec::new(),
     };
-    // M3b:重建条目批量开户(Register 幂等,gateway 账本在盘时原样保护)
-    for (aid, e) in &scanned {
-        gw_notify(GatewayRequest::Register {
-            aid: *aid,
-            parent: e.parent,
-            declared: e.quota.tokens,
-            labels: e.labels.clone(),
-        });
-    }
-    ctx.table.lock().unwrap().adopt_suspended(scanned);
+    let adopted_deep = ctx.table.lock().unwrap().adopt_suspended(scanned);
 
     // M6:崩溃重启接管仍在运行的活体进程(runtime.json)
     let rt_snap = crate::runtime::load_runtime(&runtime_path);
@@ -116,22 +120,19 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     }
     // F4: 清扫重启前处于 Zombie 宽限期而未落入 runtime.json 的孤儿空 cgroup 目录
     if ctx.cgroup_enabled {
-        let keep_aids: std::collections::HashSet<abi::Aid> =
-            ctx.table.lock().unwrap().agents.keys().copied().collect();
+        let keep_aids = ctx.table.lock().unwrap().cgroup_keep_aids();
         let swept = cgroup::sweep_orphans(&keep_aids);
         if swept > 0 {
             eprintln!("agentd: swept {swept} orphan cgroup dir(s) on startup");
         }
     }
-    for (aid, parent, quota, labels) in &adopted_live {
-        gw_notify(GatewayRequest::Register {
-            aid: *aid,
-            parent: *parent,
-            declared: quota.tokens,
-            labels: labels.clone(),
-        });
-        if quota.wall_ms > 0 {
-            arm_wall_timer(&ctx, *aid, quota.wall_ms);
+    // 只为已接管的普通记录开户，DEEP 仍不启动 wall 定时器。
+    for (live, rows) in [(false, adopted_deep), (true, adopted_live)] {
+        for (aid, parent, quota, labels) in rows {
+            gw_notify(GatewayRequest::Register { aid, parent, declared: quota.tokens, labels });
+            if live && quota.wall_ms > 0 {
+                arm_wall_timer(&ctx, aid, quota.wall_ms);
+            }
         }
     }
 
@@ -140,7 +141,13 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     }
     let ctx2 = ctx.clone();
     std::thread::spawn(move || reaper_loop(ctx2));
-    for stream in listener.incoming() {
+    // 普通恢复、水位合并及清扫完成后，才允许受限端点发布。
+    #[cfg(target_os = "linux")]
+    if let Some(pending) = management.scoped {
+        let view = ctx.table.lock().unwrap().scoped_view();
+        crate::scoped::online::start(pending, view);
+    }
+    for stream in management.listener.incoming() {
         let Ok(stream) = stream else { continue };
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -171,6 +178,22 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
 }
 
 fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> Response {
+    // 在鉴权、父查找及文件访问之前分流。新增管理操作必须明确其目标。
+    let target = match &req {
+        Request::List => None,
+        Request::Spawn(spec) => Some(spec.parent),
+        Request::Info { aid } | Request::Logs { aid, .. } | Request::Wait { aid }
+        | Request::Suspend { aid, .. } | Request::Resume { aid } | Request::Kill { aid, .. }
+        | Request::Checkpoint { aid, .. } => Some(*aid),
+    };
+    if let Some(aid) = target.filter(|&aid| aid != 0 && ctx.table.lock().unwrap().is_scoped(aid)) {
+        let message = match req {
+            Request::Spawn(_) => format!("父 agent 不存在: {aid}"),
+            Request::Logs { .. } => format!("无此 agent 日志: {aid}"),
+            _ => format!("无此 agent: {aid}"),
+        };
+        return Response::Err { code: abi::ESRCH, message };
+    }
     let daemon_uid = crate::auth::self_uid();
     match req {
         Request::Spawn(spec) => do_spawn(ctx, spec),
@@ -197,7 +220,7 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 };
             };
             let path = dir.join(format!("{aid}.log"));
-            match read_log_tail(&path, tail_lines, MAX_LOG_READ_BYTES) {
+            match ordinary_log_tail(ctx, aid, &path, tail_lines) {
                 Ok(out) => Response::Logs(out),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     Response::Err { code: abi::ESRCH, message: format!("无此 agent 日志: {aid}") }
@@ -264,7 +287,7 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
             // DEEP 重建(spec §3.4):bundle → cgroup → fork_exec(+RONGOS_CHECKPOINT)→ 入表
             // M3b:不发 Register——gateway 账本盘上恢复 + Register 幂等,DEEP 链的余额接续不依赖重发
             let bundle = PathBuf::from(&e.bundle_path);
-            let (m, entry) = match manifest::load_bundle(&bundle) {
+            let (m, entry) = match manifest::load_ordinary(&bundle, ctx.template_dir.as_deref()) {
                 Ok(x) => x,
                 Err(msg) => {
                     // 失败回退:表条目原样保持 SUSPENDED(DEEP),checkpoint/entry 不删
@@ -275,6 +298,10 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
             let prepared_mounts = match crate::sandbox::prepare_ro_mounts(&e.ro_mounts, &sandbox) {
                 Ok(v) => v,
                 Err((code, msg)) => return Response::Err { code, message: msg },
+            };
+            let output = match ordinary_output(ctx, aid) {
+                Ok(output) => output,
+                Err(_) => return Response::Err { code: abi::EINVAL, message: "日志文件不可用".into() },
             };
             let cg = if ctx.cgroup_enabled {
                 match cgroup::create(aid, &e.quota) {
@@ -290,15 +317,16 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 ("RONGOS_SOCK", abi::sock_path()),
                 (abi::ENV_CHECKPOINT, cp_path.to_string_lossy().into_owned()),
             ];
-            let log_path = ctx.agent_log_dir.as_ref().map(|d| d.join(format!("{aid}.log")));
-            let pid = match crate::spawn::fork_exec_with_options(
-                &entry,
+            let child = match crate::spawn::fork_exec_named(
+                entry.exec_path(),
+                entry.argv0(),
                 &e.args,
                 &env,
                 cg.as_deref(),
                 &sandbox,
-                log_path.as_deref(),
+                output.as_ref().map(LogOutput::target),
                 &prepared_mounts,
+                Some(&ctx.table),
             ) {
                 Ok(p) => p,
                 Err(err) => {
@@ -308,6 +336,7 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                     return Response::Err { code: abi::EINVAL, message: format!("resume 启动失败: {err}") };
                 }
             };
+            drop(output);
             let resp: std::result::Result<Response, (u16, String)> = {
                 let mut t = ctx.table.lock().unwrap();
                 // 父复检先于 get_mut(同一锁段;两段借用不重叠则借用检查可通过)
@@ -319,11 +348,15 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 } else {
                     0
                 };
+                let pid = child.pid;
+                let early_exit = t.finish_launch(child, false);
                 match t.get_mut(aid) {
                     None => {
                         // 竞态防御:resume 期间条目被 wait 兜底回收(DEEP 无 Zombie 路径,理论不可达)。
                         // 杀多余进程 + 销毁 cgroup;entry 清理在锁外统一做(M-5)
-                        let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                        if early_exit.is_none() {
+                            let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                        }
                         if let Some(d) = &cg {
                             cgroup::destroy(d);
                         }
@@ -345,9 +378,8 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                                 // (镜像 do_spawn 的 now+wall_ms 形态;线程在锁外 Ok 臂重挂)
                                 a.wall_deadline = (e.quota.wall_ms > 0)
                                     .then(|| std::time::Instant::now() + Duration::from_millis(e.quota.wall_ms));
-                                // I-2:重建进程若在 fork_exec→入表窗口内已死,reaper 按 pid
-                                // 对不中(条目彼时 pid=None),尸体被暂存——镜像 do_spawn 对账
-                                if let Some((status, _)) = ctx.pending_exits.lock().unwrap().remove(&pid) {
+                                // 重建进程在入表前已退出时，只使用本次启动回执。
+                                if let Some(status) = early_exit {
                                     if state::transition(a.state, state::Event::Terminate).is_ok() {
                                         mark_zombie(a, status);
                                         t.reparent_children(aid);
@@ -358,7 +390,9 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                             Err(msg) => {
                                 // 竞态防御:重建期间状态被改(kill→Zombie)。杀多余进程,
                                 // 条目保持现状;entry 清理在锁外统一做(M-5)
-                                let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                                if early_exit.is_none() {
+                                    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                                }
                                 if let Some(d) = &cg {
                                     cgroup::destroy(d);
                                 }
@@ -474,7 +508,7 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
             // 锁内落定 DeepFreeze + 清 pid(spec §3.1 步 4;suspend_done 轮询的就是
             // 这一状态 + pid 已清)。窗口内状态被改(kill→Zombie)或条目被回收:
             // remove_entry(不留 entry 给非 DEEP 条目)+ Err,诚实失败。
-            let kill_pid = {
+            let deep_exit = {
                 let mut t = ctx.table.lock().unwrap();
                 match t.get_mut(aid) {
                     None => {
@@ -485,7 +519,14 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                     Some(a) => match state::transition(a.state, state::Event::DeepFreeze) {
                         Ok(next) => {
                             a.state = next;
-                            a.pid.take()
+                            let adopted = a.adopted;
+                            a.pid.take().and_then(|pid| {
+                                // 与 reaper 串行，先标记本次退出再发信号。接管的非子进程
+                                // 没有 waitpid 事件，不能为它留下等待回执。
+                                let receipt = (!adopted).then(|| t.expect_deep_exit(pid));
+                                let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                                receipt
+                            })
                         }
                         Err(e) => {
                             drop(t);
@@ -495,15 +536,9 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                     },
                 }
             };
-            if let Some(p) = kill_pid {
-                let _ = unsafe { libc::kill(p as i32, libc::SIGKILL) };
-                let mut st = 0i32;
-                let rc = unsafe { libc::waitpid(p as i32, &mut st, 0) };
-                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-                    // M-1:尸体已被 reaper 抢收并暂存 pending_exits——取出,
-                    // 防 pid 复用后旧退出状态串到未来同号进程
-                    ctx.pending_exits.lock().unwrap().remove(&p);
-                }
+            // 只等本次回执。即使 PID 已被复用，也不再按数字清理新进程的记录。
+            if let Some(receipt) = deep_exit {
+                let _ = receipt.recv();
             }
             publish(ctx);
             Response::Ok
@@ -556,7 +591,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
         return Response::Err { code: abi::EINVAL, message: msg };
     }
     // 1. 校验 bundle 与只读挂载(fail-fast,在分配 aid 与创建 cgroup 之前)
-    let (m, entry) = match manifest::load_bundle(Path::new(&spec.bundle_path)) {
+    let (m, entry) = match manifest::load_ordinary(Path::new(&spec.bundle_path), ctx.template_dir.as_deref()) {
         Ok(x) => x,
         Err(e) => return Response::Err { code: abi::EINVAL, message: e },
     };
@@ -577,9 +612,16 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
                 None => return Response::Err { code: abi::ESRCH, message: format!("父 agent 不存在: {}", spec.parent) },
             }
         };
-        (t.alloc_aid(), parent_quota)
+        let Some(aid) = t.alloc_aid() else {
+            return Response::Err { code: abi::EAGAIN, message: "aid 已耗尽".into() };
+        };
+        (aid, parent_quota)
     };
     let quota = manifest::resolve_spawn_quota(parent_quota.as_ref(), &m, &spec.quota, spec.inherit);
+    let output = match ordinary_output(ctx, aid) {
+        Ok(output) => output,
+        Err(_) => return Response::Err { code: abi::EINVAL, message: "日志文件不可用".into() },
+    };
     // M3b:先开户后 spawn(账户先于进程存在,消首调用竞速);同步短连接,
     // gateway 缺席即记账缺席(ENOENT 即返),LLM 世界诚实降级
     gw_notify(GatewayRequest::Register {
@@ -602,15 +644,16 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
         (abi::ENV_AID, aid.to_string()),
         ("RONGOS_SOCK", abi::sock_path()),
     ];
-    let log_path = ctx.agent_log_dir.as_ref().map(|d| d.join(format!("{aid}.log")));
-    let pid = match crate::spawn::fork_exec_with_options(
-        &entry,
+    let child = match crate::spawn::fork_exec_named(
+        entry.exec_path(),
+        entry.argv0(),
         &spec.args,
         &env,
         cg.as_deref(),
         &sandbox,
-        log_path.as_deref(),
+        output.as_ref().map(LogOutput::target),
         &prepared_mounts,
+        Some(&ctx.table),
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -620,6 +663,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             return Response::Err { code: abi::EINVAL, message: format!("启动入口失败: {e}") };
         }
     };
+    drop(output);
     // 5. 入表 + 对账(同一次表锁):子进程可能在 spawn→insert 窗口内已死并被 reaper 暂存
     {
         let mut t = ctx.table.lock().unwrap();
@@ -634,6 +678,8 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
                 _ => 0,
             }
         };
+        let pid = child.pid;
+        let early_exit = t.finish_launch(child, false);
         t.agents.insert(aid, Agent {
             aid,
             parent,
@@ -655,7 +701,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             labels: spec.labels,
             ro_mounts: spec.ro_mounts,
         });
-        if let Some((status, _)) = ctx.pending_exits.lock().unwrap().remove(&pid) {
+        if let Some(status) = early_exit {
             // 早退对账:按暂存 status 直接收尸(reaper 不会再见到该 pid)
             if let Some(a) = t.get_mut(aid) {
                 if state::transition(a.state, state::Event::Terminate).is_ok() {
@@ -829,41 +875,48 @@ fn arm_wall_timer(ctx: &Arc<Ctx>, aid: Aid, wall_ms: u64) {
     });
 }
 
+/// 仅接收 waitpid 实际回收的事件。返回值指示是否需在锁外发布普通快照。
+fn route_exit(t: &mut Table, pid: u32, status: i32) -> bool {
+    if t.record_scoped_exit(pid, status) {
+        return false;
+    }
+    if t.reap_ordinary_child(pid, status) {
+        return false;
+    }
+    let Some(a) = t.agents.values_mut().find(|a| a.pid == Some(pid)) else {
+        // 未登记子进程的退出不得留给下一次复用该 PID 的启动。
+        return false;
+    };
+    // DEEP 防御：只清 pid，保持挂起，不转 Zombie 或重新挂靠子任务。
+    if matches!(a.state, AgentState::Suspended { deep: true }) {
+        a.pid = None;
+        return true;
+    }
+    if state::transition(a.state, state::Event::Terminate).is_err() {
+        return false;
+    }
+    let victim = a.aid;
+    mark_zombie(a, status);
+    t.reparent_children(victim);
+    true
+}
+
 fn reaper_loop(ctx: Arc<Ctx>) {
     loop {
         std::thread::sleep(Duration::from_millis(20));
         loop {
+            // 非阻塞回收和归属判定不可分割，防止已回收的 PID 被另一事务绑定。
+            let mut t = ctx.table.lock().unwrap();
             let mut status = 0i32;
             let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
             if pid <= 0 {
                 break;
             }
-            let mut t = ctx.table.lock().unwrap();
-            let Some(a) = t.agents.values_mut().find(|a| a.pid == Some(pid as u32)) else {
-                // spawn→insert 窗口竞态:进程已死但还没入表,状态先暂存,
-                // do_spawn 入表时对账(否则退出状态永久丢失,agent 卡死 Running)
-                ctx.pending_exits.lock().unwrap().insert(pid as u32, (status, 0));
-                continue;
-            };
-            if matches!(a.state, AgentState::Suspended { deep: true }) {
-                // 深挂起防御(plan 事实 4 不变式):表条目仍登记该 pid 而尸体已到——
-                // 该态只清 pid,不转 Zombie 不 reparent(SUSPENDED 是活体)。
-                // 注(I-2 注释纠正):现行流程 pid 先于 SIGKILL 被 Checkpoint 臂取走、
-                // resume 重建的早退尸体走 pending_exits 暂存,正常到不了此分支;
-                // 这是防御性兜底,不是任何已知路径的必经点。
-                a.pid = None;
-                drop(t);
-                publish(&ctx);
-                continue;
-            }
-            if state::transition(a.state, state::Event::Terminate).is_err() {
-                continue; // 已 Zombie
-            }
-            let victim = a.aid;
-            mark_zombie(a, status);
-            t.reparent_children(victim); // 孤儿挂靠 init(spec §6)
+            let changed = route_exit(&mut t, pid as u32, status);
             drop(t);
-            publish(&ctx);
+            if changed {
+                publish(&ctx);
+            }
         }
         // M6:检测崩溃接管的进程(非本进程子进程,waitpid 收不到)是否已退出
         let mut adopted_died = false;
@@ -963,12 +1016,93 @@ fn publish(ctx: &Arc<Ctx>) {
 /// M10 加固:单次 `Request::Logs` 尾部读取上限(1 MiB,远低于 abi::MAX_FRAME_BYTES=16 MiB)
 const MAX_LOG_READ_BYTES: usize = 1024 * 1024;
 
+// 父进程只在准备至 fork 期间持有文件。任何失败返回都会撤销在途身份。
+struct LogOutput<'a> {
+    file: std::fs::File,
+    pending: &'a Mutex<Table>,
+}
+
+impl LogOutput<'_> {
+    fn target(&self) -> crate::spawn::LogTarget<'_> {
+        crate::spawn::LogTarget::Pinned(&self.file)
+    }
+}
+
+impl Drop for LogOutput<'_> {
+    fn drop(&mut self) {
+        // fork 成功时登记已转给子进程，父进程只撤回尚未交接的 fd。
+        self.pending.lock().unwrap().cancel_output(self.file.as_raw_fd());
+    }
+}
+
+fn ordinary_output(ctx: &Ctx, aid: Aid) -> Result<Option<LogOutput<'_>>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Some(dir) = &ctx.agent_log_dir else { return Ok(None) };
+    // 首次受限登记可能发生在准备与 fork 之间，不能根据当前预留数跳过固定。
+    if std::fs::create_dir_all(dir).is_err() {
+        return Ok(None);
+    }
+    let path = dir.join(format!("{aid}.log"));
+    let file = match std::fs::File::options().create(true).append(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+        Ok(file) => file,
+        Err(e) => {
+            // 这里只可据元数据拒绝已知冲突，不得重新打开或传递这个路径。
+            if let Ok(meta) = path.metadata() {
+                if !ctx.table.lock().unwrap().ordinary_log(aid, (meta.dev(), meta.ino())) {
+                    return Err(e);
+                }
+            }
+            return Ok(None);
+        }
+    };
+    let Ok(meta) = file.metadata() else { return Ok(None) };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if !ctx.table.lock().unwrap().prepare_output(aid, file.as_raw_fd(), (meta.dev(), meta.ino())) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(Some(LogOutput { file, pending: &ctx.table }))
+}
+
+fn ordinary_log_tail(ctx: &Ctx, aid: Aid, path: &Path, lines: usize) -> Result<String> {
+    use std::io::ErrorKind::NotFound;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                NotFound.into()
+            } else {
+                e
+            }
+        })?;
+    let meta = file.metadata()?;
+    let allowed = || {
+        ctx.table
+            .lock()
+            .unwrap()
+            .ordinary_log(aid, (meta.dev(), meta.ino()))
+    };
+    if !meta.is_file() || !allowed() {
+        return Err(NotFound.into());
+    }
+    // 只读同一描述符，读期间若发生预留或登记，丢弃结果。
+    let text = read_log_tail(&file, lines, MAX_LOG_READ_BYTES)?;
+    if !allowed() {
+        return Err(NotFound.into());
+    }
+    Ok(text)
+}
+
 /// 仅读取日志文件尾部至多 `max_bytes` 字节再截取末 `tail_lines` 行(0 默认 100 行),
 /// 防止超大日志把 agentd 撑爆或超出 UDS 帧上限;非 UTF-8 字节做 lossy 转换。
-fn read_log_tail(path: &Path, tail_lines: usize, max_bytes: usize) -> std::io::Result<String> {
+fn read_log_tail(mut f: &std::fs::File, tail_lines: usize, max_bytes: usize) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     let max_u64 = max_bytes as u64;
     let truncated = len > max_u64;
@@ -999,8 +1133,36 @@ fn read_log_tail(path: &Path, tail_lines: usize, max_bytes: usize) -> std::io::R
 }
 
 #[cfg(test)]
+mod legacy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_aid_rejects_ordinary_spawn() {
+        let dir = std::env::temp_dir().join(format!("rongos-exhausted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.toml"), "name = 'test'\nentry = 'file'\n").unwrap();
+        std::fs::write(dir.join("file"), b"").unwrap();
+        let mut table = Table::new();
+        table.adopt_live(crate::runtime::RuntimeSnapshot {
+            next_aid: Aid::MAX, entries: vec![],
+        }, |_| false);
+        let ctx = Arc::new(Ctx {
+            table: Mutex::new(table), cv: Condvar::new(),
+            proc_dir: dir.join("proc"), runtime_path: dir.join("runtime.json"),
+            cgroup_enabled: false, suspend_timeout: Duration::ZERO, metrics: Arc::default(),
+            audit: None, agent_log_dir: None, template_dir: None,
+        });
+        let response = do_spawn(&ctx, AgentSpec {
+            bundle_path: dir.to_string_lossy().into_owned(), parent: 0, quota: abi::Quota::default(),
+            inherit: false, priority: 0, args: vec![], labels: Default::default(), ro_mounts: vec![],
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(matches!(response, Response::Err { code: abi::EAGAIN, .. }));
+        assert!(ctx.table.lock().unwrap().snapshot().is_empty());
+    }
 
     #[test]
     fn read_log_tail_bounds_large_files_and_handles_non_utf8() {
@@ -1016,10 +1178,10 @@ mod tests {
         }
         std::fs::write(&p, &content).unwrap();
 
-        let tail2 = read_log_tail(&p, 2, 120).unwrap();
+        let tail2 = read_log_tail(&std::fs::File::open(&p).unwrap(), 2, 120).unwrap();
         assert_eq!(tail2, "line-49-payload\nline-50-payload\n");
 
-        let tail_all_window = read_log_tail(&p, 100, 120).unwrap();
+        let tail_all_window = read_log_tail(&std::fs::File::open(&p).unwrap(), 100, 120).unwrap();
         assert!(tail_all_window.len() <= 120);
         assert!(tail_all_window.ends_with("line-50-payload\n"));
         assert!(tail_all_window.lines().all(|l| l.starts_with("line-")), "不应出现截断半行: {tail_all_window:?}");
@@ -1027,16 +1189,16 @@ mod tests {
         // 非 UTF-8 字节不得报错
         let bin = dir.join("2.log");
         std::fs::write(&bin, b"ok\n\xff\xfe-bad\nlast\n").unwrap();
-        let out = read_log_tail(&bin, 2, 1024).unwrap();
+        let out = read_log_tail(&std::fs::File::open(&bin).unwrap(), 2, 1024).unwrap();
         assert!(out.ends_with("last\n"));
         assert_eq!(out.lines().count(), 2);
 
         // 实时流式未换行尾部不得伪造 '\n'(防 agsh 增量跟随丢字)
         let partial = dir.join("3.log");
         std::fs::write(&partial, b"Hel").unwrap();
-        assert_eq!(read_log_tail(&partial, 100, 1024).unwrap(), "Hel");
+        assert_eq!(read_log_tail(&std::fs::File::open(&partial).unwrap(), 100, 1024).unwrap(), "Hel");
         std::fs::write(&partial, b"Hello\n").unwrap();
-        assert_eq!(read_log_tail(&partial, 100, 1024).unwrap(), "Hello\n");
+        assert_eq!(read_log_tail(&std::fs::File::open(&partial).unwrap(), 100, 1024).unwrap(), "Hello\n");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

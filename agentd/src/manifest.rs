@@ -86,40 +86,177 @@ pub fn resolve_spawn_quota(parent: Option<&Quota>, m: &Manifest, requested: &Quo
     q
 }
 
-/// 读取并校验 bundle:返回 (manifest, 入口 canonical 路径)。
-///
-/// containment(v0.1 加固,终审 triage #14):entry 不得逃逸 bundle——
-/// ① 拒绝绝对路径与含 ".." 的组件;② symlink 经 canonicalize 解析后仍须落在 bundle 根内。
-/// 返回 canonical 路径供 exec,消除路径形态歧义。入口 fd 持至 exec(M2 fork+execveat)
-/// 已收 open→exec 窗口;残余为校验→打开之间的 bundle swap 窗口,单用户 v0 接受
-/// (m1 计划附录 B)。
+/// 兼容原有只检查 bundle 的调用方。管理启动须持有 CheckedEntry 到 fork 返回。
 pub fn load_bundle(bundle: &Path) -> Result<(Manifest, PathBuf), String> {
-    let text = std::fs::read_to_string(bundle.join("manifest.toml"))
+    load_ordinary(bundle, None).map(|(m, entry)| (m, entry.canonical))
+}
+
+const DEFAULT_TEMPLATES: &str = "/etc/rongos/scoped/templates";
+const PROTECTED: &str = "受限模板不可用于普通任务";
+
+pub(crate) struct CheckedEntry {
+    canonical: PathBuf,
+    #[cfg(target_os = "linux")]
+    pinned: Option<(PathBuf, std::fs::File)>,
+}
+
+impl CheckedEntry {
+    pub(crate) fn argv0(&self) -> &Path {
+        &self.canonical
+    }
+
+    pub(crate) fn exec_path(&self) -> &Path {
+        #[cfg(target_os = "linux")]
+        if let Some((path, _)) = &self.pinned {
+            return path;
+        }
+        &self.canonical
+    }
+}
+
+// A1 保证模板树由管理方独占、稳定，不向外指向可变构件。只在候选有多个
+// 链接时核对树中 inode，避免拒绝与模板无关的普通硬链接。遍历不跟随软链接。
+fn contains_file(root: &Path, id: (u64, u64)) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    for item in std::fs::read_dir(root)? {
+        let item = item?;
+        let meta = item.metadata()?;
+        if (meta.dev(), meta.ino()) == id || (meta.is_dir() && contains_file(&item.path(), id)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn open_ordinary(path: &Path, roots: &[PathBuf]) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("打开 bundle 文件失败: {e}"))?;
+    let meta = file.metadata().map_err(|_| PROTECTED)?;
+    if !meta.is_file() {
+        return Err("bundle 文件类型非法".into());
+    }
+    if roots.is_empty() {
+        return Ok(file);
+    }
+    // 校验实际打开的对象，不能用先前解析的字符串证明中间目录未被替换。
+    #[cfg(target_os = "linux")]
+    let actual = fd_path(&file).read_link().map_err(|_| PROTECTED)?;
+    #[cfg(not(target_os = "linux"))]
+    let actual = path.canonicalize().map_err(|_| PROTECTED)?;
+    if actual != path
+        || roots.iter().any(|root| {
+            actual.starts_with(root)
+                || (meta.nlink() > 1
+                    && contains_file(root, (meta.dev(), meta.ino())).unwrap_or(true))
+        })
+    {
+        return Err(PROTECTED.into());
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn fd_path(file: &std::fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+pub(crate) fn load_ordinary(
+    bundle: &Path,
+    template_dir: Option<&Path>,
+) -> Result<(Manifest, CheckedEntry), String> {
+    load_with_default(bundle, template_dir, Path::new(DEFAULT_TEMPLATES))
+}
+
+pub(crate) fn load_with_default(
+    bundle: &Path,
+    template_dir: Option<&Path>,
+    default: &Path,
+) -> Result<(Manifest, CheckedEntry), String> {
+    use std::io::Read;
+    let mut roots = Vec::new();
+    let resolved = default.canonicalize();
+    #[cfg(target_os = "linux")]
+    let pin_default = !matches!(&resolved, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    match resolved {
+        Ok(path) => roots.push(path),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => (),
+        // 可选根解析受阻时仍检查保留路径。多链接文件若无法核实 inode 则拒绝。
+        // 已预检的自定义根始终独立解析，失败不能降级。
+        Err(_) => roots.push(default.to_path_buf()),
+    }
+    if let Some(dir) = template_dir {
+        roots.push(dir.canonicalize().map_err(|_| PROTECTED)?);
+    }
+    let root = bundle
+        .canonicalize()
+        .map_err(|e| format!("bundle 根解析失败: {e}"))?;
+    if roots.iter().any(|dir| root.starts_with(dir)) {
+        return Err(PROTECTED.into());
+    }
+    let path = root
+        .join("manifest.toml")
+        .canonicalize()
+        .map_err(|e| format!("读取 manifest 失败: {e}"))?;
+    let mut text = String::new();
+    open_ordinary(&path, &roots)?
+        .read_to_string(&mut text)
         .map_err(|e| format!("读取 manifest 失败: {e}"))?;
     let m: Manifest = toml::from_str(&text).map_err(|e| format!("manifest 非法: {e}"))?;
     if Path::new(&m.entry).is_absolute() || m.entry.split('/').any(|c| c == "..") {
         return Err(format!("entry 逃逸 bundle: {}", m.entry));
     }
-    let root = bundle.canonicalize().map_err(|e| format!("bundle 根解析失败: {e}"))?;
-    let entry = bundle.join(&m.entry);
+    let entry = root.join(&m.entry);
     if !entry.is_file() {
         return Err(format!("入口不存在: {}", entry.display()));
     }
-    let entry = entry.canonicalize().map_err(|e| format!("入口解析失败: {e}"))?;
-    if !entry.starts_with(&root) {
-        return Err(format!("entry 解析后越出 bundle: {} -> {}", m.entry, entry.display()));
+    let entry = entry
+        .canonicalize()
+        .map_err(|e| format!("入口解析失败: {e}"))?;
+    if roots.iter().any(|dir| entry.starts_with(dir)) {
+        return Err(PROTECTED.into());
     }
+    if !entry.starts_with(&root) {
+        return Err(format!(
+            "entry 解析后越出 bundle: {} -> {}",
+            m.entry,
+            entry.display()
+        ));
+    }
+    let mut file = open_ordinary(&entry, &roots)?;
     // M7:bundle 完整性校验——manifest 声明 entry_sha256 或开启 RONGOS_REQUIRE_BUNDLE_DIGEST=1 时强制校验
-    let require_digest = std::env::var("RONGOS_REQUIRE_BUNDLE_DIGEST").ok().as_deref() == Some("1");
+    let require_digest = std::env::var("RONGOS_REQUIRE_BUNDLE_DIGEST")
+        .ok()
+        .as_deref()
+        == Some("1");
     if let Some(expected) = &m.entry_sha256 {
-        let actual = sha256_file(&entry)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| format!("读取入口计算摘要失败: {e}"))?;
+        let actual = sha256_hex(&bytes);
         if !actual.eq_ignore_ascii_case(expected.trim()) {
-            return Err(format!("bundle 完整性校验失败: 期望 {expected}, 实际 {actual}"));
+            return Err(format!(
+                "bundle 完整性校验失败: 期望 {expected}, 实际 {actual}"
+            ));
         }
     } else if require_digest {
         return Err("策略要求 manifest 必须声明 entry_sha256".into());
     }
-    Ok((m, entry))
+    // 有受限根时，Linux spawn 只重新打开已核验的 fd，canonical 仅用于 argv[0]。
+    #[cfg(target_os = "linux")]
+    let pinned = (pin_default || template_dir.is_some()).then(|| (fd_path(&file), file));
+    Ok((
+        m,
+        CheckedEntry {
+            canonical: entry,
+            #[cfg(target_os = "linux")]
+            pinned,
+        },
+    ))
 }
 
 /// 纯 Rust SHA-256(零外部 crate,离线 musl 静态友好)
