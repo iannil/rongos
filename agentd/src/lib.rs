@@ -9,6 +9,7 @@ pub mod manifest;
 pub mod procexport;
 pub mod runtime;
 pub mod sandbox;
+pub mod scoped;
 pub mod spawn;
 pub mod state;
 pub mod table;
