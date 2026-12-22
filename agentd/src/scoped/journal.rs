@@ -6,8 +6,8 @@ use super::{
     config::private_directory,
     identity::{Grant, ProcessIdentity},
     store::{probe_instance, Writer},
-    template::Plan,
-    wire::{Limits, Request, TaskRef},
+    template::{Approval, Plan},
+    wire::{self, Limits, Request, Response, TaskRef},
 };
 use crate::auth::PeerCred;
 use serde::Serialize;
@@ -16,11 +16,45 @@ use std::{
     io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid probe transaction")
+}
+
+/// Bind the validated, length-prefixed canonical request to the entire approval.
+/// An exhaustive pattern keeps new approval fields from silently going unhashed.
+pub(in crate::scoped) fn fingerprint(request: &Request, approval: &Approval) -> io::Result<String> {
+    if !matches!(request, Request::Spawn { .. }) {
+        return Err(invalid());
+    }
+    let mut bytes = wire::encode_request(request).map_err(|_| invalid())?;
+    let Approval {
+        principal,
+        scope,
+        epoch,
+        template_id,
+        workspace_id,
+        manifest_sha256,
+        worker_uid,
+        worker_gid,
+    } = approval;
+    serde_json::to_writer(
+        &mut bytes,
+        &(
+            principal,
+            scope,
+            epoch,
+            template_id,
+            workspace_id,
+            manifest_sha256,
+            worker_uid,
+            worker_gid,
+        ),
+    )?;
+    Ok(abi::sha256::sha256_hex(&bytes))
 }
 
 /// All fields come from the trusted parent. Keep the original deadline and
@@ -51,7 +85,18 @@ pub(super) enum Phase {
     Bound,
     Launching,
     Started,
+    Failed,
+    Exited,
 }
+
+/// Present only after the parent confirms cleanup. Status is the raw waitpid value.
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+enum Cleanup {
+    NoFork,
+    Reaped { status: i32 },
+}
+
 type CreateKey = (String, u64, String);
 
 #[derive(Serialize)]
@@ -88,6 +133,8 @@ pub(super) struct CreateRecord {
     grant_boot_deadline_ms: u64,
     log_id: (u64, u64),
     child: Option<Child>,
+    response: Option<Response>,
+    cleanup: Option<Cleanup>,
     phase: Phase,
     audit: Vec<Audit>,
 }
@@ -108,7 +155,9 @@ impl CreateRecord {
             (Phase::Prepared, Phase::Prepared) if self.audit.is_empty() => {}
             (Phase::Prepared, Phase::Bound)
             | (Phase::Bound, Phase::Launching)
-            | (Phase::Launching, Phase::Started) => {}
+            | (Phase::Launching, Phase::Started)
+            | (Phase::Prepared | Phase::Bound, Phase::Failed)
+            | (Phase::Started, Phase::Exited) => {}
             _ => return Err(invalid()),
         }
         let time_ms = u64::try_from(
@@ -203,7 +252,7 @@ impl Journal {
 }
 
 struct Active {
-    probe: Probe,
+    probe: Arc<Probe>,
     record: CreateRecord,
     journal: Journal,
     deadline: Instant,
@@ -212,11 +261,31 @@ struct Active {
 pub(crate) struct Transaction(Option<Active>);
 pub(crate) struct Released(Active);
 
+/// A result holds the journal lock, never the authority to release a child.
+pub(in crate::scoped) struct Saved(Option<(CreateRecord, Journal)>);
+
+impl Active {
+    fn save_result(mut self, response: Response) -> io::Result<Saved> {
+        self.record.response = Some(response);
+        self.journal.save(&self.record)?;
+        Ok(Saved(Some((self.record, self.journal))))
+    }
+}
+
 impl Probe {
-    /// Verify the same real service by pidfd before and after the commit. The
-    /// caller may only create resources and fork after successful return.
+    #[cfg(test)]
     pub(crate) fn prepare(
         self,
+        input: Input<'_>,
+        verify: impl FnMut(&Grant) -> io::Result<()>,
+    ) -> io::Result<Transaction> {
+        Arc::new(self).prepare_shared(input, verify)
+    }
+
+    /// Verify the same real service by pidfd before and after the commit. The
+    /// caller may only create resources and fork after successful return.
+    pub(in crate::scoped) fn prepare_shared(
+        self: &Arc<Self>,
         input: Input<'_>,
         verify: impl FnMut(&Grant) -> io::Result<()>,
     ) -> io::Result<Transaction> {
@@ -226,11 +295,10 @@ impl Probe {
         }
         let p = input.plan;
         let a = &p.approval;
-        let normalized = serde_json::to_vec(&(input.request, &a.manifest_sha256))?;
         let mut record = CreateRecord {
-            format: 1,
+            format: 2,
             key: (g.principal.clone(), g.epoch, p.request_id.clone()),
-            input_sha256: abi::sha256::sha256_hex(&normalized),
+            input_sha256: fingerprint(input.request, a)?,
             grant_sha256: g.digest()?,
             uid: g.uid,
             scope: g.scope.clone(),
@@ -252,6 +320,8 @@ impl Probe {
             grant_boot_deadline_ms: p.grant_boot_deadline_ms,
             log_id: log_id(input.log)?,
             child: None,
+            response: None,
+            cleanup: None,
             phase: Phase::Prepared,
             audit: vec![],
         };
@@ -259,7 +329,7 @@ impl Probe {
         let mut journal = Journal::fresh(input.dir, input.log)?;
         self.authorized(&record, input.deadline, verify, &mut journal, || Ok(()))?;
         Ok(Transaction(Some(Active {
-            probe: self,
+            probe: Arc::clone(self),
             record,
             journal,
             deadline: input.deadline,
@@ -296,6 +366,29 @@ impl Transaction {
         Ok(())
     }
 
+    /// The parent must first prove cleanup and either no fork or a reaped
+    /// pre-exec refusal. Any bind error or release attempt consumed this handle.
+    pub(in crate::scoped) fn failed(self, code: u16, status: Option<i32>) -> io::Result<Saved> {
+        let mut t = self.0.ok_or_else(invalid)?;
+        if code != abi::EIO {
+            return Err(invalid());
+        }
+        let cleanup = match status {
+            None if t.record.phase == Phase::Prepared => Cleanup::NoFork,
+            // Exact Linux waitpid encoding of _exit(125) in launch::child.
+            Some(status) if status == 125 << 8 => Cleanup::Reaped { status },
+            _ => return Err(invalid()),
+        };
+        t.record.advance(Phase::Failed)?;
+        t.record.cleanup = Some(cleanup);
+        let request_id = t.record.key.2.clone();
+        t.save_result(Response::Error {
+            version: 1,
+            request_id,
+            code,
+        })
+    }
+
     /// Recheck the real peer, child, pinned inputs, membership and isolation on
     /// both sides of Launching. Send exactly one nonblocking barrier signal.
     pub(crate) fn release(
@@ -318,20 +411,63 @@ impl Transaction {
 }
 
 impl Released {
-    /// Outside the authority lock. Only the trusted parent's dedicated post-exec
-    /// ready receiver may attest the instance. EOF and timeout are errors.
+    #[cfg(test)]
     pub(crate) fn confirm(
         self,
         receive: impl FnOnce() -> io::Result<(TaskRef, Child)>,
     ) -> io::Result<TaskRef> {
+        match self.confirm_saved(receive)?.response()? {
+            Response::Spawned { task, .. } => Ok(task),
+            _ => Err(invalid()),
+        }
+    }
+
+    /// Outside the authority lock. Only the trusted parent's dedicated post-exec
+    /// ready receiver may attest the instance. EOF and timeout are errors.
+    pub(in crate::scoped) fn confirm_saved(
+        self,
+        receive: impl FnOnce() -> io::Result<(TaskRef, Child)>,
+    ) -> io::Result<Saved> {
         let mut t = self.0;
         let (task, child) = receive()?;
         if task != t.record.task || Some(&child) != t.record.child.as_ref() {
             return Err(invalid());
         }
         t.record.advance(Phase::Started)?;
-        t.journal.save(&t.record)?;
-        Ok(task)
+        let request_id = t.record.key.2.clone();
+        t.save_result(Response::Spawned {
+            version: 1,
+            request_id,
+            task,
+        })
+    }
+}
+
+impl Saved {
+    /// Only after the parent consumes the matching reaper event and cleans up.
+    /// Take first: even a late sync failure permanently fences this result.
+    pub(in crate::scoped) fn exited(&mut self, status: i32) -> io::Result<()> {
+        let (mut record, mut journal) = self.0.take().ok_or_else(invalid)?;
+        // Linux waitpid: exit code in the high byte, or signal and core bit
+        // in the low byte. Reject stops, continuations and malformed values.
+        let normal = u16::try_from(status).is_ok() && status & 0xff == 0;
+        let signaled = u8::try_from(status).is_ok()
+            && (1..=libc::SIGRTMAX()).contains(&libc::WTERMSIG(status));
+        if !normal && !signaled {
+            return Err(invalid());
+        }
+        record.advance(Phase::Exited)?;
+        record.cleanup = Some(Cleanup::Reaped { status });
+        journal.save(&record)?;
+        self.0 = Some((record, journal));
+        Ok(())
+    }
+
+    /// Caller separately reauthorizes the current request before reading.
+    pub(in crate::scoped) fn response(&self) -> io::Result<Response> {
+        let (record, journal) = self.0.as_ref().ok_or_else(invalid)?;
+        journal.check(record)?;
+        record.response.clone().ok_or_else(invalid)
     }
 }
 

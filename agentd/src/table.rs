@@ -445,14 +445,22 @@ impl Table {
 // 仅供系统侧创建事务接入，不对旧 RPC 或在线受限请求开放。
 #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code, reason = "仅 Linux 支持离线创建"))]
 impl Table {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn reserve_probe(&mut self, instance: &str, log: (u64, u64)) -> Result<TaskRef, u16> {
         if self.log_writers.values().any(|v| *v == log) || self.scoped.owns_log(log) {
             return Err(abi::EINVAL);
         }
-        let task = self.reserve_scoped(instance)?;
-        self.scoped.reserve_log(log)?;
-        Ok(task)
+        self.reserve_with_log(instance, Some(log))
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn publish_probe(&mut self, row: OwnedTask, pid: u32) -> Result<(), u16> {
+        self.scoped.publish_probe(row, pid)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn finish_probe(&mut self, task: &TaskRef, pid: u32) -> Result<(), u16> {
+        self.scoped.finish_probe(task, pid)
     }
 
     /// Only after a fresh fork fails to bind, before releasing the reaper lock.
@@ -461,13 +469,18 @@ impl Table {
         self.scoped.reject_child(pid)
     }
 
+    #[cfg_attr(not(test), allow(dead_code, reason = "非探针任务的独立登记接口"))]
     pub(crate) fn reserve_scoped(&mut self, instance: &str) -> Result<TaskRef, u16> {
+        self.reserve_with_log(instance, None)
+    }
+
+    fn reserve_with_log(&mut self, instance: &str, log: Option<(u64, u64)>) -> Result<TaskRef, u16> {
         if !self.scoped.available(instance) {
             return Err(abi::EINVAL);
         }
         let aid = self.alloc_aid().ok_or(abi::EAGAIN)?;
         let task = TaskRef { aid, instance_id: instance.into() };
-        self.scoped.reserve(&task);
+        self.scoped.reserve(&task, log);
         Ok(task)
     }
 
@@ -485,7 +498,7 @@ impl Table {
         self.scoped.take_exit(task, pid)
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "离线探针不发布任务"))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "非探针任务的独立登记接口"))]
     pub(crate) fn register_scoped(&mut self, row: OwnedTask) -> Result<(), u16> {
         let conflict = row.log_id().is_some_and(|id| self.log_writers.values().any(|v| *v == id));
         self.scoped.register(row, conflict)

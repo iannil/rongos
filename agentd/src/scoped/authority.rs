@@ -7,6 +7,8 @@
 //! The launcher owns the unit/cgroup mapping and supplies real process records.
 //! The pinned Store is the sole source of these records, including on restart.
 #[cfg(test)]
+mod replay_tests;
+#[cfg(test)]
 mod tests;
 
 use super::{
@@ -224,6 +226,24 @@ impl Locked {
         h.boot_floor = now.boot;
         h.publish(&self.writer)?;
         result
+    }
+
+    // Recheck both durable records and directory identities after handoff.
+    // Keep the Store writer alongside the authority lock through delivery.
+    fn recheck(&self, authority: &Authority) -> io::Result<Writer> {
+        let cfg = &authority.config;
+        let path = &authority.path;
+        let files = directories(cfg, path).map_err(|_| invalid())?;
+        let ids = directory_ids(&files)?;
+        let binding = digest(&("authority-v1", cfg, path, ids, self.writer.lock_id()?))?;
+        let state = Writer::acquire(self.state.try_clone()?, 0, false)?;
+        if binding != self.history.settings.binding
+            || self.writer.read()? != self.history.bytes()?
+            || abi::sha256::sha256_hex(&state.read()?) != self.history.pin.digest
+        {
+            return Err(invalid());
+        }
+        Ok(state)
     }
 }
 
@@ -538,6 +558,176 @@ impl Authority {
 }
 
 impl Probe {
+    pub(in crate::scoped) fn approval(&self) -> &Approval {
+        &self.approval
+    }
+
+    pub(in crate::scoped) fn grant(&self) -> &Grant {
+        &self.grant
+    }
+
+    pub(in crate::scoped) fn roots(&self) -> (&Config, &Path) {
+        (&self.authority.config, &self.authority.path)
+    }
+
+    fn live(&self, h: &History, now: Clock, floor: Clock, deadline: Instant) -> bool {
+        (unsafe { libc::geteuid() }) == 0
+            && Instant::now() < deadline
+            && now.wall >= floor.wall
+            && now.boot >= floor.boot
+            && now.wall < self.grant.expires_ms
+            && now.boot < self.end
+            && h.deadlines.get(&self.grant.epoch) == Some(&self.end)
+    }
+
+    fn approved(&self, store: &mut Store, h: &History, now: Clock) -> io::Result<bool> {
+        let g = self.grant();
+        Ok(
+            h.settings.probe.as_ref() == Some(&approval_digest(g, self.approval())?)
+                && store
+                    .grants(now.wall)?
+                    .iter()
+                    .any(|current| **current == **g),
+        )
+    }
+
+    /// Call separately for lookup and nonblocking delivery. Never launch or do
+    /// table or journal I/O in the callback, which holds the revoke lock.
+    pub(in crate::scoped) fn with_spawn<T>(
+        &self,
+        peer: &ProcessIdentity,
+        cred: PeerCred,
+        request: &Request,
+        deadline: Instant,
+        action: impl FnOnce() -> T,
+    ) -> Result<T, u16> {
+        use super::transport::process::Instance;
+        let mut pinned = None;
+        let verify = || {
+            if pinned.is_none() {
+                pinned = Some(Instance::open(self.grant())?);
+            }
+            let instance = pinned.as_ref().ok_or_else(invalid)?;
+            instance.verify()?;
+            Ok(instance.cred)
+        };
+        self.with_spawn_verified(peer, cred, request, deadline, verify, action)
+    }
+
+    fn with_spawn_verified<T>(
+        &self,
+        peer: &ProcessIdentity,
+        cred: PeerCred,
+        request: &Request,
+        deadline: Instant,
+        mut verify: impl FnMut() -> io::Result<PeerCred>,
+        action: impl FnOnce() -> T,
+    ) -> Result<T, u16> {
+        let Request::Spawn {
+            request_id,
+            template_id,
+            ..
+        } = request
+        else {
+            return Err(abi::EINVAL);
+        };
+        super::wire::encode_request(request).map_err(|_| abi::EINVAL)?;
+        let storage = |e: io::Error| match e.kind() {
+            io::ErrorKind::WouldBlock => abi::EAGAIN,
+            _ => abi::EIO,
+        };
+        let g = self.grant();
+        let q = Decision {
+            request_id,
+            principal: &g.principal,
+            expected_epoch: g.epoch,
+            peer,
+            uid: cred.uid,
+            action: "spawn",
+            template_id: Some(template_id),
+            target: None,
+        };
+        let start = Clock::read().map_err(storage)?;
+        let mut locked = self.authority.lock().map_err(storage)?;
+        let floor = locked
+            .update(|store, h, now| {
+                let check = if self.live(h, now, start, deadline)
+                    && self.approved(store, h, now)?
+                    && verify().ok() == Some(cred)
+                {
+                    let ctx = template::Context {
+                        grant: g,
+                        peer,
+                        cred,
+                        revoked_through: 0,
+                        now_ms: now.wall,
+                        boot_ms: now.boot,
+                        grant_boot_deadline_ms: self.end,
+                    };
+                    // Validate input bounds without imposing the original task's
+                    // run deadline on a retry of an already saved result.
+                    template::preflight(&ctx, self.approval(), request, &self.manifest).map_err(
+                        |error| match error {
+                            template::Error::Denied => abi::EPERM,
+                            template::Error::InvalidRequest => abi::EINVAL,
+                            template::Error::InvalidManifest | template::Error::Overflow => {
+                                abi::EIO
+                            }
+                        },
+                    )
+                } else {
+                    Err(abi::EPERM)
+                };
+                let eligible = check.is_ok() && Instant::now() < deadline;
+                Ok(if store.decide_if(q, Some(now.wall), eligible)? {
+                    Ok(now)
+                } else {
+                    Err(check.err().unwrap_or(abi::EPERM))
+                })
+            })
+            .map_err(storage)??;
+        let before = locked.history.clock().map_err(storage)?;
+        let state = locked.recheck(&self.authority).map_err(storage)?;
+        if self.live(&locked.history, before, floor, deadline) && verify().ok() == Some(cred) {
+            let now = locked.history.clock().map_err(storage)?;
+            if self.live(&locked.history, now, before, deadline) {
+                return Ok(action());
+            }
+        }
+        // Audit the late denial under the same revoke lock. update reacquires
+        // the Store writer and checks the published Pin before appending.
+        drop(state);
+        locked
+            .update(|store, _, now| store.decide_if(q, Some(now.wall), false))
+            .map_err(storage)?;
+        Err(abi::EPERM)
+    }
+
+    /// Only the reservation owner waits, and only for a read or an unacquired
+    /// lock. Never retry an update, a journal transition or a release callback.
+    fn wait_for_writer<T>(
+        deadline: Instant,
+        mut acquire: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            match acquire() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    pub(in crate::scoped) fn owner_context<'a>(
+        &'a self,
+        peer: &'a ProcessIdentity,
+        cred: PeerCred,
+        deadline: Instant,
+    ) -> io::Result<template::Context<'a>> {
+        Self::wait_for_writer(deadline, || self.context(peer, cred))
+    }
+
     pub(crate) fn context<'a>(
         &'a self,
         peer: &'a ProcessIdentity,
@@ -623,7 +813,7 @@ impl Probe {
         deliver: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let g = &self.grant;
-        let mut locked = self.authority.lock()?;
+        let mut locked = Self::wait_for_writer(deadline, || self.authority.lock())?;
         let phase_floor = Clock {
             wall: record.wall_floor()?,
             boot: record.boot_ms,
@@ -631,23 +821,13 @@ impl Probe {
         // Carry the last accepted sample forward through update, Pin handoff
         // and the final check. A subsequent clock recovery cannot undo a denial.
         let live = |h: &History, now: Clock, floor: Clock| {
-            (unsafe { libc::geteuid() }) == 0
-                && Instant::now() < deadline
-                && now.wall >= floor.wall
-                && now.boot >= floor.boot
+            self.live(h, now, floor, deadline)
                 && now.wall < record.wall_deadline_ms
                 && now.boot < record.boot_deadline_ms
-                && now.wall < g.expires_ms
-                && now.boot < self.end
-                && h.deadlines.get(&g.epoch) == Some(&self.end)
         };
         let floor = locked.update(|store, h, now| {
             let eligible = live(h, now, phase_floor)
-                && h.settings.probe.as_ref() == Some(&approval_digest(g, &self.approval)?)
-                && store
-                    .grants(now.wall)?
-                    .iter()
-                    .any(|current| **current == **g)
+                && self.approved(store, h, now)?
                 && verify(g).is_ok()
                 && Instant::now() < deadline;
             let q = Decision {
@@ -672,20 +852,7 @@ impl Probe {
         }
         journal.save(record)?;
         verify(g)?;
-        // Recheck both durable records, their directory binding and the live
-        // transaction after the last callback. Retain both locks through send.
-        let cfg = &self.authority.config;
-        let path = &self.authority.path;
-        let files = directories(cfg, path).map_err(|_| invalid())?;
-        let ids = directory_ids(&files)?;
-        let binding = digest(&("authority-v1", cfg, path, ids, locked.writer.lock_id()?))?;
-        let state = Writer::acquire(locked.state.try_clone()?, 0, false)?;
-        if binding != locked.history.settings.binding
-            || locked.writer.read()? != locked.history.bytes()?
-            || abi::sha256::sha256_hex(&state.read()?) != locked.history.pin.digest
-        {
-            return Err(invalid());
-        }
+        let _state = locked.recheck(&self.authority)?;
         journal.check(record)?;
         let now = locked.history.clock()?;
         if !live(&locked.history, now, before) {

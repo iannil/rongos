@@ -944,8 +944,12 @@ mod durable {
     }
     impl Case {
         fn new() -> Self {
+            Self::with_gid(2002)
+        }
+        fn with_gid(gid: u32) -> Self {
             let f = Fixture::new();
-            let (r, a, raw) = inputs();
+            let (r, mut a, raw) = inputs();
+            a.worker_gid = gid;
             let peer = r.service_instance.clone();
             let cred = PeerCred {
                 pid: peer.pid,
@@ -1008,6 +1012,24 @@ mod durable {
         assert!(!String::from_utf8_lossy(&bytes).contains("private payload"));
         serde_json::from_slice(&bytes).unwrap()
     }
+    fn spawned() -> Response {
+        Response::Spawned {
+            version: 1,
+            request_id: "req".into(),
+            task: target(),
+        }
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn prepared_hash_binds_worker_even_with_identical_manifest() {
+        let hash = |gid| {
+            let (f, _t) = Case::with_gid(gid).prepare().unwrap();
+            state(&f)["input_sha256"].clone()
+        };
+        assert_ne!(hash(2002), hash(2003));
+    }
+
     #[test]
     #[ignore = "disposable Linux container root only"]
     fn ordered_commits_hold_authority_through_single_release() {
@@ -1057,7 +1079,186 @@ mod durable {
         );
         assert_eq!(state(&f)["phase"], "Started");
         assert_eq!(state(&f)["audit"].as_array().unwrap().len(), 4);
+        assert_eq!(state(&f)["response"], serde_json::json!(spawned()));
     }
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn replay_hash_matches_prepared_and_rejects_invalid_inputs() {
+        let c = Case::new();
+        let mut a = c.plan.approval.clone();
+        let hash = fingerprint(&c.request, &a).unwrap();
+        let mut req = c.request.clone();
+        if let Request::Spawn { run_ms, .. } = &mut req {
+            *run_ms = 2;
+        }
+        assert_ne!(fingerprint(&req, &a).unwrap(), hash);
+        if let Request::Spawn { run_ms, .. } = &mut req {
+            *run_ms = 0;
+        }
+        assert!(fingerprint(&req, &a).is_err());
+        assert!(fingerprint(&info(4), &a).is_err());
+        a.manifest_sha256 = "0".repeat(64);
+        assert_ne!(fingerprint(&c.request, &a).unwrap(), hash);
+        let (f, _t) = c.prepare().unwrap();
+        assert_eq!(state(&f)["input_sha256"], hash);
+        assert!(!state(&f).to_string().contains("run_ms"));
+    }
+
+    fn started() -> (Fixture, Saved) {
+        let (f, mut tx) = Case::new().prepare().unwrap();
+        tx.bind(child()).unwrap();
+        let released = tx.release(verify, || Ok(())).unwrap();
+        assert!(state(&f)["response"].is_null());
+        let saved = released.confirm_saved(|| Ok((target(), child()))).unwrap();
+        (f, saved)
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn exited_retains_ready_response_and_reaper_evidence() {
+        for status in [0, 7 << 8, libc::SIGKILL] {
+            let (f, mut saved) = started();
+            assert_eq!(saved.response().unwrap(), spawned());
+            saved.exited(status).unwrap();
+            let s = state(&f);
+            assert_eq!(s["phase"], "Exited");
+            assert_eq!(s["cleanup"]["status"], status);
+            assert_eq!(s["response"], serde_json::json!(spawned()));
+            assert_eq!(saved.response().unwrap(), spawned());
+            let phases: Vec<_> = s["audit"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["phase"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                phases,
+                ["Prepared", "Bound", "Launching", "Started", "Exited"]
+            );
+            assert!(saved.exited(status).is_err());
+            assert!(saved.response().is_err());
+            assert_eq!(state(&f), s);
+        }
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn failed_requires_definite_pre_release_evidence() {
+        let expected = Response::Error {
+            version: 1,
+            request_id: "req".into(),
+            code: abi::EIO,
+        };
+        for (bind, status) in [
+            (false, None),
+            (false, Some(125 << 8)),
+            (true, Some(125 << 8)),
+        ] {
+            let (f, mut tx) = Case::new().prepare().unwrap();
+            if bind {
+                tx.bind(child()).unwrap();
+            }
+            let mut saved = tx.failed(abi::EIO, status).unwrap();
+            let s = state(&f);
+            assert_eq!(s["phase"], "Failed");
+            assert_eq!(s["audit"][if bind { 2 } else { 1 }]["phase"], "Failed");
+            assert_eq!(
+                s["cleanup"]["kind"],
+                if status.is_some() { "Reaped" } else { "NoFork" }
+            );
+            assert_eq!(s["cleanup"]["status"], serde_json::json!(status));
+            assert_eq!(s["response"], serde_json::json!(expected));
+            assert_eq!(saved.response().unwrap(), expected);
+            assert!(saved.exited(0).is_err());
+            assert!(saved.response().is_err());
+            assert_eq!(state(&f), s);
+        }
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn ambiguous_or_consumed_transactions_cannot_be_failed() {
+        for status in [
+            None,
+            Some(0),
+            Some(126 << 8),
+            Some(libc::SIGKILL),
+            Some(0x17d00),
+        ] {
+            let (f, mut tx) = Case::new().prepare().unwrap();
+            tx.bind(child()).unwrap();
+            assert!(tx.failed(abi::EIO, status).is_err());
+            assert_eq!(state(&f)["phase"], "Bound");
+        }
+        for code in [abi::EAGAIN, abi::EINVAL, abi::EPERM] {
+            let (f, tx) = Case::new().prepare().unwrap();
+            assert!(tx.failed(code, None).is_err());
+            assert_eq!(state(&f)["phase"], "Prepared");
+        }
+        let (f, mut tx) = Case::new().prepare().unwrap();
+        tx.bind(child()).unwrap();
+        assert!(tx.release(verify, || Err(invalid())).is_err());
+        assert!(tx.failed(abi::EIO, Some(125 << 8)).is_err());
+        assert_eq!(state(&f)["phase"], "Launching");
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn invalid_exit_or_failed_sync_poisons_saved_outcome() {
+        for status in [-1, 0xffff, 0x137f, 0x10000, 0x80] {
+            let (f, mut saved) = started();
+            assert!(saved.exited(status).is_err());
+            assert!(saved.exited(0).is_err());
+            assert!(saved.response().is_err());
+            assert_eq!(state(&f)["phase"], "Started");
+        }
+        for fault in [
+            Fault::Write,
+            Fault::FileSync,
+            Fault::Rename,
+            Fault::DirSync,
+            Fault::PendingSync(false),
+        ] {
+            {
+                let (_f, tx) = Case::new().prepare().unwrap();
+                fail_commit(Phase::Failed, fault);
+                assert!(tx.failed(abi::EIO, None).is_err());
+            }
+            let (_f, mut saved) = started();
+            fail_commit(Phase::Exited, fault);
+            assert!(saved.exited(0).is_err());
+            assert!(saved.response().is_err());
+            assert!(saved.exited(0).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn saved_result_requires_intact_journal_and_log() {
+        for object in [
+            "journal/state",
+            "journal/writer.lock",
+            "journal/state.next",
+            "log",
+            "journal",
+        ] {
+            let (f, mut saved) = started();
+            let path = f.1.with_file_name(object);
+            match object {
+                "log" => fs::remove_file(path).unwrap(),
+                "journal" => fs::rename(path, f.1.with_file_name("old")).unwrap(),
+                _ => fs::write(path, "damaged").unwrap(),
+            }
+            assert!(saved.response().is_err(), "{object}");
+            assert!(saved.exited(0).is_err());
+        }
+        let (f, tx) = Case::new().prepare().unwrap();
+        let path = f.1.with_file_name("journal/state");
+        fs::write(&path, "damaged").unwrap();
+        assert!(tx.failed(abi::EIO, None).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"damaged");
+    }
+
     #[test]
     #[ignore = "disposable Linux container root only"]
     fn mismatches_and_expiry_deny_preparation() {

@@ -1,5 +1,8 @@
 //! Run only in a disposable, diskless Linux guest. See tests/fixtures/scoped_guest.py.
-use super::parent::{run, Run, Stop};
+use super::{
+    create::{Call, Manager},
+    parent::Stop,
+};
 use crate::{
     auth::PeerCred,
     scoped::{
@@ -10,7 +13,7 @@ use crate::{
         store::Fault,
         template::{files, resources, Approval},
         transport::capture_process,
-        wire::{Limits, Request},
+        wire::{Limits, Request, Response, TaskState},
     },
     table::Table,
 };
@@ -23,7 +26,7 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
-            fs::{chown, DirBuilderExt, OpenOptionsExt, PermissionsExt},
+            fs::{chown, DirBuilderExt, PermissionsExt},
             process::CommandExt,
         },
     },
@@ -50,13 +53,18 @@ fn observe_entry(input: &files::Prepared) -> (File, File) {
 
 fn attempt(
     table: &Mutex<Table>,
-    pid: u32,
+    services: &[PeerCred; 2],
     n: usize,
     stop: Stop,
     fault: Option<Phase>,
     asset: bool,
     revoke: bool,
 ) {
+    let index = usize::from(n == 1 || n == 13);
+    let cred = services[index];
+    let principal = ["alpha", "beta"][index];
+    let worker_uid = cred.uid + 1000;
+    let worker_gid = cred.gid + 1000;
     let root = Path::new("/root").join(format!("case-{n}"));
     let mkdir = |name: &str| {
         let p = root.join(name);
@@ -76,15 +84,8 @@ fn attempt(
     };
     let pin = mkdir("authority");
     let work = mkdir("work");
-    chown(mkdir("work/ws"), Some(2001), Some(2002)).unwrap();
-    let dir = mkdir("journal");
-    let stage = File::open(mkdir("stage")).unwrap();
-    let log = File::options()
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(root.join("log"))
-        .unwrap();
+    chown(mkdir("work/ws"), Some(worker_uid), Some(worker_gid)).unwrap();
+    let records = mkdir("records");
     let templates = mkdir("templates/probe");
     let install = |name: &str, bytes: &[u8], mode| {
         let p = templates.join(name);
@@ -109,24 +110,19 @@ fn attempt(
     let raw = serde_json::to_vec(&manifest).unwrap();
     install("manifest.json", &raw, 0o444);
     let approval = Approval {
-        principal: "service".into(),
+        principal: principal.into(),
         scope: "area".into(),
         epoch: 1,
         template_id: "probe".into(),
         workspace_id: "ws".into(),
-        worker_uid: 2001,
-        worker_gid: 2002,
+        worker_uid,
+        worker_gid,
         manifest_sha256: sha256_hex(&raw),
     };
-    let peer = capture_process(pid, 1001, "test-unit").unwrap();
-    assert_eq!(peer.cgroup, "/test-service");
-    let cred = PeerCred {
-        pid,
-        uid: 1001,
-        gid: 1002,
-    };
+    let peer = capture_process(cred.pid, cred.uid, principal).unwrap();
+    assert_eq!(peer.cgroup, format!("/{principal}"));
     let grant = GrantRecord {
-        principal: "service".into(),
+        principal: principal.into(),
         scope: "area".into(),
         epoch: 1,
         uid: cred.uid,
@@ -136,52 +132,277 @@ fn attempt(
             .as_millis() as u64
             + 60000,
         service_instance: peer.clone(),
-        actions: vec!["spawn".into()],
+        actions: vec!["spawn".into(), "info".into(), "logs".into(), "list".into()],
         template_ids: vec!["probe".into()],
         limits,
     };
     let probe = Authority::provision_probe(&cfg, &pin, &[], grant, approval.clone(), &raw).unwrap();
     let request = Request::Spawn {
         version: 1,
-        request_id: format!("r{n}"),
+        request_id: "same-request".into(),
         template_id: "probe".into(),
         workspace_id: "ws".into(),
-        run_ms: 120,
+        run_ms: if n == 1 { 1800 } else { 120 },
         limits: None,
     };
     let deadline =
         Instant::now() + Duration::from_millis(if stop == Stop::Expire { 1500 } else { 15000 });
-    let ctx = probe.context(&peer, cred).unwrap();
-    let files = files::prepare(&cfg, &pin, &work, &ctx, &approval, &request).unwrap();
-    let (_entry, mut watch) = observe_entry(&files);
-    let marker = format!("{:032x}", n + 1);
-    let pre =
-        resources::preflight(files, (2001, 2002), &marker, &File::open(TREE).unwrap()).unwrap();
-    let leaf = Path::new(TREE).join(pre.leaf_name());
-    assert!(!leaf.try_exists().unwrap());
-    if let Some(phase) = fault {
-        fail_commit(phase, Fault::FileSync);
-    }
-    let manager = revoke.then(|| Authority::open(&cfg, &pin).unwrap());
-    let result = run(Run {
-        table,
+    let admin = Authority::open(&cfg, &pin).unwrap();
+    let manager = Manager::new(
         probe,
+        table,
+        &records,
+        &work,
+        File::open(TREE).unwrap(),
+        if n == 1 { 3 } else { 1 },
+    )
+    .unwrap();
+    let call = Call {
         peer: &peer,
         cred,
         request: &request,
-        pre,
-        log: &log,
-        stage: &stage,
-        dir: &dir,
         deadline,
         stop,
-        revoke: manager.as_ref(),
+        revoke: revoke.then_some(&admin),
+        observe: None,
+        on_lookup: None,
+    };
+    let retry = |call: Call<'_>| {
+        let mut response = None;
+        manager.submit(call, |r| {
+            assert!(response.replace(r).is_none());
+            Ok(())
+        })?;
+        Ok::<_, u16>(response.expect("one reply"))
+    };
+    let evidence = Mutex::new(None);
+    let observe = |pre: &resources::Preflight| {
+        let (entry, watch) = observe_entry(pre.files());
+        assert!(evidence
+            .lock()
+            .unwrap()
+            .replace((entry, watch, pre.profile().argv[1].clone()))
+            .is_none());
+    };
+    if let Some(phase) = fault {
+        fail_commit(phase, Fault::FileSync);
+    }
+    let mut sent = None;
+    let view = table.lock().unwrap().scoped_view();
+    let held = (stop == Stop::Close).then(|| view.read().unwrap());
+    let result = thread::scope(|scope| {
+        let (start, go) = mpsc::channel();
+        let (locked, ready) = mpsc::channel();
+        let ready = Mutex::new(ready);
+        let owner = |pre: &resources::Preflight| {
+            observe(pre);
+            if n == 0 {
+                start.send(()).unwrap();
+                ready
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+        };
+        let concurrent = (n == 0).then(|| {
+            scope.spawn(move || {
+                go.recv_timeout(Duration::from_secs(5)).unwrap();
+                // Hold the real audited lookup across the owner's next authority lock.
+                let overlap = || {
+                    locked.send(()).unwrap();
+                    thread::sleep(Duration::from_millis(250));
+                };
+                assert_eq!(
+                    retry(Call {
+                        on_lookup: Some(&overlap),
+                        ..call
+                    }),
+                    Err(abi::EAGAIN)
+                );
+            })
+        });
+        let (tx, rx) = mpsc::channel();
+        let active = (n == 1).then(|| {
+            scope.spawn(move || {
+                let first: Response = rx.recv_timeout(Duration::from_secs(12)).unwrap();
+                let Response::Spawned { task, .. } = &first else {
+                    panic!("expected spawn")
+                };
+                // Publication must precede the first delivery, including while active.
+                let view = table.lock().unwrap().scoped_view();
+                assert_eq!(
+                    view.read()
+                        .unwrap()
+                        .lookup(task.aid, &task.instance_id)
+                        .unwrap()
+                        .state(),
+                    TaskState::Running
+                );
+                let repeat = loop {
+                    match retry(call) {
+                        Err(abi::EAGAIN) if Instant::now() < call.deadline => thread::yield_now(),
+                        result => break result.unwrap(),
+                    }
+                };
+                assert_eq!(first, repeat);
+                let mut other = call.request.clone();
+                if let Request::Spawn { request_id, .. } = &mut other {
+                    *request_id = "active-other".into();
+                }
+                assert_eq!(
+                    retry(Call {
+                        request: &other,
+                        ..call
+                    }),
+                    Err(abi::EAGAIN)
+                );
+                assert_eq!(
+                    view.read()
+                        .unwrap()
+                        .lookup(task.aid, &task.instance_id)
+                        .unwrap()
+                        .state(),
+                    TaskState::Running
+                );
+                // Hold a reader past both exit and the old two-second grace period.
+                let rows = view.read().unwrap();
+                thread::sleep(Duration::from_secs(4));
+                assert_eq!(
+                    rows.lookup(task.aid, &task.instance_id).unwrap().state(),
+                    TaskState::Exited
+                );
+            })
+        });
+        let result = manager.submit(
+            Call {
+                observe: Some(&owner),
+                ..call
+            },
+            |r| {
+                if n == 1 {
+                    tx.send(r.clone()).unwrap();
+                }
+                assert!(sent.replace(r).is_none());
+                if n == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            },
+        );
+        if let Some(t) = concurrent {
+            t.join().unwrap();
+        }
+        drop(tx);
+        if let Some(t) = active {
+            t.join().unwrap();
+        }
+        result
     });
+    drop(held);
+    let (_entry, mut watch, marker) = evidence
+        .into_inner()
+        .unwrap()
+        .expect("first request acquired the worker");
+    let dir = records.join(&marker).join("journal");
+    let leaf = Path::new(TREE).join(format!("task-{marker}"));
     eprintln!("case {n} {stop:?} {fault:?} asset={asset} revoke={revoke} {result:?}");
     let success = stop == Stop::None && fault.is_none() && !revoke;
-    let executed = success || fault == Some(Phase::Started);
-    assert_eq!(result.is_ok(), success);
+    let failed = matches!(stop, Stop::Close | Stop::Join) && fault.is_none();
+    let executed = success || matches!(fault, Some(Phase::Started | Phase::Exited));
+    assert_eq!(result.is_ok(), (success && n != 0) || failed);
     assert!(!leaf.try_exists().unwrap());
+    let again = Call {
+        stop: Stop::None,
+        revoke: None,
+        deadline: Instant::now() + Duration::from_secs(10),
+        ..call
+    };
+    if success || failed {
+        let replay = retry(again).unwrap();
+        assert_eq!(Some(&replay), sent.as_ref());
+        if failed {
+            assert!(matches!(replay, Response::Error { code: abi::EIO, .. }));
+        } else {
+            assert!(matches!(replay, Response::Spawned { .. }));
+        }
+        let mut changed = request.clone();
+        if let Request::Spawn { run_ms, .. } = &mut changed {
+            *run_ms += 1;
+        }
+        assert_eq!(
+            retry(Call {
+                request: &changed,
+                ..again
+            }),
+            Err(abi::EINVAL)
+        );
+        if let Request::Spawn { request_id, .. } = &mut changed {
+            *request_id = "new-request".into();
+        }
+        if n == 1 {
+            if let Request::Spawn { run_ms, .. } = &mut changed {
+                *run_ms = 120;
+            }
+            let second = retry(Call {
+                request: &changed,
+                ..again
+            })
+            .unwrap();
+            let Response::Spawned { task: one, .. } = &replay else {
+                panic!()
+            };
+            let Response::Spawned { task: two, .. } = &second else {
+                panic!()
+            };
+            assert_ne!(one.aid, two.aid);
+            assert_ne!(one.instance_id, two.instance_id);
+            assert_eq!(
+                retry(Call {
+                    request: &changed,
+                    ..again
+                }),
+                Ok(second.clone())
+            );
+            assert!(!Path::new(TREE)
+                .join(format!("task-{}", two.instance_id))
+                .exists());
+        } else {
+            assert_eq!(
+                retry(Call {
+                    request: &changed,
+                    ..again
+                }),
+                Err(abi::EAGAIN)
+            );
+        }
+        let wrong = services[1 - index];
+        let foreign = capture_process(wrong.pid, wrong.uid, ["beta", "alpha"][index]).unwrap();
+        assert_eq!(
+            retry(Call {
+                cred: wrong,
+                peer: &foreign,
+                ..again
+            }),
+            Err(abi::EPERM)
+        );
+        assert_eq!(retry(again), Ok(replay));
+    } else if revoke || stop == Stop::ServiceExit {
+        assert_eq!(retry(again), Err(abi::EPERM));
+    } else if fault == Some(Phase::Exited) {
+        assert!(matches!(sent, Some(Response::Spawned { .. })));
+        assert_eq!(retry(again), Err(abi::EIO));
+    } else {
+        assert!(sent.is_none());
+        assert_eq!(retry(again), Err(abi::EAGAIN));
+    }
+    assert_eq!(
+        fs::read_dir(&records)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_dir())
+            .count(),
+        if n == 1 { 2 } else { 1 }
+    );
     let grants = Authority::open(&cfg, &pin).unwrap().current().unwrap();
     if revoke {
         assert!(grants.is_empty());
@@ -206,51 +427,126 @@ fn attempt(
         other => panic!("unexpected inotify event {other:?}"),
     };
     assert_eq!(opens, usize::from(executed));
-    let output = fs::read_to_string(root.join("log")).unwrap();
+    let output = fs::read_to_string(records.join(&marker).join("log")).unwrap();
     if executed {
         assert_eq!(
             output,
-            format!("marker={marker} uid=2001 gid=2002 groups=0 no_new_privs=1 seccomp=2\n")
+            format!("marker={marker} uid={worker_uid} gid={worker_gid} groups=0 no_new_privs=1 seccomp=2\n")
         );
     } else {
         assert!(output.is_empty());
     }
     if fault == Some(Phase::Prepared) {
         assert!(!dir.join("state").try_exists().unwrap());
-        println!("A42 case={n} no_prepared opens=0 no_leaf=true");
+        println!("A43 case={n} no_prepared opens=0 no_leaf=true");
         return;
     }
     let state: Value = serde_json::from_slice(&fs::read(dir.join("state")).unwrap()).unwrap();
     let last = match (stop, fault) {
-        (Stop::Join, _) | (_, Some(Phase::Bound)) => "Prepared",
+        (_, Some(Phase::Bound)) | (Stop::Join, Some(Phase::Failed)) => "Prepared",
+        _ if failed => "Failed",
+        (_, Some(Phase::Exited)) => "Started",
         (Stop::ServiceExit, _) | (_, Some(Phase::Started)) => "Launching",
-        _ if success => "Started",
+        _ if success => "Exited",
         _ => "Bound",
     };
     assert_eq!(state["phase"], last);
     assert_eq!(state["task"]["instance_id"], marker);
-    let phases = ["Prepared", "Bound", "Launching", "Started"];
+    let phases: &[&str] = match (stop, last) {
+        (Stop::Join, "Failed") => &["Prepared", "Failed"],
+        (_, "Failed") => &["Prepared", "Bound", "Failed"],
+        _ => &["Prepared", "Bound", "Launching", "Started", "Exited"],
+    };
     let audit = state["audit"].as_array().unwrap();
     assert_eq!(
         audit.len(),
         phases.iter().position(|&p| p == last).unwrap() + 1
     );
-    for (a, p) in audit.iter().zip(phases) {
+    for (a, &p) in audit.iter().zip(phases) {
         assert_eq!(a["phase"], p);
     }
-    if let Ok((task, status)) = result {
-        assert_eq!(status, 0);
+    if success {
+        let Some(Response::Spawned { task, .. }) = sent else {
+            panic!("missing task")
+        };
         assert_eq!(state["task"], json!(task));
+        let view = table.lock().unwrap().scoped_view();
+        let rows = view.read().unwrap();
+        let row = rows.lookup(task.aid, &marker).unwrap();
+        assert_eq!(row.state(), TaskState::Exited);
+        assert_eq!(
+            row.log.as_ref().unwrap().metadata().unwrap().len(),
+            output.len() as u64
+        );
+        let current = admin.current().unwrap().pop().unwrap();
+        let query = Request::Logs {
+            version: 1,
+            request_id: "tail".into(),
+            aid: task.aid,
+            instance_id: marker.clone(),
+            tail_lines: 1,
+        };
+        use crate::scoped::{
+            query::{project, Projection},
+            wire::decode_response,
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let Projection::Candidate(bytes) = project(&rows, &query, &current, cred.uid, now).unwrap()
+        else {
+            panic!("missing scoped log")
+        };
+        assert!(
+            matches!(decode_response(&bytes).unwrap(),Response::Logs{text,truncated:false,..} if text==output)
+        );
+        if index == 1 {
+            let first = rows.rows().find(|r| r.owner.principal == "alpha").unwrap();
+            assert_ne!(task.aid, first.task.aid);
+            assert_ne!(task.instance_id, first.task.instance_id);
+            let foreign = Request::Logs {
+                version: 1,
+                request_id: "foreign".into(),
+                aid: first.task.aid,
+                instance_id: first.task.instance_id.clone(),
+                tail_lines: 1,
+            };
+            assert!(matches!(
+                project(&rows, &foreign, &current, cred.uid, now).unwrap(),
+                Projection::Denied(_)
+            ));
+            println!("A43 same_request_two_principals=distinct foreign_logs=denied");
+        }
+        drop(rows);
+        if n == 1 {
+            fs::write(dir.join("state"), b"damaged").unwrap();
+            assert_eq!(retry(again), Err(abi::EIO));
+            let mut fresh = request.clone();
+            if let Request::Spawn { request_id, .. } = &mut fresh {
+                *request_id = "after-corruption".into();
+            }
+            assert_eq!(
+                retry(Call {
+                    request: &fresh,
+                    ..again
+                }),
+                Err(abi::EIO)
+            );
+            println!("A43 replay_running=ok next_instance=distinct damaged_record=closed");
+        }
+        admin.revoke(principal, 1).unwrap();
+        assert_eq!(retry(again), Err(abi::EPERM));
     }
     let t = table.lock().unwrap();
     assert!(t.is_scoped(state["task"]["aid"].as_u64().unwrap() as u32));
     assert!(t.agents.is_empty() && t.runtime_snapshot().entries.is_empty());
     drop(t);
-    println!("A42 case={n} durable={last} opens={opens} leaf_removed=true");
+    println!("A43 case={n} durable={last} opens={opens} leaf_removed=true");
 }
 
 #[test]
-#[ignore = "disposable A4.2 Linux guest only, requires private writable cgroup2"]
+#[ignore = "disposable A4.3 Linux guest only, requires private writable cgroup2"]
 fn isolated_probe_guest() {
     assert_eq!(
         std::env::var("RONGOS_TEST_SCOPED_GUEST").as_deref(),
@@ -261,20 +557,25 @@ fn isolated_probe_guest() {
         .split_ascii_whitespace()
         .any(|s| s == "rongos.a42=1"));
     assert_eq!(unsafe { libc::geteuid() }, 0);
-    let service_dir = Path::new("/sys/fs/cgroup/test-service");
-    fs::create_dir(service_dir).unwrap();
-    let service = Command::new("/bin/busybox")
-        .args(["sleep", "180"])
-        .env_clear()
-        .gid(1002)
-        .uid(1001)
-        .spawn()
-        .unwrap();
-    fs::write(service_dir.join("cgroup.procs"), service.id().to_string()).unwrap();
-    assert_eq!(
-        fs::read_link(format!("/proc/{}/exe", service.id())).unwrap(),
-        Path::new("/bin/busybox")
-    );
+    let services = [("alpha", 1001, 1002), ("beta", 1101, 1102)].map(|(name, uid, gid)| {
+        let dir = Path::new("/sys/fs/cgroup").join(name);
+        fs::create_dir(&dir).unwrap();
+        // Both test services are consumed by the shared reaper in the last two cases.
+        let service = Command::new("/bin/busybox")
+            .args(["sleep", "180"])
+            .env_clear()
+            .gid(gid)
+            .uid(uid)
+            .spawn()
+            .unwrap();
+        let pid = service.id();
+        fs::write(dir.join("cgroup.procs"), pid.to_string()).unwrap();
+        assert_eq!(
+            fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+            Path::new("/bin/busybox")
+        );
+        PeerCred { pid, uid, gid }
+    });
     let table = Mutex::new(Table::new());
     let cases = [
         (Stop::None, None, true, false),
@@ -288,7 +589,10 @@ fn isolated_probe_guest() {
         (Stop::None, Some(Phase::Started), true, false),
         (Stop::None, None, true, true),
         (Stop::None, Some(Phase::Prepared), false, false),
-        // Last case ends the service after Launching and before the send.
+        (Stop::Join, Some(Phase::Failed), false, false),
+        (Stop::None, Some(Phase::Exited), true, false),
+        // End each original service after Launching, before the send.
+        (Stop::ServiceExit, None, false, false),
         (Stop::ServiceExit, None, true, false),
     ];
     let reaped = thread::scope(|s| {
@@ -307,17 +611,18 @@ fn isolated_probe_guest() {
             count
         });
         for (i, (stop, fault, asset, revoke)) in cases.into_iter().enumerate() {
-            attempt(table, service.id(), i, stop, fault, asset, revoke);
+            attempt(table, &services, i, stop, fault, asset, revoke);
         }
         drop(tx);
         reaper.join().unwrap()
     });
-    // All but the Prepared failure fork. The same reaper collects the service.
-    let children = cases.len() - 1;
-    assert_eq!(reaped, children + 1);
-    assert!(!Path::new(&format!("/proc/{}", service.id()))
-        .try_exists()
-        .unwrap());
-    fs::remove_dir(service_dir).unwrap();
-    println!("A42-PROBE-PASS cases={} reaped={reaped}", cases.len());
+    // Prepared failure never forks. Case 1 also submits a second request.
+    assert_eq!(reaped, cases.len() + services.len());
+    for (cred, name) in services.iter().zip(["alpha", "beta"]) {
+        assert!(!Path::new(&format!("/proc/{}", cred.pid))
+            .try_exists()
+            .unwrap());
+        fs::remove_dir(Path::new("/sys/fs/cgroup").join(name)).unwrap();
+    }
+    println!("A43-PROBE-PASS cases={} reaped={reaped}", cases.len());
 }

@@ -81,7 +81,7 @@ pub fn project(
                 .filter(|row| row.scope == grant.scope && owns(peer_uid, grant, &row.owner, now_ms))
                 .map(|row| TaskSummary {
                     task: row.task.clone(),
-                    state: row.state,
+                    state: row.state(),
                 })
                 .collect();
             Response::List {
@@ -100,7 +100,7 @@ pub fn project(
                 version: 1,
                 request_id: request_id.clone(),
                 task: row.task.clone(),
-                state: row.state,
+                state: row.state(),
                 template_id: row.template_id.clone(),
                 limits: row.limits.clone(),
             }

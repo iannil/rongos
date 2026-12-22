@@ -6,10 +6,11 @@ use crate::{
     scoped::{
         authority::Probe,
         identity::{Grant, ProcessIdentity},
-        journal::Input,
+        journal::{Input, Saved},
+        owned::OwnedTask,
         template::resources::Preflight,
         transport::process::{self, Instance},
-        wire::{Request, TaskRef},
+        wire::{Request, TaskRef, TaskState},
     },
     table::Table,
 };
@@ -21,14 +22,14 @@ use std::{
         unix::fs::MetadataExt,
     },
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
 pub(super) struct Run<'a> {
     pub(super) table: &'a Mutex<Table>,
-    pub(super) probe: Probe,
+    pub(super) probe: &'a Arc<Probe>,
     pub(super) peer: &'a ProcessIdentity,
     pub(super) cred: PeerCred,
     pub(super) request: &'a Request,
@@ -125,8 +126,23 @@ fn receipt(table: &Mutex<Table>, task: &TaskRef, pid: u32) -> io::Result<i32> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "offline probe manager only"))]
-pub(super) fn run(input: Run<'_>) -> io::Result<(TaskRef, i32)> {
+// The query view can be briefly borrowed by an authenticated reader. Rebuild
+// the row outside the table lock on contention, preserving the same log inode.
+fn update_view(mut op: impl FnMut() -> io::Result<Result<(), u16>>) -> io::Result<()> {
+    let until = Instant::now() + REAP_GRACE;
+    loop {
+        match op()? {
+            Ok(()) => return Ok(()),
+            Err(abi::EAGAIN) if Instant::now() < until => thread::sleep(Duration::from_millis(2)),
+            Err(code) => return Err(io::Error::from_raw_os_error(i32::from(code))),
+        }
+    }
+}
+
+pub(super) fn run(
+    input: Run<'_>,
+    publish: impl FnOnce(Arc<Mutex<Saved>>) -> io::Result<()>,
+) -> io::Result<()> {
     let Run {
         table,
         probe,
@@ -143,7 +159,7 @@ pub(super) fn run(input: Run<'_>) -> io::Result<(TaskRef, i32)> {
         #[cfg(test)]
         revoke,
     } = input;
-    let grant = probe.context(peer, cred)?.grant.clone();
+    let grant = probe.grant().clone();
     let service = Instance::open(&grant)?;
     let verify = |current: &Grant| {
         require(**current == *grant && current.service_instance == *peer && service.cred == cred)?;
@@ -157,7 +173,10 @@ pub(super) fn run(input: Run<'_>) -> io::Result<(TaskRef, i32)> {
     let task = lock()?
         .reserve_probe(&pre.profile().argv[1], (m.dev(), m.ino()))
         .map_err(|_| io::ErrorKind::AlreadyExists)?;
-    let mut tx = probe.prepare(
+    let reader = File::open(format!("/proc/self/fd/{}", log.as_raw_fd()))?;
+    let rm = reader.metadata()?;
+    require((rm.dev(), rm.ino()) == (m.dev(), m.ino()))?;
+    let mut tx = probe.prepare_shared(
         Input {
             plan: pre.files().plan(),
             peer,
@@ -170,7 +189,13 @@ pub(super) fn run(input: Run<'_>) -> io::Result<(TaskRef, i32)> {
         },
         verify,
     )?;
+    let mut publish = Some(publish);
+    // A partially configured or unidentified leaf cannot prove clean rollback.
     let guard = pre.create_leaf()?;
+    let mut forked = false;
+    let mut reaped = None;
+    let mut before_release = true;
+    let mut started = None;
     let mut safe_to_remove = true;
     #[cfg(test)]
     let reached = std::cell::Cell::new(Stop::None);
@@ -193,6 +218,7 @@ pub(super) fn run(input: Run<'_>) -> io::Result<(TaskRef, i32)> {
             let mut t = lock()?;
             let pending = prepared.fork()?;
             safe_to_remove = false;
+            forked = true;
             let pid = pending.pid();
             let pinned = process::pin(pid);
             let rejected = if pinned.is_err() || t.bind_scoped_child(&task, pid).is_err() {
@@ -216,7 +242,7 @@ pub(super) fn run(input: Run<'_>) -> io::Result<(TaskRef, i32)> {
         }
         let fd = pinned?;
         let pid = pending.pid();
-        let started = supervise(fd.as_fd(), clocks, || {
+        let outcome = supervise(fd.as_fd(), clocks, || {
             let prepared = pending.wait_prepared();
             #[cfg(test)]
             if stop == Stop::Join {
@@ -257,6 +283,7 @@ pub(super) fn run(input: Run<'_>) -> io::Result<(TaskRef, i32)> {
                 }
                 _ => (),
             }
+            before_release = false;
             let released = tx.release(
                 |g, bound| {
                     let actual = inspect();
@@ -284,10 +311,26 @@ pub(super) fn run(input: Run<'_>) -> io::Result<(TaskRef, i32)> {
                     release.send()
                 },
             )?;
-            released.confirm(|| {
+            let saved = Arc::new(Mutex::new(released.confirm_saved(|| {
                 ready.receive()?;
                 Ok((task.clone(), child))
-            })
+            })?));
+            let plan = r.preflight().files().plan();
+            update_view(|| {
+                let row = OwnedTask::new(
+                    &grant,
+                    task.clone(),
+                    TaskState::Running,
+                    plan.approval.template_id.clone(),
+                    plan.limits.clone(),
+                    Some(reader.try_clone()?),
+                    plan.now_ms,
+                )
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+                Ok(lock()?.publish_probe(row, pid))
+            })?;
+            started = Some(Arc::clone(&saved));
+            publish.take().ok_or(io::ErrorKind::InvalidData)?(saved)
         });
         let status = receipt(table, &task, pid)?;
         safe_to_remove = true;
@@ -298,17 +341,36 @@ pub(super) fn run(input: Run<'_>) -> io::Result<(TaskRef, i32)> {
             assert_eq!(libc::WEXITSTATUS(status), 125);
             assert!(Instant::now() < deadline);
         }
-        Ok((started?, status))
+        reaped = Some((pid, status));
+        outcome
     })();
-    if safe_to_remove {
-        guard.cleanup()?;
-        lock()?
-            .retire_scoped(&task)
-            .map_err(|_| io::ErrorKind::Other)?;
-    }
     #[cfg(test)]
     assert_eq!(reached.get(), stop);
-    result
+    if !safe_to_remove {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    // Once the sole reaper confirms exit, cleanup must not depend on the
+    // availability of the query view. Recheck identity before removing the leaf.
+    guard.cleanup()?;
+    if let (Some(saved), Some((pid, status))) = (started, reaped) {
+        // A real wait status and confirmed removal are required for Exited.
+        // A lost response or later timeout cannot revoke an observed Started.
+        saved
+            .lock()
+            .map_err(|_| io::ErrorKind::Other)?
+            .exited(status)?;
+        return update_view(|| Ok(lock()?.finish_probe(&task, pid)));
+    }
+    lock()?
+        .retire_scoped(&task)
+        .map_err(|_| io::ErrorKind::Other)?;
+    if before_release && (!forked || reaped.is_some_and(|(_, status)| status == 125 << 8)) {
+        let failed = tx.failed(abi::EIO, reaped.map(|(_, status)| status))?;
+        return publish.take().ok_or(io::ErrorKind::InvalidData)?(Arc::new(Mutex::new(failed)));
+    }
+    // Never convert a missing receipt, an ambiguous send or a failed journal
+    // commit into a definite failure. The reservation remains fenced.
+    result.and(Err(io::ErrorKind::InvalidData.into()))
 }
 
 #[cfg(test)]

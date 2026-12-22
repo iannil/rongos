@@ -7,7 +7,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     os::unix::fs::MetadataExt,
-    sync::{Arc, RwLock, RwLockReadGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock, RwLockReadGuard,
+    },
 };
 
 /// v1 最长列表头（含前缀及空数组）124 字节，每项含逗号至多 127 字节
@@ -26,11 +29,13 @@ pub struct OwnedTask {
     pub(super) owner: Owner,
     pub(super) scope: String,
     pub(super) task: TaskRef,
-    pub(super) state: TaskState,
+    exited: Arc<AtomicBool>,
     pub(super) template_id: String,
     pub(super) limits: Limits,
     pub(super) log: Option<File>,
     log_id: Option<(u64, u64)>,
+    #[cfg(any(test, target_os = "linux"))]
+    log_readable: bool,
 }
 
 // 仅复用快照已校验、时间未回拨、UID 和到期检查。此处没有真实对端或撤销水位，
@@ -40,6 +45,14 @@ pub(super) fn current_snapshot(grant: &Grant, uid: u32, now: u64) -> bool {
 }
 
 impl OwnedTask {
+    pub(super) fn state(&self) -> TaskState {
+        if self.exited.load(Ordering::Acquire) {
+            TaskState::Exited
+        } else {
+            TaskState::Running
+        }
+    }
+
     pub(crate) fn log_id(&self) -> Option<(u64, u64)> {
         self.log_id
     }
@@ -80,9 +93,20 @@ impl OwnedTask {
             },
             scope: grant.scope.clone(),
             task,
-            state,
+            exited: Arc::new(AtomicBool::new(state == TaskState::Exited)),
             template_id,
             limits,
+            // 在表锁外检查同一 fd 的读权限，不读取正文，也不改变普通登记语义。
+            #[cfg(any(test, target_os = "linux"))]
+            log_readable: log.as_ref().is_some_and(|file| {
+                use std::os::fd::AsRawFd;
+                let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+                #[cfg(target_os = "linux")]
+                if flags & libc::O_PATH != 0 {
+                    return false;
+                }
+                flags >= 0 && matches!(flags & libc::O_ACCMODE, libc::O_RDONLY | libc::O_RDWR)
+            }),
             log,
             log_id,
         })
@@ -150,6 +174,7 @@ impl ScopedView {
 
 struct Reservation {
     instance: String,
+    probe_log: Option<(u64, u64)>,
     state: ReservationState,
 }
 
@@ -161,6 +186,12 @@ enum ReservationState {
         log_id: Option<(u64, u64)>,
     },
     Closed,
+    // waitpid 单向更新可见状态。正常发布的探针还需 finish 确认后才能交接 PID。
+    ProbePublished {
+        exited: Arc<AtomicBool>,
+        finished: bool,
+    },
+    ProbeRetired,
 }
 
 enum ChildState {
@@ -200,11 +231,15 @@ impl ScopedTasks {
         wire::valid_id(instance) && !self.reserved.values().any(|r| r.instance == instance)
     }
 
-    pub(crate) fn reserve(&mut self, task: &TaskRef) {
+    pub(crate) fn reserve(&mut self, task: &TaskRef, probe_log: Option<(u64, u64)>) {
+        if let Some(id) = probe_log {
+            self.logs.insert(id);
+        }
         self.reserved.insert(
             task.aid,
             Reservation {
                 instance: task.instance_id.clone(),
+                probe_log,
                 state: ReservationState::Pending,
             },
         );
@@ -215,7 +250,19 @@ impl ScopedTasks {
         let reservation = self.reserved.get(&task.aid).ok_or(abi::EINVAL)?;
         if reservation.instance != task.instance_id
             || !matches!(reservation.state, ReservationState::Pending)
-            || self.children.contains_key(&pid)
+            || self.rejected.contains_key(&pid)
+            || self.children.get(&pid).is_some_and(|(old, state)| {
+                !matches!(
+                    (state, self.reserved.get(&old.aid).map(|r| &r.state)),
+                    (
+                        ChildState::Taken,
+                        Some(
+                            ReservationState::ProbeRetired
+                                | ReservationState::ProbePublished { finished: true, .. }
+                        )
+                    )
+                )
+            })
             || self
                 .children
                 .values()
@@ -239,11 +286,6 @@ impl ScopedTasks {
         receipt
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn reserve_log(&mut self, id: (u64, u64)) -> Result<(), u16> {
-        self.logs.insert(id).then_some(()).ok_or(abi::EINVAL)
-    }
-
     // waitpid 对每个子进程只成功一次。终态保留给原实例，后续真正回收的
     // 同号 PID 可属于普通新进程，绝不能覆盖旧记录或吞掉普通早退。
     pub(crate) fn record_exit(&mut self, pid: u32, status: i32) -> bool {
@@ -251,13 +293,18 @@ impl ScopedTasks {
             let _ = done.send(());
             return true;
         }
-        let Some((_, state)) = self.children.get_mut(&pid) else {
+        let Some((task, state)) = self.children.get_mut(&pid) else {
             return false;
         };
         if !matches!(state, ChildState::Bound) {
             return false;
         }
         *state = ChildState::Exited(status);
+        if let Some(ReservationState::ProbePublished { exited, .. }) =
+            self.reserved.get(&task.aid).map(|r| &r.state)
+        {
+            exited.store(true, Ordering::Release);
+        }
         true
     }
 
@@ -275,22 +322,60 @@ impl ScopedTasks {
         }
     }
 
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn publish_probe(&mut self, row: OwnedTask, pid: u32) -> Result<(), u16> {
+        let (bound, state) = self.children.get(&pid).ok_or(abi::EINVAL)?;
+        if *bound != row.task || row.state() != TaskState::Running || !row.log_readable {
+            return Err(abi::EINVAL);
+        }
+        if !matches!(state, ChildState::Bound) {
+            row.exited.store(true, Ordering::Release);
+        }
+        let log = row.log_id.ok_or(abi::EINVAL)?;
+        self.insert_reserved(row, false, Some(log))
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn finish_probe(&mut self, task: &TaskRef, pid: u32) -> Result<(), u16> {
+        let (bound, state) = self.children.get(&pid).ok_or(abi::EINVAL)?;
+        if bound != task || matches!(state, ChildState::Bound) {
+            return Err(abi::EINVAL);
+        }
+        let r = self.reserved.get_mut(&task.aid).ok_or(abi::EINVAL)?;
+        let ReservationState::ProbePublished { finished, .. } = &mut r.state else {
+            return Err(abi::EINVAL);
+        };
+        *finished = true;
+        Ok(())
+    }
+
     pub(crate) fn register(&mut self, row: OwnedTask, ordinary_writer: bool) -> Result<(), u16> {
         if self.children.values().any(|(task, state)| {
             *task == row.task
-                && matches!(state, ChildState::Bound) != (row.state == TaskState::Running)
+                && matches!(state, ChildState::Bound) != (row.state() == TaskState::Running)
         }) {
             return Err(abi::EINVAL);
         }
+        self.insert_reserved(row, ordinary_writer, None)
+    }
+
+    fn insert_reserved(
+        &mut self,
+        row: OwnedTask,
+        ordinary_writer: bool,
+        probe_log: Option<(u64, u64)>,
+    ) -> Result<(), u16> {
         let r = self
             .reserved
             .get_mut(&row.task.aid)
-            .filter(|r| r.instance == row.task.instance_id)
+            .filter(|r| r.instance == row.task.instance_id && r.probe_log == probe_log)
             .ok_or(abi::EINVAL)?;
         // 首次匹配即固定归属、作用域和日志身份。即使没有日志，重试也不能换绑。
         match &r.state {
             ReservationState::Pending => {
-                if ordinary_writer || row.log_id.is_some_and(|id| !self.logs.insert(id)) {
+                if ordinary_writer
+                    || (probe_log.is_none() && row.log_id.is_some_and(|id| !self.logs.insert(id)))
+                {
                     r.state = ReservationState::Closed;
                     return Err(abi::EINVAL);
                 }
@@ -309,8 +394,16 @@ impl ScopedTasks {
         }
         // 普通表持锁期间绝不等待读者完成日志或授权 I/O。
         let mut table = self.view.try_write()?;
+        let published = probe_log.map(|_| ReservationState::ProbePublished {
+            exited: Arc::clone(&row.exited),
+            finished: row.state() == TaskState::Exited,
+        });
         r.state = ReservationState::Closed;
-        table.insert(row).map_err(|_| abi::EINVAL)
+        table.insert(row).map_err(|_| abi::EINVAL)?;
+        if let Some(state) = published {
+            r.state = state;
+        }
+        Ok(())
     }
 
     pub(crate) fn retire(&mut self, task: &TaskRef) -> Result<(), u16> {
@@ -319,6 +412,22 @@ impl ScopedTasks {
             .get_mut(&task.aid)
             .filter(|r| r.instance == task.instance_id)
             .ok_or(abi::EINVAL)?;
+        if r.probe_log.is_some() {
+            match r.state {
+                ReservationState::ProbeRetired => return Err(abi::EINVAL),
+                ReservationState::ProbePublished { .. } => {
+                    self.view
+                        .try_write()?
+                        .0
+                        .remove(&task.aid)
+                        .ok_or(abi::EINVAL)?;
+                }
+                // 未发布时无查询行，确认失败无需等待其他任务的读者。
+                _ => (),
+            }
+            r.state = ReservationState::ProbeRetired;
+            return Ok(());
+        }
         let mut table = self.view.try_write()?;
         if matches!(r.state, ReservationState::Closed) && table.0.remove(&task.aid).is_none() {
             return Err(abi::EINVAL);
@@ -332,6 +441,9 @@ pub(super) fn same_task(task: &TaskRef, aid: abi::Aid, instance: &str) -> bool {
     task.aid == aid && task.instance_id == instance
 }
 
+#[cfg(test)]
+mod probe_tests;
+
 #[test]
 fn poisoned_view_is_io_failure_for_registration_and_retirement() {
     let mut tasks = ScopedTasks::default();
@@ -339,7 +451,7 @@ fn poisoned_view_is_io_failure_for_registration_and_retirement() {
         aid: 1,
         instance_id: "test".into(),
     };
-    tasks.reserve(&task);
+    tasks.reserve(&task, None);
     let view = tasks.view();
     assert!(std::panic::catch_unwind(|| {
         let _writer = view.0.write().unwrap();
@@ -356,7 +468,7 @@ fn poisoned_view_is_io_failure_for_registration_and_retirement() {
         },
         scope: "area-1".into(),
         task: task.clone(),
-        state: TaskState::Running,
+        exited: Arc::default(),
         template_id: "probe".into(),
         limits: Limits {
             cpu_ms: 50,
@@ -366,6 +478,7 @@ fn poisoned_view_is_io_failure_for_registration_and_retirement() {
         },
         log: None,
         log_id: None,
+        log_readable: false,
     };
     assert_eq!(
         (tasks.register(row, false), tasks.retire(&task)),

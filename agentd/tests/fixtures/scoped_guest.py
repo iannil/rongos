@@ -1,4 +1,4 @@
-"""Run the A4.2 lib test on a disposable Linux/arm64 kernel, without host mounts.
+"""Run the A4.3 lib test on a disposable Linux/arm64 kernel, without host mounts.
 
 Supply a trusted Image, static BusyBox (with mount, sleep and poweroff), the
 agentd lib test executable and the audited fixture, all built for that guest.
@@ -35,7 +35,7 @@ mkdir /sys/fs/cgroup/scoped || fail
 printf '+cpu +memory +pids\\n' >/sys/fs/cgroup/scoped/cgroup.subtree_control || fail
 export RONGOS_TEST_SCOPED_GUEST=1
 /guest-test --ignored --nocapture --exact scoped::launch::guest::isolated_probe_guest || fail
-printf 'A42-GUEST-DONE\\n'
+printf 'A43-GUEST-DONE\\n'
 poweroff -f
 '''
 
@@ -82,7 +82,7 @@ def main():
     output = result.stdout.decode(errors='replace')
     print(output)
     result.check_returncode()
-    if 'A42-PROBE-PASS' not in output or 'A42-GUEST-DONE' not in output:
+    if 'A43-PROBE-PASS' not in output or 'A43-GUEST-DONE' not in output:
         raise SystemExit('Missing probe or guest completion evidence')
 
 
