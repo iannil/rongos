@@ -1,7 +1,8 @@
 use super::*;
 use crate::scoped::{
     identity::ProcessIdentity,
-    wire::{Limits, TaskRef},
+    owned::{OwnedTable, OwnedTask},
+    wire::{encode_response, Limits, Request, Response, TaskRef, TaskState, TaskSummary},
 };
 use std::{
     fs::{self, DirBuilder},
@@ -84,22 +85,40 @@ fn record() -> GrantRecord {
         },
     }
 }
-fn query(g: &Grant) -> Decision<'_> {
-    Decision {
-        request_id: "req",
-        principal: &g.principal,
-        expected_epoch: g.epoch,
+fn query(g: &Grant) -> Query<'_> {
+    Query {
+        original: g,
         peer: &g.service_instance,
         uid: g.uid,
-        action: "list",
-        template_id: None,
-        target: None,
+        request: Request::List {
+            version: 1,
+            request_id: "req".into(),
+        },
+    }
+}
+fn logs(aid: abi::Aid) -> Request {
+    Request::Logs {
+        version: 1,
+        request_id: "req".into(),
+        aid,
+        instance_id: task(aid).instance_id,
+        tail_lines: 1,
+    }
+}
+fn spawn() -> Request {
+    Request::Spawn {
+        version: 1,
+        request_id: "req".into(),
+        template_id: "worker".into(),
+        workspace_id: "area".into(),
+        run_ms: 1,
+        limits: None,
     }
 }
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(3)
 }
-fn never() -> io::Result<()> {
+fn never(_: &[u8]) -> io::Result<()> {
     panic!("unexpected success delivery")
 }
 
@@ -207,13 +226,14 @@ fn delivery_holds_lock_after_publish_and_revocation_fences_old_epoch() {
     let mut sent = false;
     assert!(b
         .decide_and_send(
+            &OwnedTable::default(),
             query(&g),
             deadline(),
             |verified| {
                 assert_eq!(verified.service_instance, g.service_instance);
                 Ok(())
             },
-            || {
+            |_| {
                 assert_ne!(pin, fs::read(f.1.join("state"))?);
                 let lock = f.1.join("writer.lock");
                 assert_eq!(fs::metadata(&lock)?.len(), 0);
@@ -237,7 +257,13 @@ fn delivery_holds_lock_after_publish_and_revocation_fences_old_epoch() {
     assert!(!b.is_current(&g).unwrap());
     assert_eq!(a.issue(record()).unwrap(), epoch + 1);
     assert!(!b
-        .decide_and_send(query(&g), deadline(), |_| Ok(()), never)
+        .decide_and_send(
+            &OwnedTable::default(),
+            query(&g),
+            deadline(),
+            |_| Ok(()),
+            never
+        )
         .unwrap());
     assert_eq!(f.state()["audit"][1]["allowed"], false);
 }
@@ -249,17 +275,17 @@ fn stage_denials_are_durable_and_final_rechecks_gate_success() {
     let a = f.provision();
     a.issue(record()).unwrap();
     let g = a.current().unwrap().remove(0);
-    let target = TaskRef {
-        aid: 7,
-        instance_id: "task".into(),
-    };
-    for (i, action) in ["info", "logs", "spawn"].into_iter().enumerate() {
-        let q = Decision {
-            action,
-            target: (action != "spawn").then_some(&target),
+    for (i, (action, request)) in [("info", info(7)), ("logs", logs(7)), ("spawn", spawn())]
+        .into_iter()
+        .enumerate()
+    {
+        let q = Query {
+            request,
             ..query(&g)
         };
-        assert!(!a.decide_and_send(q, deadline(), |_| Ok(()), never).unwrap());
+        assert!(!a
+            .decide_and_send(&OwnedTable::default(), q, deadline(), |_| Ok(()), never)
+            .unwrap());
         let audit = &f.state()["audit"][i];
         assert_eq!(audit["action"], action);
         assert_eq!(audit["allowed"], false);
@@ -267,6 +293,7 @@ fn stage_denials_are_durable_and_final_rechecks_gate_success() {
     let b = f.open().unwrap();
     assert!(b
         .decide_and_send(
+            &OwnedTable::default(),
             query(&g),
             deadline(),
             |_| Err(io::Error::other("gone")),
@@ -274,15 +301,22 @@ fn stage_denials_are_durable_and_final_rechecks_gate_success() {
         )
         .is_err());
     assert!(!b
-        .decide_and_send(query(&g), Instant::now(), |_| Ok(()), never)
+        .decide_and_send(
+            &OwnedTable::default(),
+            query(&g),
+            Instant::now(),
+            |_| Ok(()),
+            never
+        )
         .unwrap());
     assert_eq!(f.state()["audit"][4]["allowed"], false);
     assert!(b
         .decide_and_send(
+            &OwnedTable::default(),
             query(&g),
             deadline(),
             |_| Ok(()),
-            || Err(io::Error::other("send"))
+            |_| Err(io::Error::other("send"))
         )
         .is_err());
     a.revoke("service", g.epoch).unwrap();
@@ -293,7 +327,13 @@ fn stage_denials_are_durable_and_final_rechecks_gate_success() {
     .unwrap();
     let g = b.current().unwrap().remove(0);
     assert!(!b
-        .decide_and_send(query(&g), deadline(), |_| Ok(()), never)
+        .decide_and_send(
+            &OwnedTable::default(),
+            query(&g),
+            deadline(),
+            |_| Ok(()),
+            never
+        )
         .unwrap());
 }
 
@@ -307,6 +347,7 @@ fn restart_never_renews_boot_deadline_and_delivery_rechecks_request_time() {
     let end = Instant::now() + Duration::from_millis(50);
     assert!(!a
         .decide_and_send(
+            &OwnedTable::default(),
             query(&g),
             end,
             |_| {
@@ -327,7 +368,13 @@ fn restart_never_renews_boot_deadline_and_delivery_rechecks_request_time() {
     let b = f.open().unwrap();
     assert!(!b.is_current(&g).unwrap());
     assert!(!b
-        .decide_and_send(query(&g), deadline(), |_| Ok(()), never)
+        .decide_and_send(
+            &OwnedTable::default(),
+            query(&g),
+            deadline(),
+            |_| Ok(()),
+            never
+        )
         .unwrap());
     assert_eq!(f.state()["audit"][1]["allowed"], false);
 }
@@ -409,6 +456,304 @@ fn pin_commit_failure_fences_after_store_change() {
     assert!(a.current().is_err());
 }
 
+fn task(aid: abi::Aid) -> TaskRef {
+    TaskRef {
+        aid,
+        instance_id: format!("i{aid}"),
+    }
+}
+fn insert(table: &mut OwnedTable, g: &Grant, aid: abi::Aid, log: Option<File>) {
+    table
+        .insert(
+            OwnedTask::new(
+                g,
+                task(aid),
+                TaskState::Running,
+                "worker".into(),
+                g.limits.clone(),
+                log,
+                Clock::read().unwrap().wall,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+}
+fn info(aid: abi::Aid) -> Request {
+    Request::Info {
+        version: 1,
+        request_id: "req".into(),
+        aid,
+        instance_id: task(aid).instance_id,
+    }
+}
+
+#[test]
+#[ignore = "disposable Linux container root only"]
+fn owned_info_requires_a_published_allow_before_delivery() {
+    let f = Fixture::new();
+    let a = f.provision();
+    a.issue(record()).unwrap();
+    let g = a.current().unwrap().remove(0);
+    let mut table = OwnedTable::default();
+    insert(&mut table, &g, 7, None);
+    let expected = encode_response(&Response::Info {
+        version: 1,
+        request_id: "req".into(),
+        task: task(7),
+        state: TaskState::Running,
+        template_id: "worker".into(),
+        limits: g.limits.clone(),
+    })
+    .unwrap();
+    check_delivery(
+        &f,
+        &a,
+        &table,
+        Query {
+            request: info(7),
+            ..query(&g)
+        },
+        &expected,
+        "info",
+        Some("i7"),
+    );
+}
+
+fn check_delivery(
+    f: &Fixture,
+    a: &Authority,
+    table: &OwnedTable,
+    q: Query<'_>,
+    expected: &[u8],
+    action: &str,
+    instance: Option<&str>,
+) {
+    let g = q.original;
+    let before = f.state()["audit"].as_array().unwrap().len();
+    let verified = std::cell::Cell::new(false);
+    let mut delivered = false;
+    let sent = a
+        .decide_and_send(
+            table,
+            q,
+            deadline(),
+            |current| {
+                assert_eq!(**current, **g);
+                verified.set(true);
+                Ok(())
+            },
+            |bytes| {
+                assert!(verified.get());
+                assert_eq!(bytes, expected);
+                let state = f.state();
+                let audit = &state["audit"][before];
+                assert_eq!(audit["request_id"], "req");
+                assert_eq!(audit["principal"], g.principal);
+                assert_eq!(audit["epoch"], g.epoch);
+                assert_eq!(audit["action"], action);
+                assert_eq!(audit["instance"].as_str(), instance);
+                assert_eq!(
+                    audit["allowed"],
+                    !matches!(
+                        crate::scoped::wire::decode_response(bytes).unwrap(),
+                        Response::Error { .. }
+                    )
+                );
+                let (history, _): (History, String) =
+                    serde_json::from_slice(&fs::read(f.1.join("state"))?)?;
+                assert_eq!(history.pin.revision, state["revision"].as_u64().unwrap());
+                assert_eq!(
+                    history.pin.digest,
+                    abi::sha256::sha256_hex(&fs::read(f.0.state_dir.join("state"))?)
+                );
+                assert_eq!(fs::metadata(f.1.join("writer.lock"))?.len(), 0);
+                delivered = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(sent && delivered);
+}
+
+#[test]
+#[ignore = "disposable Linux container root only"]
+fn list_and_logs_filter_other_owners_epochs_and_scopes() {
+    let f = Fixture::new();
+    let a = f.provision();
+    let epoch = a.issue(record()).unwrap();
+    let old = a.current().unwrap().remove(0);
+    let mut table = OwnedTable::default();
+    insert(&mut table, &old, 1, None);
+    a.revoke("service", epoch).unwrap();
+    a.issue(record()).unwrap();
+    a.issue(GrantRecord {
+        principal: "other".into(),
+        uid: 1002,
+        actions: vec!["list".into()],
+        ..record()
+    })
+    .unwrap();
+    let [g, other]: [Grant; 2] = a.current().unwrap().try_into().unwrap();
+    insert(&mut table, &other, 2, None);
+    let wrong_scope = Policy::new(0, 2000, &[], &[])
+        .unwrap()
+        .validate_current(
+            &[GrantRecord {
+                scope: "elsewhere".into(),
+                ..(*g).clone()
+            }],
+            Some(Clock::read().unwrap().wall),
+        )
+        .unwrap()
+        .remove(0);
+    insert(&mut table, &wrong_scope, 3, None);
+    let path = f.1.with_file_name("task.log");
+    fs::write(&path, "first\nlast\n").unwrap();
+    insert(&mut table, &g, 7, Some(File::open(path).unwrap()));
+    for (owner, aid) in [(&g, 7), (&other, 2)] {
+        let list = encode_response(&Response::List {
+            version: 1,
+            request_id: "req".into(),
+            tasks: vec![TaskSummary {
+                task: task(aid),
+                state: TaskState::Running,
+            }],
+        })
+        .unwrap();
+        check_delivery(&f, &a, &table, query(owner), &list, "list", None);
+    }
+    let expected = encode_response(&Response::Logs {
+        version: 1,
+        request_id: "req".into(),
+        text: "last\n".into(),
+        truncated: false,
+    })
+    .unwrap();
+    check_delivery(
+        &f,
+        &a,
+        &table,
+        Query {
+            request: logs(7),
+            ..query(&g)
+        },
+        &expected,
+        "logs",
+        Some("i7"),
+    );
+    let mut wrong_instance = info(7);
+    if let Request::Info { instance_id, .. } = &mut wrong_instance {
+        *instance_id = "wrong".into();
+    }
+    for (owner, request) in [
+        (&g, info(1)),
+        (&g, logs(2)),
+        (&g, info(3)),
+        (&g, wrong_instance),
+        (&other, info(2)),
+        (&other, logs(2)),
+        (&g, spawn()),
+        (&wrong_scope, info(3)),
+        (&old, info(1)),
+    ] {
+        let q = Query {
+            request,
+            ..query(owner)
+        };
+        let next = f.state()["audit"].as_array().unwrap().len();
+        assert!(!a
+            .decide_and_send(&table, q, deadline(), |_| Ok(()), never)
+            .unwrap());
+        let audit = &f.state()["audit"][next];
+        assert_eq!(audit["allowed"], false);
+        assert_eq!(audit["principal"], owner.principal);
+        assert_eq!(audit["epoch"], owner.epoch);
+    }
+    assert!(!f.state()["audit"].to_string().contains("last"));
+}
+
+#[test]
+#[ignore = "disposable Linux container root only"]
+fn missing_log_requires_current_authorization_and_final_verification() {
+    let f = Fixture::new();
+    let a = f.provision();
+    a.issue(record()).unwrap();
+    let g = a.current().unwrap().remove(0);
+    let mut table = OwnedTable::default();
+    insert(&mut table, &g, 7, None);
+    let q = || Query {
+        request: logs(7),
+        ..query(&g)
+    };
+    let error = encode_response(&Response::Error {
+        version: 1,
+        request_id: "req".into(),
+        code: abi::EIO,
+    })
+    .unwrap();
+    check_delivery(&f, &a, &table, q(), &error, "logs", Some("i7"));
+    assert!(a
+        .decide_and_send(
+            &table,
+            q(),
+            deadline(),
+            |_| Err(io::Error::other("gone")),
+            never
+        )
+        .is_err());
+    let mut peer = g.service_instance.clone();
+    peer.start_ticks += 1;
+    for bad in [Query { peer: &peer, ..q() }, Query { uid: 1002, ..q() }] {
+        assert!(!a
+            .decide_and_send(&table, bad, deadline(), |_| Ok(()), never)
+            .unwrap());
+    }
+    assert!(!a
+        .decide_and_send(&table, q(), Instant::now(), |_| Ok(()), never)
+        .unwrap());
+    a.revoke("service", g.epoch).unwrap();
+    a.issue(record()).unwrap();
+    assert!(!a
+        .decide_and_send(&table, q(), deadline(), |_| Ok(()), never)
+        .unwrap());
+    let state = f.state();
+    let audit = state["audit"].as_array().unwrap();
+    assert_eq!(audit.len(), 6);
+    assert!(audit.iter().all(|row| row["allowed"] == false));
+}
+
+#[test]
+#[ignore = "disposable Linux container root only"]
+fn failed_store_write_withholds_owned_info() {
+    check_failed_info_write(crate::scoped::store::Fault::Write);
+}
+
+#[test]
+#[ignore = "disposable Linux container root only"]
+fn failed_allowed_decision_write_withholds_owned_info() {
+    check_failed_info_write(crate::scoped::store::Fault::AllowedDecisionWrite);
+}
+
+fn check_failed_info_write(fault: crate::scoped::store::Fault) {
+    let f = Fixture::new();
+    let a = f.provision();
+    a.issue(record()).unwrap();
+    let g = a.current().unwrap().remove(0);
+    let mut table = OwnedTable::default();
+    insert(&mut table, &g, 7, None);
+    let q = Query {
+        request: info(7),
+        ..query(&g)
+    };
+    crate::scoped::store::fail_next(fault);
+    let err = a
+        .decide_and_send(&table, q, deadline(), |_| Ok(()), never)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "injected I/O failure");
+    assert!(f.state()["audit"].as_array().unwrap().is_empty());
+    assert!(f.open().is_err());
+}
+
 #[test]
 #[ignore = "disposable Linux container root only"]
 fn full_audit_never_delivers_or_reopens() {
@@ -416,13 +761,16 @@ fn full_audit_never_delivers_or_reopens() {
     let a = f.provision();
     a.issue(record()).unwrap();
     let g = a.current().unwrap().remove(0);
+    let mut table = OwnedTable::default();
+    insert(&mut table, &g, 7, None);
     let mut sends = 0;
     for i in 0..64 {
         if a.decide_and_send(
+            &table,
             query(&g),
             deadline(),
             |_| Ok(()),
-            || {
+            |_| {
                 sends += 1;
                 Ok(())
             },
@@ -462,7 +810,13 @@ fn first_pending_failure_fences_unchanged_pin_and_old_handle() {
         assert!(f.open().is_err(), "reopened after {fault:?}");
         assert!(a.is_current(&old).is_err());
         assert!(a
-            .decide_and_send(query(&old), deadline(), |_| Ok(()), never)
+            .decide_and_send(
+                &OwnedTable::default(),
+                query(&old),
+                deadline(),
+                |_| Ok(()),
+                never
+            )
             .is_err());
     }
 }

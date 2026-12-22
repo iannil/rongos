@@ -229,6 +229,8 @@ fn commit_record(dir: &File, key: &str, bytes: &[u8]) -> io::Result<()> {
 pub(in crate::scoped) enum Fault {
     #[cfg(target_os = "linux")]
     SyncAndRearm(bool),
+    #[cfg(target_os = "linux")]
+    AllowedDecisionWrite,
     PendingSetLen(bool),
     PendingSync(bool),
     Write,
@@ -241,6 +243,12 @@ thread_local! {static FAULT:std::cell::Cell<Option<Fault>>=const{std::cell::Cell
 #[cfg(test)]
 pub(in crate::scoped) fn fail_next(f: Fault) {
     FAULT.set(Some(f));
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn arm_allowed_decision_write() {
+    if FAULT.get() == Some(Fault::AllowedDecisionWrite) {
+        fail_next(Fault::Write);
+    }
 }
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::scoped) fn fail_clear_and_rearm() {

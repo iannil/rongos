@@ -11,8 +11,11 @@ mod tests;
 
 use super::{
     config::{directories, Config},
-    identity::{Grant, GrantRecord, Policy},
+    identity::{authorize, Grant, GrantRecord, Policy, ProcessIdentity},
+    owned::OwnedTable,
+    query::{project, Projection},
     store::{Decision, Pin, Store, Writer},
+    wire::{Request, TaskRef},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -108,6 +111,14 @@ pub struct Authority {
     config: Config,
     path: PathBuf,
     settings_digest: String,
+}
+
+/// The listener and authenticated connection supply all identity fields.
+pub(super) struct Query<'a> {
+    pub original: &'a Grant,
+    pub peer: &'a ProcessIdentity,
+    pub uid: u32,
+    pub request: Request,
 }
 
 struct Locked {
@@ -294,33 +305,93 @@ impl Authority {
         Ok(self.current()?.iter().any(|g| **g == **original))
     }
 
-    /// `q` uses the listener's original principal/epoch, independently verified
-    /// peer and decoded request. Supply the original absolute request deadline.
-    /// Recheck the pinned kernel process in `verify`, then make one nonblocking
-    /// empty List send in `send`. Never wait or retry inside either callback.
-    /// Only Ok(true) means delivery. A send error does not undo the decision.
-    pub(crate) fn decide_and_send(
+    /// After peer verification and is_current, project outside the writer lock.
+    /// Keep the same table borrowed through the single nonblocking send. True
+    /// means a frame was delivered (including an authorized resource error).
+    pub(super) fn decide_and_send(
         &self,
-        q: Decision<'_>,
+        table: &OwnedTable,
+        query: Query<'_>,
         deadline: Instant,
         verify: impl FnOnce(&Grant) -> io::Result<()>,
-        send: impl FnOnce() -> io::Result<()>,
+        send: impl FnOnce(&[u8]) -> io::Result<()>,
     ) -> io::Result<bool> {
+        let Query {
+            original,
+            peer,
+            uid,
+            request,
+        } = query;
+        let start = Clock::read()?;
+        let projection = if Instant::now() < deadline {
+            Some(project(table, &request, original, uid, start.wall).map_err(|_| invalid())?)
+        } else {
+            None
+        };
+        let (request_id, action, target, template) = match request {
+            Request::List { request_id, .. } => (request_id, "list", None, None),
+            Request::Info {
+                request_id,
+                aid,
+                instance_id,
+                ..
+            } => (request_id, "info", Some(TaskRef { aid, instance_id }), None),
+            Request::Logs {
+                request_id,
+                aid,
+                instance_id,
+                ..
+            } => (request_id, "logs", Some(TaskRef { aid, instance_id }), None),
+            Request::Spawn {
+                request_id,
+                template_id,
+                ..
+            } => (request_id, "spawn", None, Some(template_id)),
+        };
+        let q = Decision {
+            request_id: &request_id,
+            principal: &original.principal,
+            expected_epoch: original.epoch,
+            peer,
+            uid,
+            action,
+            target: target.as_ref(),
+            template_id: template.as_deref(),
+        };
         let mut locked = self.lock()?;
         let authorized = locked.update(|store, h, now| {
-            let eligible =
-                q.action == "list" && h.live(q.expected_epoch, now) && Instant::now() < deadline;
-            if !store.decide_if(q, Some(now.wall), eligible)? {
-                return Ok(None);
-            }
-            let grant = store
+            let current = store
                 .grants(now.wall)?
                 .into_iter()
-                .find(|g| g.epoch == q.expected_epoch)
-                .ok_or_else(invalid)?;
-            Ok(Some((grant, now.wall)))
+                .find(|g| **g == **original)
+                .filter(|g| {
+                    now.wall >= start.wall
+                        && now.boot >= start.boot
+                        && h.live(g.epoch, now)
+                        && Instant::now() < deadline
+                });
+            let eligible =
+                current.is_some() && matches!(projection, Some(Projection::Candidate(_)));
+            let allowed = store.decide_if(q, Some(now.wall), eligible)?;
+            let Some(grant) = current else {
+                return Ok(None);
+            };
+            let bytes = match projection {
+                Some(Projection::Candidate(bytes)) if allowed => bytes,
+                // EIO is audited as a failed read, but is itself private.
+                // Store::grants already excluded revoked and expired records.
+                Some(Projection::IoError(bytes))
+                    if action == "logs"
+                        && authorize(&grant, peer, uid, now.wall, 0)
+                        && grant.allows(action, q.template_id) =>
+                {
+                    bytes
+                }
+                _ => return Ok(None),
+            };
+            Ok(Some((grant, now.wall, bytes)))
         })?;
-        let Some((grant, floor)) = authorized else {
+        let Some((grant, floor, bytes)) = authorized else {
             return Ok(false);
         };
         verify(&grant)?;
@@ -332,7 +403,7 @@ impl Authority {
         {
             return Ok(false);
         }
-        send()?;
+        send(&bytes)?;
         Ok(true)
     }
 }

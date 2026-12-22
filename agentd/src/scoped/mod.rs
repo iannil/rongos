@@ -4,6 +4,8 @@ pub mod config;
 pub mod identity;
 #[cfg(target_os = "linux")]
 pub mod online;
+pub mod owned;
+pub mod query;
 pub mod store;
 #[cfg(target_os = "linux")]
 pub mod transport;

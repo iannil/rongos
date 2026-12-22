@@ -468,6 +468,11 @@ impl Store {
             allowed,
             reason,
         });
+        #[cfg(all(test, target_os = "linux"))]
+        if allowed {
+            // Recovery may already have written the clock floor.
+            disk::arm_allowed_decision_write();
+        }
         self.save(state)?;
         Ok(allowed)
     }

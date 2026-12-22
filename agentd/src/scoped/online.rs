@@ -1,11 +1,11 @@
-//! Linux A2.2. One worker owns all scoped fds. No ordinary task state or RPCs.
+//! One Linux worker owns the scoped table and fds. No ordinary task state or RPCs.
 use super::{
-    authority::Authority,
+    authority::{Authority, Query},
     config::{directories, preflight, Config},
     identity::Grant,
-    store::Decision,
+    owned::OwnedTable,
     transport::{send_packet, try_recv_packet, Connection, Listener},
-    wire::{decode_request, encode_response, Request, Response, TaskRef},
+    wire::{decode_request, encode_response, Request, Response},
 };
 use std::{
     fs::{self, File},
@@ -196,6 +196,7 @@ fn start(cfg: Config, path: PathBuf) {
 
 fn run(cfg: Config, path: PathBuf) -> io::Result<()> {
     let authority = Authority::open(&cfg, &path)?;
+    let table = OwnedTable::default();
     let (mut services, expected) = authority.with_current(|dir, grants| {
         let expected = grants.len();
         let services = grants
@@ -272,7 +273,7 @@ fn run(cfg: Config, path: PathBuf) -> io::Result<()> {
             s.clients.retain(|client| {
                 let ready = events.next().unwrap().revents != 0;
                 if Instant::now() < client.deadline
-                    && (!ready || client.pending(&authority, &s.grant, false))
+                    && (!ready || client.pending(&authority, &table, &s.grant, false))
                 {
                     return true;
                 }
@@ -303,7 +304,7 @@ fn run(cfg: Config, path: PathBuf) -> io::Result<()> {
                 deadline,
             };
             if busy {
-                client.pending(&authority, &s.grant, true);
+                client.pending(&authority, &table, &s.grant, true);
             } else {
                 s.clients.push(client);
                 total += 1;
@@ -323,7 +324,13 @@ fn readable(fd: &impl AsFd) -> libc::pollfd {
 
 impl Client {
     /// Keep only a connection still waiting for its first packet.
-    fn pending(&self, authority: &Authority, grant: &Grant, busy: bool) -> bool {
+    fn pending(
+        &self,
+        authority: &Authority,
+        table: &OwnedTable,
+        grant: &Grant,
+        busy: bool,
+    ) -> bool {
         let packet = match try_recv_packet(self.connection.as_fd(), self.deadline) {
             Ok((packet, cred)) if cred == self.connection.cred() => packet,
             Err(e) if e.kind() == ErrorKind::WouldBlock => return !busy,
@@ -332,42 +339,29 @@ impl Client {
         let Ok(request) = decode_request(&packet) else {
             return false;
         };
-        let _ = self.respond(authority, grant, request, busy);
+        let _ = self.respond(authority, table, grant, request, busy);
         false
     }
 
     fn respond(
         &self,
         authority: &Authority,
+        table: &OwnedTable,
         grant: &Grant,
         request: Request,
         busy: bool,
     ) -> io::Result<()> {
-        let (request_id, action, target, template) = match request {
-            Request::List { request_id, .. } => (request_id, "list", None, None),
-            Request::Info {
-                request_id,
-                aid,
-                instance_id,
-                ..
-            } => (request_id, "info", Some(TaskRef { aid, instance_id }), None),
-            Request::Logs {
-                request_id,
-                aid,
-                instance_id,
-                ..
-            } => (request_id, "logs", Some(TaskRef { aid, instance_id }), None),
-            Request::Spawn {
-                request_id,
-                template_id,
-                ..
-            } => (request_id, "spawn", None, Some(template_id)),
+        let request_id = match &request {
+            Request::List { request_id, .. }
+            | Request::Info { request_id, .. }
+            | Request::Logs { request_id, .. }
+            | Request::Spawn { request_id, .. } => request_id.clone(),
         };
         let conn = &self.connection;
         let error = |code| {
             let bytes = encode(Response::Error {
                 version: 1,
-                request_id: request_id.clone(),
+                request_id,
                 code,
             })?;
             send_packet(conn.as_fd(), &bytes, self.deadline)
@@ -382,37 +376,29 @@ impl Client {
             Err(e) if e.kind() == ErrorKind::WouldBlock => return error(abi::EAGAIN),
             Err(_) => return error(abi::EIO),
         }
-        let q = Decision {
-            request_id: &request_id,
-            principal: &grant.principal,
-            expected_epoch: grant.epoch,
+        let q = Query {
+            original: grant,
             uid: conn.cred().uid,
             peer: conn.identity(),
-            action,
-            target: target.as_ref(),
-            template_id: template.as_deref(),
+            request,
         };
-        // Encode before the final clock check. Only an authorized List can
-        // reach the send callback. Even EAGAIN from that send is terminal.
-        let list = encode(Response::List {
-            version: 1,
-            request_id: request_id.clone(),
-            tasks: Vec::new(),
-        })?;
-        let mut attempted = false;
+        // Once final verification starts, never turn its failure or a failed
+        // send into a second attempt or an observable log error.
+        let mut final_check = false;
         let result = authority.decide_and_send(
+            table,
             q,
             self.deadline,
-            |g| conn.verify(g),
-            || {
-                attempted = true;
-                send_packet(conn.as_fd(), &list, self.deadline)
+            |g| {
+                final_check = true;
+                conn.verify(g)
             },
+            |bytes| send_packet(conn.as_fd(), bytes, self.deadline),
         );
         match result {
             Ok(true) => Ok(()),
             Ok(false) => error(abi::EPERM),
-            Err(e) if attempted => Err(e),
+            Err(e) if final_check => Err(e),
             Err(e) if e.kind() == ErrorKind::WouldBlock => error(abi::EAGAIN),
             Err(_) => error(abi::EIO),
         }
