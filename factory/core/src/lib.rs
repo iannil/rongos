@@ -24,5 +24,6 @@ pub mod roles;
 pub mod runtime;
 pub mod space;
 pub mod tickets;
+pub mod usage_cursor;
 pub mod wal;
 pub mod workflow;
