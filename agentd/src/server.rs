@@ -1,6 +1,6 @@
 //! UDS 请求处理:每连接一线程;reaper 线程轮询收尸。
 
-use crate::{cgroup, manifest, procexport, state, table::{Agent, Table}};
+use crate::{cgroup, manifest, procexport, state, table::{Agent, ExitAction, Table}};
 use abi::{read_msg, write_msg, Aid, AgentSpec, AgentState, ExitReason, ExitStatus, GatewayRequest, Request, Response};
 use std::io::Result;
 use std::os::fd::AsRawFd;
@@ -67,6 +67,33 @@ fn ordinary_counts(ctx: &Ctx) -> crate::telemetry::StateCounts {
     crate::telemetry::StateCounts::from_states(t.agents.values().map(|a| &a.state))
 }
 
+// Before listeners and the reaper start, only accepted ordinary checkpoints
+// are candidates. A conflicting runtime row cannot lend or retire their group.
+fn restore_deep_groups(ctx: &Ctx, aids: impl Iterator<Item = Aid>, snap: &crate::runtime::RuntimeSnapshot) {
+    if !ctx.cgroup_enabled {
+        return;
+    }
+    let mut claimed = std::collections::HashSet::new();
+    for row in &snap.entries {
+        claimed.insert(row.aid);
+        if let Some(aid) = row.cgroup.as_deref().and_then(|p| Path::new(p).file_name())
+            .and_then(|name| name.to_str()?.parse::<Aid>().ok()) {
+            claimed.insert(aid);
+        }
+    }
+    let mut candidates = std::collections::HashSet::new();
+    for aid in aids {
+        if !candidates.insert(aid) {
+            claimed.insert(aid);
+        }
+    }
+    for aid in candidates {
+        if let Some(group) = cgroup::DeepGroup::recover(aid, claimed.contains(&aid)) {
+            ctx.table.lock().unwrap().restore_deep_group(aid, group);
+        }
+    }
+}
+
 pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: Duration) -> Result<()> {
     let management = bind_management(sock)?;
     let runtime_path = crate::runtime::runtime_path_for(proc_dir);
@@ -110,6 +137,7 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
 
     // M6:崩溃重启接管仍在运行的活体进程(runtime.json)
     let rt_snap = crate::runtime::load_runtime(&runtime_path);
+    restore_deep_groups(&ctx, adopted_deep.iter().map(|r| r.0), &rt_snap);
     let (adopted_live, dead_cgroups) = ctx
         .table
         .lock()
@@ -303,8 +331,9 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 Ok(output) => output,
                 Err(_) => return Response::Err { code: abi::EINVAL, message: "日志文件不可用".into() },
             };
-            let cg = if ctx.cgroup_enabled {
-                match cgroup::create(aid, &e.quota) {
+            let mut cg = if ctx.cgroup_enabled {
+                let owner = ctx.table.lock().unwrap().borrow_deep_group(aid);
+                match owner.and_then(|owner| cgroup::prepare_with_owner(aid, &e.quota, false, owner)) {
                     Ok(d) => Some(d),
                     Err(err) => return Response::Err { code: abi::EINVAL, message: format!("resume cgroup 重建失败: {err}") },
                 }
@@ -322,17 +351,13 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 entry.argv0(),
                 &e.args,
                 &env,
-                cg.as_deref(),
                 &sandbox,
                 output.as_ref().map(LogOutput::target),
                 &prepared_mounts,
-                Some(&ctx.table),
+                crate::spawn::LaunchMode::Managed(&ctx.table, &mut cg),
             ) {
                 Ok(p) => p,
                 Err(err) => {
-                    if let Some(d) = &cg {
-                        cgroup::destroy(d);
-                    }
                     return Response::Err { code: abi::EINVAL, message: format!("resume 启动失败: {err}") };
                 }
             };
@@ -349,59 +374,44 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                     0
                 };
                 let pid = child.pid;
-                let early_exit = t.finish_launch(child, false);
-                match t.get_mut(aid) {
-                    None => {
-                        // 竞态防御:resume 期间条目被 wait 兜底回收(DEEP 无 Zombie 路径,理论不可达)。
-                        // 杀多余进程 + 销毁 cgroup;entry 清理在锁外统一做(M-5)
-                        if early_exit.is_none() {
+                let next = t.get(aid)
+                    .ok_or_else(|| (abi::ESRCH, format!("无此 agent: {aid}")))
+                    .and_then(|a| state::transition(a.state, state::Event::Unfreeze)
+                        .map_err(|msg| (abi::EINVAL, format!("resume 与终止竞争: {msg}"))));
+                match next {
+                    Err(err) => {
+                        // 重建与终止竞争，仍由本次回执决定是否杀进程、交接目录。
+                        if t.fail_launch(child, &mut cg).is_none() {
                             let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
                         }
-                        if let Some(d) = &cg {
-                            cgroup::destroy(d);
-                        }
-                        Err((abi::ESRCH, format!("无此 agent: {aid}")))
+                        Err(err)
                     }
-                    Some(a) => {
+                    Ok(next) => {
+                        let early_exit = t.finish_launch(child);
+                        let a = t.get_mut(aid).expect("同一锁段已检查条目");
                         a.parent = parent;
-                        match state::transition(a.state, state::Event::Unfreeze) {
-                            Ok(next) => {
-                                a.state = next;
-                                a.pid = Some(pid);
-                                a.cgroup = cg;
-                                a.pending_reason = None;
-                                a.zombied_at = None;
-                                a.escalating = false;
-                                a.exit = None;
-                                a.adopted = false;
-                                // fix-now I-2:wall_deadline 同步重置——裁定 resume 起算新预算
-                                // (镜像 do_spawn 的 now+wall_ms 形态;线程在锁外 Ok 臂重挂)
-                                a.wall_deadline = (e.quota.wall_ms > 0)
-                                    .then(|| std::time::Instant::now() + Duration::from_millis(e.quota.wall_ms));
-                                // 重建进程在入表前已退出时，只使用本次启动回执。
-                                if let Some(status) = early_exit {
-                                    if state::transition(a.state, state::Event::Terminate).is_ok() {
-                                        mark_zombie(a, status);
-                                        t.reparent_children(aid);
-                                    }
-                                }
-                                Ok(Response::Ok)
-                            }
-                            Err(msg) => {
-                                // 竞态防御:重建期间状态被改(kill→Zombie)。杀多余进程,
-                                // 条目保持现状;entry 清理在锁外统一做(M-5)
-                                if early_exit.is_none() {
-                                    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-                                }
-                                if let Some(d) = &cg {
-                                    cgroup::destroy(d);
-                                }
-                                Err((abi::EINVAL, format!("resume 与终止竞争: {msg}")))
+                        a.state = next;
+                        a.pid = Some(pid);
+                        a.cgroup = cg.as_mut().map(cgroup::Prepared::commit);
+                        a.pending_reason = None;
+                        a.zombied_at = None;
+                        a.escalating = false;
+                        a.exit = None;
+                        a.adopted = false;
+                        // resume 起算新预算，锁外重挂 wall 定时器。
+                        a.wall_deadline = (e.quota.wall_ms > 0)
+                            .then(|| std::time::Instant::now() + Duration::from_millis(e.quota.wall_ms));
+                        if let Some(status) = early_exit {
+                            if state::transition(a.state, state::Event::Terminate).is_ok() {
+                                mark_zombie(a, status);
+                                t.reparent_children(aid);
                             }
                         }
+                        Ok(Response::Ok)
                     }
                 }
             };
+            drop(cg);
             // 锁外:离开 DEEP 即清 entry.toml(不变式:entry 存在 ⇔ 表中存在 SUSPENDED(DEEP));
             // 两个竞态防御分支的条目已非 DEEP,同样不得残留(M-5 防御性清理)
             crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
@@ -552,10 +562,9 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                         let st = a.exit.unwrap();
                         let cg = a.cgroup.take();
                         t.agents.remove(&aid);
+                        let owner = t.take_deep_group(aid);
                         drop(t);
-                        if let Some(d) = cg {
-                            cgroup::destroy(&d);
-                        }
+                        cgroup::retire(cg, owner);
                         publish(ctx);
                         return Response::Status(st);
                     }
@@ -631,8 +640,8 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
         labels: spec.labels.clone(),
     });
     // 3. cgroup(严格模式:失败即拒绝 spawn,不留半成品)
-    let cg = if ctx.cgroup_enabled {
-        match cgroup::create(aid, &quota) {
+    let mut cg = if ctx.cgroup_enabled {
+        match cgroup::prepare(aid, &quota, false) {
             Ok(d) => Some(d),
             Err(e) => return Response::Err { code: abi::EINVAL, message: format!("cgroup 创建失败: {e}") },
         }
@@ -649,17 +658,13 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
         entry.argv0(),
         &spec.args,
         &env,
-        cg.as_deref(),
         &sandbox,
         output.as_ref().map(LogOutput::target),
         &prepared_mounts,
-        Some(&ctx.table),
+        crate::spawn::LaunchMode::Managed(&ctx.table, &mut cg),
     ) {
         Ok(p) => p,
         Err(e) => {
-            if let Some(d) = &cg {
-                cgroup::destroy(d);
-            }
             return Response::Err { code: abi::EINVAL, message: format!("启动入口失败: {e}") };
         }
     };
@@ -679,7 +684,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             }
         };
         let pid = child.pid;
-        let early_exit = t.finish_launch(child, false);
+        let early_exit = t.finish_launch(child);
         t.agents.insert(aid, Agent {
             aid,
             parent,
@@ -687,7 +692,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             state: AgentState::Running,
             quota,
             pid: Some(pid),
-            cgroup: cg,
+            cgroup: cg.as_mut().map(cgroup::Prepared::commit),
             wall_deadline: (quota.wall_ms > 0)
                 .then(|| std::time::Instant::now() + Duration::from_millis(quota.wall_ms)),
             pending_reason: None,
@@ -711,6 +716,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
             }
         }
     }
+    drop(cg);
     publish(ctx);
     // 6. wall 定时器(Task 8 起生效,此处先挂好线程)
     if quota.wall_ms > 0 {
@@ -875,47 +881,48 @@ fn arm_wall_timer(ctx: &Arc<Ctx>, aid: Aid, wall_ms: u64) {
     });
 }
 
-/// 仅接收 waitpid 实际回收的事件。返回值指示是否需在锁外发布普通快照。
-fn route_exit(t: &mut Table, pid: u32, status: i32) -> bool {
+/// 仅接收 waitpid 实际回收的事件。发布或回滚都由调用方在锁外执行。
+fn route_exit(t: &mut Table, pid: u32, status: i32) -> ExitAction {
     if t.record_scoped_exit(pid, status) {
-        return false;
+        return ExitAction::Consumed;
     }
-    if t.reap_ordinary_child(pid, status) {
-        return false;
+    if let Some(action) = t.reap_ordinary_child(pid, status) {
+        return action;
     }
     let Some(a) = t.agents.values_mut().find(|a| a.pid == Some(pid)) else {
         // 未登记子进程的退出不得留给下一次复用该 PID 的启动。
-        return false;
+        return ExitAction::Consumed;
     };
     // DEEP 防御：只清 pid，保持挂起，不转 Zombie 或重新挂靠子任务。
     if matches!(a.state, AgentState::Suspended { deep: true }) {
         a.pid = None;
-        return true;
+        return ExitAction::Publish;
     }
     if state::transition(a.state, state::Event::Terminate).is_err() {
-        return false;
+        return ExitAction::Consumed;
     }
     let victim = a.aid;
     mark_zombie(a, status);
     t.reparent_children(victim);
-    true
+    ExitAction::Publish
+}
+
+/// 非阻塞回收和归属判定不可分割。返回时已释放表锁，调用方才能执行清理。
+fn reap_one(ctx: &Ctx) -> Option<ExitAction> {
+    let mut t = ctx.table.lock().unwrap();
+    let mut status = 0;
+    let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+    (pid > 0).then(|| route_exit(&mut t, pid as u32, status))
 }
 
 fn reaper_loop(ctx: Arc<Ctx>) {
     loop {
         std::thread::sleep(Duration::from_millis(20));
-        loop {
-            // 非阻塞回收和归属判定不可分割，防止已回收的 PID 被另一事务绑定。
-            let mut t = ctx.table.lock().unwrap();
-            let mut status = 0i32;
-            let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-            if pid <= 0 {
-                break;
-            }
-            let changed = route_exit(&mut t, pid as u32, status);
-            drop(t);
-            if changed {
-                publish(&ctx);
+        while let Some(action) = reap_one(&ctx) {
+            match action {
+                ExitAction::Consumed => (),
+                ExitAction::Publish => publish(&ctx),
+                ExitAction::Cleanup(group) => drop(group),
             }
         }
         // M6:检测崩溃接管的进程(非本进程子进程,waitpid 收不到)是否已退出
@@ -955,18 +962,22 @@ fn reaper_loop(ctx: Arc<Ctx>) {
             publish(&ctx);
         }
         // 兜底回收(spec §10):僵尸超过宽限无人认领,agentd 代收(wait 等价语义)
-        let expired = {
-            let mut t = ctx.table.lock().unwrap();
-            t.reap_expired_zombies(std::time::Instant::now())
-        };
-        if !expired.is_empty() {
-            for (_, cg) in &expired {
-                if let Some(d) = cg {
-                    cgroup::destroy(d);
-                }
-            }
-            publish(&ctx);
+        reap_expired(&ctx, std::time::Instant::now());
+    }
+}
+
+fn reap_expired(ctx: &Arc<Ctx>, now: std::time::Instant) {
+    let expired = {
+        let mut t = ctx.table.lock().unwrap();
+        t.reap_expired_zombies(now).into_iter()
+            .map(|(aid, cg)| (cg, t.take_deep_group(aid)))
+            .collect::<Vec<_>>()
+    };
+    if !expired.is_empty() {
+        for (cg, owner) in expired {
+            cgroup::retire(cg, owner);
         }
+        publish(ctx);
     }
 }
 

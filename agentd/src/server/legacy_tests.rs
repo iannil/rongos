@@ -14,6 +14,15 @@ use std::{
     os::unix::fs::symlink,
 };
 
+// These legacy cases have no managed cgroup and must never schedule a rollback.
+fn route_exit(t: &mut Table, pid: u32, status: i32) -> bool {
+    match super::route_exit(t, pid, status) {
+        ExitAction::Consumed => false,
+        ExitAction::Publish => true,
+        ExitAction::Cleanup(_) => panic!("unexpected cgroup cleanup"),
+    }
+}
+
 fn begin(t: &mut Table, pid: u32, output: Option<&LogOutput<'_>>) -> Launch {
     let child = Launch::new(pid);
     t.begin_launch(&child, output.map(|log| log.file.as_raw_fd()));
@@ -364,11 +373,10 @@ fn unavailable_default_preserves_ordinary_execution_and_real_roots() {
             entry.argv0(),
             &["-c".into(), "exit 19".into()],
             &[],
-            None,
             &crate::sandbox::SandboxPolicy::disabled(),
             None,
             &[],
-            None,
+            crate::spawn::LaunchMode::Standalone(None),
         )
         .unwrap()
         .pid as i32;
@@ -623,7 +631,7 @@ fn binding_rejects_conflicts_and_never_claims_ordinary_pending_exits() {
     for pid in [0, 1, u32::MAX, 404, 405] {
         assert!(t.bind_scoped_child(&task, pid).is_err());
     }
-    assert_eq!(t.finish_launch(child, false), Some(9 << 8));
+    assert_eq!(t.finish_launch(child), Some(9 << 8));
     t.bind_scoped_child(&task, 500).unwrap();
     assert!(t.bind_scoped_child(&task, 501).is_err());
     assert!(t.bind_scoped_child(&other, 500).is_err());
@@ -642,7 +650,7 @@ fn binding_rejects_conflicts_and_never_claims_ordinary_pending_exits() {
     // A later waitpid for a reused numeric PID belongs to a fresh ordinary child.
     let reused = begin(&mut t, 500, None);
     assert!(!route_exit(&mut t, 500, 6 << 8));
-    assert_eq!(t.finish_launch(reused, false), Some(6 << 8));
+    assert_eq!(t.finish_launch(reused), Some(6 << 8));
     assert_eq!(t.take_scoped_exit(&task, 500), Ok(None));
 }
 
@@ -718,11 +726,10 @@ fn first_scoped_registration_cannot_redirect_prepared_output() {
         Path::new("/bin/sh"),
         &["-c".into(), "printf ordinary; printf err >&2".into()],
         &[],
-        None,
         &crate::sandbox::SandboxPolicy::disabled(),
         Some(output.target()),
         &[],
-        None,
+        crate::spawn::LaunchMode::Standalone(None),
     )
     .unwrap()
     .pid as i32;
@@ -827,9 +834,9 @@ fn early_exit_releases_only_its_own_output_claim() {
     let mut t = ctx.table.lock().unwrap();
     let one = begin(&mut t, 901, Some(&first));
     assert!(!route_exit(&mut t, 901, 0));
-    assert_eq!(t.finish_launch(one, false), Some(0));
+    assert_eq!(t.finish_launch(one), Some(0));
     let two = begin(&mut t, 902, Some(&second));
-    assert_eq!(t.finish_launch(two, false), None);
+    assert_eq!(t.finish_launch(two), None);
     let task = t.reserve_scoped("first").unwrap();
     assert_eq!(
         t.register_scoped(row(&task, Some(File::open(&path).unwrap()))),
@@ -853,12 +860,12 @@ fn deep_completion_cannot_release_a_reused_pids_new_writer() {
     let pid = 901;
     let mut t = ctx.table.lock().unwrap();
     let first = begin(&mut t, pid, Some(&old));
-    assert_eq!(t.finish_launch(first, false), None);
+    assert_eq!(t.finish_launch(first), None);
     let receipt = t.expect_deep_exit(pid);
     assert!(!route_exit(&mut t, pid, libc::SIGKILL));
     assert!(!t.has_launches());
     let second = begin(&mut t, pid, Some(&new));
-    assert_eq!(t.finish_launch(second, false), None);
+    assert_eq!(t.finish_launch(second), None);
     drop(t);
     receipt.try_recv().unwrap();
     let mut t = ctx.table.lock().unwrap();
@@ -892,7 +899,7 @@ fn deep_completion_cannot_consume_a_reused_pids_new_early_exit() {
     drop(t);
     receipt.try_recv().unwrap();
     assert_eq!(
-        ctx.table.lock().unwrap().finish_launch(reused, false),
+        ctx.table.lock().unwrap().finish_launch(reused),
         Some(17 << 8)
     );
 }
@@ -909,9 +916,9 @@ fn failed_exec_after_reaping_cannot_hide_a_reused_pids_writer() {
     let failed = begin(&mut t, pid, Some(&old));
     assert!(!route_exit(&mut t, pid, 127 << 8));
     let reused = begin(&mut t, pid, Some(&new));
-    assert_eq!(t.finish_launch(failed, true), Some(127 << 8));
+    assert_eq!(t.fail_launch(failed, &mut None), Some(127 << 8));
     assert!(t.has_launches());
-    let early = t.finish_launch(reused, false);
+    let early = t.finish_launch(reused);
     assert!(!t.has_launches());
     drop(t);
     drop(old);
@@ -940,10 +947,13 @@ fn failed_exec_cannot_consume_a_reused_pids_early_exit() {
     let reused = begin(&mut t, pid, None);
     assert!(!route_exit(&mut t, pid, 17 << 8));
     // Delay the first starter until both children have exited.
-    assert_eq!(t.finish_launch(failed, true), Some(127 << 8));
-    assert_eq!(t.finish_launch(reused, false), Some(17 << 8));
+    assert_eq!(t.fail_launch(failed, &mut None), Some(127 << 8));
+    assert_eq!(t.finish_launch(reused), Some(17 << 8));
     assert!(!t.has_launches());
 }
+
+#[path = "cleanup_tests.rs"]
+mod cleanup_tests;
 
 #[cfg(target_os = "linux")]
 #[test]

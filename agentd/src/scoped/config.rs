@@ -84,7 +84,7 @@ impl Config {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use linux::directories;
+pub(super) use linux::{directories, private_directory};
 
 /// `Some` confirms only the current configuration and directory checks.
 pub fn preflight(path: Option<&OsStr>) -> Result<Option<Config>, ConfigError> {
@@ -153,6 +153,16 @@ mod linux {
             parent = open_checked(parent.as_raw_fd(), name, Kind::Directory)?;
         }
         open_checked(parent.as_raw_fd(), leaf, kind)
+    }
+
+    pub(in crate::scoped) fn private_directory(
+        path: &std::path::Path,
+    ) -> Result<File, ConfigError> {
+        if !canonical(path.as_os_str()) {
+            return Err(ConfigError::InvalidPath);
+        }
+        let root = open_checked(libc::AT_FDCWD, b"/", Kind::Directory)?;
+        walk(&root, path.as_os_str(), Kind::State)
     }
 
     pub(in crate::scoped) fn directories(

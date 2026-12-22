@@ -7,6 +7,7 @@ pub mod online;
 pub mod owned;
 pub mod query;
 pub mod store;
+pub mod template;
 #[cfg(target_os = "linux")]
 pub mod transport;
 pub mod wire;

@@ -48,7 +48,7 @@ pub fn fork_exec_with_options(
     log_path: Option<&Path>,
     ro_mounts: &[crate::sandbox::PreparedMount],
 ) -> io::Result<u32> {
-    fork_exec_named(entry, entry, args, env, cgroup_procs, sandbox, log_path.map(LogTarget::Path), ro_mounts, None)
+    fork_exec_named(entry, entry, args, env, sandbox, log_path.map(LogTarget::Path), ro_mounts, LaunchMode::Standalone(cgroup_procs))
         .map(|child| child.pid)
 }
 
@@ -57,17 +57,21 @@ pub(crate) enum LogTarget<'a> {
     Pinned(&'a std::fs::File),
 }
 
+pub(crate) enum LaunchMode<'a> {
+    Standalone(Option<&'a Path>),
+    Managed(&'a std::sync::Mutex<Table>, &'a mut Option<crate::cgroup::Prepared>),
+}
+
 /// argv0 仅用于进程参数。打开和执行始终使用 entry，不能按显示名重开。
 pub(crate) fn fork_exec_named(
     entry: &Path,
     argv0: &Path,
     args: &[String],
     env: &[(&str, String)],
-    cgroup_procs: Option<&Path>,
     sandbox: &crate::sandbox::SandboxPolicy,
     log: Option<LogTarget<'_>>,
     ro_mounts: &[crate::sandbox::PreparedMount],
-    managed: Option<&std::sync::Mutex<Table>>,
+    mode: LaunchMode<'_>,
 ) -> io::Result<Launch> {
     // M7:fork 前预构建 seccomp BPF 程序(子进程内零堆分配)
     #[cfg(target_os = "linux")]
@@ -114,6 +118,10 @@ pub(crate) fn fork_exec_named(
     }
     // cgroup 入组:调用方传 cgroup 目录,实际写入其下 cgroup.procs 文件
     // (M2 起为 exec 前入组,进程从第一条指令起受限;旧称"attach 语义"已消亡)
+    let cgroup_procs = match &mode {
+        LaunchMode::Standalone(path) => *path,
+        LaunchMode::Managed(_, group) => group.as_ref().map(|g| g.path()),
+    };
     let procs_c = cgroup_procs
         .map(|p| CString::new(p.join("cgroup.procs").as_os_str().as_bytes()))
         .transpose()
@@ -168,14 +176,19 @@ pub(crate) fn fork_exec_named(
     #[cfg(target_os = "linux")]
     let empty = b"\0";
     // 仅串行 fork 和父进程登记。子进程只 exec/_exit，不触碰继承的锁。
-    let registration = managed.map(|table| table.lock().unwrap());
+    let registration = match &mode {
+        LaunchMode::Managed(table, _) => Some(table.lock().unwrap()),
+        LaunchMode::Standalone(_) => None,
+    };
     let pid = unsafe { libc::fork() };
     match pid {
         -1 => {
+            let err = io::Error::last_os_error();
+            drop(registration);
             unsafe { libc::close(pipe_r); libc::close(pipe_w) };
             #[cfg(target_os = "linux")]
             unsafe { libc::close(fd_entry) };
-            Err(io::Error::last_os_error())
+            Err(err)
         }
         0 => unsafe {
             // 子进程:仅 async-signal-safe 调用
@@ -260,8 +273,8 @@ pub(crate) fn fork_exec_named(
                 };
                 libc::close(pipe_r);
                 if n == 1 {
-                    if let Some(table) = managed {
-                        table.lock().unwrap().finish_launch(child, true);
+                    if let LaunchMode::Managed(table, group) = mode {
+                        table.lock().unwrap().fail_launch(child, group);
                     } else {
                         // 公开 fork_exec_* 无 daemon reaper，仍负责收取失败子进程。
                         while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0

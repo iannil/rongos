@@ -1,0 +1,725 @@
+//! L1 readiness only. The manager owns exclusive delegation, worker reservation,
+//! instance generation and serialization. No cgroup writes or launch authority.
+//! Before release A4.2 must recheck live authorization, revocation, peer, approval
+//! and original deadlines, verify the actual child and membership, deny inheritance
+//! of all unrelated fds, clear groups and capabilities, and verify the worker IDs,
+//! private namespaces, restricted mount view, no_new_privs and seccomp filter.
+use super::{Limits, ENTRY_NAME};
+use crate::{cgroup, sandbox::SandboxPolicy};
+
+/// Fixed requirements for the child. Neither this nor an empty leaf proves isolation.
+#[non_exhaustive]
+pub struct Profile {
+    pub argv: [String; 3],
+    pub env: [String; 0],
+    pub supplementary_groups: [u32; 0],
+    pub sandbox: SandboxPolicy,
+}
+
+fn profile(
+    (uid, gid): (u32, u32),
+    reserved: (u32, u32),
+    marker: &str,
+    run_ms: u64,
+) -> Option<Profile> {
+    if (uid, gid) != reserved
+        || [uid, gid].iter().any(|&id| id == 0 || id == u32::MAX)
+        || marker.len() != 32
+        || !marker
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    Some(Profile {
+        argv: [ENTRY_NAME.into(), marker.into(), run_ms.to_string()],
+        env: [],
+        supplementary_groups: [],
+        sandbox: SandboxPolicy {
+            uid: Some(uid),
+            gid: Some(gid),
+            isolate_net: true,
+            isolate_mnt: true,
+            isolate_uts_ipc: true,
+            no_new_privs: true,
+            seccomp: true,
+        },
+    })
+}
+
+// A 100 ms period needs at least 1000 us of quota. Never round memory up.
+fn representable(q: &Limits, page: u64) -> bool {
+    q.valid() && q.pids_max == 1 && q.cpu_ms >= 10 && page != 0 && q.mem_bytes % page == 0
+}
+
+fn exact_limits(q: &Limits, [cpu, memory, pids, burst]: [&str; 4]) -> bool {
+    q.valid()
+        && burst.trim_end() == "0"
+        && q.pids_max == 1
+        && cpu.trim_end() == cgroup::cpu_max_line(q.cpu_ms)
+        && memory.trim_end() == q.mem_bytes.to_string()
+        && pids.trim_end() == cgroup::pids_max_line(q.pids_max)
+}
+
+fn controllers(text: &str) -> bool {
+    ["cpu", "memory", "pids"]
+        .iter()
+        .all(|&name| text.split_ascii_whitespace().any(|s| s == name))
+}
+
+fn controlled(uid: u32, gid: u32, mode: u32, required: u32) -> bool {
+    uid == 0 && gid == 0 && mode & 0o7022 == 0 && mode & required == required
+}
+
+fn empty_leaf(stat: &str, events: &str, pids: &str, procs: &str) -> bool {
+    procs.is_empty()
+        && pids.trim_end() == "0"
+        && stat.lines().any(|s| s == "nr_descendants 0")
+        && stat.lines().any(|s| s == "nr_dying_descendants 0")
+        && events.lines().any(|s| s == "populated 0")
+        && events.lines().any(|s| s == "frozen 0")
+}
+
+fn live(start: u64, now: u64, deadline: u64, grant: u64) -> bool {
+    now >= start && now < deadline && now < grant
+}
+
+fn delegated(relative: &str) -> bool {
+    relative.split('/').next() != Some("agents")
+        && relative.split('/').all(|s| !matches!(s, "" | "." | ".."))
+        && !relative
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+}
+
+fn capable(effective: u64) -> bool {
+    // Linux CAP_SETGID, CAP_SETUID, CAP_SYS_CHROOT and CAP_SYS_ADMIN.
+    const REQUIRED: u64 = (1 << 6) | (1 << 7) | (1 << 18) | (1 << 21);
+    effective & REQUIRED == REQUIRED
+}
+
+fn setgroups_allowed(control: std::io::Result<&str>, absent: impl FnMut(&str) -> bool) -> bool {
+    match control {
+        Ok(text) => matches!(text, "allow\n" | "allow"),
+        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
+            ["setgroups", "uid_map", "gid_map", "ns/user"]
+                .into_iter()
+                .all(absent)
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::*;
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::super::files::Prepared;
+    use super::*;
+    use std::{
+        fs::{self, File},
+        io::{self, Read},
+        os::{
+            fd::{AsFd, AsRawFd, BorrowedFd},
+            unix::fs::{MetadataExt, OpenOptionsExt},
+        },
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Error {
+        Input,
+        Workspace,
+        Deadline,
+        Isolation,
+        Parent,
+        ReadOnly,
+        Leaf,
+    }
+
+    pub struct Preflight {
+        files: Prepared,
+        profile: Profile,
+        parent: File,
+        relative: String,
+        leaf_name: String,
+    }
+
+    pub struct Resources {
+        preflight: Preflight,
+        leaf: File,
+        procs: File,
+    }
+
+    /// `reserved`, `marker` and `parent` come independently from the trusted
+    /// manager, never the request, manifest or daemon environment. A4.1a already
+    /// excludes the authenticated service UID/GID. Only the same Prepared moves on.
+    pub fn preflight(
+        files: Prepared,
+        reserved: (u32, u32),
+        marker: &str,
+        parent: &File,
+    ) -> Result<Preflight, Error> {
+        let plan = files.plan();
+        let a = &plan.approval;
+        let profile = profile((a.worker_uid, a.worker_gid), reserved, marker, plan.run_ms)
+            .ok_or(Error::Input)?;
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 || !representable(&plan.limits, page as u64) {
+            return Err(Error::Input);
+        }
+        check_files(&files)?;
+        let parent = parent.try_clone().map_err(|_| Error::Parent)?;
+        let path = fs::read_link(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+            .map_err(|_| Error::Parent)?;
+        let relative = path
+            .strip_prefix(cgroup::CGROUP_BASE)
+            .ok()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let pre = Preflight {
+            files,
+            profile,
+            parent,
+            relative: relative.into(),
+            leaf_name: format!("task-{marker}"),
+        };
+        pre.recheck()?;
+        Ok(pre)
+    }
+
+    impl Preflight {
+        pub fn files(&self) -> &Prepared {
+            &self.files
+        }
+        pub fn profile(&self) -> &Profile {
+            &self.profile
+        }
+        pub fn parent(&self) -> BorrowedFd<'_> {
+            self.parent.as_fd()
+        }
+        pub fn leaf_name(&self) -> &str {
+            &self.leaf_name
+        }
+
+        pub fn recheck(&self) -> Result<(), Error> {
+            writable_cgroup2(&self.parent)?;
+            check_parent(&self.parent, &self.relative).map_err(|_| Error::Parent)?;
+            check_isolation()?;
+            check_files(&self.files)
+        }
+
+        /// Only after durable Prepared and exclusive creation by the manager.
+        /// Hold the advisory lock across all subsequent empty-leaf checks.
+        pub fn bind_empty(self) -> Result<Resources, Error> {
+            self.recheck()?;
+            let leaf = directory(&self.parent, &self.leaf_name).map_err(|_| Error::Leaf)?;
+            if unsafe { libc::flock(leaf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(Error::Leaf);
+            }
+            let procs =
+                open(&leaf, "cgroup.procs", libc::O_RDWR, 0o600).map_err(|_| Error::Leaf)?;
+            let bound = Resources {
+                preflight: self,
+                leaf,
+                procs,
+            };
+            bound.recheck_empty()?;
+            Ok(bound)
+        }
+    }
+
+    impl Resources {
+        pub fn preflight(&self) -> &Preflight {
+            &self.preflight
+        }
+        pub fn leaf(&self) -> BorrowedFd<'_> {
+            self.leaf.as_fd()
+        }
+
+        /// Reopen only for comparison. Return the original membership fd to the
+        /// trusted parent. After joining, A4.2 must verify actual membership instead.
+        pub fn recheck_empty(&self) -> Result<BorrowedFd<'_>, Error> {
+            let p = &self.preflight;
+            let leaf = directory(&p.parent, &p.leaf_name).map_err(|_| Error::Leaf)?;
+            same(&leaf, &self.leaf).map_err(|_| Error::Leaf)?;
+            let procs = check_leaf(&self.leaf, &p.files.plan().limits).map_err(|_| Error::Leaf)?;
+            same(&procs, &self.procs).map_err(|_| Error::Leaf)?;
+            p.recheck()?;
+            Ok(self.procs.as_fd())
+        }
+    }
+
+    fn check_files(files: &Prepared) -> Result<(), Error> {
+        files.workspace().map_err(|_| Error::Workspace)?;
+        let p = files.plan();
+        let boot = millis(libc::CLOCK_BOOTTIME)?;
+        let wall = millis(libc::CLOCK_REALTIME)?;
+        if !live(
+            p.boot_ms,
+            boot,
+            p.boot_deadline_ms,
+            p.grant_boot_deadline_ms,
+        ) || !live(p.now_ms, wall, p.wall_deadline_ms, p.grant_expires_ms)
+        {
+            return Err(Error::Deadline);
+        }
+        Ok(())
+    }
+
+    fn millis(clock: libc::clockid_t) -> Result<u64, Error> {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+            return Err(Error::Deadline);
+        }
+        u64::try_from(ts.tv_sec)
+            .ok()
+            .and_then(|s| s.checked_mul(1000))
+            .and_then(|ms| ms.checked_add(ts.tv_nsec as u64 / 1_000_000))
+            .ok_or(Error::Deadline)
+    }
+
+    // Bind the calling thread by numeric IDs on procfs. openat2 rejects masked
+    // components, symlinks and nested mounts, including procfs bind mounts.
+    fn proc_thread() -> io::Result<File> {
+        let root = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open("/proc")?;
+        let mut stat = std::mem::MaybeUninit::uninit();
+        // SAFETY: only read stat after successful initialization.
+        require(
+            unsafe { libc::fstatfs(root.as_raw_fd(), stat.as_mut_ptr()) } == 0
+                && unsafe { stat.assume_init() }.f_type as u64 == libc::PROC_SUPER_MAGIC as u64,
+        )?;
+        let name = format!("{}/task/{}", std::process::id(), unsafe { libc::gettid() });
+        require(fs::read_link("/proc/thread-self")? == std::path::Path::new(&name))?;
+        let thread = cgroup::open_beneath(&root, &name, libc::O_DIRECTORY)?;
+        same(&thread, &File::open("/proc/thread-self")?)?;
+        Ok(thread)
+    }
+
+    // CONFIG_USER_NS=n omits all four interfaces. Require agreement between
+    // directory enumeration and independent no-follow lookups on the pinned
+    // tree. A missing parent, unreadable entry, or partial view proves nothing.
+    fn absent_interface(thread: &File, name: &str) -> io::Result<bool> {
+        let (dir, path, entry, sentinel) = if let Some(entry) = name.strip_prefix("ns/") {
+            (
+                cgroup::open_beneath(thread, "ns", libc::O_DIRECTORY)?,
+                "/proc/thread-self/ns",
+                entry,
+                "mnt",
+            )
+        } else {
+            (thread.try_clone()?, "/proc/thread-self", name, "status")
+        };
+        same(&dir, &File::open(path)?)?;
+        let mut complete = false;
+        for item in fs::read_dir(path)? {
+            let file = item?.file_name();
+            if file == entry {
+                return Ok(false);
+            }
+            complete |= file == sentinel;
+        }
+        same(&dir, &File::open(path)?)?;
+        Ok(complete
+            && cgroup::open_beneath(&dir, entry, libc::O_PATH)
+                .is_err_and(|err| err.raw_os_error() == Some(libc::ENOENT)))
+    }
+
+    fn may_setgroups(thread: &File) -> io::Result<bool> {
+        let text;
+        let control = match cgroup::open_beneath(thread, "setgroups", libc::O_RDONLY) {
+            Ok(file) => {
+                text = std::io::read_to_string(file)?;
+                Ok(text.as_str())
+            }
+            Err(err) => Err(err),
+        };
+        Ok(setgroups_allowed(control, |name| {
+            absent_interface(thread, name).unwrap_or(false)
+        }))
+    }
+
+    /// Read-only probes on the thread that will create the child. These cannot
+    /// prove that the eventual unshare, mounts, credential drop or filter succeed.
+    pub fn check_isolation() -> Result<(), Error> {
+        let thread = proc_thread().map_err(|_| Error::Isolation)?;
+        let status = cgroup::open_beneath(&thread, "status", libc::O_RDONLY)
+            .and_then(io::read_to_string)
+            .map_err(|_| Error::Isolation)?;
+        let caps = status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapEff:"))
+            .and_then(|s| u64::from_str_radix(s.trim(), 16).ok())
+            .ok_or(Error::Isolation)?;
+        if !capable(caps) || !may_setgroups(&thread).map_err(|_| Error::Isolation)? {
+            return Err(Error::Isolation);
+        }
+        for (name, kind) in [
+            ("net", libc::CLONE_NEWNET),
+            ("mnt", libc::CLONE_NEWNS),
+            ("ipc", libc::CLONE_NEWIPC),
+            ("uts", libc::CLONE_NEWUTS),
+        ] {
+            let ns =
+                File::open(format!("/proc/thread-self/ns/{name}")).map_err(|_| Error::Isolation)?;
+            if unsafe { libc::ioctl(ns.as_raw_fd(), libc::NS_GET_NSTYPE) } != kind {
+                return Err(Error::Isolation);
+            }
+        }
+        let action = libc::SECCOMP_RET_ERRNO;
+        // SAFETY: both queries are non-mutating. The action lives through syscall.
+        if unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } < 0
+            || unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_GET_ACTION_AVAIL,
+                    0,
+                    &action,
+                )
+            } != 0
+        {
+            return Err(Error::Isolation);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn real_proc_thread_agrees_with_visible_user_namespace_controls() {
+        let thread = proc_thread().unwrap();
+        assert!(!absent_interface(&thread, "status").unwrap());
+        assert!(!absent_interface(&thread, "ns/mnt").unwrap());
+        // Exercise both enumeration and negative lookup on real procfs even
+        // when this kernel exposes all USER_NS controls.
+        assert!(absent_interface(&thread, "nonexistent-test-entry").unwrap());
+        assert!(absent_interface(&thread, "ns/nonexistent-test-entry").unwrap());
+        if let Ok(control) = fs::read_to_string("/proc/thread-self/setgroups") {
+            for name in ["setgroups", "uid_map", "gid_map", "ns/user"] {
+                assert!(!absent_interface(&thread, name).unwrap());
+            }
+            assert_eq!(may_setgroups(&thread).unwrap(), control == "allow\n");
+        }
+    }
+
+    fn writable_cgroup2(dir: &File) -> Result<(), Error> {
+        let mut fs = std::mem::MaybeUninit::uninit();
+        let mut vfs = std::mem::MaybeUninit::uninit();
+        // SAFETY: each successful stat initializes the corresponding buffer.
+        unsafe {
+            if libc::fstatfs(dir.as_raw_fd(), fs.as_mut_ptr()) != 0
+                || fs.assume_init().f_type as u64 != libc::CGROUP2_SUPER_MAGIC as u64
+                || libc::fstatvfs(dir.as_raw_fd(), vfs.as_mut_ptr()) != 0
+            {
+                return Err(Error::Parent);
+            }
+            if vfs.assume_init().f_flag & libc::ST_RDONLY != 0 {
+                return Err(Error::ReadOnly);
+            }
+        }
+        Ok(())
+    }
+
+    fn require(ok: bool) -> io::Result<()> {
+        if ok {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    fn same(left: &File, right: &File) -> io::Result<()> {
+        let (l, r) = (left.metadata()?, right.metadata()?);
+        require((l.dev(), l.ino()) == (r.dev(), r.ino()))
+    }
+
+    // All lookups stay on the same cgroup2 mount, including control files.
+    // O_RDWR proves openability even when DAC alone is insufficient. No writes.
+    fn open(dir: &File, name: &str, flags: i32, required: u32) -> io::Result<File> {
+        let file = cgroup::open_beneath(dir, name, flags)?;
+        let m = file.metadata()?;
+        require(
+            controlled(m.uid(), m.gid(), m.mode(), required)
+                && (flags & libc::O_DIRECTORY != 0 || m.is_file()),
+        )?;
+        Ok(file)
+    }
+
+    fn directory(dir: &File, name: &str) -> io::Result<File> {
+        open(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0o700)
+    }
+
+    fn text(file: &File) -> io::Result<String> {
+        let mut s = String::new();
+        file.take(4097).read_to_string(&mut s)?;
+        require(s.len() <= 4096)?;
+        Ok(s)
+    }
+
+    fn read(dir: &File, name: &str) -> io::Result<String> {
+        text(&open(dir, name, libc::O_RDONLY, 0o400)?)
+    }
+
+    fn setting(dir: &File, name: &str) -> io::Result<String> {
+        text(&open(dir, name, libc::O_RDWR, 0o600)?)
+    }
+
+    fn check_parent(parent: &File, relative: &str) -> io::Result<()> {
+        require(delegated(relative))?;
+        let mut current = File::open(cgroup::CGROUP_BASE)?;
+        for component in relative.split('/') {
+            current = directory(&current, component)?;
+        }
+        same(parent, &current)?;
+        let flags = libc::AT_EMPTY_PATH | libc::AT_EACCESS;
+        require(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_faccessat2,
+                    parent.as_raw_fd(),
+                    c"".as_ptr(),
+                    libc::W_OK | libc::X_OK,
+                    flags,
+                )
+            } == 0,
+        )?;
+        require(
+            read(parent, "cgroup.type")?.trim_end() == "domain"
+                && controllers(&read(parent, "cgroup.controllers")?)
+                && controllers(&setting(parent, "cgroup.subtree_control")?)
+                && setting(parent, "cgroup.procs")?.is_empty(),
+        )
+    }
+
+    fn check_leaf(leaf: &File, q: &Limits) -> io::Result<File> {
+        require(
+            read(leaf, "cgroup.type")?.trim_end() == "domain"
+                && controllers(&read(leaf, "cgroup.controllers")?)
+                && read(leaf, "cgroup.subtree_control")?.trim().is_empty()
+                && read(leaf, "cgroup.freeze")?.trim_end() == "0",
+        )?;
+        require(exact_limits(
+            q,
+            [
+                &setting(leaf, "cpu.max")?,
+                &setting(leaf, "memory.max")?,
+                &setting(leaf, "pids.max")?,
+                &setting(leaf, "cpu.max.burst")?,
+            ],
+        ))?;
+        let procs = open(leaf, "cgroup.procs", libc::O_RDWR, 0o600)?;
+        require(empty_leaf(
+            &read(leaf, "cgroup.stat")?,
+            &read(leaf, "cgroup.events")?,
+            &read(leaf, "pids.current")?,
+            &text(&procs)?,
+        ))?;
+        Ok(procs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scoped::wire::Limits;
+
+    const MARKER: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn parent_is_separate_from_root_and_legacy_agents() {
+        assert!(delegated("scoped"));
+        assert!(delegated("managed/scoped"));
+        for path in [
+            "",
+            "agents",
+            "agents/123",
+            "42",
+            "/scoped",
+            "../scoped",
+            "managed/../agents",
+            "a//b",
+        ] {
+            assert!(!delegated(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn setgroups_missing_requires_all_user_namespace_interfaces_absent() {
+        let missing = || Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+        assert!(setgroups_allowed(missing(), |_| true));
+        for present in ["setgroups", "uid_map", "gid_map", "ns/user"] {
+            assert!(
+                !setgroups_allowed(missing(), |name| name != present),
+                "{present}"
+            );
+        }
+    }
+
+    #[test]
+    fn setgroups_denial_and_bad_evidence_never_fall_back() {
+        assert!(setgroups_allowed(Ok("allow\n"), |_| false));
+        for text in ["deny\n", "", " allow\n", "allow\n\n", "allow deny"] {
+            assert!(!setgroups_allowed(Ok(text), |_| true), "{text:?}");
+        }
+        for errno in [libc::EACCES, libc::EPERM, libc::EIO, libc::ENOTDIR] {
+            assert!(!setgroups_allowed(
+                Err(std::io::Error::from_raw_os_error(errno)),
+                |_| true
+            ));
+        }
+    }
+
+    #[test]
+    fn all_effective_capabilities_required() {
+        let needed = (1 << 6) | (1 << 7) | (1 << 18) | (1 << 21);
+        assert!(capable(needed));
+        for bit in [6, 7, 18, 21] {
+            assert!(!capable(needed ^ (1 << bit)));
+        }
+    }
+
+    #[test]
+    fn reject_unrepresentable_limits_before_binding() {
+        let mut q = Limits {
+            cpu_ms: 10,
+            mem_bytes: 4096,
+            pids_max: 1,
+            wall_ms: 900,
+        };
+        assert!(representable(&q, 4096));
+        assert!(!representable(&q, 0));
+        assert!(!representable(&q, 65536));
+        q.cpu_ms = 9;
+        assert!(!representable(&q, 4096));
+    }
+
+    #[test]
+    fn exact_kernel_limits_only() {
+        let mut q = Limits {
+            cpu_ms: 40,
+            mem_bytes: 67108864,
+            pids_max: 1,
+            wall_ms: 900,
+        };
+        let good = ["4000 100000\n", "67108864\n", "1\n", "0\n"];
+        assert!(exact_limits(&q, good));
+        for (i, bad) in [
+            (0, "40000 100000"),
+            (0, "4000 10000"),
+            (0, "4001 100000"),
+            (0, "max 100000"),
+            (0, "0 100000"),
+            (0, "4000 100000 0"),
+            (1, "max"),
+            (1, "0"),
+            (1, "67108865"),
+            (1, "67108863"),
+            (2, "0"),
+            (2, "max"),
+            (2, "2"),
+            (2, "1\n2"),
+            (3, "1000"),
+            (3, ""),
+        ] {
+            let mut actual = good;
+            actual[i] = bad;
+            assert!(!exact_limits(&q, actual), "{bad}");
+        }
+        q.mem_bytes -= 1;
+        assert!(!exact_limits(&q, good));
+        q.mem_bytes = 0;
+        assert!(!exact_limits(&q, [good[0], "0", good[2], good[3]]));
+    }
+
+    #[test]
+    fn delegation_needs_all_three_controllers_and_root_control() {
+        assert!(controllers("cpuset cpu io memory pids\n"));
+        for bad in [
+            "cpu memory",
+            "cpu pids",
+            "memory pids",
+            "cpuset memory pids",
+            "cpu memory +pids",
+        ] {
+            assert!(!controllers(bad));
+        }
+        assert!(controlled(0, 0, 0o755, 0o700));
+        assert!(controlled(0, 0, 0o644, 0o600));
+        for (uid, gid, mode) in [
+            (1, 0, 0o644),
+            (0, 1, 0o644),
+            (0, 0, 0o444),
+            (0, 0, 0o664),
+            (0, 0, 0o646),
+            (0, 0, 0o4644),
+        ] {
+            assert!(!controlled(uid, gid, mode, 0o600));
+        }
+    }
+
+    #[test]
+    fn leaf_must_be_empty_unfrozen_and_without_descendants() {
+        let stat = "nr_descendants 0\nnr_dying_descendants 0\n";
+        let events = "populated 0\nfrozen 0\n";
+        assert!(empty_leaf(stat, events, "0\n", ""));
+        for bad in [
+            "",
+            "nr_descendants 1\nnr_dying_descendants 0",
+            "nr_descendants 0\nnr_dying_descendants 1",
+        ] {
+            assert!(!empty_leaf(bad, events, "0", ""));
+        }
+        for bad in ["", "populated 1\nfrozen 0", "populated 0\nfrozen 1"] {
+            assert!(!empty_leaf(stat, bad, "0", ""));
+        }
+        assert!(!empty_leaf(stat, events, "1", ""));
+        assert!(!empty_leaf(stat, events, "0", "42\n"));
+    }
+
+    #[test]
+    fn worker_pair_and_system_marker_are_mandatory() {
+        let worker = (2001, 2002);
+        assert!(profile(worker, worker, MARKER, 100).is_some());
+        for bad in [(2001, 1002), (1001, 2002), (0, 2002), (2001, 0)] {
+            assert!(profile(worker, bad, MARKER, 100).is_none());
+        }
+        for bad in [(0, 2002), (2001, 0), (u32::MAX, 2002), (2001, u32::MAX)] {
+            assert!(profile(bad, bad, MARKER, 100).is_none());
+        }
+        for bad in [
+            "1",
+            &MARKER[..31],
+            &format!("{MARKER}0"),
+            &MARKER.to_uppercase(),
+            &format!("/{}", &MARKER[1..]),
+        ] {
+            assert!(profile(worker, worker, bad, 100).is_none());
+        }
+    }
+
+    #[test]
+    fn fixed_probe_profile_ignores_daemon_defaults() {
+        let p = profile((2001, 2002), (2001, 2002), MARKER, 100).unwrap();
+        assert_eq!(p.argv, ["scoped-probe", MARKER, "100"]);
+        assert!(p.env.is_empty() && p.supplementary_groups.is_empty());
+        let s = p.sandbox;
+        assert_eq!((s.uid, s.gid), (Some(2001), Some(2002)));
+        assert!(s.isolate_net && s.isolate_mnt && s.isolate_uts_ipc && s.no_new_privs && s.seccomp);
+    }
+
+    #[test]
+    fn clocks_cannot_regress_or_reach_either_original_deadline() {
+        assert!(live(50, 50, 950, 4800));
+        assert!(live(100, 999, 1000, 5000));
+        assert!(!live(50, 49, 950, 4800));
+        assert!(!live(50, 950, 950, 4800));
+        assert!(!live(100, 1000, 1000, 5000));
+        assert!(!live(100, 500, 1000, 500));
+    }
+}

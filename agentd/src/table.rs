@@ -1,5 +1,6 @@
 //! agent 表与运行时记录。线程共享:Arc<Mutex<Table>> + Condvar。
 
+use crate::cgroup::{DeepGroup, Prepared};
 use crate::scoped::{owned::{OwnedTask, ScopedTasks, ScopedView}, wire::TaskRef};
 use abi::{Aid, AgentInfo, AgentState, ExitReason, ExitStatus, MountSpec, Quota};
 use std::collections::{BTreeMap, HashMap};
@@ -67,7 +68,13 @@ impl Launch {
 
 enum Starting {
     Pending(Arc<OnceLock<i32>>),
-    Failed, // 已收到 exec 错误，仍由唯一 reaper 收走
+    Failed(Option<Prepared>), // 失败启动的回滚责任随 PID 保留到唯一 reaper 收尸
+}
+
+pub(crate) enum ExitAction {
+    Consumed,
+    Publish,
+    Cleanup(Prepared),
 }
 
 pub struct Table {
@@ -78,12 +85,14 @@ pub struct Table {
     // 每次 DEEP 都有独立回执。子进程尚未被 reaper 收走，PID 不会被复用。
     deep_reaps: HashMap<u32, Sender<()>>,
     starting: HashMap<u32, Starting>,
+    deep_groups: HashMap<Aid, Arc<DeepGroup>>,
 }
 
 impl Table {
     pub fn new() -> Self {
         Self { agents: HashMap::new(), next_aid: 1, scoped: ScopedTasks::default(),
-            log_writers: HashMap::new(), deep_reaps: HashMap::new(), starting: HashMap::new() }
+            log_writers: HashMap::new(), deep_reaps: HashMap::new(), starting: HashMap::new(),
+            deep_groups: HashMap::new() }
     }
 
     /// MAX 是耗尽水位。分配后即使创建失败也不回退。
@@ -121,23 +130,50 @@ impl Table {
         }
     }
 
-    /// 成功时在入表锁段对账。失败时若尚未收尸，保留 PID 和写者直到 reaper 到达。
-    pub(crate) fn finish_launch(&mut self, launch: Launch, failed: bool) -> Option<i32> {
-        let status = launch.exit.get().copied();
+    /// 已收尸的旧回执可能晚于同号新进程。只移除本次登记。
+    pub(crate) fn finish_launch(&mut self, launch: Launch) -> Option<i32> {
         if matches!(self.starting.get(&launch.pid), Some(Starting::Pending(exit))
             if Arc::ptr_eq(exit, &launch.exit)) {
-            if failed && status.is_none() {
-                self.starting.insert(launch.pid, Starting::Failed);
-            } else {
-                self.starting.remove(&launch.pid);
+            self.starting.remove(&launch.pid);
+        }
+        launch.exit.get().copied()
+    }
+
+    /// 收尸先到，回滚留给调用方在锁外完成；否则交给 reaper。
+    pub(crate) fn fail_launch(&mut self, launch: Launch, group: &mut Option<Prepared>) -> Option<i32> {
+        if launch.exit.get().is_some() {
+            return self.finish_launch(launch);
+        }
+        if let Some(start) = self.starting.get_mut(&launch.pid) {
+            if matches!(start, Starting::Pending(exit) if Arc::ptr_eq(exit, &launch.exit)) {
+                *start = Starting::Failed(group.take());
             }
         }
-        status
+        None
     }
 
     #[cfg(test)]
     pub(crate) fn has_launches(&self) -> bool {
         !self.starting.is_empty()
+    }
+
+    /// bundle 检查期间可能已经终止。这里只登记在途借用，目录 I/O 留在锁外。
+    pub(crate) fn borrow_deep_group(&mut self, aid: Aid) -> std::io::Result<Option<Arc<DeepGroup>>> {
+        let a = self.get(aid)
+            .filter(|a| matches!(a.state, AgentState::Suspended { deep: true }))
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        let Some(path) = a.cgroup.clone() else { return Ok(self.deep_groups.get(&aid).cloned()) };
+        let owner = self.deep_groups.entry(aid).or_insert_with(|| Arc::new(DeepGroup::new(path)));
+        Ok(Some(owner.clone()))
+    }
+
+    pub(crate) fn restore_deep_group(&mut self, aid: Aid, group: DeepGroup) {
+        self.deep_groups.insert(aid, Arc::new(group));
+    }
+
+    /// 和 Zombie 出表在同一锁段。最后一个引用必须在锁外释放。
+    pub(crate) fn take_deep_group(&mut self, aid: Aid) -> Option<Arc<DeepGroup>> {
+        self.deep_groups.remove(&aid)
     }
 
     pub(crate) fn expect_deep_exit(&mut self, pid: u32) -> Receiver<()> {
@@ -147,20 +183,24 @@ impl Table {
     }
 
     /// 与 reaper 的非阻塞 waitpid 共用表锁。DEEP 旧进程不参与普通早退对账。
-    pub(crate) fn reap_ordinary_child(&mut self, pid: u32, status: i32) -> bool {
+    pub(crate) fn reap_ordinary_child(&mut self, pid: u32, status: i32) -> Option<ExitAction> {
         self.log_writers.remove(&LogWriter::Child(pid));
-        if let Some(start) = self.starting.get(&pid) {
+        if let Some(start) = self.starting.get_mut(&pid) {
             match start {
                 Starting::Pending(exit) => { let _ = exit.set(status); }
-                Starting::Failed => { self.starting.remove(&pid); }
+                Starting::Failed(group) => {
+                    let cleanup = group.take();
+                    self.starting.remove(&pid);
+                    return Some(cleanup.map_or(ExitAction::Consumed, ExitAction::Cleanup));
+                }
             }
-            return true;
+            return Some(ExitAction::Consumed);
         }
         if let Some(done) = self.deep_reaps.remove(&pid) {
             let _ = done.send(());
-            return true;
+            return Some(ExitAction::Consumed);
         }
-        false
+        None
     }
 
     pub(crate) fn ordinary_log(&self, aid: Aid, id: (u64, u64)) -> bool {
@@ -351,10 +391,10 @@ impl Table {
             if e.aid == 0 || self.is_scoped(e.aid) || self.scoped.owns_pid(e.pid) || self.agents.contains_key(&e.aid) {
                 continue;
             }
-            // 旧记录也可能以另一个 aid 指向保留的数字 cgroup，不能接管或销毁。
+            // 旧记录也可能以另一个 aid 指向受限或已恢复 DEEP 的目录，不能接管或销毁。
             if e.cgroup.as_deref().and_then(|p| std::path::Path::new(p).file_name())
                 .and_then(|name| name.to_str()?.parse::<Aid>().ok())
-                .is_some_and(|aid| self.is_scoped(aid)) {
+                .is_some_and(|aid| self.is_scoped(aid) || self.deep_groups.contains_key(&aid)) {
                 continue;
             }
             if self.is_scoped(e.parent) {
