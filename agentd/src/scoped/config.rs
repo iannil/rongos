@@ -2,7 +2,7 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u8,
@@ -55,6 +55,12 @@ impl Config {
     fn parse(data: &[u8]) -> Result<Self, ConfigError> {
         let text = std::str::from_utf8(data).map_err(|_| ConfigError::InvalidConfig)?;
         let config: Self = toml::from_str(text).map_err(|_| ConfigError::InvalidConfig)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let config = self;
         if config.version != 1
             || !(1..=1024).contains(&config.max_connections)
             || !(1..=config.max_connections).contains(&config.max_per_principal)
@@ -73,9 +79,12 @@ impl Config {
                 return Err(ConfigError::InvalidConfig);
             }
         }
-        Ok(config)
+        Ok(())
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(super) use linux::directories;
 
 /// `Some` confirms only the current configuration and directory checks.
 pub fn preflight(path: Option<&OsStr>) -> Result<Option<Config>, ConfigError> {
@@ -144,6 +153,27 @@ mod linux {
             parent = open_checked(parent.as_raw_fd(), name, Kind::Directory)?;
         }
         open_checked(parent.as_raw_fd(), leaf, kind)
+    }
+
+    pub(in crate::scoped) fn directories(
+        cfg: &Config,
+        authority: &std::path::Path,
+    ) -> Result<[File; 4], ConfigError> {
+        cfg.validate()?;
+        if !canonical(authority.as_os_str())
+            || [&cfg.socket_dir, &cfg.template_dir, &cfg.state_dir]
+                .iter()
+                .any(|d| d.starts_with(authority) || authority.starts_with(d))
+        {
+            return Err(ConfigError::InvalidPath);
+        }
+        let root = open_checked(libc::AT_FDCWD, b"/", Kind::Directory)?;
+        Ok([
+            walk(&root, authority.as_os_str(), Kind::State)?,
+            walk(&root, cfg.state_dir.as_os_str(), Kind::State)?,
+            walk(&root, cfg.socket_dir.as_os_str(), Kind::Directory)?,
+            walk(&root, cfg.template_dir.as_os_str(), Kind::Directory)?,
+        ])
     }
 
     pub(super) fn check(path: &OsStr) -> Result<Config, ConfigError> {

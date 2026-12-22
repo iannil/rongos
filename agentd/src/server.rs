@@ -29,17 +29,33 @@ pub struct Ctx {
     pub agent_log_dir: Option<PathBuf>,
 }
 
-pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: Duration) -> Result<()> {
+fn bind_management(sock: &Path) -> Result<(UnixListener, Option<std::fs::File>)> {
+    let config = std::env::var_os("RONGOS_SCOPED_CONFIG");
+    if let Some(path) = &config {
+        #[cfg(target_os = "linux")]
+        return crate::scoped::online::bind_management(sock, Path::new(path))
+            .map(|(listener, lock)| (listener, Some(lock)));
+        #[cfg(not(target_os = "linux"))]
+        if let Err(reason) = crate::scoped::config::preflight(Some(path)) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "agentd: scoped: {reason}");
+        }
+    }
     if let Some(parent) = sock.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let _ = std::fs::remove_file(sock);
+    if config.is_none() {
+        let _ = std::fs::remove_file(sock);
+    }
     let listener = UnixListener::bind(sock)?;
     // M10:允许非 root 托管 agent 连接 UDS(越权由 SO_PEERCRED 严格拦截)
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o666));
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o666));
+    Ok((listener, None))
+}
+
+pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: Duration) -> Result<()> {
+    let (listener, _management_lock) = bind_management(sock)?;
     let runtime_path = crate::runtime::runtime_path_for(proc_dir);
     let metrics = Arc::new(crate::telemetry::AgentdMetrics::default());
     let agent_log_dir = std::env::var("RONGOS_AGENT_LOG_DIR")

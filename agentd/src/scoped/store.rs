@@ -11,6 +11,10 @@
 //! check target ownership, limits, restart restrictions and monotonic deadlines,
 //! and serialize final rechecks and delivery/launch with revocation.
 mod disk;
+#[cfg(target_os = "linux")]
+pub(super) use disk::Writer;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use disk::{fail_clear_and_rearm, fail_next, Fault};
 #[cfg(test)]
 mod tests;
 
@@ -216,25 +220,9 @@ impl Store {
         owner: u32,
     ) -> io::Result<Self> {
         let now = clock(now, 1)?;
-        if !(4096..=1073741824).contains(&capacity) {
-            return Err(invalid());
-        }
-        let writer = disk::Writer::acquire(dir, owner, pin.is_none())?;
-        let mut store = Self {
-            writer,
-            policy,
-            capacity,
-            pin,
-        };
+        let mut store = Self::acquire(dir, policy, capacity, pin, owner)?;
         if store.pin.is_some() {
-            let mut state = store.load()?;
-            state.validate(&store.policy, capacity)?;
-            state.check_audit()?;
-            clock(Some(now), state.last_ms)?;
-            if now > state.last_ms {
-                state.last_ms = now;
-                store.save(state)?;
-            }
+            store.restore(now)?;
         } else {
             store.save(Snapshot {
                 format: 1,
@@ -246,6 +234,77 @@ impl Store {
             })?;
         }
         Ok(store)
+    }
+    fn acquire(
+        dir: File,
+        policy: Policy,
+        capacity: u64,
+        pin: Option<Pin>,
+        owner: u32,
+    ) -> io::Result<Self> {
+        if !(4096..=1073741824).contains(&capacity) {
+            return Err(invalid());
+        }
+        let writer = disk::Writer::acquire(dir, owner, pin.is_none())?;
+        Ok(Self {
+            writer,
+            policy,
+            capacity,
+            pin,
+        })
+    }
+    fn restore(&mut self, now: u64) -> io::Result<()> {
+        let mut state = self.checked(now)?;
+        if now > state.last_ms {
+            state.last_ms = now;
+            self.save(state)?;
+        }
+        Ok(())
+    }
+    /// Lock conflicts precede the external handoff. Do not read or advance
+    /// the snapshot until the manager has durably marked it pending.
+    #[cfg(target_os = "linux")]
+    pub(super) fn recover_after(
+        dir: File,
+        policy: Policy,
+        capacity: u64,
+        pin: Pin,
+        begin: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<Self> {
+        let mut store = Self::acquire(dir, policy, capacity, Some(pin), 0)?;
+        store.restore(begin()?)?;
+        Ok(store)
+    }
+    fn checked(&mut self, now: u64) -> io::Result<Snapshot> {
+        let state = self.load()?;
+        state.validate(&self.policy, self.capacity)?;
+        state.check_audit()?;
+        clock(Some(now), state.last_ms)?;
+        Ok(state)
+    }
+    /// Read-only polling under the manager lock. Never advances the durable floor.
+    #[cfg(target_os = "linux")]
+    pub(super) fn inspect(
+        dir: File,
+        policy: Policy,
+        capacity: u64,
+        pin: Pin,
+        now: u64,
+    ) -> io::Result<Vec<super::identity::Grant>> {
+        let mut store = Self::acquire(dir, policy, capacity, Some(pin), 0)?;
+        store.grants(now)
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn grants(&mut self, now: u64) -> io::Result<Vec<super::identity::Grant>> {
+        let mut state = self.checked(now)?;
+        state.last_ms = now;
+        let records = state.current();
+        if records.is_empty() {
+            return Ok(vec![]);
+        }
+        self.policy
+            .validate_current(&records, Some(now))
+            .map_err(|_| invalid())
     }
     /// Persist after every call, including rejected issue/revoke. None means stop and reconcile.
     pub fn pin(&self) -> Option<Pin> {
@@ -377,11 +436,23 @@ impl Store {
     }
     /// Both outcomes require a durable audit. An error is always fail-closed.
     pub fn decide(&mut self, q: Decision<'_>, now_ms: Option<u64>) -> io::Result<bool> {
+        self.decide_if(q, now_ms, true)
+    }
+    /// An additional runtime restriction can only narrow the audited decision.
+    pub(super) fn decide_if(
+        &mut self,
+        q: Decision<'_>,
+        now_ms: Option<u64>,
+        eligible: bool,
+    ) -> io::Result<bool> {
         let mut state = self.load()?;
         let now = clock(now_ms, state.last_ms).ok();
         let reason = if let Some(t) = now {
             state.last_ms = t;
-            q.check(&state, &self.policy)
+            match q.check(&state, &self.policy) {
+                Reason::Ok if !eligible => Reason::Action,
+                reason => reason,
+            }
         } else {
             Reason::Clock
         };

@@ -88,7 +88,7 @@ fn open(dir: &File, name: &CStr, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) struct Writer {
+pub(in crate::scoped) struct Writer {
     dir: File,
     lock: File,
     owner: u32,
@@ -108,6 +108,13 @@ impl Writer {
             writer.dir.sync_all()?;
         }
         Ok(writer)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn lock_id(&self) -> io::Result<(u64, u64)> {
+        self.ready()?;
+        let m = self.lock.metadata()?;
+        Ok((m.dev(), m.ino()))
     }
 
     fn ready(&self) -> io::Result<()> {
@@ -147,6 +154,42 @@ impl Writer {
         inject(Fault::PendingSync(dirty))?;
         self.lock.sync_all()
     }
+    /// Only the outer authority lacks another durable pending marker above it.
+    #[cfg(target_os = "linux")]
+    pub fn finish_handoff(&self) -> io::Result<()> {
+        self.handoff(false)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn begin_handoff(&self) -> io::Result<()> {
+        self.handoff(true)
+    }
+    #[cfg(target_os = "linux")]
+    fn handoff(&self, dirty: bool) -> io::Result<()> {
+        // Both a failed initial set_len and a failed clear sync can leave a
+        // reusable zero length. Reserve a reference before either write.
+        let guard = self.lock.try_clone()?;
+        let Err(error) = self.pending(dirty) else {
+            return Ok(());
+        };
+        if self.pending(true).is_err() {
+            // A leftover state.next already fences every acquire via ready().
+            // Never remove this evidence automatically, even if syncing fails.
+            let witness = open(&self.dir, TEMP, true)
+                .and_then(|file| file.sync_all())
+                .and_then(|()| self.dir.sync_all());
+            if witness.is_err() {
+                // No stable write can be assumed. Keep this authority locked
+                // until process exit. Require external reconciliation before
+                // restart, since flock cannot survive a crash or exec.
+                std::mem::forget(guard);
+                return Err(io::Error::other(
+                    "authority locked, reconcile before restart",
+                ));
+            }
+        }
+        Err(error)
+    }
+
     pub fn commit(&self, bytes: &[u8]) -> io::Result<()> {
         commit_record(&self.dir, "state", bytes)
     }
@@ -183,7 +226,9 @@ fn commit_record(dir: &File, key: &str, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Fault {
+pub(in crate::scoped) enum Fault {
+    #[cfg(target_os = "linux")]
+    SyncAndRearm(bool),
     PendingSetLen(bool),
     PendingSync(bool),
     Write,
@@ -194,11 +239,20 @@ pub(super) enum Fault {
 #[cfg(test)]
 thread_local! {static FAULT:std::cell::Cell<Option<Fault>>=const{std::cell::Cell::new(None)};}
 #[cfg(test)]
-pub(super) fn fail_next(f: Fault) {
+pub(in crate::scoped) fn fail_next(f: Fault) {
     FAULT.set(Some(f));
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::scoped) fn fail_clear_and_rearm() {
+    fail_next(Fault::SyncAndRearm(false));
 }
 #[cfg(test)]
 fn inject(f: Fault) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if matches!(FAULT.get(), Some(Fault::SyncAndRearm(dirty)) if f == Fault::PendingSync(dirty)) {
+        fail_next(Fault::PendingSetLen(true));
+        return Err(io::Error::other("injected marker sync failure"));
+    }
     if FAULT.get() == Some(f) {
         FAULT.set(None);
         return Err(io::Error::other("injected I/O failure"));

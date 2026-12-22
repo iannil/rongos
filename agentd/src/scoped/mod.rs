@@ -1,4 +1,10 @@
+#[cfg(target_os = "linux")]
+pub mod authority;
 pub mod config;
 pub mod identity;
+#[cfg(target_os = "linux")]
+pub mod online;
 pub mod store;
+#[cfg(target_os = "linux")]
+pub mod transport;
 pub mod wire;
