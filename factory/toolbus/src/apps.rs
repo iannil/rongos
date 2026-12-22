@@ -214,6 +214,10 @@ fn resolve_declaration(bundle: &Path, declared: &str, prefixes: [&str; 2]) -> Op
 
 impl ToolRegistry {
     pub fn load_enabled_apps(&mut self, apps: &[EnabledApp]) -> Result<(), ToolError> {
+        self.load_checked_apps(apps, false)
+    }
+
+    pub fn load_checked_apps(&mut self, apps: &[EnabledApp], managed: bool) -> Result<(), ToolError> {
         let mut next = self.clone();
         for slot in &next.app_slots {
             next.active_by_slot.remove(slot);
@@ -223,6 +227,15 @@ impl ToolRegistry {
         for app in apps {
             for plugin in plugins_for_app(app)? {
                 let slot = plugin.slot.clone();
+                if managed && slot == "kb.docs"
+                    && (app.id != "org.rongos.toolsvc" || next.get_slot(&slot).is_some())
+                {
+                    return Err(ToolError::InvalidAppPlugin {
+                        app_id: app.id.clone(),
+                        path: app.bundle_path.clone(),
+                        message: format!("conflicting slot {slot}"),
+                    });
+                }
                 next.register(plugin).map_err(|message| ToolError::InvalidAppPlugin {
                     app_id: app.id.clone(),
                     path: app.bundle_path.clone(),

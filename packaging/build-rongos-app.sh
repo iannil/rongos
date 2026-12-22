@@ -191,7 +191,7 @@ for source in "${resources[@]}"; do
     chmod 0644 "$tmp_dir/Contents/Resources/$destination"
 done
 
-BUNDLE_STAGE="$tmp_dir" BUNDLE_APP="$app" BUNDLE_VERSION="$version" BUNDLE_ARCH="$architecture" \
+KB_MANIFEST="$repo_root/deploy/tools.d/stage1-kb-docs.toml" BUNDLE_STAGE="$tmp_dir" BUNDLE_APP="$app" BUNDLE_VERSION="$version" BUNDLE_ARCH="$architecture" \
     python3 -I - <<'PY'
 import hashlib
 import os
@@ -331,6 +331,23 @@ for value in extra:
     path = stage / relative_path
     if not path.is_file() or path.is_symlink() or path.stat().st_mode & 0o111 == 0:
         raise SystemExit(f"declared executable is missing or not executable: {relative}")
+
+if app == "toolsvc" and manifest.get("CFBundleIdentifier") == "org.rongos.toolsvc":
+    if manifest.get("RongOSTools") != ["kb-docs.toml"]:
+        raise SystemExit("unexpected toolsvc declaration")
+    source = Path(os.environ["KB_MANIFEST"])
+    if source.is_symlink() or not source.is_file():
+        raise SystemExit("missing kb declaration")
+    raw = source.read_bytes()
+    old = b'auth_token_file = "/etc/rongos/toolsvc.token"'
+    new = b'auth_token_file = "/var/lib/rongos/apps/org.rongos.factory/toolsvc.token"'
+    if raw.count(old) != 1:
+        raise SystemExit("unexpected credential reference")
+    dst = contents / "Tools" / "kb-docs.toml"
+    dst.parent.mkdir(mode=0o755, exist_ok=True)
+    with dst.open("xb") as stream:
+        stream.write(raw.replace(old, new))
+    dst.chmod(0o644)
 
 files = []
 for path in sorted(contents.rglob("*")):

@@ -173,6 +173,43 @@ fn rejects_absolute_traversal_and_non_regular_app_stdio_commands() {
 }
 
 #[test]
+fn managed_kb_rejects_foreign_and_duplicate_declarations_atomically() {
+    let root = temp_root();
+    let foreign = write_bundle(&root);
+    let mut owner = foreign.clone();
+    owner.id = "org.rongos.toolsvc".into();
+    owner.manifest.id = owner.id.clone();
+    let mut registry = ToolRegistry::default();
+    registry.load_checked_apps(&[owner.clone()], true).unwrap();
+    let before = registry.clone();
+    owner.version = "2.0.0".into();
+    owner.manifest.tools.push("Contents/MCP/service.toml".into());
+    for app in [foreign, owner] {
+        let error = registry.load_checked_apps(std::slice::from_ref(&app), true).unwrap_err();
+        assert!(error.to_string().contains("conflicting slot kb.docs"), "{error}");
+        assert!(error.to_string().contains(&app.bundle_path.display().to_string()));
+        assert_eq!(registry, before);
+        let mut legacy = ToolRegistry::default();
+        legacy.load_enabled_apps(&[app]).unwrap();
+        assert!(legacy.get_slot("kb.docs").is_some());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn managed_kb_allows_unrelated_slot_replacement() {
+    let root = temp_root();
+    let mut app = write_bundle(&root);
+    app.manifest.services.clear();
+    let mut replacement = app.clone();
+    replacement.version = "2.0.0".into();
+    let mut registry = ToolRegistry::default();
+    registry.load_checked_apps(&[app, replacement], true).unwrap();
+    assert_eq!(registry.app_metadata_for_slot("scm.git").unwrap().app_version, "2.0.0");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn failed_app_plugin_load_leaves_existing_registry_unchanged() {
     let root = temp_root();
     let mut app = write_bundle(&root);

@@ -252,22 +252,50 @@ impl ToolRegistry {
 
     /// 扫描目录内所有 *.toml 工具声明并原子替换当前注册表（支持热重载）
     pub fn load_dir(dir: &Path) -> Result<Self, String> {
+        Self::load_sources(dir, false)
+    }
+
+    pub fn load_sources(dir: &Path, managed: bool) -> Result<Self, String> {
         let mut reg = Self::default();
-        if !dir.exists() {
+        if !managed && !dir.exists() {
             return Ok(reg);
         }
-        let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .map_err(|e| format!("读取工具目录失败 ({}): {e}", dir.display()))?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
-            .collect();
+        let dir_error = |e: std::io::Error| format!("读取工具目录失败 ({}): {e}", dir.display());
+        let source = match std::fs::read_dir(dir) {
+            Ok(source) => source,
+            Err(e) if managed && e.kind() == std::io::ErrorKind::NotFound => return Ok(reg),
+            Err(e) => return Err(dir_error(e)),
+        };
+        let mut entries = Vec::new();
+        for entry in source {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(e) if managed => return Err(dir_error(e)),
+                Err(_) => continue,
+            };
+            if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+                entries.push(path);
+            }
+        }
         entries.sort();
         for path in entries {
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
             let plugin = ToolPlugin::from_toml_str(&text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
+            if managed && plugin.slot == "kb.docs" {
+                // Compare the entire TOML before slot replacement. ToolPlugin drops unknown fields.
+                let raw = include_str!("../../../deploy/tools.d/stage1-kb-docs.toml");
+                let old = "/etc/rongos/toolsvc.token";
+                let new = "/var/lib/rongos/apps/org.rongos.factory/toolsvc.token";
+                let parse = |s: &str| toml::from_str::<toml::Value>(s)
+                    .map_err(|e| format!("{}: {e}", path.display()));
+                let candidate = parse(&text)?;
+                if candidate == parse(raw)? || candidate == parse(&raw.replace(old, new))? {
+                    continue;
+                }
+                return Err(format!("kb.docs conflict in {}", path.display()));
+            }
             reg.register(plugin)?;
         }
         Ok(reg)
@@ -467,6 +495,36 @@ pub enum ToolProxyResponse {
 mod tests {
     use super::*;
     use factory_core::roles::{profile_for, RoleKind};
+
+    #[test]
+    fn managed_kb_source() {
+        let dir = std::env::temp_dir().join(format!("kb-src-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let legacy = dir.join("legacy.toml");
+        let raw = include_str!("../../../deploy/tools.d/stage1-kb-docs.toml");
+        std::fs::write(&legacy, raw).unwrap();
+        assert!(ToolRegistry::load_dir(&dir).unwrap().get_slot("kb.docs").is_some());
+        assert!(ToolRegistry::load_sources(&dir, true).unwrap().get_slot("kb.docs").is_none());
+
+        let migrated = raw.replace(
+            "/etc/rongos/toolsvc.token",
+            "/var/lib/rongos/apps/org.rongos.factory/toolsvc.token",
+        );
+        std::fs::write(&legacy, format!("# migrated\n{migrated}")).unwrap();
+        assert!(ToolRegistry::load_sources(&dir, true).unwrap().get_slot("kb.docs").is_none());
+        let admin = dir.join("admin.toml");
+        for custom in [
+            raw.replace("rongos-kb-docs", "local-kb"),
+            format!("local_setting = true\n{raw}"),
+            migrated.replace("[policy]", "[policy]\nlocal_setting = true"),
+        ] {
+            std::fs::write(&admin, &custom).unwrap();
+            let err = ToolRegistry::load_sources(&dir, true).unwrap_err();
+            assert_eq!(err, format!("kb.docs conflict in {}", admin.display()));
+            assert_eq!(std::fs::read_to_string(&admin).unwrap(), custom);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn parse_hot_swap_and_prune_by_role_and_space() {

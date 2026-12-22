@@ -256,6 +256,7 @@ settings = {
     'RONGOS_FACTORY_ACTORS': base + '/actors.toml',
     'RONGOS_FACTORY_TOKENS': base + '/tokens.toml',
     'RONGOS_TOOLS_DIR': base + '/tools.d',
+    'RONGOS_MANAGED_KB': '1',
     'RONGOS_GATEWAY_LEDGER': base + '/gateway-ledger.json',
     'RONGOS_SHARED_ROOT': base + '/shared',
     'RONGOS_WORKSPACES_ROOT': base + '/workspaces',

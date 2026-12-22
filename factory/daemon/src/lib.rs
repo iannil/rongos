@@ -512,6 +512,10 @@ impl<R: RuntimeClient + 'static> FactoryService<R, LocalToolExecutor> {
     }
 }
 
+fn managed_kb() -> bool {
+    std::env::var_os("RONGOS_MANAGED_KB").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 /// `grant_tools` 的两类失败：校验不过（本次请求不合法，未落盘、不停机）与落盘失败（服务已停机）。
 enum GrantFailure {
     Invalid(String),
@@ -588,7 +592,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_PROC_DIR));
-        let tools = ToolRegistry::load_dir(&tools_dir)
+        let tools = ToolRegistry::load_sources(&tools_dir, managed_kb())
             .map_err(|e| format!("加载工具目录 {} 失败: {e}", tools_dir.display()))?;
         // 恢复工具授权：只认工单——当前阶段 Agent 仍在 Running / AwaitingApproval 且没有已记录的退出。
         // 直接 DispatchTask 的授权与孤儿授权一律作废。
@@ -1094,8 +1098,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     pub fn reload_enabled_apps(&mut self) -> Result<AppReloadReport, FactoryError> {
         let apps = AppDiscovery::load_registry(&self.app_registry_path)?;
-        let mut next = ToolRegistry::load_dir(&self.tools_dir).map_err(ToolError::Registry)?;
-        next.load_enabled_apps(&apps)?;
+        let managed = managed_kb();
+        let mut next = ToolRegistry::load_sources(&self.tools_dir, managed).map_err(ToolError::Registry)?;
+        next.load_checked_apps(&apps, managed)?;
         let resources = apps::load_resources(&apps, &next)?;
         for plugin in next.list() {
             let Some(metadata) = next.app_metadata_for_slot(&plugin.slot) else {
@@ -1293,6 +1298,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::SpaceSetBudget { space_id, token_budget } => {
                 self.space_set_budget(&space_id, token_budget)
             }
+            FactoryRequest::ToolReload if managed_kb() => match self.reload_enabled_apps() {
+                Ok(_) => FactoryResponse::Ok,
+                Err(e) => FactoryResponse::Err { code: abi::EINVAL, message: e.to_string() },
+            },
+            FactoryRequest::ToolRegister(p) if managed_kb() && p.slot == "kb.docs" =>
+                FactoryResponse::Err { code: abi::EPERM, message: "kb.docs is managed".into() },
             FactoryRequest::ToolRegister(plugin) => match self.tools.register(plugin) {
                 Ok(_) => FactoryResponse::Ok,
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
@@ -2513,6 +2524,71 @@ mod tests {
             dir.join("workspaces"),
         )
         .expect("测试目录状态可加载")
+    }
+
+    #[test]
+    fn managed_kb_registration_and_legacy_reload() {
+        // Isolate factoryd's process-wide settings from concurrent tests.
+        let Some(dir) = std::env::var_os("TEST_FACTORY_KB_DIR") else {
+            let dir = std::env::temp_dir().join(format!("factory-kb-{}", std::process::id()));
+            for mode in ["1", "0"] {
+                std::fs::create_dir(&dir).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env("TEST_FACTORY_KB_DIR", &dir)
+                    .env("RONGOS_MANAGED_KB", mode)
+                    .output().unwrap();
+                std::fs::remove_dir_all(&dir).unwrap();
+                assert!(output.status.success(), "RONGOS_MANAGED_KB={mode}: {output:?}");
+            }
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let mode = std::env::var("RONGOS_MANAGED_KB").unwrap();
+        std::fs::create_dir(dir.join("tools.d")).unwrap();
+        let raw = include_str!("../../../deploy/tools.d/stage1-kb-docs.toml");
+        std::fs::write(dir.join("tools.d/legacy.toml"), raw).unwrap();
+        let mut svc = mk_svc(&dir);
+        svc.app_registry_path = dir.join("registry.json");
+        assert_eq!(svc.tools.get_slot("kb.docs").is_some(), mode != "1");
+        let request = FactoryRequest::ToolRegister(stdio_plugin("local-kb", "kb.docs", "search"));
+        let response = svc.handle_uds(UdsCaller::root(None), request);
+        if mode == "1" {
+            assert!(matches!(response, FactoryResponse::Err { code: abi::EPERM, ref message }
+                if message == "kb.docs is managed"), "{response:?}");
+            assert!(svc.tools.get_slot("kb.docs").is_none());
+        } else {
+            assert!(matches!(response, FactoryResponse::Ok));
+            assert_eq!(svc.tools.get_slot("kb.docs").unwrap().id, "local-kb");
+        }
+        for id in ["first", "replacement"] {
+            let req = FactoryRequest::ToolRegister(stdio_plugin(id, "scm.git", "status"));
+            assert!(matches!(svc.handle_uds(UdsCaller::root(None), req), FactoryResponse::Ok));
+            assert_eq!(svc.tools.get_slot("scm.git").unwrap().id, id);
+        }
+        // A missing directory is empty, but ELOOP must not discard a managed registry.
+        svc.tools_dir = dir.join("loop");
+        assert!(ToolRegistry::load_sources(&svc.tools_dir, mode == "1").unwrap().list().is_empty());
+        std::os::unix::fs::symlink("loop", &svc.tools_dir).unwrap();
+        let before = svc.tools.clone();
+        for req in [FactoryRequest::ToolReload, FactoryRequest::AppReload] {
+            let result = svc.handle_uds(UdsCaller::root(None), req);
+            if mode == "1" {
+                assert_eq!(svc.tools, before, "{result:?}");
+                assert!(matches!(result, FactoryResponse::Err { code: abi::EINVAL, ref message }
+                    if message.contains(&svc.tools_dir.display().to_string())), "{result:?}");
+            } else {
+                assert!(matches!(result, FactoryResponse::Ok | FactoryResponse::AppReload(_)));
+                assert!(svc.tools.list().is_empty());
+            }
+        }
+        svc.tools_dir = dir.join("tools.d");
+        for req in [FactoryRequest::ToolReload, FactoryRequest::AppReload] {
+            let result = svc.handle_uds(UdsCaller::root(None), req);
+            assert!(matches!(result, FactoryResponse::Ok | FactoryResponse::AppReload(_)));
+            let id = svc.tools.get_slot("kb.docs").map(|p| p.id.as_str());
+            assert_eq!(id, (mode != "1").then_some("rongos-kb-docs"));
+        }
     }
 
     #[test]

@@ -41,7 +41,7 @@
     </dict>
   </array>
   <key>RongOSTools</key>
-  <array><string>kb.docs</string></array>
+  <array><string>kb-docs.toml</string></array>
   <key>RongOSKnowledgeDataRoot</key>
   <string>/var/lib/rongos/apps/org.rongos.toolsvc/knowledge</string>
   <key>RongOSDataDirectory</key>

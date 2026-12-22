@@ -99,10 +99,16 @@ cmp "$repo/deploy/tools.d/stage1-kb-docs.toml" "$fac/legacy-backups/"*/managed/t
 grep -Fxq 'RONGOS_FACTORY_SOCK=/run/rongos/apps/org.rongos.factory/factoryd.sock' "$config"
 grep -Fxq 'RONGOS_GATEWAY_LEDGER=/var/lib/rongos/apps/org.rongos.factory/gateway-ledger.json' "$config"
 grep -Fxq 'RONGOS_FACTORY_METRICS_ADDR=127.0.0.1:9110' "$config"
+grep -Fxq 'RONGOS_MANAGED_KB=1' "$config"
+test -f "$fac/.legacy-imported"
+# Simulate an older, already imported installation with no managed KB setting.
+grep -v '^RONGOS_MANAGED_KB=' "$config" > "$work/previous.env"
+cp "$work/previous.env" "$config"
 printf 'KEEP=local\n' >> "$config"
 printf edited > "$fac/tools.d/stage1-kb-docs.toml"
 "$factory" --migrate-legacy
 grep -Fxq KEEP=local "$config"
+test "$(grep '^RONGOS_MANAGED_KB=' "$config")" = RONGOS_MANAGED_KB=1
 test "$(<"$fac/tools.d/stage1-kb-docs.toml")" = edited
 
 # Use real declarations when Linux can provision a distinct service owner.
