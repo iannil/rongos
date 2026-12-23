@@ -3519,6 +3519,23 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 });
             }
         }
+        // F-1：审批步骤的完成事件只有一个生产者——独立签署（may_sign）放行时刻派生
+        // 的内部事件。外部事件不得完成审批门：否则外部摘要先占幂等键（组织+工单+
+        // 步骤+尝试号），放行时派生的内部事件同键异文，approve 永久 digest-conflict。
+        // 审批步骤的工作完成走 TemplateNodeComplete 进人工等待（那里不产事件）。
+        // 只需拦 Running 态——其余状态沿用 complete_node 的既有拒绝面（人工等待/
+        // 重复回调等照旧拒绝并留各自审计，消息被既有测试钉住）。
+        if matches!(inst.nodes.get(&event.step).map(|ni| &ni.status), Some(TemplateNodeStatus::Running))
+            && inst.template.node_def(&event.step).is_some_and(|def| def.requires_approval)
+        {
+            return Err(FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!(
+                    "事件 {} 不能投递到人工审批步骤：实例 {} 步骤 {} 的完成事件只能由独立签署放行（TemplateNodeApprove）时派生，外部事件不得完成审批门（工作完成请走 TemplateNodeComplete 进人工等待）",
+                    event.event_id, event.workflow_id, event.step
+                ),
+            });
+        }
         let before = inst.audits.len();
         if let Err(msg) = inst.complete_node(&event.step, now_ms(), actor) {
             if let Err(e) = self.record_instance_audits(&inst.audits[before..]) {
@@ -8281,6 +8298,88 @@ role = "end_user"
         let FactoryResponse::TemplateInstance(inst) = approved else { panic!("{approved:?}") };
         assert_eq!(inst.nodes["gate"].status, TemplateNodeStatus::Completed);
         assert_eq!(inst.nodes["done"].status, TemplateNodeStatus::Running);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// F-1 回归：审批步骤的完成事件只有一个生产者——独立签署（may_sign）放行时刻
+    /// 派生的内部事件。外部事件投递到 Running 的审批步骤必须被显式拒绝：否则外部
+    /// 摘要先占幂等键（组织+工单+步骤+尝试号），放行时派生的内部事件同键异文，
+    /// approve 永久 digest-conflict（EINVAL、实例不落盘、无审计）。审批步骤的工作
+    /// 完成走 TemplateNodeComplete 进人工等待，不产生事件。
+    #[test]
+    fn approval_gate_completion_events_have_a_sole_producer() {
+        use factory_core::workflow_template::{TemplateEdge, TemplateNodeStatus};
+        let mut env = governed_env("approval-sole-producer");
+        let tpl = WorkflowTemplate {
+            id: "gate-sole".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![
+                role_node("start", &[], None, false, None),
+                role_node("gate", &["start"], Some(RoleKind::AiDesign), true, None),
+                role_node("done", &["gate"], None, false, None),
+            ],
+            edges: vec![
+                TemplateEdge { from: "start".into(), to: "gate".into() },
+                TemplateEdge { from: "gate".into(), to: "done".into() },
+            ],
+        };
+        register_template(&mut env, tpl);
+        start_instance(&mut env, "inst-s", "gate-sole");
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeComplete { instance_id: "inst-s".into(), step_id: "start".into() },
+        );
+        assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{resp:?}");
+        let before = env.svc.template_instances.get("inst-s").unwrap().clone();
+        assert_eq!(before.nodes["gate"].status, TemplateNodeStatus::Running);
+        assert_eq!(env.svc.events.committed(), 1, "start 完成产生一条内部事件");
+
+        // 外部事件投递到 Running 的审批步骤：显式拒绝（提及事件与步骤），
+        // 状态不变、幂等键不被外部摘要占用
+        let rejected =
+            deliver_event(&mut env.svc, 1001, "ext-gate-1", None, "inst-s", "gate", 1, "design-artifact-v1");
+        assert!(
+            matches!(&rejected, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("ext-gate-1") && message.contains("审批")),
+            "{rejected:?}"
+        );
+        assert_eq!(env.svc.template_instances.get("inst-s").unwrap(), &before, "拒绝不改任何节点状态");
+        assert_eq!(env.svc.events.committed(), 1, "审批步骤的完成键未被外部事件占用");
+        // 键未被占用的直接证据：同键同文重投仍走 Fresh 拒绝，而不是 Replay 回放
+        let again =
+            deliver_event(&mut env.svc, 1001, "ext-gate-1", None, "inst-s", "gate", 1, "design-artifact-v1");
+        assert!(
+            matches!(&again, FactoryResponse::Err { code, .. } if *code == abi::EINVAL),
+            "未占键 → 同键重投仍被拒（非 Replay）: {again:?}"
+        );
+        assert_eq!(env.svc.template_instances.get("inst-s").unwrap(), &before);
+
+        // 审批步骤的工作完成走 TemplateNodeComplete：进人工等待，不产生完成事件
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeComplete { instance_id: "inst-s".into(), step_id: "gate".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = resp else { panic!("{resp:?}") };
+        assert_eq!(inst.nodes["gate"].status, TemplateNodeStatus::AwaitingApproval);
+        assert_eq!(env.svc.events.committed(), 1, "人工等待不产生完成事件");
+
+        // 独立 QA 放行：成功且实例与事件同事务落盘（修复前为永久 digest-conflict EINVAL）
+        let approved = env.svc.handle_uds(
+            scoped_caller(1003),
+            FactoryRequest::TemplateNodeApprove { instance_id: "inst-s".into(), step_id: "gate".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = approved else { panic!("{approved:?}") };
+        assert_eq!(inst.nodes["gate"].status, TemplateNodeStatus::Completed);
+        assert_eq!(inst.nodes["done"].status, TemplateNodeStatus::Running);
+        assert_eq!(env.svc.events.committed(), 2, "放行时刻派生唯一一条完成事件");
+        let FactoryResponse::EventLog { entries, .. } = pull_events(&mut env.svc, 1001, 0, 8) else {
+            panic!()
+        };
+        assert_eq!(entries.last().unwrap().event.event_id, "inst-s-gate-1", "完成事件是放行派生的内部事件");
+        let wal_text = std::fs::read_to_string(env.dir.join("factory.state.wal.jsonl")).unwrap();
+        assert!(wal_text.contains("inst-s-gate-1"), "放行派生的事件已同事务落盘: {wal_text}");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 
