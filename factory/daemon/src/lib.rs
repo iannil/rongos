@@ -3533,9 +3533,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         released
     }
 
-    /// 07.2 内部事件的构造：实例步骤完成时确定性生成——事件 ID = 实例.步骤.尝试号，
-    /// 因果 ID = 同工单最近一条已提交事件，摘要 = 规范化业务输入（模板身份与执行者，
-    /// 排除传输重试时间）。
+    /// 07.2 内部事件的构造：实例步骤完成时确定性生成——事件 ID = 实例-步骤-尝试号
+    /// （分隔符用 `-`：组件允许的字符集里只有 `.` 能拼出被 is_safe_id 禁止的 ".."，
+    /// 尾点 ID 的实例不得因此无法推进），因果 ID = 同工单最近一条已提交事件，
+    /// 摘要 = 规范化业务输入（模板身份与执行者，排除传输重试时间）。
     fn build_internal_event(
         &self,
         inst: &TemplateInstance,
@@ -7628,16 +7629,16 @@ role = "end_user"
         use factory_core::workflow_template::TemplateNodeStatus;
         let mut env = event_chain_env("event-emit", "inst-i");
 
-        // 完成回调 a：业务结果与内部事件（inst-i.a.1，无前驱）同事务落盘
+        // 完成回调 a：业务结果与内部事件（inst-i-a-1，无前驱）同事务落盘
         let resp = env.svc.handle_uds(
             scoped_caller(1001),
             FactoryRequest::TemplateNodeComplete { instance_id: "inst-i".into(), step_id: "a".into() },
         );
         assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{resp:?}");
         assert_eq!(env.svc.events.len(), 1);
-        assert_eq!(env.svc.events.seq_of("inst-i.a.1"), Some(1), "内部事件 ID = 实例.步骤.尝试号");
+        assert_eq!(env.svc.events.seq_of("inst-i-a-1"), Some(1), "内部事件 ID = 实例-步骤-尝试号");
         let wal_text = std::fs::read_to_string(env.dir.join("factory.state.wal.jsonl")).unwrap();
-        assert!(wal_text.contains("WorkflowEventCommit") && wal_text.contains("inst-i.a.1"), "{wal_text}");
+        assert!(wal_text.contains("WorkflowEventCommit") && wal_text.contains("inst-i-a-1"), "{wal_text}");
 
         // 完成回调 b：事件因果链指向 a 的事件
         let resp = env.svc.handle_uds(
@@ -7647,7 +7648,7 @@ role = "end_user"
         assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{resp:?}");
         assert_eq!(env.svc.events.len(), 2);
         let (entries, _) = env.svc.events.pull_after(0, 8, |_: &WorkflowEvent| true);
-        assert_eq!(entries[1].event.causal_id.as_deref(), Some("inst-i.a.1"), "因果 ID 指向前驱事件");
+        assert_eq!(entries[1].event.causal_id.as_deref(), Some("inst-i-a-1"), "因果 ID 指向前驱事件");
         assert_eq!(env.svc.template_instances.get("inst-i").unwrap().nodes["b"].status, TemplateNodeStatus::Completed);
 
         // 内部事件与外部投递共用幂等键：外部重投同键同摘要 → 回放（replayed 审计）
@@ -7656,6 +7657,65 @@ role = "end_user"
             matches!(&resp, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("digest-conflict")),
             "外部事件的业务输入与内部完成不一致应按 digest-conflict 拒绝: {resp:?}"
         );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 回归（终审 Important）：合法的尾点 ID（实例 "inst1."、步骤 "a."——is_safe_id
+    /// 只禁 ".."，尾单点合法）不得让派生事件 ID 拼出被禁序列，否则该实例的完成
+    /// 回调永远被事件校验拒绝、实例无法推进。
+    #[test]
+    fn step_completion_survives_trailing_dot_ids() {
+        use factory_core::workflow_template::{TemplateEdge, TemplateNodeDef};
+        let mut env = governed_env("event-dotids");
+        let node = |step: &str, preds: &[&str]| TemplateNodeDef {
+            step_id: step.into(),
+            name: format!("步骤 {step}"),
+            required_predecessors: preds.iter().map(|s| s.to_string()).collect(),
+            requires_approval: false,
+            timeout_ms: None,
+            compensation_step: None,
+            max_attempts: None,
+        };
+        let tpl = WorkflowTemplate {
+            id: "dot-line".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![node("a.", &[]), node("b.", &["a."])],
+            edges: vec![TemplateEdge { from: "a.".into(), to: "b.".into() }],
+        };
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), FactoryRequest::TemplateRegister(tpl)),
+            FactoryResponse::Template(_)
+        ));
+        assert!(
+            matches!(
+                env.svc.handle_uds(
+                    scoped_caller(1001),
+                    FactoryRequest::TemplateInstanceStart {
+                        instance_id: "inst1.".into(),
+                        template_id: "dot-line".into(),
+                        version: "1.0.0".into(),
+                    },
+                ),
+                FactoryResponse::TemplateInstance(_)
+            ),
+            "尾点实例 ID 合法，创建必须成功"
+        );
+
+        // 完成回调必须成功：派生的事件 ID（实例-步骤-尝试号）过自身校验
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeComplete { instance_id: "inst1.".into(), step_id: "a.".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = resp else { panic!("尾点 ID 的实例必须能完成步骤: {resp:?}") };
+        assert_eq!(inst.nodes["a."].status, TemplateNodeStatus::Completed);
+        assert_eq!(env.svc.events.len(), 1);
+        let derived = internal_event_id("inst1.", "a.", 1);
+        assert_eq!(env.svc.events.seq_of(&derived), Some(1), "派生事件 ID: {derived}");
+        let (entries, _) = env.svc.events.pull_after(0, 8, |_: &WorkflowEvent| true);
+        entries[0].event.validate().unwrap();
+        assert!(!env.svc.is_halted());
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 

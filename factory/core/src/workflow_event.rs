@@ -211,9 +211,11 @@ pub fn digest_of(
 }
 
 /// 内部派发的事件 ID：实例 + 步骤 + 尝试号（同一实例内步骤完成天然唯一，
-/// 字符集落在 `is_safe_id` 白名单内）。
+/// 字符集落在 `is_safe_id` 白名单内）。分隔符用 `-` 而不是 `.`：组件允许的字符集
+/// 里只有 `.` 能拼出被 `is_safe_id` 禁止的 ".."（尾单点的合法实例/步骤 ID 不得因此
+/// 派生出非法事件 ID，把实例的完成回调永久卡死）。
 pub fn internal_event_id(workflow_id: &str, step: &str, attempt: u32) -> String {
-    format!("{workflow_id}.{step}.{attempt}")
+    format!("{workflow_id}-{step}-{attempt}")
 }
 
 /// 投递判定结果（6.02 三态 + 等待前驱）。
@@ -524,6 +526,18 @@ mod tests {
         assert!(queue.holds(&event("evt-child-again", Some("evt-parent"), "wf-1", "b", 1, "v1")));
         assert!(!queue.holds(&event("evt-other", Some("evt-parent"), "wf-1", "c", 1, "v1")));
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn internal_event_ids_stay_valid_for_trailing_dot_ids() {
+        // 回归（终审 Important）：实例/步骤 ID 以单个点结尾是合法 id（is_safe_id 只禁
+        // ".."），派生的事件 ID 不得因此拼出被禁序列——否则该实例的完成回调永远被
+        // 事件校验拒绝，实例无法推进
+        let id = internal_event_id("inst1.", "a.", 1);
+        assert!(is_safe_id(&id, MAX_EVENT_ID_BYTES), "派生的事件 ID 必须过自身校验: {id}");
+        let event = WorkflowEvent::new("alpha", "proj-a", "inst1.", "a.", 1, "p", &id, None).unwrap();
+        event.validate().unwrap();
+        assert_eq!(event.event_id, "inst1.-a.-1");
     }
 
     #[test]
