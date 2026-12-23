@@ -21,6 +21,7 @@ pub mod lines;
 pub mod metrics;
 pub mod ontology;
 pub mod roles;
+pub mod review_scope;
 pub mod runtime;
 pub mod space;
 pub mod tickets;
