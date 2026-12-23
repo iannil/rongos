@@ -344,3 +344,102 @@ fn http_requires_a_valid_token_and_enforces_its_role() {
     assert!(!audit.contains("admin-token"), "审计不得记录令牌原文");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 05.3 `/metrics` 只读聚合路径：成员关系目录按请求重载——撤销后旧可见域指标立即消失，
+/// 目录损坏/权限不对时拒绝放行（403），Admin 也不得绕过。
+#[test]
+fn metrics_reloads_memberships_and_fails_closed_when_the_directory_is_broken() {
+    let dir = std::env::temp_dir().join(format!("rongos-c2-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut store = TokenStore::empty();
+    store.insert("admin-token", "alice".into(), ActorRole::Admin).unwrap();
+    store.insert("bob-token", "bob".into(), ActorRole::EndUser).unwrap();
+    let tokens_path = dir.join("tokens.toml");
+    store.save(&tokens_path).unwrap();
+
+    let memberships_path = dir.join("memberships.toml");
+    let org_binding = "[[organization]]\nid = \"alpha\"\ndepartments = [\"dept-a\"]\n";
+    let bob_record = "[[membership]]\norganization = \"alpha\"\nspace = \"proj-a\"\nprincipal = \"bob\"\npost = \"qa\"\nnot_before = 0\npolicy_version = 1\n";
+    std::fs::write(&memberships_path, format!("{org_binding}{bob_record}")).unwrap();
+
+    let ledger = dir.join("ledger.json");
+    std::fs::write(&ledger, r#"{"accounts":{},"space_tokens":{"proj-a":123}}"#).unwrap();
+
+    let mut svc = FactoryService::new(
+        FakeRuntime,
+        dir.join("factory.state.json"),
+        dir.join("tools.d"),
+        dir.join("shared"),
+        dir.join("workspaces"),
+    )
+    .expect("测试目录状态可加载")
+    .with_auth(&dir.join("actors.toml"), Some(&tokens_path))
+    .unwrap()
+    .with_memberships(&memberships_path)
+    .unwrap();
+    svc.gateway_ledger_path = ledger;
+    // 组织 alpha 绑定部门 dept-a；bob 的成员关系挂在子空间 proj-a
+    let mut proj = space("proj-a");
+    proj.kind = SpaceKind::Project;
+    proj.parent_id = Some("dept-a".into());
+    for sp in [space("dept-a"), proj] {
+        match svc.handle_uds(UdsCaller { uid: 0, gid: 0, pid: None }, FactoryRequest::SpaceCreate(sp)) {
+            FactoryResponse::Ok => {}
+            other => panic!("建空间失败: {other:?}"),
+        }
+    }
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    factoryd::http::spawn_portal_server(format!("127.0.0.1:{port}"), Arc::new(Mutex::new(svc)))
+        .expect("HTTP 门户应启动");
+
+    // 撤权前：bob 可见域含 proj-a，指标带该空间的 token 账本行
+    let (st, before) = http_call(port, "GET", "/metrics", Some("bob-token"), None);
+    assert_eq!(st, 200);
+    assert!(before.contains("rongos_factory_space_tokens_total{space=\"proj-a\"} 123"), "{before}");
+
+    // 岗位变化（成员关系删除）：只请求 /metrics 也必须在下一次请求前重载目录并推进撤销水位，
+    // 旧可见域的指标不得再出现，且有 revoked 审计
+    std::fs::write(&memberships_path, org_binding).unwrap();
+    let (st_after, after) = http_call(port, "GET", "/metrics", Some("bob-token"), None);
+    assert_eq!(st_after, 200);
+    assert!(!after.contains("space=\"proj-a\""), "撤权后不得再看到旧可见域指标: {after}");
+    let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("revoked: 岗位变化撤销成员关系"), "撤权须留 revoked 审计: {audit}");
+
+    // 恢复备份（同策略版本的旧记录）：撤销优先，指标仍为空域并留 revoked 审计
+    std::fs::write(&memberships_path, format!("{org_binding}{bob_record}")).unwrap();
+    let (st_restore, restored) = http_call(port, "GET", "/metrics", Some("bob-token"), None);
+    assert_eq!(st_restore, 200);
+    assert!(!restored.contains("space=\"proj-a\""), "恢复的低版本记录不得恢复旧可见域: {restored}");
+    let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("不高于撤销水位"), "恢复被丢弃须留 revoked 审计: {audit}");
+
+    // 成员关系目录损坏：/metrics 拒绝放行（403），Admin 也不得绕过
+    std::fs::write(&memberships_path, "[[membership]\n").unwrap();
+    let (st_broken, broken_body) = http_call(port, "GET", "/metrics", Some("bob-token"), None);
+    assert_eq!(st_broken, 403, "目录损坏必须拒绝放行: {broken_body}");
+    assert!(
+        broken_body.contains("成员关系目录不可用") && broken_body.contains("fail-closed"),
+        "{broken_body}"
+    );
+    let (st_admin, admin_body) = http_call(port, "GET", "/metrics", Some("admin-token"), None);
+    assert_eq!(st_admin, 403, "Admin 也不得绕过目录 fail-closed: {admin_body}");
+
+    // 可被组写入同样拒绝
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(&memberships_path, format!("{org_binding}{bob_record}")).unwrap();
+    std::fs::set_permissions(&memberships_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let (st_perm, _) = http_call(port, "GET", "/metrics", Some("admin-token"), None);
+    assert_eq!(st_perm, 403, "组可写的目录同样拒绝放行");
+
+    // 目录恢复（内容与权限正常）后可继续放行
+    std::fs::set_permissions(&memberships_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (st_ok, _) = http_call(port, "GET", "/metrics", Some("admin-token"), None);
+    assert_eq!(st_ok, 200, "目录恢复后可继续放行");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1551,6 +1551,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         Ok(Some(visible))
     }
 
+    /// 05.3 绕过 `begin_as` 的只读聚合路径（`/metrics`）的前置：与 `begin_as` 同一强制点
+    /// `reload_memberships`（每请求重载、撤销水位推进、目录不可用 fail-closed）。
+    /// 认证已完成；这里只补成员层。失败按错误码返回（`EPERM` = 目录不可用拒绝，
+    /// `EIO` = 落盘失败已停机，`EINVAL` = 校验失败）。
+    pub fn reload_membership_scope(&mut self, actor: &str, role: ActorRole) -> Result<(), (u16, String)> {
+        let governed = (Action::MetricsRead, "metrics".to_string());
+        match self.reload_memberships(actor, role, Some(&governed)) {
+            None => Ok(()),
+            Some(FactoryResponse::Err { code, message }) => Err((code, message)),
+            Some(other) => Err((abi::EPERM, format!("成员关系目录载入结果异常: {other:?}"))),
+        }
+    }
+
     /// 05.3 审计读过滤：Admin 全量；非 Admin 只看自己作为行为人的条目，
     /// 以及审计目标能解析到调用方可见空间内的条目（解析不出空间的条目一律不外泄）。
     fn scoped_audits(&self, actor: &str, role: ActorRole) -> Result<Vec<GovernanceAudit>, String> {

@@ -304,34 +304,41 @@ where
                     }
                     ("GET", "/metrics") => {
                         let mut g = svc.lock().unwrap();
-                        let text: Result<String, String> = match g.authenticate_http(authorization.as_deref()) {
-                            // 05.3 绩效指标与 EfficiencyReport 同一数据源、同一可见域口径
-                            Ok((actor, role)) => match g.scoped_efficiency(&actor, role) {
-                                Ok(snapshot) => Ok(snapshot.render_prometheus()),
-                                Err(msg) => {
-                                    let body = serde_json::json!({ "error": msg }).to_string();
-                                    drop(g);
-                                    write_http(&mut s, "400 Bad Request", "application/json", &body);
-                                    exit_if_halted(&svc);
-                                    return;
-                                }
-                            },
-                            Err(msg) => {
-                                let halted = g.is_halted();
-                                let body = serde_json::json!({ "error": msg }).to_string();
-                                drop(g);
-                                if halted {
-                                    write_http(&mut s, "503 Service Unavailable", "application/json", &body);
-                                } else {
-                                    write_http(&mut s, "401 Unauthorized", "application/json", &body);
-                                }
-                                exit_if_halted(&svc);
-                                return;
-                            }
-                        };
+                        // 05.3 绩效指标与 EfficiencyReport 同一数据源、同一可见域口径。
+                        // 本路由不经 begin_as，成员关系目录按请求重载（撤销水位推进、
+                        // 目录不可用 fail-closed）必须在这里补上，不能绕过该强制点。
+                        let text: Result<String, (u16, String)> =
+                            match g.authenticate_http(authorization.as_deref()) {
+                                Ok((actor, role)) => match g.reload_membership_scope(&actor, role) {
+                                    Ok(()) => g
+                                        .scoped_efficiency(&actor, role)
+                                        .map(|snapshot| snapshot.render_prometheus())
+                                        .map_err(|msg| (abi::EINVAL, msg)),
+                                    Err((code, msg)) => Err((code, msg)),
+                                },
+                                // 0 = 认证失败（未认证调用方）
+                                Err(msg) => Err((0, msg)),
+                            };
                         drop(g);
-                        if let Ok(text) = text {
-                            write_http(&mut s, "200 OK", "text/plain; version=0.0.4; charset=utf-8", &text);
+                        match text {
+                            Ok(text) => {
+                                write_http(&mut s, "200 OK", "text/plain; version=0.0.4; charset=utf-8", &text);
+                            }
+                            Err((code, msg)) => {
+                                let halted = svc.lock().unwrap().is_halted();
+                                let status = if halted {
+                                    "503 Service Unavailable"
+                                } else {
+                                    match code {
+                                        0 => "401 Unauthorized",
+                                        abi::EPERM => "403 Forbidden",
+                                        abi::EIO => "503 Service Unavailable",
+                                        _ => "400 Bad Request",
+                                    }
+                                };
+                                let body = serde_json::json!({ "error": msg }).to_string();
+                                write_http(&mut s, status, "application/json", &body);
+                            }
                         }
                         exit_if_halted(&svc);
                         return;
