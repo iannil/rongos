@@ -13,6 +13,7 @@
 pub mod assembler;
 pub mod assets;
 pub mod audit;
+pub mod baseline;
 pub mod budget;
 pub mod compliance;
 pub mod countersign;
