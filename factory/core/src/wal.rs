@@ -149,6 +149,14 @@ pub enum FactoryWalOp {
         instance: TemplateInstance,
         event: WorkflowEvent,
     },
+    /// 07.3 订阅者游标确认：推进该订阅者的已确认游标（只增不减）并把保留水位
+    /// 推进到全部订阅者已确认游标的最小值——seq ≤ 水位的已确认事件从日志裁剪
+    /// （快照瘦身），回执索引、事件 ID 索引与工单因果链索引保留（判重与因果
+    /// 反查不受裁剪影响）。重放走 `WorkflowEventLog::confirm` 同一校验。
+    EventCursorConfirm {
+        subscriber: String,
+        cursor: u64,
+    },
 }
 
 impl FactoryStateSnapshot {
@@ -279,6 +287,9 @@ impl FactoryStateSnapshot {
                 }
                 self.events.commit(event.clone())?;
                 self.template_instances.insert(instance.instance_id.clone(), instance.clone());
+            }
+            FactoryWalOp::EventCursorConfirm { subscriber, cursor } => {
+                self.events.confirm(subscriber, *cursor)?;
             }
         }
         Ok(())
@@ -1301,6 +1312,7 @@ mod tests {
                     timeout_ms: None,
                     compensation_step: None,
                     max_attempts: None,
+                    role: None,
                 },
                 TemplateNodeDef {
                     step_id: "b".into(),
@@ -1310,6 +1322,7 @@ mod tests {
                     timeout_ms: None,
                     compensation_step: None,
                     max_attempts: None,
+                    role: None,
                 },
             ],
             edges: vec![TemplateEdge { from: "a".into(), to: "b".into() }],
@@ -1369,6 +1382,7 @@ mod tests {
                     timeout_ms: None,
                     compensation_step: None,
                     max_attempts: None,
+                    role: None,
                 },
                 TemplateNodeDef {
                     step_id: "review".into(),
@@ -1378,6 +1392,7 @@ mod tests {
                     timeout_ms: Some(1),
                     compensation_step: Some("rollback".into()),
                     max_attempts: Some(2),
+                    role: None,
                 },
                 TemplateNodeDef {
                     step_id: "rollback".into(),
@@ -1387,6 +1402,7 @@ mod tests {
                     timeout_ms: None,
                     compensation_step: None,
                     max_attempts: None,
+                    role: None,
                 },
             ],
             edges: vec![TemplateEdge { from: "start".into(), to: "review".into() }],
@@ -1463,6 +1479,7 @@ mod tests {
                     timeout_ms: None,
                     compensation_step: None,
                     max_attempts: None,
+                    role: None,
                 },
                 TemplateNodeDef {
                     step_id: "b".into(),
@@ -1472,6 +1489,7 @@ mod tests {
                     timeout_ms: None,
                     compensation_step: None,
                     max_attempts: None,
+                    role: None,
                 },
             ],
             edges: vec![TemplateEdge { from: "a".into(), to: "b".into() }],
@@ -1594,6 +1612,90 @@ mod tests {
         std::fs::write(&old_path, v.to_string()).unwrap();
         let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
         assert!(old.events.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 07.3 订阅游标确认：WAL 落盘与重放走 `WorkflowEventLog::confirm` 同一校验，
+    /// 重放后裁剪结果与 live 一致（确定性）；非法游标（超最新序号/回退）拒绝。
+    #[test]
+    fn event_cursor_confirm_replays_and_prunes_identically() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-cursor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        // 两条事件（最小链形模板 a → b：引擎推进后事件同事务落盘）
+        let tpl = WorkflowTemplate {
+            id: "line".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![
+                TemplateNodeDef {
+                    step_id: "a".into(),
+                    name: "步骤 a".into(),
+                    required_predecessors: vec![],
+                    requires_approval: false,
+                    timeout_ms: None,
+                    compensation_step: None,
+                    max_attempts: None,
+                    role: None,
+                },
+                TemplateNodeDef {
+                    step_id: "b".into(),
+                    name: "步骤 b".into(),
+                    required_predecessors: vec!["a".into()],
+                    requires_approval: false,
+                    timeout_ms: None,
+                    compensation_step: None,
+                    max_attempts: None,
+                    role: None,
+                },
+            ],
+            edges: vec![TemplateEdge { from: "a".into(), to: "b".into() }],
+        };
+        state.apply(&FactoryWalOp::TemplateRegister(tpl.clone())).unwrap();
+        wal.append(&state, &FactoryWalOp::TemplateRegister(tpl.clone())).unwrap();
+        let inst = TemplateInstance::start(tpl, "inst-1", "alice", 1_000).unwrap();
+        state.apply(&FactoryWalOp::TemplateInstanceStart(inst.clone())).unwrap();
+        wal.append(&state, &FactoryWalOp::TemplateInstanceStart(inst.clone())).unwrap();
+        let mut done_a = inst.clone();
+        done_a.complete_node("a", 1_100, "driver").unwrap();
+        let evt_a = WorkflowEvent::new("alpha", "proj-a", "inst-1", "a", 1, "v1", "evt-a-1", None).unwrap();
+        let op_a = FactoryWalOp::WorkflowEventCommit { instance: done_a.clone(), event: evt_a };
+        state.apply(&op_a).unwrap();
+        wal.append(&state, &op_a).unwrap();
+        let mut done_b = done_a.clone();
+        done_b.complete_node("b", 1_200, "driver").unwrap();
+        let evt_b =
+            WorkflowEvent::new("alpha", "proj-a", "inst-1", "b", 1, "v2", "evt-b-1", Some("evt-a-1")).unwrap();
+        let op_b = FactoryWalOp::WorkflowEventCommit { instance: done_b, event: evt_b };
+        state.apply(&op_b).unwrap();
+        wal.append(&state, &op_b).unwrap();
+        assert_eq!(state.events.committed(), 2);
+
+        // 非法游标拒绝：超最新序号 / 非法订阅者标识
+        assert!(state.apply(&FactoryWalOp::EventCursorConfirm { subscriber: "sub".into(), cursor: 3 }).is_err());
+        assert!(state.apply(&FactoryWalOp::EventCursorConfirm { subscriber: "Bad Sub".into(), cursor: 1 }).is_err());
+
+        // 确认到 1：水位 1，首条裁剪
+        let op = FactoryWalOp::EventCursorConfirm { subscriber: "sub".into(), cursor: 1 };
+        state.apply(&op).unwrap();
+        wal.append(&state, &op).unwrap();
+        assert_eq!(state.events.watermark(), 1);
+        assert_eq!(state.events.len(), 1);
+
+        // 重放（重启）：水位与裁剪结果一致；游标回退被拒
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(recovered.events.watermark(), 1, "水位随 WAL 重放恢复");
+        assert_eq!(recovered.events.len(), 1, "已确认事件重放后仍裁剪（确定性）");
+        assert_eq!(recovered.events.committed(), 2);
+        assert_eq!(recovered.events.subscriber_cursor("sub"), Some(1));
+        let mut replayed_state = recovered;
+        assert!(replayed_state
+            .apply(&FactoryWalOp::EventCursorConfirm { subscriber: "sub".into(), cursor: 0 })
+            .is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,9 @@
 //!   引擎的 `template-join` 等归档标签（含 join）。
 //! - 对外事件日志（outbox）按提交顺序编全局序号（seq = 1..，只增不减），订阅面按
 //!   游标增量拉取，永不接触 WAL 物理文件。
+//! - 07.3 保留水位：订阅者经 `confirm` 确认游标，水位 = 全部订阅者已确认游标的
+//!   最小值，水位前的已确认事件从日志裁剪（快照瘦身）；回执索引（幂等键判重）、
+//!   事件 ID 索引与工单因果链索引保留，裁剪不破坏判重与因果。
 //! - 订阅侧乱序先等前驱：因果前驱未提交的事件持留（不投递），前驱就绪后按序补投；
 //!   持留是传输层状态（不落盘），重启后由上游按至少一次语义重投，幂等由回执兜底。
 
@@ -231,17 +234,34 @@ pub enum Admission {
     Conflict { saved_digest: String },
 }
 
-/// 对外事件日志（outbox）：已提交事件按提交顺序编全局序号（seq = 下标 + 1，只增不减），
-/// 订阅面按游标增量拉取；同时维护幂等键 → 回执索引（`apply_once` 的查询面）。
+/// 对外事件日志（outbox）：已提交事件按提交顺序编全局序号（seq 只增不减），订阅面
+/// 按游标增量拉取；同时维护幂等键 → 回执索引（`apply_once` 的查询面）。
 /// 外部订阅面由此读取事件，与 WAL 物理文件隔离。
+///
+/// 07.3 保留水位（收口"事件日志无界入快照"泊车项）：`confirm` 推进订阅者已确认
+/// 游标（只增不减），保留水位 = 全部订阅者已确认游标的最小值，seq ≤ 水位的已确认
+/// 事件从 `entries` 裁剪（快照瘦身）。裁剪采取**保留回执索引**策略（二选一中的
+/// 选择与理由）：`receipts`（幂等键 → 摘要回执）、`by_id`（事件 ID → 序号）与
+/// `last_by_workflow`（工单因果链索引）永不裁剪——重投判重必须按原幂等键命中
+/// （否则旧键被误判为新键、重复创建业务成果），因果前驱核对与新事件的因果续接
+/// 也不依赖 `entries`；裁剪只瘦身占大头的完整事件记录。
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkflowEventLog {
-    /// 已提交事件（提交序；序号 = 下标 + 1）
+    /// 已提交且未裁剪的事件（提交序；序号 = 保留水位 + 下标 + 1）
     entries: Vec<WorkflowEvent>,
-    /// 事件 ID → 序号（唯一性与审计反查索引）
+    /// 保留水位：seq ≤ 水位的已确认事件已从 `entries` 裁剪；0 = 未裁剪。只增不减。
+    #[serde(default)]
+    watermark: u64,
+    /// 订阅者 → 已确认游标（`confirm` 推进；驱动保留水位）
+    #[serde(default)]
+    subscribers: BTreeMap<String, u64>,
+    /// 事件 ID → 序号（唯一性与审计反查索引；含已裁剪条目）
     by_id: BTreeMap<String, u64>,
-    /// 幂等键 → 已提交回执（`apply_once` 的 saved）
+    /// 幂等键 → 已提交回执（`apply_once` 的 saved；永不裁剪——判重索引）
     receipts: BTreeMap<EventKey, EventReceipt>,
+    /// 工单 → 最近事件 ID（因果链在裁剪后仍可续接的保留索引）
+    #[serde(default)]
+    last_by_workflow: BTreeMap<String, String>,
 }
 
 /// 订阅面拉取到的一条日志项（对外形态，不含 WAL 物理信息）。
@@ -302,12 +322,13 @@ impl WorkflowEventLog {
         if self.by_id.contains_key(&event.event_id) {
             return Err(format!("事件 ID 已被占用，拒绝提交: {}", event.event_id));
         }
-        let seq = self.entries.len() as u64 + 1;
+        let seq = self.watermark + self.entries.len() as u64 + 1;
         self.receipts.insert(
             event.key(),
             EventReceipt { digest: event.digest.clone(), event_id: event.event_id.clone(), seq },
         );
         self.by_id.insert(event.event_id.clone(), seq);
+        self.last_by_workflow.insert(event.workflow_id.clone(), event.event_id.clone());
         self.entries.push(event);
         Ok(seq)
     }
@@ -326,7 +347,7 @@ impl WorkflowEventLog {
         let mut out = Vec::new();
         let mut next = cursor;
         for (idx, event) in self.entries.iter().enumerate() {
-            let seq = idx as u64 + 1;
+            let seq = self.watermark + idx as u64 + 1;
             if seq <= cursor {
                 continue;
             }
@@ -341,19 +362,82 @@ impl WorkflowEventLog {
         (out, next)
     }
 
-    /// 按序号取已提交事件（审计目标 `event:<ID>` 反查空间用）。
+    /// 按序号取未裁剪的已提交事件（审计目标 `event:<ID>` 反查空间用；
+    /// seq ≤ 保留水位的事件已裁剪，返回 `None`）。
     pub fn get(&self, seq: u64) -> Option<&WorkflowEvent> {
-        self.entries.get(seq.checked_sub(1)? as usize)
+        let idx = seq.checked_sub(self.watermark.checked_add(1)?)? as usize;
+        self.entries.get(idx)
     }
 
-    /// 事件 ID → 序号。
+    /// 事件 ID → 序号（含已裁剪条目：索引保留）。
     pub fn seq_of(&self, event_id: &str) -> Option<u64> {
         self.by_id.get(event_id).copied()
     }
 
-    /// 指定工单（实例）最近一条已提交事件（内部事件的因果前驱查找用）。
-    pub fn last_of(&self, workflow_id: &str) -> Option<&WorkflowEvent> {
-        self.entries.iter().rev().find(|e| e.workflow_id == workflow_id)
+    /// 指定工单（实例）最近一条已提交事件的事件 ID（内部事件的因果前驱查找用；
+    /// 保留索引，裁剪后续接仍成立）。
+    pub fn last_event_id_of(&self, workflow_id: &str) -> Option<String> {
+        self.last_by_workflow.get(workflow_id).cloned()
+    }
+
+    /// 07.3 订阅者游标确认与保留水位：推进该订阅者的已确认游标（只增不减），
+    /// 保留水位推进到全部订阅者已确认游标的最小值，并把 seq ≤ 水位的已确认事件
+    /// 从 `entries` 裁剪（快照瘦身）。回执索引、事件 ID 索引与工单因果链索引保留
+    /// （见结构体文档）。返回推进后的保留水位。
+    pub fn confirm(&mut self, subscriber: &str, cursor: u64) -> Result<u64, String> {
+        if !is_safe_id(subscriber, 64) {
+            return Err(format!("非法订阅者标识: {subscriber:?}"));
+        }
+        let last = self.watermark + self.entries.len() as u64;
+        if cursor > last {
+            return Err(format!(
+                "订阅者 {subscriber} 的游标 {cursor} 超过最新序号 {last}，拒绝确认"
+            ));
+        }
+        if let Some(&old) = self.subscribers.get(subscriber) {
+            if cursor < old {
+                return Err(format!(
+                    "订阅者 {subscriber} 的游标只增不减（已确认 {old}，本次 {cursor}），拒绝回退"
+                ));
+            }
+        }
+        self.subscribers.insert(subscriber.to_string(), cursor);
+        let min = *self.subscribers.values().min().expect("subscribers 非空");
+        if min > self.watermark {
+            // min ≤ 最新序号 = 水位 + 未裁剪条数，drain 上界不会越界
+            self.entries.drain(0..(min - self.watermark) as usize);
+            self.watermark = min;
+        }
+        Ok(self.watermark)
+    }
+
+    /// 07.3 按原幂等键查询已提交回执（重投判重与补偿对账的查询面）。
+    pub fn receipt_of(&self, key: &EventKey) -> Option<&EventReceipt> {
+        self.receipts.get(key)
+    }
+
+    /// 保留水位（seq ≤ 水位的已确认事件已裁剪；0 = 未裁剪）。
+    pub fn watermark(&self) -> u64 {
+        self.watermark
+    }
+
+    /// 订阅者已确认游标。
+    pub fn subscriber_cursor(&self, subscriber: &str) -> Option<u64> {
+        self.subscribers.get(subscriber).copied()
+    }
+
+    /// 已提交事件总数（含已裁剪：水位 + 未裁剪条数）。
+    pub fn committed(&self) -> u64 {
+        self.watermark + self.entries.len() as u64
+    }
+
+    /// 从未裁剪条目重建工单因果链索引：07.2 时代的旧快照没有该索引（serde 缺省为空），
+    /// 启动加载后补齐；已裁剪工单的最近事件不在 `entries` 里，维持索引原值。
+    /// 幂等：重复调用结果不变。
+    pub fn rebuild_last_by_workflow(&mut self) {
+        for event in &self.entries {
+            self.last_by_workflow.insert(event.workflow_id.clone(), event.event_id.clone());
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -496,7 +580,7 @@ mod tests {
         // 回执索引：键查摘要、事件查序号
         assert_eq!(log.seq_of("evt-3"), Some(2));
         assert_eq!(log.get(1).unwrap().event_id, "evt-1");
-        assert_eq!(log.last_of("wf-1").unwrap().event_id, "evt-3");
+        assert_eq!(log.last_event_id_of("wf-1").as_deref(), Some("evt-3"));
     }
 
     #[test]
@@ -565,5 +649,90 @@ mod tests {
         // limit 为 0 取默认值，超上限截断
         assert_eq!(log.pull_after(0, 0, |_| true).0.len(), 3);
         assert_eq!(log.pull_after(0, MAX_EVENT_PULL_LIMIT + 10, |_| true).0.len(), 3);
+    }
+
+    /// 07.3 保留水位：水位 = 全部订阅者已确认游标的最小值；水位前的已确认事件
+    /// 裁剪（快照瘦身），判重（回执索引）、因果（事件 ID 索引 + 工单因果链索引）
+    /// 与审计反查不受裁剪影响；游标只增不减、不得超过最新序号。
+    #[test]
+    fn confirm_advances_the_watermark_to_the_minimum_and_prunes_safely() {
+        let mut log = WorkflowEventLog::default();
+        log.commit(event("evt-1", None, "wf-1", "a", 1, "v1")).unwrap();
+        log.commit(event("evt-2", Some("evt-1"), "wf-1", "b", 1, "v1")).unwrap();
+        log.commit(event("evt-3", None, "wf-9", "z", 1, "v9")).unwrap();
+        assert_eq!(log.committed(), 3);
+
+        // 慢订阅者先确认 1：水位推进到 1，seq 1 裁剪
+        assert_eq!(log.confirm("sub-slow", 1).unwrap(), 1);
+        assert_eq!(log.watermark(), 1);
+        assert_eq!(log.len(), 2, "已确认事件裁剪后不再占快照");
+        assert_eq!(log.committed(), 3, "已提交总数含已裁剪条目");
+        assert_eq!(log.get(1), None, "已裁剪的 seq 取不到");
+        assert_eq!(log.get(2).unwrap().event_id, "evt-2");
+
+        // 快订阅者确认 3：水位被慢订阅者钉在 1（最小值），不裁剪
+        assert_eq!(log.confirm("sub-fast", 3).unwrap(), 1, "水位 = 全部订阅者的最小游标");
+        assert_eq!(log.len(), 2);
+
+        // 已裁剪事件的重投按原幂等键命中：判重不受裁剪影响
+        let redeliver = event("evt-1-again", None, "wf-1", "a", 1, "v1");
+        assert_eq!(
+            log.admit(&redeliver).unwrap(),
+            Admission::Replay { original_event_id: "evt-1".into(), seq: 1 }
+        );
+
+        // 慢订阅者补齐到 3：水位推进到 3，全部裁剪
+        assert_eq!(log.confirm("sub-slow", 3).unwrap(), 3);
+        assert!(log.is_empty());
+        assert_eq!(log.committed(), 3);
+
+        // 裁剪后：拉取只返回水位之后的条目（已裁剪的不重发）；新事件续接新序号
+        log.commit(event("evt-4", Some("evt-3"), "wf-9", "z", 2, "v9")).unwrap();
+        let (page, next) = log.pull_after(0, 8, |_| true);
+        assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![4], "已裁剪条目不重发");
+        assert_eq!(next, 4);
+        assert_eq!(log.seq_of("evt-1"), Some(1), "事件 ID 索引保留（审计反查）");
+        assert_eq!(
+            log.last_event_id_of("wf-1").as_deref(),
+            Some("evt-2"),
+            "工单因果链索引保留（裁剪后续接仍成立）"
+        );
+
+        // 游标只增不减、不得超过最新序号、订阅者标识须合法
+        assert!(log.confirm("sub-fast", 2).unwrap_err().contains("只增不减"));
+        assert!(log.confirm("sub-fast", 99).unwrap_err().contains("超过最新序号"));
+        assert!(log.confirm("Bad/Sub", 1).unwrap_err().contains("非法订阅者标识"));
+        assert_eq!(log.subscriber_cursor("sub-slow"), Some(3));
+    }
+
+    /// 07.3 裁剪不破坏因果：因果前驱已裁剪（但已提交）的新事件不是"等待前驱"；
+    /// 旧快照（07.2 时代，无因果链索引）加载后 `rebuild_last_by_workflow` 补齐。
+    #[test]
+    fn pruning_preserves_causal_checks_and_the_chain_index() {
+        let mut log = WorkflowEventLog::default();
+        log.commit(event("evt-1", None, "wf-1", "a", 1, "v1")).unwrap();
+        log.commit(event("evt-2", None, "wf-2", "x", 1, "v1")).unwrap();
+        log.confirm("only-sub", 2).unwrap();
+        assert!(log.is_empty());
+
+        // 前驱 evt-1 已提交但已裁剪：新事件按已提交处理（Fresh），不等待前驱
+        let child = event("evt-3", Some("evt-1"), "wf-1", "b", 1, "v1");
+        assert_eq!(log.admit(&child).unwrap(), Admission::Fresh);
+        assert_eq!(log.commit(child).unwrap(), 3, "序号在裁剪后继续单调递增");
+
+        // 旧快照升级：因果链索引缺省为空，重建后按未裁剪条目补齐
+        let mut legacy: WorkflowEventLog =
+            serde_json::from_str(&serde_json::to_string(&WorkflowEventLog::default()).unwrap())
+                .unwrap();
+        legacy.commit(event("evt-old", None, "wf-1", "a", 1, "v1")).unwrap();
+        let mut upgraded: WorkflowEventLog = serde_json::from_value(serde_json::json!({
+            "entries": legacy.entries,
+            "by_id": legacy.by_id,
+            "receipts": {}
+        }))
+        .unwrap();
+        assert_eq!(upgraded.last_event_id_of("wf-1"), None, "旧快照没有因果链索引");
+        upgraded.rebuild_last_by_workflow();
+        assert_eq!(upgraded.last_event_id_of("wf-1").as_deref(), Some("evt-old"));
     }
 }

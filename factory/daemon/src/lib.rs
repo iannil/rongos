@@ -212,6 +212,18 @@ pub enum FactoryRequest {
     TemplateInstanceTick {
         instance_id: String,
     },
+    /// 07.3 观测步骤单独触发：观测类（ai-observe）步骤不随链自动激活，由此显式
+    /// 触发执行；其失败不推进任何审批门禁
+    TemplateNodeObserve {
+        instance_id: String,
+        step_id: String,
+    },
+    /// 07.3 需求变更重开（2.04）：重开该步骤并按模板依赖边把下游标记失效（stale），
+    /// 受影响的审批门禁重新生效（需重新 may_sign 审批）
+    TemplateNodeChange {
+        instance_id: String,
+        step_id: String,
+    },
     /// 实例查询：可按实例 ID 过滤；非 Admin 按可见域过滤
     TemplateInstanceList {
         #[serde(default)]
@@ -244,6 +256,12 @@ pub enum FactoryRequest {
         /// 单次上限（0 = 默认 64，超上限截断）
         #[serde(default = "default_event_pull_limit")]
         limit: u32,
+    },
+    /// 07.3 订阅者游标确认：推进保留水位 = 全部订阅者已确认游标的最小值，
+    /// 水位前的已确认事件从快照裁剪（回执索引保留，判重不受影响）
+    WorkflowEventConfirm {
+        subscriber: String,
+        cursor: u64,
     },
     // —— 共享资源库 ——
     AssetRegister(AssetRecord),
@@ -414,6 +432,8 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         }
         FactoryRequest::TemplateNodeComplete { instance_id, .. }
         | FactoryRequest::TemplateNodeRetry { instance_id, .. }
+        | FactoryRequest::TemplateNodeObserve { instance_id, .. }
+        | FactoryRequest::TemplateNodeChange { instance_id, .. }
         | FactoryRequest::TemplateInstanceTick { instance_id } => {
             Some((Action::WorkflowAdvance, format!("instance:{instance_id}")))
         }
@@ -428,6 +448,10 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Some((Action::WorkflowAdvance, format!("event:{event_id}")))
         }
         FactoryRequest::WorkflowEventPull { .. } => Some((Action::MetricsRead, "events:read".into())),
+        // 07.3 订阅游标确认：推进事件日志保留水位（状态写），按工作流推进动作授权
+        FactoryRequest::WorkflowEventConfirm { subscriber, .. } => {
+            Some((Action::WorkflowAdvance, format!("events:confirm:{subscriber}")))
+        }
         FactoryRequest::AssetRegister(a) => {
             Some((Action::WorkflowAdvance, format!("asset:{}", a.id)))
         }
@@ -516,6 +540,10 @@ pub enum FactoryResponse {
         entries: Vec<EventLogEntry>,
         next_cursor: u64,
     },
+    /// 07.3 订阅游标确认结果：推进后的保留水位（seq ≤ 水位的已确认事件已裁剪）
+    EventRetention {
+        watermark: u64,
+    },
     LineLoaded {
         kind: LineKind,
         loaded_plugins: usize,
@@ -529,11 +557,13 @@ pub enum FactoryResponse {
     AppResources(Vec<apps::AppResource>),
 }
 
-/// 07.1 模板实例节点驱动动作（完成/重试/审批/超时巡检）
+/// 07.1 模板实例节点驱动动作（完成/重试/审批/超时巡检/观测触发/变更重开）
 enum TemplateNodeOp<'a> {
     Complete(&'a str),
     Retry(&'a str),
     Approve(&'a str),
+    Observe(&'a str),
+    Change(&'a str),
     Tick,
 }
 
@@ -729,6 +759,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let wal = FactoryWal::new(state_path, 32);
         let mut recovered = wal.load().map_err(|e| e.to_string())?;
         migrate_bundle_workspaces(&wal, &mut recovered, &workspaces_root)?;
+        // 07.3：旧快照（07.2 时代）没有工单因果链索引，从未裁剪条目补齐；
+        // 新快照索引已随提交维护，重复重建结果不变（幂等）
+        recovered.events.rebuild_last_by_workflow();
         let audit_log = RotatingAuditLog::new(audit_path, DEFAULT_AUDIT_MAX_BYTES);
         let lines = audit_log
             .read_tail(AUDIT_TAIL_LINES)
@@ -1572,6 +1605,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             FactoryRequest::TemplateNodeComplete { instance_id, .. }
             | FactoryRequest::TemplateNodeRetry { instance_id, .. }
+            | FactoryRequest::TemplateNodeObserve { instance_id, .. }
+            | FactoryRequest::TemplateNodeChange { instance_id, .. }
             | FactoryRequest::TemplateInstanceTick { instance_id } => {
                 let Some(inst) = self.template_instances.get(instance_id) else {
                     return Some((
@@ -2218,6 +2253,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::TemplateNodeApprove { instance_id, step_id } => {
                 self.template_instance_step(&instance_id, TemplateNodeOp::Approve(&step_id), actor)
             }
+            FactoryRequest::TemplateNodeObserve { instance_id, step_id } => {
+                self.template_instance_step(&instance_id, TemplateNodeOp::Observe(&step_id), actor)
+            }
+            FactoryRequest::TemplateNodeChange { instance_id, step_id } => {
+                self.template_instance_step(&instance_id, TemplateNodeOp::Change(&step_id), actor)
+            }
             FactoryRequest::TemplateInstanceTick { instance_id } => {
                 self.template_instance_step(&instance_id, TemplateNodeOp::Tick, actor)
             }
@@ -2272,6 +2313,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
+            FactoryRequest::WorkflowEventConfirm { subscriber, cursor } => {
+                self.workflow_event_confirm(&subscriber, cursor)
+            }
 
             FactoryRequest::AssetRegister(asset) => {
                 if let Err(msg) = self.assets.register(asset.clone()) {
@@ -3211,15 +3255,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let before = inst.audits.len();
         let now = now_ms();
         // 07.2：完成回调/审批放行可能把步骤推进到 Completed——那是业务结果与
-        // 待发事件同事务落盘（WorkflowEventCommit）的时刻；重试与超时巡检不产生事件
+        // 待发事件同事务落盘（WorkflowEventCommit）的时刻；重试与超时巡检不产生事件。
+        // 07.3：观测触发与变更重开也不是完成（不产生事件），走 TemplateInstanceState
         let done_step: Option<&str> = match op {
             TemplateNodeOp::Complete(step) | TemplateNodeOp::Approve(step) => Some(step),
-            TemplateNodeOp::Retry(_) | TemplateNodeOp::Tick => None,
+            TemplateNodeOp::Retry(_)
+            | TemplateNodeOp::Observe(_)
+            | TemplateNodeOp::Change(_)
+            | TemplateNodeOp::Tick => None,
         };
         let outcome: Result<bool, String> = match op {
             TemplateNodeOp::Complete(step) => inst.complete_node(step, now, actor).map(|_| true),
             TemplateNodeOp::Retry(step) => inst.retry_node(step, now, actor).map(|_| true),
             TemplateNodeOp::Approve(step) => inst.approve_node(step, now, actor).map(|_| true),
+            TemplateNodeOp::Observe(step) => inst.observe_node(step, now, actor).map(|_| true),
+            TemplateNodeOp::Change(step) => inst.change_node(step, now, actor).map(|_| true),
             TemplateNodeOp::Tick => Ok(!inst.check_timeouts(now, actor).is_empty()),
         };
         let changed = match outcome {
@@ -3285,6 +3335,29 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return Err((abi::EIO, msg));
         }
         Ok(())
+    }
+
+    /// 07.3 订阅者游标确认（保留水位）：沿 `template_register` 惯例——先在快照副本上
+    /// 重放 `EventCursorConfirm` 过同一校验（订阅者标识、游标只增不减且不超过最新
+    /// 序号；确认与裁剪对 WAL 重放是确定性的），再落 WAL，最后改内存。校验失败只拒
+    /// 本次请求，落盘失败已停机。返回推进后的保留水位。
+    fn workflow_event_confirm(&mut self, subscriber: &str, cursor: u64) -> FactoryResponse {
+        let op = FactoryWalOp::EventCursorConfirm { subscriber: subscriber.to_string(), cursor };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("订阅游标确认未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        // 校验只取决于游标确认本身（确定性），副本上已通过；防御性显式失败而不是吞掉
+        match self.events.confirm(subscriber, cursor) {
+            Ok(watermark) => FactoryResponse::EventRetention { watermark },
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
     }
 
     /// 07.2 事件投递/重投（6.02 核心）：幂等键 = 组织 + 工单 + 步骤 + 尝试号，
@@ -3536,7 +3609,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     /// 07.2 内部事件的构造：实例步骤完成时确定性生成——事件 ID = 实例-步骤-尝试号
     /// （分隔符用 `-`：组件允许的字符集里只有 `.` 能拼出被 is_safe_id 禁止的 ".."，
     /// 尾点 ID 的实例不得因此无法推进），因果 ID = 同工单最近一条已提交事件，
-    /// 摘要 = 规范化业务输入（模板身份与执行者，排除传输重试时间）。
+    /// 摘要 = 规范化业务输入（排除传输重试时间）。
+    /// 07.3（1.19 六助手审计还原）：业务输入追加执行角色标签与预算 token 数
+    /// （`模板@版本:步骤:执行者:角色标签:预算`；无角色步骤记 none/0）——审计 +
+    /// 事件日志即可还原每个角色的动作、输入/输出（摘要）、预算与交接（因果链），
+    /// 不依赖内存态。
     fn build_internal_event(
         &self,
         inst: &TemplateInstance,
@@ -3544,14 +3621,23 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         actor: &str,
     ) -> Result<WorkflowEvent, String> {
         let attempt = inst.nodes.get(step).map(|ni| ni.attempt).unwrap_or(0);
-        let causal_id = self.events.last_of(&inst.instance_id).map(|e| e.event_id.clone());
+        let causal_id = self.events.last_event_id_of(&inst.instance_id);
+        let (role_label, budget_tokens) = inst
+            .template
+            .node_def(step)
+            .and_then(|def| def.role)
+            .map(|role| (role.as_label().to_string(), profile_for(role).default_quota.tokens))
+            .unwrap_or_else(|| ("none".to_string(), 0));
         WorkflowEvent::new(
             &inst.template.organization,
             &inst.template.space_id,
             &inst.instance_id,
             step,
             attempt,
-            &format!("{}@{}:{}:{}", inst.template.id, inst.template.version, step, actor),
+            &format!(
+                "{}@{}:{}:{}:{}:{}",
+                inst.template.id, inst.template.version, step, actor, role_label, budget_tokens
+            ),
             &internal_event_id(&inst.instance_id, step, attempt),
             causal_id.as_deref(),
         )
@@ -6976,6 +7062,7 @@ role = "end_user"
                 timeout_ms: None,
                 compensation_step: None,
                 max_attempts: None,
+                role: None,
             }],
             edges: vec![],
         };
@@ -7071,6 +7158,7 @@ role = "end_user"
             timeout_ms,
             compensation_step: compensation.map(str::to_string),
             max_attempts,
+            role: None,
         };
         let tpl = WorkflowTemplate {
             id: "gate-line".into(),
@@ -7353,6 +7441,7 @@ role = "end_user"
             timeout_ms: None,
             compensation_step: None,
             max_attempts: None,
+            role: None,
         };
         let tpl = WorkflowTemplate {
             id: "evt-line".into(),
@@ -7675,6 +7764,7 @@ role = "end_user"
             timeout_ms: None,
             compensation_step: None,
             max_attempts: None,
+            role: None,
         };
         let tpl = WorkflowTemplate {
             id: "dot-line".into(),
@@ -7716,6 +7806,902 @@ role = "end_user"
         let (entries, _) = env.svc.events.pull_after(0, 8, |_: &WorkflowEvent| true);
         entries[0].event.validate().unwrap();
         assert!(!env.svc.is_halted());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 07.3 重启/回执演练、按幂等键补偿、六助手审计还原与保留水位 ——
+
+    /// 07.3 测试用角色步骤节点：role = 绑定的 AI 助手角色（六助手归属）。
+    fn role_node(
+        step: &str,
+        preds: &[&str],
+        role: Option<RoleKind>,
+        approval: bool,
+        timeout_ms: Option<u64>,
+    ) -> factory_core::workflow_template::TemplateNodeDef {
+        use factory_core::workflow_template::TemplateNodeDef;
+        TemplateNodeDef {
+            step_id: step.into(),
+            name: format!("步骤 {step}"),
+            required_predecessors: preds.iter().map(|s| s.to_string()).collect(),
+            requires_approval: approval,
+            timeout_ms,
+            compensation_step: None,
+            max_attempts: None,
+            role,
+        }
+    }
+
+    fn register_template(env: &mut GovEnv, tpl: WorkflowTemplate) {
+        let resp = env.svc.handle_uds(scoped_caller(1001), FactoryRequest::TemplateRegister(tpl));
+        assert!(matches!(resp, FactoryResponse::Template(_)), "{resp:?}");
+    }
+
+    fn start_instance(env: &mut GovEnv, instance_id: &str, template_id: &str) {
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateInstanceStart {
+                instance_id: instance_id.into(),
+                template_id: template_id.into(),
+                version: "1.0.0".into(),
+            },
+        );
+        assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{resp:?}");
+    }
+
+    fn confirm_cursor(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        uid: u32,
+        subscriber: &str,
+        cursor: u64,
+    ) -> FactoryResponse {
+        svc.handle_uds(
+            scoped_caller(uid),
+            FactoryRequest::WorkflowEventConfirm { subscriber: subscriber.into(), cursor },
+        )
+    }
+
+    /// 从规范摘要（业务输入的规范 JSON）还原业务输入、角色标签与预算 token 数：
+    /// 业务输入形如 `模板@版本:步骤:执行者:角色标签:预算`（摘要字段 `payload` 内）
+    fn role_budget_of(digest: &str) -> (String, String, u64) {
+        let v: serde_json::Value = serde_json::from_str(digest).expect("摘要须为业务输入的规范 JSON");
+        let payload = v["payload"].as_str().expect("摘要缺 payload 字段").to_string();
+        let (role, tokens) = {
+            let (rest, tokens) = payload.rsplit_once(':').expect("业务输入缺预算字段");
+            let (_, role) = rest.rsplit_once(':').expect("业务输入缺角色字段");
+            (role.to_string(), tokens.parse::<u64>().expect("预算字段必须是整数"))
+        };
+        (payload, role, tokens)
+    }
+
+    /// 07.3 演练一（归档：重启重投只产生一项业务成果）：写入后投递前重启。
+    /// 业务结果与事件配对落盘 → 进程内重启（WAL 重放）→ outbox 中事件尚未投递 →
+    /// 重启后订阅端拉取 → 上游重投 → `replayed`/原结果，只产生一项业务成果；
+    /// 原始输入、执行版本、审计与回执全程保留（回到最近已验证的状态再重试）。
+    #[test]
+    fn drill_restart_after_commit_before_delivery_keeps_one_outcome() {
+        use factory_core::event_subscriber::{EventSubscriber, SubscribeOutcome};
+        use factory_core::workflow_template::TemplateNodeStatus;
+        let mut env = event_chain_env("drill-commit-restart", "inst-d1");
+
+        // 1) 投递（业务结果 + 事件同事务落盘）：投递前无任何订阅者拉取（投递前重启场景）
+        let resp = deliver_event(&mut env.svc, 1001, "evt-a-1", None, "inst-d1", "a", 1, "artifact-a-v1");
+        let FactoryResponse::EventDelivery { status, instance, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!(status, EventDeliveryStatus::Applied);
+        assert_eq!(instance.nodes["a"].status, TemplateNodeStatus::Completed);
+        let original = env.svc.events.get(1).unwrap().clone();
+        let original_key = original.key();
+        let original_receipt = env.svc.events.receipt_of(&original_key).cloned().unwrap();
+        let audit_before = std::fs::read_to_string(env.dir.join("audit.jsonl")).unwrap();
+        assert!(audit_before.contains("\"event:evt-a-1\""), "{audit_before}");
+
+        // 2) 重启（进程内 = WAL 重放）：回到最近已验证的状态；事件在 outbox 尚未投递
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.events.committed(), 1, "outbox 事件随 WAL 重放恢复（尚未投递）");
+        assert!(restarted.pending_events.is_empty(), "持留队列是传输层状态，重启清空");
+        assert_eq!(restarted.events.get(5), None);
+        // 原始输入（摘要）、执行版本（内嵌模板版本 + 尝试号）、审计与回执全程保留
+        let resumed_event = restarted.events.get(1).unwrap().clone();
+        assert_eq!(resumed_event, original, "原始输入与事件字段原样保留");
+        assert_eq!(restarted.events.receipt_of(&original_key), Some(&original_receipt), "回执保留");
+        let inst_after = restarted.template_instances.get("inst-d1").unwrap().clone();
+        assert_eq!(inst_after.template.version, "1.0.0", "执行版本（实例钉死的模板）保留");
+        assert_eq!(inst_after.nodes["a"].attempt, 1);
+        assert_eq!(inst_after.nodes["a"].status, TemplateNodeStatus::Completed);
+        assert!(
+            std::fs::read_to_string(env.dir.join("audit.jsonl")).unwrap().starts_with(&audit_before),
+            "审计日志保留"
+        );
+
+        // 3) 重启后订阅端（进程内模型）拉取 outbox 事件并应用：恰一项业务成果
+        let mut remote = EventSubscriber::new();
+        let FactoryResponse::EventLog { entries, next_cursor } =
+            pull_events(&mut restarted, 1001, 0, 8)
+        else {
+            panic!()
+        };
+        assert_eq!(entries.len(), 1, "重启后 outbox 的事件可被订阅端拉到");
+        assert_eq!(next_cursor, 1);
+        assert_eq!(entries[0].event, original, "拉到的就是原事件（同摘要同因果）");
+        assert_eq!(remote.apply(&entries[0]).unwrap(), SubscribeOutcome::Applied { seq: 1 });
+        assert_eq!(remote.executions(), 1);
+
+        // 4) 上游按至少一次语义重投：broker 按原幂等键命中 → replayed / 原结果；
+        //    订阅端再应用同一事件 → 回放原结果，不重复执行业务动作
+        let redelivered =
+            deliver_event(&mut restarted, 1001, "evt-a-1-retry", None, "inst-d1", "a", 1, "artifact-a-v1");
+        let FactoryResponse::EventDelivery { status, instance, released } = redelivered else {
+            panic!("{redelivered:?}")
+        };
+        assert_eq!(status, EventDeliveryStatus::Replayed, "重启后重投按原幂等键回放");
+        assert!(released.is_empty());
+        assert_eq!(instance.nodes["a"].status, TemplateNodeStatus::Completed);
+        assert_eq!(
+            remote.apply(&entries[0]).unwrap(),
+            SubscribeOutcome::Replayed { original_event_id: "evt-a-1".into(), seq: 1 }
+        );
+
+        // 归档：只产生一项业务成果（两侧各一次）；同幂等键只落一次事件提交
+        assert_eq!(restarted.events.committed(), 1, "重投不新增事件条目");
+        assert_eq!(remote.executions(), 1, "重投不产生第二项远端业务执行");
+        let inst = restarted.template_instances.get("inst-d1").unwrap();
+        assert_eq!(
+            inst.events.iter().filter(|e| e.step_id == "a" && e.action == "complete").count(),
+            1,
+            "业务成果仅 1 个（步骤 a 的完成事件只落一次）"
+        );
+        assert!(restarted
+            .audits
+            .iter()
+            .any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_EVENT_REPLAYED)));
+        let wal_text = std::fs::read_to_string(env.dir.join("factory.state.wal.jsonl")).unwrap();
+        assert_eq!(
+            wal_text.matches("WorkflowEventCommit").count(),
+            1,
+            "同幂等键只落一次事件提交"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 07.3 演练二：远端成功后回执丢失 → 重投按**原幂等键**查询命中已处理
+    /// （`replayed`）→ 不重复执行远端动作、不重复创建业务成果；补偿动作只做
+    /// "补记回执/对账"，不做第二次业务执行。
+    #[test]
+    fn drill_remote_success_receipt_lost_compensates_by_original_key() {
+        use factory_core::event_subscriber::{EventSubscriber, SubscribeOutcome};
+        use factory_core::workflow_template::TemplateNodeStatus;
+        let mut env = event_chain_env("drill-receipt-lost", "inst-d2");
+
+        // 1) 投递并提交（broker 一项业务成果）
+        let resp = deliver_event(&mut env.svc, 1001, "evt-a-1", None, "inst-d2", "a", 1, "artifact-a-v1");
+        assert!(matches!(
+            resp,
+            FactoryResponse::EventDelivery { status: EventDeliveryStatus::Applied, .. }
+        ));
+
+        // 2) 远端（订阅端模型）拉取并处理成功：业务效果已发生，回执已出
+        let mut remote = EventSubscriber::new();
+        let FactoryResponse::EventLog { entries, .. } = pull_events(&mut env.svc, 1001, 0, 8) else {
+            panic!()
+        };
+        assert_eq!(entries.len(), 1);
+        let entry = entries[0].clone();
+        let key = entry.event.key();
+        assert_eq!(remote.apply(&entry).unwrap(), SubscribeOutcome::Applied { seq: 1 });
+        assert_eq!(remote.executions(), 1);
+        assert!(remote.receipt_of(&key).is_some());
+
+        // 3) 回执丢失（远端业务效果仍在；上游不知道已送达 → 重投）
+        remote.lose_receipts();
+        assert!(remote.receipt_of(&key).is_none(), "回执已丢失");
+        assert!(remote.outcome_of(&key).is_some(), "业务成果（已发生效果）仍在");
+
+        // 4) 重投到 broker：按原幂等键查询命中回执 → replayed / 原结果，不重复创建业务成果
+        let redelivered =
+            deliver_event(&mut env.svc, 1001, "evt-a-1-again", None, "inst-d2", "a", 1, "artifact-a-v1");
+        let FactoryResponse::EventDelivery { status, instance, released } = redelivered else {
+            panic!("{redelivered:?}")
+        };
+        assert_eq!(status, EventDeliveryStatus::Replayed);
+        assert!(released.is_empty());
+        assert_eq!(instance.nodes["a"].status, TemplateNodeStatus::Completed);
+        assert_eq!(env.svc.events.committed(), 1, "broker 不重复创建业务成果");
+        assert_eq!(env.svc.events.receipt_of(&key).unwrap().event_id, "evt-a-1");
+        let replayed_audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| a.reason.starts_with(AUDIT_LABEL_EVENT_REPLAYED))
+            .expect("重投须留 replayed 审计");
+        assert!(replayed_audit.allowed && replayed_audit.reason.contains("原事件 evt-a-1"), "{}", replayed_audit.reason);
+
+        // 5) 远端按原幂等键查询已执行成果 → 命中已处理 → 回放原结果，不重复执行；
+        //    补偿动作只补记回执（对账），不做第二次业务执行
+        let replayed = remote.apply(&entry).unwrap();
+        assert_eq!(
+            replayed,
+            SubscribeOutcome::Replayed { original_event_id: "evt-a-1".into(), seq: 1 },
+            "远端按原幂等键查询命中已处理（replayed）"
+        );
+        assert_eq!(remote.executions(), 1, "远端动作不重复执行（无第二次业务执行）");
+        assert_eq!(remote.replays(), 1);
+        let reconciled = remote.receipt_of(&key).expect("补偿动作补记回执（对账台账回填）");
+        assert_eq!(
+            (reconciled.event_id.as_str(), reconciled.seq),
+            ("evt-a-1", 1),
+            "补记的是原结果回执（对账），不是一次新执行"
+        );
+
+        // 边界：同幂等键异文仍按 digest-conflict 拒绝（远端也不执行）
+        let tampered =
+            deliver_event(&mut env.svc, 1001, "evt-a-evil", None, "inst-d2", "a", 1, "artifact-a-TAMPERED");
+        assert!(
+            matches!(&tampered, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("digest-conflict")),
+            "{tampered:?}"
+        );
+        assert_eq!(remote.executions(), 1);
+        assert_eq!(env.svc.events.committed(), 1);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 07.3 观测助手单独触发：观测（ai-observe）步骤不随链自动推进，由显式请求
+    /// 单独触发；其失败（超时/被拒）不得推进任何审批门禁（复用 07.1 超时语义）。
+    #[test]
+    fn observe_steps_trigger_separately_and_failures_never_advance_approval() {
+        use factory_core::workflow_template::{TemplateEdge, TemplateNodeStatus};
+        let mut env = governed_env("observe-trigger");
+        // 观测步骤：挂在 start 下游、1ms 超时、允许一次重试（重试后完成验证失败不绕过审批）
+        let mut watch = role_node("watch", &["start"], Some(RoleKind::AiObserve), false, Some(1));
+        watch.max_attempts = Some(2);
+        let tpl = WorkflowTemplate {
+            id: "obs-line".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![
+                role_node("start", &[], None, false, None),
+                role_node("review", &["start"], Some(RoleKind::AiDesign), true, None),
+                role_node("final", &["review"], None, false, None),
+                watch,
+            ],
+            edges: vec![
+                TemplateEdge { from: "start".into(), to: "review".into() },
+                TemplateEdge { from: "review".into(), to: "final".into() },
+                TemplateEdge { from: "start".into(), to: "watch".into() },
+            ],
+        };
+        register_template(&mut env, tpl);
+        start_instance(&mut env, "inst-obs", "obs-line");
+
+        // start 完成：review 就绪，观测步骤即使前驱等齐也不随链自动推进
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeComplete { instance_id: "inst-obs".into(), step_id: "start".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = resp else { panic!("{resp:?}") };
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::Running);
+        assert_eq!(inst.nodes["watch"].status, TemplateNodeStatus::Pending, "观测步骤不随链自动推进");
+
+        // 非观测步骤不得用单独触发请求
+        let wrong = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeObserve { instance_id: "inst-obs".into(), step_id: "review".into() },
+        );
+        assert!(
+            matches!(&wrong, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("观测类")),
+            "{wrong:?}"
+        );
+
+        // 审批节点完成工作后进入人工等待（待审门禁）
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeComplete { instance_id: "inst-obs".into(), step_id: "review".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = resp else { panic!("{resp:?}") };
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::AwaitingApproval);
+
+        // 显式请求单独触发观测：Running，留 template-observe 审计
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeObserve { instance_id: "inst-obs".into(), step_id: "watch".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = resp else { panic!("{resp:?}") };
+        assert_eq!(inst.nodes["watch"].status, TemplateNodeStatus::Running);
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::AwaitingApproval, "观测触发不改审批门禁");
+        assert!(env.svc.audits.iter().any(|a| a.allowed && a.reason.starts_with("template-observe")));
+
+        // 观测失败（超时）：watch → TimedOut，但任何 AwaitingApproval 节点都不推进
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateInstanceTick { instance_id: "inst-obs".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = resp else { panic!("{resp:?}") };
+        assert_eq!(inst.nodes["watch"].status, TemplateNodeStatus::TimedOut, "观测失败（超时）");
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::AwaitingApproval, "观测失败不得推进审批");
+        assert_eq!(inst.nodes["final"].status, TemplateNodeStatus::Pending);
+        assert!(inst.completed_at_ms.is_none());
+
+        // 观测结果事件投递失败（本地处理失败）：不得触及审批门禁
+        let failed = deliver_event(&mut env.svc, 1001, "evt-watch-1", None, "inst-obs", "watch", 1, "watch-failed");
+        assert!(
+            matches!(&failed, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("超时")),
+            "已超时的观测步骤事件被拒: {failed:?}"
+        );
+        assert_eq!(env.svc.template_instances.get("inst-obs").unwrap().nodes["review"].status, TemplateNodeStatus::AwaitingApproval);
+
+        // 观测重试完成后照常推进自身，但仍不擅自放行审批：final 仍需人工放行
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeRetry { instance_id: "inst-obs".into(), step_id: "watch".into() },
+        );
+        assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{resp:?}");
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeComplete { instance_id: "inst-obs".into(), step_id: "watch".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = resp else { panic!("{resp:?}") };
+        assert_eq!(inst.nodes["watch"].status, TemplateNodeStatus::Completed);
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::AwaitingApproval);
+        assert_eq!(inst.nodes["final"].status, TemplateNodeStatus::Pending, "观测完成不得绕过审批门禁");
+
+        // 独立 QA 放行仍由 can_sign 门禁强制（alice 自签被拒）；carol 放行后门禁才推进
+        let self_sign = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeApprove { instance_id: "inst-obs".into(), step_id: "review".into() },
+        );
+        assert!(matches!(&self_sign, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{self_sign:?}");
+        let approved = env.svc.handle_uds(
+            scoped_caller(1003),
+            FactoryRequest::TemplateNodeApprove { instance_id: "inst-obs".into(), step_id: "review".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = approved else { panic!("{approved:?}") };
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::Completed);
+        assert_eq!(inst.nodes["final"].status, TemplateNodeStatus::Running);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 07.3 失败不擅自推进审批（通用化）：事件投递/处理失败的路径（本地失败：
+    /// digest-conflict、尝试号错配、引擎拒绝；远端失败：订阅端处理冲突）一律不得
+    /// 改变任何 AwaitingApproval 节点状态。
+    #[test]
+    fn event_and_remote_failures_never_change_awaiting_approval_nodes() {
+        use factory_core::event_subscriber::EventSubscriber;
+        use factory_core::workflow_template::{TemplateEdge, TemplateNodeStatus};
+        let mut env = governed_env("failure-gate");
+        let tpl = WorkflowTemplate {
+            id: "gate-line".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![
+                role_node("start", &[], None, false, None),
+                role_node("gate", &["start"], Some(RoleKind::AiDesign), true, None),
+                role_node("done", &["gate"], None, false, None),
+            ],
+            edges: vec![
+                TemplateEdge { from: "start".into(), to: "gate".into() },
+                TemplateEdge { from: "gate".into(), to: "done".into() },
+            ],
+        };
+        register_template(&mut env, tpl);
+        start_instance(&mut env, "inst-f", "gate-line");
+        for step in ["start", "gate"] {
+            let resp = env.svc.handle_uds(
+                scoped_caller(1001),
+                FactoryRequest::TemplateNodeComplete { instance_id: "inst-f".into(), step_id: step.into() },
+            );
+            assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{step}: {resp:?}");
+        }
+        let before = env.svc.template_instances.get("inst-f").unwrap().clone();
+        assert_eq!(before.nodes["gate"].status, TemplateNodeStatus::AwaitingApproval);
+        let awaiting = |svc: &FactoryService<MockRuntimeClient, MockExec>| {
+            svc.template_instances
+                .get("inst-f")
+                .unwrap()
+                .nodes
+                .values()
+                .filter(|ni| ni.status == TemplateNodeStatus::AwaitingApproval)
+                .map(|ni| ni.step_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(awaiting(&env.svc), vec!["gate"]);
+
+        // 本地失败一：digest-conflict（与 start 的内部事件同键异文）
+        let conflict =
+            deliver_event(&mut env.svc, 1001, "evt-conflict", None, "inst-f", "start", 1, "TAMPERED");
+        assert!(
+            matches!(&conflict, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("digest-conflict")),
+            "{conflict:?}"
+        );
+        assert_eq!(env.svc.template_instances.get("inst-f").unwrap(), &before);
+        assert_eq!(awaiting(&env.svc), vec!["gate"]);
+
+        // 本地失败二：事件尝试号与实例当前尝试号错配
+        let mismatch = deliver_event(&mut env.svc, 1001, "evt-mismatch", None, "inst-f", "gate", 7, "late");
+        assert!(
+            matches!(&mismatch, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("尝试号")),
+            "{mismatch:?}"
+        );
+        assert_eq!(env.svc.template_instances.get("inst-f").unwrap(), &before);
+
+        // 本地失败三：引擎拒绝——对人工等待中的审批节点投递完成事件（须先人工放行）
+        let rejected = deliver_event(&mut env.svc, 1001, "evt-gate-rush", None, "inst-f", "gate", 1, "rushed");
+        assert!(
+            matches!(&rejected, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("人工等待")),
+            "{rejected:?}"
+        );
+        assert_eq!(env.svc.template_instances.get("inst-f").unwrap(), &before, "引擎拒绝不改任何节点状态");
+        assert_eq!(awaiting(&env.svc), vec!["gate"]);
+        assert_eq!(
+            env.svc.events.committed(),
+            1,
+            "失败路径不提交事件（仅 start 完成产生一条；gate 审批等待未完成不产生事件）"
+        );
+
+        // 远端失败：订阅端处理冲突（同原幂等键不同摘要）→ 远端拒绝执行；厂侧状态不变
+        let mut remote = EventSubscriber::new();
+        let FactoryResponse::EventLog { entries, .. } = pull_events(&mut env.svc, 1001, 0, 8) else {
+            panic!()
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event.event_id, "inst-f-start-1");
+        assert!(remote.apply(&entries[0]).unwrap() == factory_core::event_subscriber::SubscribeOutcome::Applied { seq: 1 });
+        let mut tampered = entries[0].clone();
+        tampered.event.digest = format!("{}-remote-conflict", tampered.event.digest);
+        let remote_failure = remote.apply(&tampered).unwrap_err();
+        assert!(remote_failure.contains("digest-conflict"), "{remote_failure}");
+        assert_eq!(remote.executions(), 1, "远端冲突事件不执行");
+        // 远端失败后重投原事件（按内部事件的可复算业务输入）：broker 按原幂等键
+        // 回放原结果（replayed），失败不推进审批
+        let retried = deliver_event(
+            &mut env.svc,
+            1001,
+            "evt-retry",
+            None,
+            "inst-f",
+            "start",
+            1,
+            "gate-line@1.0.0:start:alice:none:0",
+        );
+        assert!(
+            matches!(retried, FactoryResponse::EventDelivery { status: EventDeliveryStatus::Replayed, .. }),
+            "内部事件的原始业务输入命中回放: {retried:?}"
+        );
+        assert_eq!(env.svc.template_instances.get("inst-f").unwrap(), &before);
+        assert_eq!(awaiting(&env.svc), vec!["gate"]);
+
+        // 对照：只有人工放行（独立 QA）才推进门禁
+        let approved = env.svc.handle_uds(
+            scoped_caller(1003),
+            FactoryRequest::TemplateNodeApprove { instance_id: "inst-f".into(), step_id: "gate".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = approved else { panic!("{approved:?}") };
+        assert_eq!(inst.nodes["gate"].status, TemplateNodeStatus::Completed);
+        assert_eq!(inst.nodes["done"].status, TemplateNodeStatus::Running);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 07.3 审计还原六助手（场景 1.19）：一次工单从创建到完成，六类角色（需求/
+    /// 设计/编码/测试/运维/观测）各自的动作、输入/输出（制品摘要）、预算消耗、
+    /// 交接（事件因果链）可从 `audit.jsonl` + 事件日志还原，不需要内存态。
+    #[test]
+    fn six_assistant_workorder_reconstructs_from_audit_and_events() {
+        use factory_core::workflow_event::EventLogEntry;
+        use factory_core::workflow_template::{TemplateEdge, TemplateNodeStatus};
+        let mut env = governed_env("six-assistants");
+        let tpl = WorkflowTemplate {
+            id: "six-line".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![
+                role_node("req", &[], Some(RoleKind::AiReq), false, None),
+                role_node("design", &["req"], Some(RoleKind::AiDesign), true, None),
+                role_node("code", &["design"], Some(RoleKind::AiCode), false, None),
+                role_node("test", &["code"], Some(RoleKind::AiTest), false, None),
+                role_node("ops", &["test"], Some(RoleKind::AiOps), true, None),
+                role_node("observe", &["ops"], Some(RoleKind::AiObserve), false, None),
+            ],
+            edges: vec![
+                TemplateEdge { from: "req".into(), to: "design".into() },
+                TemplateEdge { from: "design".into(), to: "code".into() },
+                TemplateEdge { from: "code".into(), to: "test".into() },
+                TemplateEdge { from: "test".into(), to: "ops".into() },
+                TemplateEdge { from: "ops".into(), to: "observe".into() },
+            ],
+        };
+        register_template(&mut env, tpl);
+        start_instance(&mut env, "inst-six", "six-line");
+
+        let complete = |env: &mut GovEnv, step: &str| {
+            let resp = env.svc.handle_uds(
+                scoped_caller(1001),
+                FactoryRequest::TemplateNodeComplete { instance_id: "inst-six".into(), step_id: step.into() },
+            );
+            assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{step}: {resp:?}");
+        };
+        let approve = |env: &mut GovEnv, step: &str| {
+            let resp = env.svc.handle_uds(
+                scoped_caller(1003),
+                FactoryRequest::TemplateNodeApprove { instance_id: "inst-six".into(), step_id: step.into() },
+            );
+            assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{step}: {resp:?}");
+        };
+
+        // 六类角色依次交接：req → design（人工签署）→ code → test → ops（人工签署）→ observe
+        complete(&mut env, "req");
+        complete(&mut env, "design");
+        approve(&mut env, "design");
+        complete(&mut env, "code");
+        complete(&mut env, "test");
+        complete(&mut env, "ops");
+        approve(&mut env, "ops");
+        // 观测步骤不随链自动推进（前驱 ops 已完成仍 Pending），须显式单独触发
+        let inst = env.svc.template_instances.get("inst-six").unwrap().clone();
+        assert_eq!(inst.nodes["observe"].status, TemplateNodeStatus::Pending, "观测步骤不随链自动推进");
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeObserve { instance_id: "inst-six".into(), step_id: "observe".into() },
+        );
+        assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{resp:?}");
+        complete(&mut env, "observe");
+        assert!(env.svc.template_instances.get("inst-six").unwrap().completed_at_ms.is_some());
+
+        // 不依赖内存态：重启（WAL 重放）后从头用 audit.jsonl + 事件日志还原
+        let mut restarted = restart_governed(&env);
+        let FactoryResponse::EventLog { entries, .. } = pull_events(&mut restarted, 1001, 0, 64) else {
+            panic!()
+        };
+        let audit_text = std::fs::read_to_string(env.dir.join("audit.jsonl")).unwrap();
+
+        // 还原 1：六类角色的动作、输入/输出（制品摘要）、预算消耗
+        let contributions: Vec<EventLogEntry> =
+            entries.iter().filter(|e| e.event.workflow_id == "inst-six").cloned().collect();
+        let expected = [
+            ("req", RoleKind::AiReq, "ai-req"),
+            ("design", RoleKind::AiDesign, "ai-design"),
+            ("code", RoleKind::AiCode, "ai-code"),
+            ("test", RoleKind::AiTest, "ai-test"),
+            ("ops", RoleKind::AiOps, "ai-ops"),
+            ("observe", RoleKind::AiObserve, "ai-observe"),
+        ];
+        assert_eq!(contributions.len(), 6, "六类角色各一条贡献事件");
+        for (idx, (step, role, label)) in expected.iter().enumerate() {
+            let e = &contributions[idx].event;
+            assert_eq!(e.step, *step, "第 {idx} 条贡献属步骤 {step}");
+            let (payload, role_label, tokens) = role_budget_of(&e.digest);
+            assert_eq!(role_label.as_str(), *label, "角色标签按模板节点绑定还原");
+            assert_eq!(tokens, profile_for(*role).default_quota.tokens, "{label} 的预算消耗");
+            assert_eq!(
+                e.digest,
+                factory_core::workflow_event::digest_of(
+                    &e.organization,
+                    &e.space_id,
+                    &e.workflow_id,
+                    &e.step,
+                    e.attempt,
+                    &payload
+                ),
+                "输出摘要可由还原出的输入复算（字节确定）"
+            );
+            assert_eq!(e.attempt, 1);
+            assert_eq!(e.organization, "alpha");
+            assert_eq!(e.space_id, "proj-a");
+        }
+        assert_eq!(
+            expected.iter().map(|(_, r, _)| profile_for(*r).default_quota.tokens).collect::<Vec<_>>(),
+            vec![20_000, 40_000, 80_000, 40_000, 30_000, 20_000],
+            "六助手默认预算"
+        );
+
+        // 还原 2：交接——前一角色事件 ID → 后一角色事件 ID 的因果链
+        assert_eq!(contributions[0].event.causal_id, None, "首个角色无前驱");
+        for pair in contributions.windows(2) {
+            assert_eq!(
+                pair[1].event.causal_id.as_deref(),
+                Some(pair[0].event.event_id.as_str()),
+                "交接因果链：{:?} → {:?}",
+                pair[0].event.step,
+                pair[1].event.step
+            );
+        }
+        // 交接还包括审批签署（design 与 ops 由独立 QA carol 放行）
+        let signoffs: Vec<(String, String)> = audit_text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|v| v.get("kind").and_then(|k| k.as_str()) == Some("governance"))
+            .filter_map(|v| serde_json::from_value::<GovernanceAudit>(v["record"].clone()).ok())
+            .filter(|a| {
+                a.allowed
+                    && a.action == Action::ApproveDesignGate
+                    && a.target.starts_with("instance:inst-six#")
+            })
+            .map(|a| (a.actor, a.target))
+            .collect();
+        assert_eq!(
+            signoffs,
+            vec![
+                ("carol".to_string(), "instance:inst-six#design".to_string()),
+                ("carol".to_string(), "instance:inst-six#ops".to_string()),
+            ],
+            "人员签署记录从 audit.jsonl 还原"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 07.3（场景 2.04）：需求变更重开上游 → 设计/构建/上线计划三类下游失效（stale）
+    /// → 按依赖序重跑 → 三类审批门禁重新生效（先前签署对变更后版本不再有效，
+    /// 需重新 may_sign 审批）→ 全程审计。
+    #[test]
+    fn requirement_change_stales_downstream_and_rearms_approvals() {
+        use factory_core::workflow_template::{TemplateEdge, TemplateNodeStatus, AUDIT_LABEL_REQUIREMENT_CHANGE};
+        let mut env = governed_env("requirement-change");
+        let tpl = WorkflowTemplate {
+            id: "plan-line".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![
+                role_node("req", &[], Some(RoleKind::AiReq), false, None),
+                role_node("design", &["req"], Some(RoleKind::AiDesign), true, None),
+                role_node("build", &["design"], Some(RoleKind::AiCode), true, None),
+                role_node("release", &["build"], Some(RoleKind::AiOps), true, None),
+            ],
+            edges: vec![
+                TemplateEdge { from: "req".into(), to: "design".into() },
+                TemplateEdge { from: "design".into(), to: "build".into() },
+                TemplateEdge { from: "build".into(), to: "release".into() },
+            ],
+        };
+        register_template(&mut env, tpl);
+        start_instance(&mut env, "inst-204", "plan-line");
+
+        let op = |env: &mut GovEnv, uid: u32, req: FactoryRequest| env.svc.handle_uds(scoped_caller(uid), req);
+        let complete = |env: &mut GovEnv, step: &str| {
+            let resp = op(
+                env,
+                1001,
+                FactoryRequest::TemplateNodeComplete { instance_id: "inst-204".into(), step_id: step.into() },
+            );
+            let FactoryResponse::TemplateInstance(inst) = resp else { panic!("{step}: {resp:?}") };
+            inst
+        };
+        let approve = |env: &mut GovEnv, step: &str| {
+            op(
+                env,
+                1003,
+                FactoryRequest::TemplateNodeApprove { instance_id: "inst-204".into(), step_id: step.into() },
+            )
+        };
+        let signoff_count = |env: &GovEnv, target: &str| {
+            env.svc.audits.iter().filter(|a| a.allowed && a.action == Action::ApproveDesignGate && a.target == target).count()
+        };
+
+        // 首轮：req → design（审批放行）→ build（审批放行）→ release（工作完成待审）
+        complete(&mut env, "req");
+        let inst = complete(&mut env, "design");
+        assert_eq!(inst.nodes["design"].status, TemplateNodeStatus::AwaitingApproval);
+        assert!(matches!(approve(&mut env, "design"), FactoryResponse::TemplateInstance(_)));
+        let inst = complete(&mut env, "build");
+        assert_eq!(inst.nodes["build"].status, TemplateNodeStatus::AwaitingApproval);
+        assert!(matches!(approve(&mut env, "build"), FactoryResponse::TemplateInstance(_)));
+        let inst = complete(&mut env, "release");
+        assert_eq!(inst.nodes["release"].status, TemplateNodeStatus::AwaitingApproval);
+        assert_eq!(signoff_count(&env, "instance:inst-204#design"), 1);
+        assert_eq!(signoff_count(&env, "instance:inst-204#build"), 1);
+        assert_eq!(signoff_count(&env, "instance:inst-204#release"), 0);
+
+        // 需求变更：重开 req，三类下游（设计/构建/上线计划）全部失效
+        let resp = op(
+            &mut env,
+            1001,
+            FactoryRequest::TemplateNodeChange { instance_id: "inst-204".into(), step_id: "req".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = resp else { panic!("{resp:?}") };
+        assert_eq!(inst.nodes["req"].status, TemplateNodeStatus::Running);
+        assert_eq!(inst.nodes["req"].attempt, 2, "变更重开递增尝试号（新幂等键）");
+        for step in ["design", "build", "release"] {
+            assert_eq!(inst.nodes[step].status, TemplateNodeStatus::Stale, "{step} 须被波及并失效");
+        }
+        // 待审门禁作废：对失效的 release 放行被拒（先前的工作成果不再有效）
+        let stale_approve = op(
+            &mut env,
+            1003,
+            FactoryRequest::TemplateNodeApprove { instance_id: "inst-204".into(), step_id: "release".into() },
+        );
+        assert!(
+            matches!(&stale_approve, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("失效")),
+            "{stale_approve:?}"
+        );
+        assert_eq!(
+            env.svc.template_instances.get("inst-204").unwrap().nodes["release"].status,
+            TemplateNodeStatus::Stale,
+            "失效门禁被拒后状态不变"
+        );
+        // 全程审计：change 1 条 + stale 3 条，落 daemon 审计流与 audit.jsonl
+        let change_audits: Vec<_> = env
+            .svc
+            .audits
+            .iter()
+            .filter(|a| a.reason.starts_with(AUDIT_LABEL_REQUIREMENT_CHANGE))
+            .collect();
+        assert_eq!(change_audits.len(), 4, "{change_audits:?}");
+        assert!(
+            change_audits.iter().all(|a| a.allowed),
+            "变更与失效传播是成功路径审计"
+        );
+        assert!(std::fs::read_to_string(env.dir.join("audit.jsonl")).unwrap().contains(AUDIT_LABEL_REQUIREMENT_CHANGE));
+
+        // 下游按依赖序重跑：req 完成 → 仅 design 再激活，build/release 仍失效等待
+        let _ = complete(&mut env, "req");
+        let inst = env.svc.template_instances.get("inst-204").unwrap().clone();
+        assert_eq!(inst.nodes["design"].status, TemplateNodeStatus::Running);
+        assert_eq!(inst.nodes["design"].attempt, 2);
+        assert_eq!(inst.nodes["build"].status, TemplateNodeStatus::Stale);
+        assert_eq!(inst.nodes["release"].status, TemplateNodeStatus::Stale);
+
+        // 设计门禁重新生效：重新完成工作后再次进入人工等待，须重新 may_sign 审批
+        let inst = complete(&mut env, "design");
+        assert_eq!(inst.nodes["design"].status, TemplateNodeStatus::AwaitingApproval, "设计门禁重新生效");
+        assert_eq!(inst.nodes["build"].status, TemplateNodeStatus::Stale, "上游未放行前构建不得重跑");
+        assert_eq!(inst.nodes["release"].status, TemplateNodeStatus::Stale);
+        assert!(matches!(approve(&mut env, "design"), FactoryResponse::TemplateInstance(_)));
+        assert_eq!(signoff_count(&env, "instance:inst-204#design"), 2, "设计重新审批（旧签署对变更版本无效）");
+
+        // 构建门禁重新生效：按依赖序在设计放行后才重跑，须重新 may_sign 审批
+        let inst = complete(&mut env, "build");
+        assert_eq!(inst.nodes["build"].status, TemplateNodeStatus::AwaitingApproval, "构建门禁重新生效");
+        assert_eq!(inst.nodes["build"].attempt, 2, "构建按依赖序重跑");
+        assert_eq!(inst.nodes["release"].status, TemplateNodeStatus::Stale, "上游未放行前上线计划不得重跑");
+        assert!(matches!(approve(&mut env, "build"), FactoryResponse::TemplateInstance(_)));
+        assert_eq!(signoff_count(&env, "instance:inst-204#build"), 2, "构建重新审批（旧签署对变更版本无效）");
+
+        // 上线计划门禁重新生效：工作重新完成后进入人工等待，须重新 may_sign 审批
+        let inst = complete(&mut env, "release");
+        assert_eq!(inst.nodes["release"].status, TemplateNodeStatus::AwaitingApproval, "上线计划门禁重新生效");
+        assert_eq!(inst.nodes["release"].attempt, 2);
+        // 失效前对 release 的那次请求只到请求层授权即被引擎拒绝（不是有效签署）；
+        // 本轮重新放行由独立 QA 签署，门禁才关闭
+        assert_eq!(
+            signoff_count(&env, "instance:inst-204#release"),
+            1,
+            "此前只有一次被引擎拒绝的失效放行请求"
+        );
+        assert!(matches!(approve(&mut env, "release"), FactoryResponse::TemplateInstance(_)));
+        let inst = env.svc.template_instances.get("inst-204").unwrap().clone();
+        assert_eq!(inst.nodes["release"].status, TemplateNodeStatus::Completed);
+        assert!(inst.completed_at_ms.is_some(), "重跑全部完成后实例收口");
+        assert_eq!(signoff_count(&env, "instance:inst-204#release"), 2, "重新签署一次才关闭门禁");
+
+        // 两代事件共存于事件日志：变更后的重跑事件按递增尝试号派生新事件 ID
+        // （release 首轮未获审批放行、未完成，故没有 release-1）
+        let (entries, _) = env.svc.events.pull_after(0, 16, |_: &WorkflowEvent| true);
+        let ids: Vec<&str> = entries.iter().map(|e| e.event.event_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "inst-204-req-1",
+                "inst-204-design-1",
+                "inst-204-build-1",
+                "inst-204-req-2",
+                "inst-204-design-2",
+                "inst-204-build-2",
+                "inst-204-release-2",
+            ]
+        );
+        // 重跑后的 WAL 持久化可重放
+        let restarted = restart_governed(&env);
+        assert_eq!(restarted.template_instances.get("inst-204").unwrap().nodes["design"].attempt, 2);
+        assert_eq!(restarted.events.committed(), 7);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 07.3 事件日志保留水位：水位 = 全部订阅者已确认游标的最小值；水位前的
+    /// 已确认事件裁剪（快照瘦身），裁剪后判重仍正确（回执索引保留）且重启后
+    /// 水位与裁剪一致；游标只增不减、不得超过最新序号。
+    #[test]
+    fn watermark_pruning_keeps_dedup_and_survives_restart() {
+        use factory_core::workflow_template::TemplateNodeStatus;
+        let mut env = event_chain_env("watermark", "inst-w");
+        // 提交三条事件：inst-w 的 a、b，再开 inst-q 提交一条
+        assert!(matches!(
+            deliver_event(&mut env.svc, 1001, "evt-a-1", None, "inst-w", "a", 1, "artifact-a-v1"),
+            FactoryResponse::EventDelivery { status: EventDeliveryStatus::Applied, .. }
+        ));
+        assert!(matches!(
+            deliver_event(&mut env.svc, 1001, "evt-b-1", Some("evt-a-1"), "inst-w", "b", 1, "artifact-b-v1"),
+            FactoryResponse::EventDelivery { status: EventDeliveryStatus::Applied, .. }
+        ));
+        start_instance(&mut env, "inst-q", "evt-line");
+        assert!(matches!(
+            deliver_event(&mut env.svc, 1001, "evt-q-1", None, "inst-q", "a", 1, "artifact-q-v1"),
+            FactoryResponse::EventDelivery { status: EventDeliveryStatus::Applied, .. }
+        ));
+        assert_eq!(env.svc.events.committed(), 3);
+
+        // 慢订阅者确认 1：水位推进到 1，seq 1 从日志裁剪（不再占快照）
+        let resp = confirm_cursor(&mut env.svc, 1001, "sub-slow", 1);
+        let FactoryResponse::EventRetention { watermark } = resp else { panic!("{resp:?}") };
+        assert_eq!(watermark, 1);
+        assert_eq!(env.svc.events.watermark(), 1);
+        assert_eq!(env.svc.events.len(), 2);
+        assert_eq!(env.svc.events.committed(), 3, "已提交总数含已裁剪条目");
+        assert!(env.svc.events.get(1).is_none(), "已裁剪的 seq 取不到");
+
+        // 订阅面只拉水位后的条目，序号保持原值（不重排、不重发）
+        let FactoryResponse::EventLog { entries, next_cursor } = pull_events(&mut env.svc, 1001, 0, 8) else {
+            panic!()
+        };
+        assert_eq!(entries.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(next_cursor, 3);
+
+        // 裁剪后判重仍正确：已裁剪事件的重投按原幂等键命中回执 → replayed
+        let redelivered =
+            deliver_event(&mut env.svc, 1001, "evt-a-1-again", None, "inst-w", "a", 1, "artifact-a-v1");
+        let FactoryResponse::EventDelivery { status, .. } = redelivered else { panic!("{redelivered:?}") };
+        assert_eq!(status, EventDeliveryStatus::Replayed, "裁剪不破坏判重（回执索引保留）");
+        assert_eq!(env.svc.events.committed(), 3);
+
+        // 快订阅者确认 3：水位被慢订阅者钉在 1（最小值）
+        let FactoryResponse::EventRetention { watermark } = confirm_cursor(&mut env.svc, 1001, "sub-fast", 3) else {
+            panic!()
+        };
+        assert_eq!(watermark, 1, "水位 = 全部订阅者的最小游标");
+        assert_eq!(env.svc.events.len(), 2);
+        // 非法游标：回退与超最新序号拒绝（不落盘、不停机）
+        let regress = confirm_cursor(&mut env.svc, 1001, "sub-fast", 2);
+        assert!(
+            matches!(&regress, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("只增不减")),
+            "{regress:?}"
+        );
+        let beyond = confirm_cursor(&mut env.svc, 1001, "sub-fast", 99);
+        assert!(
+            matches!(&beyond, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("超过最新序号")),
+            "{beyond:?}"
+        );
+        assert!(!env.svc.is_halted());
+        assert_eq!(env.svc.events.watermark(), 1);
+
+        // 慢订阅者补齐到 3：水位推进到 3，全部已确认事件裁剪
+        let FactoryResponse::EventRetention { watermark } = confirm_cursor(&mut env.svc, 1001, "sub-slow", 3) else {
+            panic!()
+        };
+        assert_eq!(watermark, 3);
+        assert_eq!(env.svc.events.len(), 0, "快照已裁剪到水位");
+        assert_eq!(env.svc.events.committed(), 3);
+
+        // 重启（WAL 重放）：水位与裁剪结果一致，回执索引仍可判重
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.events.watermark(), 3, "保留水位随 WAL 重放恢复");
+        assert_eq!(restarted.events.len(), 0, "已确认事件重放后仍裁剪（确定性）");
+        assert_eq!(restarted.events.committed(), 3);
+        let redelivered =
+            deliver_event(&mut restarted, 1001, "evt-b-1-again", Some("evt-a-1"), "inst-w", "b", 1, "artifact-b-v1");
+        let FactoryResponse::EventDelivery { status, .. } = redelivered else { panic!("{redelivered:?}") };
+        assert_eq!(status, EventDeliveryStatus::Replayed, "重启后裁剪过的旧事件仍按原幂等键判重");
+
+        // 裁剪后的日志继续单调编号：内部事件 seq = 4，且已裁剪的事件仍可被反查/作因果前驱
+        let resp = restarted.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeComplete { instance_id: "inst-q".into(), step_id: "b".into() },
+        );
+        let FactoryResponse::TemplateInstance(instance) = resp else { panic!("{resp:?}") };
+        assert_eq!(instance.nodes["b"].status, TemplateNodeStatus::Completed);
+        assert!(instance.completed_at_ms.is_some());
+        assert_eq!(restarted.events.seq_of("inst-q-b-1"), Some(4), "裁剪后序号继续单调递增");
+        assert_eq!(
+            restarted.events.last_event_id_of("inst-q").as_deref(),
+            Some("inst-q-b-1"),
+            "保留的工单因果链索引随新事件续接"
+        );
+        // 裁剪后的工单因果链仍续接：内部事件因果 ID 指向（已裁剪的）最近事件
+        let (entries, _) = restarted.events.pull_after(0, 8, |_: &WorkflowEvent| true);
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].seq, entries[0].event.event_id.as_str()), (4, "inst-q-b-1"));
+        assert_eq!(entries[0].event.causal_id.as_deref(), Some("evt-q-1"), "已裁剪前驱仍在保留索引中");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 

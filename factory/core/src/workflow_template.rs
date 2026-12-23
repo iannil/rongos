@@ -15,6 +15,7 @@
 
 use crate::governance::{Action, GovernanceAudit};
 use crate::ids::{is_safe_id, is_safe_version};
+use crate::roles::RoleKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,6 +25,10 @@ pub const AUDIT_LABEL_TEMPLATE_TIMEOUT: &str = "template-timeout";
 pub const AUDIT_LABEL_TEMPLATE_RETRY: &str = "template-retry";
 pub const AUDIT_LABEL_TEMPLATE_DUPLICATE: &str = "template-duplicate-callback";
 pub const AUDIT_LABEL_TEMPLATE_COMPENSATION: &str = "template-compensation";
+/// 07.3 归档标签：观测步骤单独触发（不随链自动推进）
+pub const AUDIT_LABEL_TEMPLATE_OBSERVE: &str = "template-observe";
+/// 07.3 归档标签：需求变更重开与下游失效（2.04）
+pub const AUDIT_LABEL_REQUIREMENT_CHANGE: &str = "requirement-change";
 
 /// 一条有向边：from → to（两端都必须是已声明的步骤节点）。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -53,6 +58,11 @@ pub struct TemplateNodeDef {
     /// 最大尝试次数（可空 = 不允许重试；设上限是回环有界的前提）
     #[serde(default)]
     pub max_attempts: Option<u32>,
+    /// 执行该步骤的 AI 助手角色（07.3 六助手：可空 = 不绑定助手）。观测类
+    /// （`AiObserve`）步骤不随链自动激活，由显式请求单独触发；内部事件的业务
+    /// 输入按此字段携带角色标签与预算（1.19 六助手审计还原）。
+    #[serde(default)]
+    pub role: Option<RoleKind>,
 }
 
 /// 版本化流程模板：同 ID 多版本共存，注册/更新落盘前校验。
@@ -167,7 +177,8 @@ impl WorkflowTemplate {
         Ok(())
     }
 
-    fn node_def(&self, step: &str) -> Option<&TemplateNodeDef> {
+    /// 按步骤 ID 取节点定义（审计还原/事件构造按角色归属用）。
+    pub fn node_def(&self, step: &str) -> Option<&TemplateNodeDef> {
         self.nodes.iter().find(|n| n.step_id == step)
     }
 
@@ -316,6 +327,10 @@ pub enum TemplateNodeStatus {
     AwaitingApproval,
     /// 当前尝试已超时（等待补偿或重试）
     TimedOut,
+    /// 07.3 已失效：上游需求变更（2.04）令本步骤已执行/在途的成果不再有效，
+    /// 等必需前驱重新等齐后按递增尝试号重跑；失效即作废待审的审批门禁
+    /// （重新工作后须重新 may_sign 审批）
+    Stale,
     Completed,
 }
 
@@ -327,6 +342,7 @@ impl TemplateNodeStatus {
             TemplateNodeStatus::Running => "执行中",
             TemplateNodeStatus::AwaitingApproval => "人工等待",
             TemplateNodeStatus::TimedOut => "已超时",
+            TemplateNodeStatus::Stale => "已失效（上游变更）",
             TemplateNodeStatus::Completed => "已完成",
         }
     }
@@ -414,6 +430,7 @@ impl TemplateInstance {
                 TemplateNodeStatus::Running
                 | TemplateNodeStatus::AwaitingApproval
                 | TemplateNodeStatus::TimedOut
+                | TemplateNodeStatus::Stale
                 | TemplateNodeStatus::Completed => {
                     if ni.attempt == 0 {
                         return Err(format!(
@@ -516,6 +533,13 @@ impl TemplateInstance {
                     self.instance_id
                 ));
             }
+            TemplateNodeStatus::Stale => {
+                return Err(format!(
+                    "步骤 {step_id} 已{}，需等必需前驱重新等齐后按依赖序重跑（实例 {}）",
+                    status.label(),
+                    self.instance_id
+                ));
+            }
             TemplateNodeStatus::Running => {}
         }
         let Some(def) = self.template.node_def(step_id) else {
@@ -594,6 +618,147 @@ impl TemplateInstance {
             format!("重试步骤 {step_id}：第 {attempt} → {} 次尝试", attempt + 1),
         );
         Ok(())
+    }
+
+    /// 07.3 观测步骤单独触发：观测类（`role = AiObserve`）步骤不随链自动激活
+    /// （`activate_ready` 跳过它们），只能由此显式触发——Pending（首次）或
+    /// Stale（上游变更失效后）就地转 Running，尝试号递增。非观测步骤、不存在的
+    /// 步骤或已推进（Running/等待审批/超时/已完成）的步骤拒绝。
+    pub fn observe_node(&mut self, step_id: &str, now_ms: u64, actor: &str) -> Result<(), String> {
+        let Some(def) = self.template.node_def(step_id) else {
+            return Err(format!("实例 {} 没有步骤 {step_id}", self.instance_id));
+        };
+        if def.role != Some(RoleKind::AiObserve) {
+            return Err(format!(
+                "步骤 {step_id} 不是观测类（ai-observe）步骤，不得单独触发（实例 {}）",
+                self.instance_id
+            ));
+        }
+        let Some((status, attempt)) = self.nodes.get(step_id).map(|ni| (ni.status.clone(), ni.attempt)) else {
+            return Err(format!("实例 {} 没有步骤 {step_id}", self.instance_id));
+        };
+        match status {
+            TemplateNodeStatus::Pending | TemplateNodeStatus::Stale => {
+                if let Some(ni) = self.nodes.get_mut(step_id) {
+                    ni.attempt = attempt + 1;
+                    ni.status = TemplateNodeStatus::Running;
+                    ni.started_at_ms = now_ms;
+                    ni.needs_compensation = false;
+                }
+                self.event(
+                    step_id,
+                    "observe",
+                    format!("观测步骤单独触发（第 {} 次尝试）", attempt + 1),
+                    now_ms,
+                );
+                self.audit(
+                    actor,
+                    true,
+                    AUDIT_LABEL_TEMPLATE_OBSERVE,
+                    step_id,
+                    format!("单独触发观测步骤 {step_id}（第 {} 次尝试，不随链自动推进）", attempt + 1),
+                );
+                Ok(())
+            }
+            other => Err(format!(
+                "仅等待前驱或已失效的观测步骤可单独触发，{step_id} 当前{}（实例 {}）",
+                other.label(),
+                self.instance_id
+            )),
+        }
+    }
+
+    /// 07.3 需求变更重开（2.04）：重开本步骤（尝试号递增、就地转 Running），
+    /// 并沿模板依赖边把全部可达下游标记失效（Stale）——已执行或在途的成果对
+    /// 变更后的上游输入不再有效：等待中的审批门禁作废（作废后重新工作完成须
+    /// 重新 may_sign 审批），已完成的按依赖序重跑（必需前驱重新等齐后以递增
+    /// 尝试号再激活，与首跑不同幂等键、派生不同事件 ID）。Pending 下游（从未
+    /// 执行）无需失效。返回被标记失效的下游步骤（按步骤 ID 序）。
+    pub fn change_node(&mut self, step_id: &str, now_ms: u64, actor: &str) -> Result<Vec<String>, String> {
+        let Some((status, attempt)) =
+            self.nodes.get(step_id).map(|ni| (ni.status.clone(), ni.attempt))
+        else {
+            return Err(format!("实例 {} 没有步骤 {step_id}", self.instance_id));
+        };
+        if matches!(status, TemplateNodeStatus::Pending) {
+            return Err(format!(
+                "步骤 {step_id} 尚未执行过，无需变更重开（实例 {}）",
+                self.instance_id
+            ));
+        }
+        // 沿有向边收集全部可达下游（邻接表按 BTreeMap/BTreeSet 确定序遍历）
+        let adjacency = self.template.adjacency();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut queue: Vec<&str> = vec![step_id];
+        while let Some(current) = queue.pop() {
+            if let Some(nexts) = adjacency.get(current) {
+                for next in nexts {
+                    if seen.insert(next) {
+                        queue.push(next);
+                    }
+                }
+            }
+        }
+        seen.remove(step_id);
+        // 只读筛选需失效的下游（从未执行的 Pending 无需失效），再统一改状态
+        let stale: Vec<String> = seen
+            .into_iter()
+            .filter(|step| {
+                self.nodes.get(*step).is_some_and(|ni| ni.status != TemplateNodeStatus::Pending)
+            })
+            .map(str::to_string)
+            .collect();
+        if let Some(ni) = self.nodes.get_mut(step_id) {
+            ni.attempt = attempt + 1;
+            ni.status = TemplateNodeStatus::Running;
+            ni.started_at_ms = now_ms;
+            ni.needs_compensation = false;
+        }
+        self.event(
+            step_id,
+            "change",
+            format!("变更重开：第 {attempt} → {} 次尝试，下游 {stale:?} 标记失效", attempt + 1),
+            now_ms,
+        );
+        self.audit(
+            actor,
+            true,
+            AUDIT_LABEL_REQUIREMENT_CHANGE,
+            step_id,
+            format!(
+                "变更重开步骤 {step_id}（第 {attempt} → {} 次尝试），按依赖边标记 {} 个下游失效",
+                attempt + 1,
+                stale.len()
+            ),
+        );
+        for step in &stale {
+            let finished_attempt = self.nodes.get(step).map(|ni| ni.attempt).unwrap_or(0);
+            if let Some(ni) = self.nodes.get_mut(step) {
+                ni.status = TemplateNodeStatus::Stale;
+                ni.started_at_ms = 0;
+                ni.needs_compensation = false;
+            }
+            self.event(
+                step,
+                "stale",
+                format!("上游 {step_id} 变更，第 {finished_attempt} 次尝试的成果失效（等待按依赖序重跑）"),
+                now_ms,
+            );
+            self.audit(
+                actor,
+                true,
+                AUDIT_LABEL_REQUIREMENT_CHANGE,
+                step,
+                format!(
+                    "上游 {step_id} 变更，步骤 {step} 失效（第 {finished_attempt} 次尝试的成果与待审门禁不再有效，需按依赖序重跑并重新审批）"
+                ),
+            );
+        }
+        // 重开打破完成态：实例收口时间随之作废（重跑全部完成后重新收口）
+        if self.completed_at_ms.is_some() && !self.instance_complete() {
+            self.completed_at_ms = None;
+        }
+        Ok(stale)
     }
 
     /// 超时巡检：Running / AwaitingApproval 且超过 timeout_ms 的节点记超时事件与审计，
@@ -725,6 +890,16 @@ impl TemplateInstance {
                     format!("步骤 {for_step} 超时，补偿步骤 {comp} 正在执行，不重复触发"),
                 );
             }
+            // 已失效（上游变更）的补偿步骤等待按依赖序重跑，不在超时路径重复触发
+            TemplateNodeStatus::Stale => {
+                self.audit(
+                    actor,
+                    true,
+                    AUDIT_LABEL_TEMPLATE_COMPENSATION,
+                    comp,
+                    format!("步骤 {for_step} 超时，补偿步骤 {comp} 已失效（上游变更），等待按依赖序重跑"),
+                );
+            }
         }
     }
 
@@ -740,31 +915,40 @@ impl TemplateInstance {
         Ok(self.activate_ready(now_ms, actor))
     }
 
-    /// 激活就绪的 Pending 节点（补偿目标不参与）：必需前驱全部完成的节点就地绪
-    /// （尝试号 1）。多必需前驱（≥2）的激活是分支汇合点，记汇合审计。返回激活的
-    /// 步骤（声明顺序）。
+    /// 激活就绪的 Pending/Stale 节点（补偿目标与观测类步骤不参与自动激活）：
+    /// 必需前驱全部完成的节点就地绪，尝试号 = 已用尝试号 + 1（首次激活 0 → 1；
+    /// Stale 重跑 k → k+1，重跑与首跑不同幂等键、派生不同事件 ID）。多必需前驱
+    /// （≥2）的激活是分支汇合点，记汇合审计。返回激活的步骤（声明顺序）。
+    /// 观测类（`AiObserve`）步骤即使前驱等齐也不自动激活——由 `observe_node`
+    /// 显式单独触发（07.3：观测不随链自动推进）。
     fn activate_ready(&mut self, now_ms: u64, actor: &str) -> Vec<String> {
         let compensation_targets = self.template.compensation_targets();
         // 先做只读筛选，再统一改状态，避免边遍历边改
-        let ready: Vec<(String, Vec<String>)> = self
+        let ready: Vec<(String, Vec<String>, u32)> = self
             .template
             .nodes
             .iter()
             .filter(|def| !compensation_targets.contains(&def.step_id))
+            .filter(|def| def.role != Some(RoleKind::AiObserve))
             .filter(|def| {
-                self.nodes.get(&def.step_id).is_some_and(|ni| ni.status == TemplateNodeStatus::Pending)
+                self.nodes.get(&def.step_id).is_some_and(|ni| {
+                    matches!(ni.status, TemplateNodeStatus::Pending | TemplateNodeStatus::Stale)
+                })
             })
             .filter(|def| {
                 def.required_predecessors
                     .iter()
                     .all(|p| self.nodes.get(p).is_some_and(|n| n.status == TemplateNodeStatus::Completed))
             })
-            .map(|def| (def.step_id.clone(), def.required_predecessors.clone()))
+            .map(|def| {
+                let attempt = self.nodes.get(&def.step_id).map(|ni| ni.attempt).unwrap_or(0);
+                (def.step_id.clone(), def.required_predecessors.clone(), attempt)
+            })
             .collect();
         let mut activated = Vec::new();
-        for (step, preds) in ready {
+        for (step, preds, attempt) in ready {
             if let Some(ni) = self.nodes.get_mut(&step) {
-                ni.attempt = 1;
+                ni.attempt = attempt + 1;
                 ni.status = TemplateNodeStatus::Running;
                 ni.started_at_ms = now_ms;
             }
@@ -841,6 +1025,7 @@ mod tests {
             timeout_ms: None,
             compensation_step: None,
             max_attempts: None,
+            role: None,
         }
     }
 
@@ -1165,6 +1350,181 @@ mod tests {
         // 人工放行后才完成并汇合
         assert_eq!(inst.approve_node("review", 1_300, "qa-carol").unwrap(), vec!["final"]);
         assert_eq!(status_of(&inst, "review"), &TemplateNodeStatus::Completed);
+    }
+
+    /// 07.3：观测类步骤不随链自动推进（前驱等齐也不激活），由 `observe_node`
+    /// 显式单独触发；观测失败（超时）不推进审批门禁（复用 07.1 超时语义）。
+    #[test]
+    fn observe_steps_trigger_separately_and_failures_never_advance_approval() {
+        let tpl = template(
+            "obs-line",
+            "1.0.0",
+            vec![
+                node("start", &[]),
+                TemplateNodeDef { requires_approval: true, ..node("review", &["start"]) },
+                node("final", &["review"]),
+                // 观测步骤：挂在 start 下游，但角色为 AiObserve——不随链自动激活
+                TemplateNodeDef {
+                    role: Some(RoleKind::AiObserve),
+                    timeout_ms: Some(100),
+                    max_attempts: Some(2),
+                    ..node("watch", &["start"])
+                },
+            ],
+            vec![edge("start", "review"), edge("review", "final"), edge("start", "watch")],
+        );
+        let mut inst = TemplateInstance::start(tpl, "inst-obs", AUTHOR, 1_000).unwrap();
+
+        // start 完成：review 就绪，watch（观测）即使前驱等齐也不激活
+        assert_eq!(inst.complete_node("start", 1_100, ACTOR).unwrap(), vec!["review"]);
+        assert_eq!(status_of(&inst, "watch"), &TemplateNodeStatus::Pending, "观测步骤不随链自动推进");
+
+        // 非观测步骤不得用单独触发
+        let err = inst.observe_node("review", 1_150, ACTOR).unwrap_err();
+        assert!(err.contains("观测类") && err.contains("review"), "{err}");
+
+        // 审批节点进入人工等待
+        inst.complete_node("review", 1_200, ACTOR).unwrap();
+        assert_eq!(status_of(&inst, "review"), &TemplateNodeStatus::AwaitingApproval);
+
+        // 显式触发观测：Running（第 1 次尝试），留 template-observe 审计
+        inst.observe_node("watch", 1_300, ACTOR).unwrap();
+        assert_eq!(status_of(&inst, "watch"), &TemplateNodeStatus::Running);
+        assert_eq!(attempt_of(&inst, "watch"), 1);
+        assert_eq!(audit_reasons(&inst, AUDIT_LABEL_TEMPLATE_OBSERVE).len(), 1);
+
+        // 观测失败（超时）：watch 进入 TimedOut，审批门禁不受牵连——review 仍在
+        // 人工等待、未放行、final 不就绪（复用 07.1"超时补偿不推进审批"语义）
+        assert_eq!(inst.check_timeouts(1_500, ACTOR), vec!["watch"]);
+        assert_eq!(status_of(&inst, "watch"), &TemplateNodeStatus::TimedOut);
+        assert_eq!(status_of(&inst, "review"), &TemplateNodeStatus::AwaitingApproval);
+        assert_eq!(status_of(&inst, "final"), &TemplateNodeStatus::Pending);
+        assert!(inst.completed_at_ms.is_none());
+
+        // 已推进（TimedOut）的观测步骤不得重复触发；完成后也不能再触发
+        let err = inst.observe_node("watch", 1_550, ACTOR).unwrap_err();
+        assert!(err.contains("单独触发"), "{err}");
+        inst.retry_node("watch", 1_600, ACTOR).unwrap();
+        inst.complete_node("watch", 1_700, ACTOR).unwrap();
+        assert_eq!(status_of(&inst, "watch"), &TemplateNodeStatus::Completed);
+        let err = inst.observe_node("watch", 1_750, ACTOR).unwrap_err();
+        assert!(err.contains("单独触发"), "{err}");
+
+        // 观测就位后人工放行照常：审批仍由 may_sign 路径强制（这里只管实例状态）
+        assert_eq!(inst.approve_node("review", 1_800, "qa-carol").unwrap(), vec!["final"]);
+    }
+
+    /// 07.3（2.04）：需求变更重开上游 → 按依赖边标记下游失效（stale）→
+    /// 下游按依赖序重跑 → 受影响的审批门禁重新生效（旧签署作废，须重新审批）。
+    #[test]
+    fn requirement_change_stales_downstream_and_re_arms_approvals() {
+        let tpl = template(
+            "plan-line",
+            "1.0.0",
+            vec![
+                TemplateNodeDef { role: Some(RoleKind::AiReq), ..node("req", &[]) },
+                TemplateNodeDef {
+                    role: Some(RoleKind::AiDesign),
+                    requires_approval: true,
+                    ..node("design", &["req"])
+                },
+                TemplateNodeDef { role: Some(RoleKind::AiCode), ..node("build", &["design"]) },
+                TemplateNodeDef {
+                    role: Some(RoleKind::AiOps),
+                    requires_approval: true,
+                    ..node("release", &["build"])
+                },
+            ],
+            vec![
+                edge("req", "design"),
+                edge("design", "build"),
+                edge("build", "release"),
+            ],
+        );
+        let mut inst = TemplateInstance::start(tpl, "inst-204", AUTHOR, 1_000).unwrap();
+
+        // 首轮：req → design（审批放行）→ build → release（工作完成待审）
+        inst.complete_node("req", 1_100, ACTOR).unwrap();
+        inst.complete_node("design", 1_200, ACTOR).unwrap();
+        assert_eq!(status_of(&inst, "design"), &TemplateNodeStatus::AwaitingApproval);
+        inst.approve_node("design", 1_300, "qa-carol").unwrap();
+        inst.complete_node("build", 1_400, ACTOR).unwrap();
+        inst.complete_node("release", 1_500, ACTOR).unwrap();
+        assert_eq!(status_of(&inst, "release"), &TemplateNodeStatus::AwaitingApproval);
+
+        // 需求变更：重开 req（第 2 次尝试），三类下游（design/build/release）全部失效
+        let stale = inst.change_node("req", 2_000, ACTOR).unwrap();
+        assert_eq!(stale, vec!["build", "design", "release"], "按步骤 ID 序返回失效下游");
+        assert_eq!(status_of(&inst, "req"), &TemplateNodeStatus::Running);
+        assert_eq!(attempt_of(&inst, "req"), 2, "变更重开递增尝试号（新幂等键）");
+        for step in ["design", "build", "release"] {
+            assert_eq!(status_of(&inst, step), &TemplateNodeStatus::Stale, "{step} 须失效");
+        }
+        // 失效即作废待审门禁：release 不再是 AwaitingApproval，放行被拒
+        let err = inst.approve_node("release", 2_050, "qa-carol").unwrap_err();
+        assert!(err.contains("人工等待") && err.contains("失效"), "{err}");
+        // 失效下游不得回调完成（须先按依赖序重跑）
+        let err = inst.complete_node("build", 2_060, ACTOR).unwrap_err();
+        assert!(err.contains("失效"), "{err}");
+        // 全程审计：变更 1 条 + 失效 3 条，均为 requirement-change 标签
+        assert_eq!(audit_reasons(&inst, AUDIT_LABEL_REQUIREMENT_CHANGE).len(), 4);
+        assert!(inst.completed_at_ms.is_none());
+
+        // 下游按依赖序重跑：req 完成 → 只有 design 再激活（build/release 仍失效等待）
+        inst.complete_node("req", 2_100, ACTOR).unwrap();
+        assert_eq!(status_of(&inst, "design"), &TemplateNodeStatus::Running);
+        assert_eq!(attempt_of(&inst, "design"), 2, "重跑递增尝试号");
+        assert_eq!(status_of(&inst, "build"), &TemplateNodeStatus::Stale);
+        assert_eq!(status_of(&inst, "release"), &TemplateNodeStatus::Stale);
+
+        // 审批门禁重新生效：design 重新完成后再次进入人工等待，须重新审批放行
+        inst.complete_node("design", 2_200, ACTOR).unwrap();
+        assert_eq!(status_of(&inst, "design"), &TemplateNodeStatus::AwaitingApproval);
+        inst.approve_node("design", 2_300, "qa-carol").unwrap();
+        assert_eq!(status_of(&inst, "design"), &TemplateNodeStatus::Completed);
+        inst.complete_node("build", 2_400, ACTOR).unwrap();
+        assert_eq!(status_of(&inst, "release"), &TemplateNodeStatus::Running);
+        assert_eq!(attempt_of(&inst, "release"), 2);
+        inst.complete_node("release", 2_500, ACTOR).unwrap();
+        assert_eq!(status_of(&inst, "release"), &TemplateNodeStatus::AwaitingApproval);
+        inst.approve_node("release", 2_600, "qa-carol").unwrap();
+        assert_eq!(inst.completed_at_ms, Some(2_600), "重跑全部完成后实例收口");
+
+        // Pending 步骤（从未执行）不得变更重开；不存在的步骤显式拒绝
+        let mut fresh = TemplateInstance::start(diamond(), "inst-204b", AUTHOR, 1_000).unwrap();
+        let err = fresh.change_node("join", 3_000, ACTOR).unwrap_err();
+        assert!(err.contains("join") && err.contains("执行"), "{err}");
+        let err = fresh.change_node("ghost", 3_000, ACTOR).unwrap_err();
+        assert!(err.contains("ghost"), "{err}");
+    }
+
+    /// 07.3（2.04）：失效状态在持久化校验下自洽（Stale 带尝试号；重跑后可再校验）。
+    #[test]
+    fn stale_states_survive_persistence_validation() {
+        let tpl = template(
+            "plan-line",
+            "1.0.0",
+            vec![
+                node("req", &[]),
+                TemplateNodeDef { requires_approval: true, ..node("design", &["req"]) },
+            ],
+            vec![edge("req", "design")],
+        );
+        let mut inst = TemplateInstance::start(tpl, "inst-v-stale", AUTHOR, 1_000).unwrap();
+        inst.complete_node("req", 1_100, ACTOR).unwrap();
+        inst.complete_node("design", 1_200, ACTOR).unwrap();
+        inst.change_node("req", 2_000, ACTOR).unwrap();
+        inst.validate().unwrap();
+
+        // Stale 无尝试号 = 结构不自洽（WAL 篡改/损坏重放必须被拒）
+        let mut broken = inst.clone();
+        broken.nodes.get_mut("design").unwrap().attempt = 0;
+        let err = broken.validate().unwrap_err();
+        assert!(err.contains("design") && err.contains("尝试号"), "{err}");
+
+        // 重跑后的实例可再校验
+        inst.complete_node("req", 2_100, ACTOR).unwrap();
+        inst.validate().unwrap();
     }
 
     #[test]
