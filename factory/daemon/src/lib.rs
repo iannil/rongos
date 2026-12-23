@@ -34,6 +34,7 @@ use factory_core::workflow::{
     next_stage, now_ms, primary_role_for_stage, AgentExit, ArtifactRef, StageEvent, WorkItem,
     WorkItemStatus, WorkflowStore,
 };
+use factory_core::workflow_template::{TemplateStore, WorkflowTemplate};
 use factory_toolbus::proxy::{
     LocalToolExecutor, Prepared, PreparedCall, ToolAuditEntry, ToolExecError, ToolExecutor,
     ToolProxyEngine, AUDIT_MEM_CAP,
@@ -173,6 +174,14 @@ pub enum FactoryRequest {
     /// 重试当前阶段：终止旧 Agent，用同一阶段提示重新派发
     WorkflowRetryStage {
         id: String,
+    },
+    // —— 07.1 版本化流程模板（有向边校验与并行汇合）——
+    /// 注册（或更新）版本化流程模板；入库校验（悬空边、无上限回环等）失败只拒本次
+    TemplateRegister(WorkflowTemplate),
+    /// 模板查询：可按模板 ID 过滤；非 Admin 按可见域过滤
+    TemplateList {
+        #[serde(default)]
+        template_id: Option<String>,
     },
     // —— 共享资源库 ——
     AssetRegister(AssetRecord),
@@ -329,6 +338,10 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::WorkflowRejectGate { id, .. } => {
             Some((Action::RejectGate, format!("gate:{id}")))
         }
+        FactoryRequest::TemplateRegister(t) => {
+            Some((Action::WorkflowCreate, format!("template:{}@{}", t.id, t.version)))
+        }
+        FactoryRequest::TemplateList { .. } => Some((Action::MetricsRead, "template:list".into())),
         FactoryRequest::AssetRegister(a) => {
             Some((Action::WorkflowAdvance, format!("asset:{}", a.id)))
         }
@@ -401,6 +414,8 @@ pub enum FactoryResponse {
     Countersigns(Vec<CountersignRecord>),
     Ticket(Ticket),
     Tickets(Vec<Ticket>),
+    Template(WorkflowTemplate),
+    Templates(Vec<WorkflowTemplate>),
     LineLoaded {
         kind: LineKind,
         loaded_plugins: usize,
@@ -443,6 +458,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub revocations: RevocationWatermark,
     /// 05.3 岗位会签台账（WAL/快照侧）
     pub countersigns: CountersignLedger,
+    /// 07.1 版本化流程模板注册表（WAL/快照侧）
+    pub templates: TemplateStore,
     pub tools: ToolRegistry,
     pub proxy: ToolProxyEngine<E>,
     pub runtime: Arc<R>,
@@ -676,6 +693,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             memberships_path: None,
             revocations: recovered.revocations.clone(),
             countersigns: recovered.countersigns.clone(),
+            templates: recovered.templates,
             tools,
             app_registry_path,
             app_resources: Vec::new(),
@@ -1082,6 +1100,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             compaction_id: None,
             countersigns: self.countersigns.clone(),
             revocations: self.revocations.clone(),
+            templates: self.templates.clone(),
         }
     }
 
@@ -1403,6 +1422,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     .err()
                     .map(|(code, message)| (code, message, format!("workflow:{id}")))
             }
+            // 07.1 模板注册：模板自带空间，直接做成员与对象两层校验
+            FactoryRequest::TemplateRegister(t) => self
+                .scope_check_space(actor, &t.space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("template:{}@{}", t.id, t.version))),
             // 门禁审批：成员校验之后再做独立签署强制（9.01）
             FactoryRequest::WorkflowApproveGate { id } => {
                 let Some(w) = self.workflows.get(id) else {
@@ -1590,7 +1614,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     /// 审计目标 → 对象所属空间。`space:`/`budget:`/`dispatch:` 直接给出空间；
-    /// `workflow:`/`gate:`/`ticket:`/`asset:` 反查对象；其余形状解析不出空间（返回 `None`）。
+    /// `workflow:`/`gate:`/`ticket:`/`asset:` 反查对象；`template:` 按 "ID@版本" 复合键
+    /// 反查模板；其余形状解析不出空间（返回 `None`）。
     fn audit_target_space(&self, audit: &GovernanceAudit) -> Option<String> {
         let (kind, id) = audit.target.split_once(':')?;
         match kind {
@@ -1598,6 +1623,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             "workflow" | "gate" => self.workflows.get(id).map(|w| w.space_id.clone()),
             "ticket" => self.tickets.tickets.get(id).map(|t| t.space_id.clone()),
             "asset" => self.assets.assets.get(id).map(|a| a.space_id.clone()),
+            "template" => {
+                // 注册审计形如 template:<ID>@<版本>；模板执行审计带 #<步骤> 后缀
+                // （template:<ID>@<版本>#<步骤>），解析空间时先剥掉步骤后缀
+                let key = id.split('#').next().unwrap_or(id);
+                self.templates.resolve(key).map(|t| t.space_id.clone())
+            }
             _ => None,
         }
     }
@@ -1951,6 +1982,29 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 self.workflow_reject_gate(&id, reason)
             }
             FactoryRequest::WorkflowRetryStage { id } => self.workflow_retry_stage(&id),
+
+            FactoryRequest::TemplateRegister(template) => self.template_register(template),
+            FactoryRequest::TemplateList { template_id } => match self.list_scope(actor, role) {
+                Ok(None) => FactoryResponse::Templates(
+                    self.templates
+                        .list()
+                        .into_iter()
+                        .filter(|t| template_id.as_deref().is_none_or(|id| t.id == id))
+                        .cloned()
+                        .collect(),
+                ),
+                // 非 Admin：只看可见空间内的模板（查询口径与目录读一致）
+                Ok(Some(visible)) => FactoryResponse::Templates(
+                    self.templates
+                        .list()
+                        .into_iter()
+                        .filter(|t| visible.contains(&t.space_id))
+                        .filter(|t| template_id.as_deref().is_none_or(|id| t.id == id))
+                        .cloned()
+                        .collect(),
+                ),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
 
             FactoryRequest::AssetRegister(asset) => {
                 if let Err(msg) = self.assets.register(asset.clone()) {
@@ -2797,6 +2851,28 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         self.countersigns
             .append(record.clone())
             .map_err(|msg| (abi::EINVAL, msg))
+    }
+
+    /// 07.1 模板注册/更新：沿 `grant_tools` 惯例——先在快照副本上重放这条记录过入库校验
+    /// （悬空边、无上限回环等；与重启后的 WAL 重放同一套校验），再落 WAL，最后改内存。
+    /// 校验失败只拒本次请求（未落盘、不停机）；落盘失败已停机。
+    fn template_register(&mut self, template: WorkflowTemplate) -> FactoryResponse {
+        let op = FactoryWalOp::TemplateRegister(template.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("流程模板未通过入库校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        // 入库校验只取决于模板内容（确定性），副本上已通过；防御性显式失败而不是吞掉
+        match self.templates.register(template) {
+            Ok(stored) => FactoryResponse::Template(stored),
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
     }
 
     fn workflow_reject_gate(&mut self, id: &str, reason: String) -> FactoryResponse {
@@ -6175,6 +6251,111 @@ role = "end_user"
         // WAL-first 持久化：重启重放后台账仍在
         let restarted = restart_governed(&env);
         assert_eq!(restarted.countersigns.entries(), entries.as_slice());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    fn templates_of(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        template_id: Option<&str>,
+    ) -> Vec<WorkflowTemplate> {
+        match svc.handle_uds(caller, FactoryRequest::TemplateList { template_id: template_id.map(str::to_string) }) {
+            FactoryResponse::Templates(v) => v,
+            other => panic!("预期 Templates，得到 {other:?}"),
+        }
+    }
+
+    /// 07.1 模板注册：入库校验失败只拒本次、跨组织注册被成员层拦截、
+    /// 查询按可见域过滤、同 ID 多版本共存、WAL-first 持久化重启后仍在。
+    #[test]
+    fn templates_register_validate_scope_and_survive_restart() {
+        let mut env = governed_env("templates");
+        let tpl = |id: &str, version: &str, space: &str| WorkflowTemplate {
+            id: id.into(),
+            version: version.into(),
+            organization: "alpha".into(),
+            space_id: space.into(),
+            nodes: vec![factory_core::workflow_template::TemplateNodeDef {
+                step_id: "a".into(),
+                name: "步骤 a".into(),
+                required_predecessors: vec![],
+                requires_approval: false,
+                timeout_ms: None,
+                compensation_step: None,
+                max_attempts: None,
+            }],
+            edges: vec![],
+        };
+
+        // alice（Architect，alpha/proj-a 可见）注册 proj-a 的模板：成功并留放行审计
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateRegister(tpl("line-a", "1.0.0", "proj-a")),
+        );
+        let FactoryResponse::Template(stored) = resp else { panic!("{resp:?}") };
+        assert_eq!((stored.id.as_str(), stored.version.as_str()), ("line-a", "1.0.0"));
+        let audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| a.allowed && a.target == "template:line-a@1.0.0")
+            .expect("模板注册须有放行审计");
+        assert_eq!(audit.actor, "alice");
+
+        // 同 ID 新版本注册：多版本共存
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), FactoryRequest::TemplateRegister(tpl("line-a", "2.0.0", "proj-a"))),
+            FactoryResponse::Template(_)
+        ));
+
+        // 跨组织（beta 的 bob）在 proj-a 注册模板：成员层拦截并留审计
+        let cross = env.svc.handle_uds(
+            scoped_caller(1002),
+            FactoryRequest::TemplateRegister(tpl("line-b", "1.0.0", "proj-a")),
+        );
+        assert!(
+            matches!(&cross, FactoryResponse::Err { code, message } if *code == abi::EPERM && message.contains("成员拦截")),
+            "{cross:?}"
+        );
+        assert!(env.svc.templates.get("line-b", "1.0.0").is_none(), "被拒的注册不得进内存");
+
+        // 入库校验失败只拒本次：悬空边不落盘、不停机
+        let mut dangling = tpl("line-c", "1.0.0", "proj-a");
+        dangling.edges = vec![factory_core::workflow_template::TemplateEdge { from: "a".into(), to: "ghost".into() }];
+        let invalid = env.svc.handle_uds(UdsCaller::root(None), FactoryRequest::TemplateRegister(dangling));
+        assert!(
+            matches!(&invalid, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("悬空")),
+            "{invalid:?}"
+        );
+        assert!(
+            env.svc.wal.load().unwrap().templates.get("line-c", "1.0.0").is_none(),
+            "被拒的模板不得落盘"
+        );
+        assert!(!env.svc.is_halted(), "校验失败不是落盘失败，不得停机");
+
+        // 查询：Admin 全量；alice（proj-a 可见）两条都在；bob（beta）看不到 alpha 的模板
+        let admin_view = templates_of(&mut env.svc, UdsCaller::root(None), None);
+        let ids: Vec<String> = admin_view.iter().map(|t| format!("{}@{}", t.id, t.version)).collect();
+        assert_eq!(ids, vec!["line-a@1.0.0", "line-a@2.0.0"]);
+        assert_eq!(templates_of(&mut env.svc, scoped_caller(1001), None).len(), 2, "可见域内的模板可见");
+        assert!(templates_of(&mut env.svc, scoped_caller(1002), None).is_empty(), "外组织的模板不可见");
+        // 按模板 ID 过滤
+        assert_eq!(templates_of(&mut env.svc, scoped_caller(1001), Some("line-a")).len(), 2);
+        assert!(templates_of(&mut env.svc, scoped_caller(1001), Some("nope")).is_empty());
+
+        // 注册审计对同域成员可见（target 按模板反查到 proj-a 可见域）
+        let carol_audits = audits_of(&mut env.svc, scoped_caller(1003));
+        assert!(
+            carol_audits.iter().any(|a| a.target == "template:line-a@1.0.0"),
+            "模板注册审计应外泄给同可见域成员"
+        );
+
+        // WAL-first 持久化：重启重放后模板仍在，被拒的仍不在
+        let restarted = restart_governed(&env);
+        assert!(restarted.templates.get("line-a", "1.0.0").is_some());
+        assert!(restarted.templates.get("line-a", "2.0.0").is_some());
+        assert!(restarted.templates.get("line-c", "1.0.0").is_none());
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 

@@ -34,3 +34,4 @@ pub mod tickets;
 pub mod usage_cursor;
 pub mod wal;
 pub mod workflow;
+pub mod workflow_template;

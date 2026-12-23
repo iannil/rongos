@@ -9,6 +9,7 @@ use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::space::{Space, SpaceKind, SpaceStore};
 use crate::tickets::{Ticket, TicketStore};
 use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
+use crate::workflow_template::{TemplateStore, WorkflowTemplate};
 use crate::roles::Stage;
 use abi::Aid;
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,9 @@ pub struct FactoryStateSnapshot {
     /// 05.3 撤销水位（只增不减）；旧快照没有这个字段。
     #[serde(default)]
     pub revocations: RevocationWatermark,
+    /// 07.1 版本化流程模板注册表；旧快照没有这个字段。
+    #[serde(default)]
+    pub templates: TemplateStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -119,6 +123,9 @@ pub enum FactoryWalOp {
         post: String,
         revoked_through: u64,
     },
+    /// 07.1 注册（或更新）版本化流程模板；重放走与注册同一套入库校验，
+    /// 被当前校验拒绝的记录不进入状态（悬空边、无上限回环等）。
+    TemplateRegister(WorkflowTemplate),
 }
 
 impl FactoryStateSnapshot {
@@ -221,6 +228,9 @@ impl FactoryStateSnapshot {
                 };
                 key.validate()?;
                 self.revocations.advance(&key, *revoked_through);
+            }
+            FactoryWalOp::TemplateRegister(template) => {
+                self.templates.register(template.clone())?;
             }
         }
         Ok(())
@@ -409,6 +419,7 @@ mod tests {
     use crate::space::SpaceKind;
     use abi::{ExitReason, Quota};
     use crate::workflow::AgentExit;
+    use crate::workflow_template::{TemplateEdge, TemplateNodeDef};
     use std::collections::BTreeMap;
 
     #[test]
@@ -1217,6 +1228,74 @@ mod tests {
         let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
         assert!(old.countersigns.entries().is_empty());
         assert!(old.revocations.entries().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_records_replay_and_are_validated_on_the_wal_path() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-template-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let good = WorkflowTemplate {
+            id: "line".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![
+                TemplateNodeDef {
+                    step_id: "a".into(),
+                    name: "步骤 a".into(),
+                    required_predecessors: vec![],
+                    requires_approval: false,
+                    timeout_ms: None,
+                    compensation_step: None,
+                    max_attempts: None,
+                },
+                TemplateNodeDef {
+                    step_id: "b".into(),
+                    name: "步骤 b".into(),
+                    required_predecessors: vec!["a".into()],
+                    requires_approval: false,
+                    timeout_ms: None,
+                    compensation_step: None,
+                    max_attempts: None,
+                },
+            ],
+            edges: vec![TemplateEdge { from: "a".into(), to: "b".into() }],
+        };
+        let op = FactoryWalOp::TemplateRegister(good.clone());
+        state.apply(&op).unwrap();
+        wal.append(&state, &op).unwrap();
+
+        // 同 ID 新版本共存：第二条记录重放后两个版本都在
+        let v2 = WorkflowTemplate { version: "2.0.0".into(), nodes: vec![good.nodes[0].clone()], edges: vec![], ..good.clone() };
+        let op2 = FactoryWalOp::TemplateRegister(v2);
+        state.apply(&op2).unwrap();
+        wal.append(&state, &op2).unwrap();
+
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(recovered.templates.get("line", "1.0.0"), Some(&good));
+        assert!(recovered.templates.get("line", "2.0.0").is_some(), "同 ID 多版本共存");
+        assert_eq!(recovered.templates.versions_of("line").len(), 2);
+
+        // 悬空边记录被当前校验拒绝：不进状态，重放跳过
+        let dangling = WorkflowTemplate { edges: vec![TemplateEdge { from: "a".into(), to: "ghost".into() }], ..good.clone() };
+        let bad = FactoryWalOp::TemplateRegister(dangling);
+        let mut snap = FactoryStateSnapshot::default();
+        assert!(snap.apply(&bad).is_err(), "被当前校验拒绝的模板必须返回 Err");
+        assert!(snap.templates.list().is_empty(), "被拒绝的模板不得进入状态");
+
+        // 旧快照（没有 templates）必须可读
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        assert!(v.get("templates").is_some(), "快照必须序列化 templates");
+        v.as_object_mut().unwrap().remove("templates");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
+        assert!(old.templates.list().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
