@@ -9,6 +9,7 @@ use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::space::{Space, SpaceKind, SpaceStore};
 use crate::tickets::{Ticket, TicketStore};
 use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
+use crate::workflow_event::{WorkflowEvent, WorkflowEventLog};
 use crate::workflow_template::{TemplateInstance, TemplateStore, WorkflowTemplate};
 use crate::roles::Stage;
 use abi::Aid;
@@ -81,6 +82,9 @@ pub struct FactoryStateSnapshot {
     /// 旧快照没有这个字段。
     #[serde(default)]
     pub template_instances: BTreeMap<String, TemplateInstance>,
+    /// 07.2 已提交事件的对外日志（outbox：事件 + 幂等回执）；旧快照没有这个字段。
+    #[serde(default)]
+    pub events: WorkflowEventLog,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -136,6 +140,15 @@ pub enum FactoryWalOp {
     /// 07.1 模板实例状态更新（完成/重试/审批/超时巡检后的落盘形态；
     /// 实例不存在或结构不自洽时拒绝）
     TemplateInstanceState(TemplateInstance),
+    /// 07.2 业务结果与待发事件同事务提交：实例状态变更与其事件一次 WAL 事务落盘。
+    /// apply 重放走同一套校验——事件过幂等（`apply_once`：新键才写入，重放/冲突
+    /// 记录拒绝）与因果（前驱已提交）核对，实例过 `TemplateInstance::validate`
+    /// 且必须已存在；任一半被拒则整条拒绝，不允许“结果落了、事件丢了”或反之的
+    /// 中间态。
+    WorkflowEventCommit {
+        instance: TemplateInstance,
+        event: WorkflowEvent,
+    },
 }
 
 impl FactoryStateSnapshot {
@@ -255,6 +268,17 @@ impl FactoryStateSnapshot {
                     return Err(format!("模板实例不存在，状态更新被拒: {}", inst.instance_id));
                 }
                 self.template_instances.insert(inst.instance_id.clone(), inst.clone());
+            }
+            FactoryWalOp::WorkflowEventCommit { instance, event } => {
+                // 07.2 同事务校验：先过实例（存在 + 结构自洽）与事件（幂等/因果）的
+                // 全部校验再落状态——commit 的检查先于其任何变更，任一半被拒则整条
+                // 拒绝，实例与事件日志都不动。
+                instance.validate()?;
+                if !self.template_instances.contains_key(&instance.instance_id) {
+                    return Err(format!("模板实例不存在，事件提交被拒: {}", instance.instance_id));
+                }
+                self.events.commit(event.clone())?;
+                self.template_instances.insert(instance.instance_id.clone(), instance.clone());
             }
         }
         Ok(())
@@ -1413,6 +1437,163 @@ mod tests {
         std::fs::write(&old_path, v.to_string()).unwrap();
         let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
         assert!(old.template_instances.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workflow_event_commit_replays_and_rejects_half_states() {
+        use crate::workflow_event::WorkflowEvent;
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-evt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let tpl = WorkflowTemplate {
+            id: "line".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![
+                TemplateNodeDef {
+                    step_id: "a".into(),
+                    name: "步骤 a".into(),
+                    required_predecessors: vec![],
+                    requires_approval: false,
+                    timeout_ms: None,
+                    compensation_step: None,
+                    max_attempts: None,
+                },
+                TemplateNodeDef {
+                    step_id: "b".into(),
+                    name: "步骤 b".into(),
+                    required_predecessors: vec!["a".into()],
+                    requires_approval: false,
+                    timeout_ms: None,
+                    compensation_step: None,
+                    max_attempts: None,
+                },
+            ],
+            edges: vec![TemplateEdge { from: "a".into(), to: "b".into() }],
+        };
+        state.apply(&FactoryWalOp::TemplateRegister(tpl.clone())).unwrap();
+        wal.append(&state, &FactoryWalOp::TemplateRegister(tpl.clone())).unwrap();
+        let inst = TemplateInstance::start(tpl, "inst-1", "alice", 1_000).unwrap();
+        state.apply(&FactoryWalOp::TemplateInstanceStart(inst.clone())).unwrap();
+        wal.append(&state, &FactoryWalOp::TemplateInstanceStart(inst.clone())).unwrap();
+
+        // 一次 WAL 事务：a 的完成（业务结果）与其事件（待发事件）同条落盘
+        let mut advanced = inst.clone();
+        advanced.complete_node("a", 1_100, "driver").unwrap();
+        let evt = WorkflowEvent::new(
+            "alpha",
+            "proj-a",
+            "inst-1",
+            "a",
+            1,
+            "artifact-a-v1",
+            "evt-a-1",
+            None,
+        )
+        .unwrap();
+        let op = FactoryWalOp::WorkflowEventCommit { instance: advanced.clone(), event: evt.clone() };
+        state.apply(&op).unwrap();
+        wal.append(&state, &op).unwrap();
+        assert_eq!(state.events.len(), 1, "事件与业务结果一起进状态");
+        assert_eq!(state.template_instances.get("inst-1").unwrap().nodes["a"].attempt, 1);
+
+        // 半边被拒的中间态一：同幂等键异文（digest-conflict）——实例与事件日志都不动
+        let mut tampered = advanced.clone();
+        tampered.nodes.get_mut("b").unwrap().attempt = 0; // 无关字段，隔离实例侧变更
+        let foreign = WorkflowEvent::new(
+            "alpha",
+            "proj-a",
+            "inst-1",
+            "a",
+            1,
+            "artifact-a-TAMPERED",
+            "evt-a-2",
+            None,
+        )
+        .unwrap();
+        let bad = FactoryWalOp::WorkflowEventCommit { instance: tampered, event: foreign };
+        assert!(state.apply(&bad).is_err(), "同键异文必须整条拒绝");
+        assert_eq!(state.events.len(), 1, "被拒的事件不得进日志");
+        assert_eq!(state.template_instances.get("inst-1").unwrap().nodes["b"].attempt, 1);
+
+        // 半边被拒的中间态二：实例不存在——事件不得单独进日志
+        let mut orphan_inst = advanced.clone();
+        orphan_inst.instance_id = "ghost".into();
+        let orphan_evt = WorkflowEvent::new(
+            "alpha",
+            "proj-a",
+            "ghost",
+            "a",
+            1,
+            "artifact-x",
+            "evt-ghost",
+            None,
+        )
+        .unwrap();
+        assert!(
+            state.apply(&FactoryWalOp::WorkflowEventCommit { instance: orphan_inst, event: orphan_evt }).is_err()
+        );
+        assert_eq!(state.events.len(), 1, "实例不存在时事件不得落日志");
+
+        // 重放记录（同键同摘要）不进日志：daemon 不写重放记录，防御性拒绝
+        let replayed = WorkflowEvent::new(
+            "alpha",
+            "proj-a",
+            "inst-1",
+            "a",
+            1,
+            "artifact-a-v1",
+            "evt-a-1-replayed",
+            None,
+        )
+        .unwrap();
+        assert!(state.apply(&FactoryWalOp::WorkflowEventCommit { instance: advanced.clone(), event: replayed }).is_err());
+
+        // WAL 重放：重启后事件日志与实例一并恢复，因果链可用（b 的事件以 a 为前驱）
+        let mut b_done = advanced.clone();
+        b_done.complete_node("b", 1_200, "driver").unwrap();
+        let evt_b = WorkflowEvent::new(
+            "alpha",
+            "proj-a",
+            "inst-1",
+            "b",
+            1,
+            "artifact-b-v1",
+            "evt-b-1",
+            Some("evt-a-1"),
+        )
+        .unwrap();
+        let op_b = FactoryWalOp::WorkflowEventCommit { instance: b_done.clone(), event: evt_b };
+        state.apply(&op_b).unwrap();
+        wal.append(&state, &op_b).unwrap();
+
+        let recovered = FactoryWal::new(snap_path.clone(), 100).load().expect("加载应成功");
+        assert_eq!(recovered.events.len(), 2, "事件日志必须随 WAL 重放恢复");
+        assert_eq!(recovered.events.seq_of("evt-a-1"), Some(1));
+        assert_eq!(recovered.events.seq_of("evt-b-1"), Some(2));
+        assert_eq!(
+            recovered.template_instances.get("inst-1").unwrap().nodes["b"].status,
+            crate::workflow_template::TemplateNodeStatus::Completed
+        );
+
+        // 压缩后的快照同样带事件日志
+        wal.compact(&state).unwrap();
+        let compacted = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(compacted.events.len(), 2, "压缩快照必须带事件日志");
+
+        // 旧快照（没有 events）必须可读
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        assert!(v.get("events").is_some(), "快照必须序列化 events");
+        v.as_object_mut().unwrap().remove("events");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
+        assert!(old.events.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

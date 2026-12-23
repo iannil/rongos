@@ -34,7 +34,11 @@ use factory_core::workflow::{
     next_stage, now_ms, primary_role_for_stage, AgentExit, ArtifactRef, StageEvent, WorkItem,
     WorkItemStatus, WorkflowStore,
 };
-use factory_core::workflow_template::{TemplateInstance, TemplateStore, WorkflowTemplate};
+use factory_core::workflow_event::{
+    internal_event_id, Admission, EventHoldQueue, EventLogEntry, WorkflowEvent, WorkflowEventLog,
+    AUDIT_LABEL_EVENT_DIGEST_CONFLICT, AUDIT_LABEL_EVENT_REPLAYED,
+};
+use factory_core::workflow_template::{TemplateInstance, TemplateNodeStatus, TemplateStore, WorkflowTemplate};
 use factory_toolbus::proxy::{
     LocalToolExecutor, Prepared, PreparedCall, ToolAuditEntry, ToolExecError, ToolExecutor,
     ToolProxyEngine, AUDIT_MEM_CAP,
@@ -213,6 +217,34 @@ pub enum FactoryRequest {
         #[serde(default)]
         instance_id: Option<String>,
     },
+    // —— 07.2 业务事件：数据交换总线的投递/重投与订阅游标拉取（6.02）——
+    /// 事件投递/重投：按幂等键（组织+工单+步骤+尝试号）经 `apply_once` 判定——
+    /// 新键与业务结果（实例状态变更）同事务落盘；同摘要回放原结果；异文拒绝。
+    /// 摘要由本端从原始业务输入（payload）规范化计算，发送端不得自带摘要。
+    WorkflowEventDeliver {
+        event_id: String,
+        /// 因果 ID：前驱事件 ID（缺省 = 无前驱）
+        #[serde(default)]
+        causal_id: Option<String>,
+        organization: String,
+        space_id: String,
+        /// 工单（模板实例 ID）
+        workflow_id: String,
+        step: String,
+        attempt: u32,
+        /// 原始业务输入（规范化后参与摘要）
+        #[serde(default)]
+        payload: String,
+    },
+    /// 订阅面游标增量拉取已提交事件（对外事件日志；不暴露 WAL 物理文件）
+    WorkflowEventPull {
+        /// 已确认游标（seq；只拉 seq 严格更大的条目）
+        #[serde(default)]
+        after: u64,
+        /// 单次上限（0 = 默认 64，超上限截断）
+        #[serde(default = "default_event_pull_limit")]
+        limit: u32,
+    },
     // —— 共享资源库 ——
     AssetRegister(AssetRecord),
     AssetPromote { id: String },
@@ -281,6 +313,11 @@ pub enum FactoryRequest {
 
 fn default_true() -> bool {
     true
+}
+
+/// 订阅面单次拉取的默认条数（与 core 的 `DEFAULT_EVENT_PULL_LIMIT` 一致）
+fn default_event_pull_limit() -> u32 {
+    factory_core::workflow_event::DEFAULT_EVENT_PULL_LIMIT as u32
 }
 
 /// 05.2/05.3 独立质保签署与岗位会签认定的 QA 类岗位（05.1 六键成员关系里的 post）。
@@ -387,6 +424,10 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::TemplateInstanceList { .. } => {
             Some((Action::MetricsRead, "instance:list".into()))
         }
+        FactoryRequest::WorkflowEventDeliver { event_id, .. } => {
+            Some((Action::WorkflowAdvance, format!("event:{event_id}")))
+        }
+        FactoryRequest::WorkflowEventPull { .. } => Some((Action::MetricsRead, "events:read".into())),
         FactoryRequest::AssetRegister(a) => {
             Some((Action::WorkflowAdvance, format!("asset:{}", a.id)))
         }
@@ -463,6 +504,18 @@ pub enum FactoryResponse {
     Templates(Vec<WorkflowTemplate>),
     TemplateInstance(TemplateInstance),
     TemplateInstances(Vec<TemplateInstance>),
+    /// 07.2 事件投递结果：应用/回放（回放返回原结果的现状），released 为前驱就绪后
+    /// 按序补投的事件 ID
+    EventDelivery {
+        status: EventDeliveryStatus,
+        instance: TemplateInstance,
+        released: Vec<String>,
+    },
+    /// 07.2 订阅面游标拉取结果（对外事件日志条目；不含 WAL 物理信息）
+    EventLog {
+        entries: Vec<EventLogEntry>,
+        next_cursor: u64,
+    },
     LineLoaded {
         kind: LineKind,
         loaded_plugins: usize,
@@ -482,6 +535,16 @@ enum TemplateNodeOp<'a> {
     Retry(&'a str),
     Approve(&'a str),
     Tick,
+}
+
+/// 07.2 事件投递判定给调用方的结果
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EventDeliveryStatus {
+    /// 新键：已应用（业务结果与事件同事务落盘）
+    Applied,
+    /// 同幂等键同摘要：回放原结果（不重复创建业务成果）
+    Replayed,
 }
 
 /// 入口的第一阶段结果：当场可答，或需要放到锁外执行的慢工作。
@@ -517,6 +580,11 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub templates: TemplateStore,
     /// 07.1 模板实例（WAL/快照侧，按实例 ID 保存）
     pub template_instances: BTreeMap<String, TemplateInstance>,
+    /// 07.2 已提交事件的对外日志（outbox：事件 + 幂等回执；WAL/快照侧）
+    pub events: WorkflowEventLog,
+    /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
+    /// 重启后由上游至少一次重投、apply_once 幂等兜底）
+    pending_events: EventHoldQueue,
     pub tools: ToolRegistry,
     pub proxy: ToolProxyEngine<E>,
     pub runtime: Arc<R>,
@@ -752,6 +820,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             countersigns: recovered.countersigns.clone(),
             templates: recovered.templates,
             template_instances: recovered.template_instances,
+            events: recovered.events,
+            pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
             app_resources: Vec::new(),
@@ -1160,6 +1230,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             revocations: self.revocations.clone(),
             templates: self.templates.clone(),
             template_instances: self.template_instances.clone(),
+            events: self.events.clone(),
         }
     }
 
@@ -1530,6 +1601,20 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     });
                 denial.map(|(code, message)| (code, message, format!("instance:{instance_id}#{step_id}")))
             }
+            // 07.2 事件投递：按事件工单（实例）反查空间做成员层校验；
+            // 摘要由本端规范化，不采信事件自带的组织/空间
+            FactoryRequest::WorkflowEventDeliver { workflow_id, .. } => {
+                let Some(inst) = self.template_instances.get(workflow_id) else {
+                    return Some((
+                        abi::ESRCH,
+                        format!("模板实例不存在: {workflow_id}"),
+                        format!("event-workflow:{workflow_id}"),
+                    ));
+                };
+                self.scope_check_space(actor, &inst.template.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("event-workflow:{workflow_id}")))
+            }
             // 门禁审批：成员校验之后再做独立签署强制（9.01）
             FactoryRequest::WorkflowApproveGate { id } => {
                 let Some(w) = self.workflows.get(id) else {
@@ -1736,6 +1821,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 // 实例审计形如 instance:<实例>#<步骤>（审批拒绝带步骤后缀）
                 let key = id.split('#').next().unwrap_or(id);
                 self.template_instances.get(key).map(|i| i.template.space_id.clone())
+            }
+            "event" => {
+                // 07.2 事件审计形如 event:<事件 ID>：按事件日志反查事件所属空间
+                self.events
+                    .seq_of(id)
+                    .and_then(|seq| self.events.get(seq))
+                    .map(|e| e.space_id.clone())
             }
             _ => None,
         }
@@ -2146,6 +2238,38 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         .cloned()
                         .collect(),
                 ),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
+
+            FactoryRequest::WorkflowEventDeliver {
+                event_id,
+                causal_id,
+                organization,
+                space_id,
+                workflow_id,
+                step,
+                attempt,
+                payload,
+            } => self.workflow_event_deliver(
+                &event_id,
+                causal_id.as_deref(),
+                &organization,
+                &space_id,
+                &workflow_id,
+                &step,
+                attempt,
+                &payload,
+                actor,
+                role,
+            ),
+            FactoryRequest::WorkflowEventPull { after, limit } => match self.list_scope(actor, role) {
+                Ok(scope) => {
+                    let (entries, next_cursor) =
+                        self.events.pull_after(after, limit as usize, |e: &WorkflowEvent| {
+                            scope.as_ref().is_none_or(|vis| vis.contains(&e.space_id))
+                        });
+                    FactoryResponse::EventLog { entries, next_cursor }
+                }
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
 
@@ -3086,6 +3210,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         let before = inst.audits.len();
         let now = now_ms();
+        // 07.2：完成回调/审批放行可能把步骤推进到 Completed——那是业务结果与
+        // 待发事件同事务落盘（WorkflowEventCommit）的时刻；重试与超时巡检不产生事件
+        let done_step: Option<&str> = match op {
+            TemplateNodeOp::Complete(step) | TemplateNodeOp::Approve(step) => Some(step),
+            TemplateNodeOp::Retry(_) | TemplateNodeOp::Tick => None,
+        };
         let outcome: Result<bool, String> = match op {
             TemplateNodeOp::Complete(step) => inst.complete_node(step, now, actor).map(|_| true),
             TemplateNodeOp::Retry(step) => inst.retry_node(step, now, actor).map(|_| true),
@@ -3102,7 +3232,35 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
         };
         if changed {
-            if let Err((code, message)) =
+            let finished = done_step.is_some_and(|step| {
+                matches!(
+                    inst.nodes.get(step).map(|ni| &ni.status),
+                    Some(TemplateNodeStatus::Completed)
+                )
+            });
+            if finished {
+                // 步骤完成的业务结果与其待发事件一次 WAL 事务落盘
+                let step = done_step.expect("finished 蕴含 done_step");
+                match self.build_internal_event(&inst, step, actor) {
+                    Ok(event) => {
+                        if let Err((code, message)) =
+                            self.persist_workflow_event_op(FactoryWalOp::WorkflowEventCommit {
+                                instance: inst.clone(),
+                                event: event.clone(),
+                            })
+                        {
+                            return FactoryResponse::Err { code, message };
+                        }
+                        if let Err(msg) = self.events.commit(event) {
+                            return FactoryResponse::Err {
+                                code: abi::EINVAL,
+                                message: format!("事件落盘后内存提交失败（内部不一致）: {msg}"),
+                            };
+                        }
+                    }
+                    Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                }
+            } else if let Err((code, message)) =
                 self.persist_template_instance_op(FactoryWalOp::TemplateInstanceState(inst.clone()))
             {
                 return FactoryResponse::Err { code, message };
@@ -3113,6 +3271,289 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return FactoryResponse::Err { code: abi::EIO, message: e };
         }
         FactoryResponse::TemplateInstance(inst)
+    }
+
+    /// 07.2 事件提交落盘（快照副本重放同校验后 append）：与 `persist_template_instance_op`
+    /// 同一惯例——先在快照副本上重放这条记录过同事务校验（事件幂等/因果 + 实例校验，
+    /// 与重启后 WAL 重放一致），再落 WAL；校验失败只拒本次请求，落盘失败已停机。
+    fn persist_workflow_event_op(&mut self, op: FactoryWalOp) -> Result<(), (u16, String)> {
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return Err((abi::EINVAL, format!("事件提交未通过校验，未落盘: {msg}")));
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return Err((abi::EIO, msg));
+        }
+        Ok(())
+    }
+
+    /// 07.2 事件投递/重投（6.02 核心）：幂等键 = 组织 + 工单 + 步骤 + 尝试号，
+    /// 按 `event_receipt::apply_once` 判定——
+    /// - 新键：与业务结果（实例状态变更）一次 WAL 事务落盘（成功路径沿用 07.1
+    ///   引擎审计，如 join），随后释放因它就绪的持留事件（按序补投）；
+    /// - 同键同摘要：回放原结果（不重复创建业务成果），审计 `replayed`；
+    /// - 同键异文：拒绝（审计 `digest-conflict`），状态不变；
+    /// - 因果前驱未提交：订阅侧不投递（EAGAIN，事件进持留队列，前驱就绪后按序补投）。
+    /// 摘要由本端从原始业务输入规范化计算；事件的组织/空间须与工单实例一致。
+    fn workflow_event_deliver(
+        &mut self,
+        event_id: &str,
+        causal_id: Option<&str>,
+        organization: &str,
+        space_id: &str,
+        workflow_id: &str,
+        step: &str,
+        attempt: u32,
+        payload: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let event = match WorkflowEvent::new(
+            organization,
+            space_id,
+            workflow_id,
+            step,
+            attempt,
+            payload,
+            event_id,
+            causal_id,
+        ) {
+            Ok(event) => event,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let Some(inst) = self.template_instances.get(workflow_id) else {
+            return FactoryResponse::Err { code: abi::ESRCH, message: format!("模板实例不存在: {workflow_id}") };
+        };
+        if event.space_id != inst.template.space_id || event.organization != inst.template.organization {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!(
+                    "事件 {} 的组织/空间（{}/{}）与工单 {} 的实例（{}/{}）不一致",
+                    event.event_id,
+                    event.organization,
+                    event.space_id,
+                    workflow_id,
+                    inst.template.organization,
+                    inst.template.space_id
+                ),
+            };
+        }
+        match self.events.admit(&event) {
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            Ok(Admission::Conflict { saved_digest }) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowAdvance,
+                    target: format!("event:{}", event.event_id),
+                    allowed: false,
+                    reason: format!(
+                        "{AUDIT_LABEL_EVENT_DIGEST_CONFLICT}: 事件 {} 与幂等键 {}:{}:{}:{} 的已提交摘要冲突（同号异文，冲突事件拒绝，状态不变）: 已提交 {saved_digest} ≠ 本次 {}",
+                        event.event_id, event.organization, event.workflow_id, event.step, event.attempt, event.digest
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!(
+                        "{AUDIT_LABEL_EVENT_DIGEST_CONFLICT}: 事件 {} 与幂等键 {}:{}:{}:{} 的已提交摘要冲突，拒绝（状态不变）",
+                        event.event_id, event.organization, event.workflow_id, event.step, event.attempt
+                    ),
+                }
+            }
+            Ok(Admission::Replay { original_event_id, seq }) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowAdvance,
+                    target: format!("event:{}", event.event_id),
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_EVENT_REPLAYED}: 事件 {} 命中幂等键 {}:{}:{}:{} 的已提交摘要，回放原结果（原事件 {original_event_id}，序号 {seq}），不重复创建业务成果",
+                        event.event_id, event.organization, event.workflow_id, event.step, event.attempt
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                let instance = self
+                    .template_instances
+                    .get(workflow_id)
+                    .cloned()
+                    .expect("回放的事件其工单实例必须仍在");
+                FactoryResponse::EventDelivery {
+                    status: EventDeliveryStatus::Replayed,
+                    instance,
+                    released: Vec::new(),
+                }
+            }
+            Ok(Admission::WaitForPredecessor(missing)) => {
+                // 同一事件的重复乱序投递不重复持留（前驱就绪后只补投一份）
+                if !self.pending_events.holds(&event) {
+                    self.pending_events.hold(event);
+                }
+                FactoryResponse::Err {
+                    code: abi::EAGAIN,
+                    message: format!(
+                        "事件 {event_id} 的因果前驱 {missing} 未提交，订阅侧不投递（等待前驱，前驱就绪后按序补投）"
+                    ),
+                }
+            }
+            Ok(Admission::Fresh) => match self.commit_fresh_event(event, actor) {
+                Err(resp) => resp,
+                Ok(_) => {
+                    let released = self.drain_held_events(actor, role);
+                    let instance = self
+                        .template_instances
+                        .get(workflow_id)
+                        .cloned()
+                        .expect("事件应用后其实例必须在");
+                    FactoryResponse::EventDelivery {
+                        status: EventDeliveryStatus::Applied,
+                        instance,
+                        released,
+                    }
+                }
+            },
+        }
+    }
+
+    /// 新键事件的应用与同事务落盘（投递与补投共用）：引擎推进（完成回调语义）→
+    /// WAL（快照副本重放同校验后 append）→ 内存（事件日志 + 实例）→ 引擎审计。
+    /// 事件的尝试号必须与实例步骤的当前尝试号一致（幂等键与引擎尝试号对齐）。
+    fn commit_fresh_event(&mut self, event: WorkflowEvent, actor: &str) -> Result<TemplateInstance, FactoryResponse> {
+        let Some(mut inst) = self.template_instances.get(&event.workflow_id).cloned() else {
+            return Err(FactoryResponse::Err {
+                code: abi::ESRCH,
+                message: format!("模板实例不存在: {}", event.workflow_id),
+            });
+        };
+        match inst.nodes.get(&event.step).map(|ni| ni.attempt) {
+            Some(attempt) if attempt != event.attempt => {
+                return Err(FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!(
+                        "事件 {} 的尝试号 {} 与实例 {} 步骤 {} 的当前尝试号 {attempt} 不一致",
+                        event.event_id, event.attempt, event.workflow_id, event.step
+                    ),
+                });
+            }
+            Some(_) => {}
+            None => {
+                return Err(FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("实例 {} 没有步骤 {}", event.workflow_id, event.step),
+                });
+            }
+        }
+        let before = inst.audits.len();
+        if let Err(msg) = inst.complete_node(&event.step, now_ms(), actor) {
+            if let Err(e) = self.record_instance_audits(&inst.audits[before..]) {
+                return Err(FactoryResponse::Err { code: abi::EIO, message: e });
+            }
+            return Err(FactoryResponse::Err { code: abi::EINVAL, message: msg });
+        }
+        if let Err((code, message)) = self.persist_workflow_event_op(FactoryWalOp::WorkflowEventCommit {
+            instance: inst.clone(),
+            event: event.clone(),
+        }) {
+            return Err(FactoryResponse::Err { code, message });
+        }
+        // WAL-first 后进内存；副本上已过同一套校验，这里防御性显式失败而不是吞掉
+        if let Err(msg) = self.events.commit(event) {
+            return Err(FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("事件落盘后内存提交失败（内部不一致）: {msg}"),
+            });
+        }
+        self.template_instances.insert(inst.instance_id.clone(), inst.clone());
+        if let Err(e) = self.record_instance_audits(&inst.audits[before..]) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: e });
+        }
+        Ok(inst)
+    }
+
+    /// 07.2 前驱就绪后的按序补投：释放持留队列中前驱已提交的事件并逐一应用。
+    /// 回放/冲突按归档标签审计后出队；应用失败（引擎拒绝等）的事件出队并保留其
+    /// 引擎审计（重投由 `apply_once` 幂等兜底）。返回本次补投的事件 ID（按投递序）。
+    fn drain_held_events(&mut self, actor: &str, role: ActorRole) -> Vec<String> {
+        let mut released = Vec::new();
+        loop {
+            if self.is_halted() {
+                break;
+            }
+            let ready = self.pending_events.release_ready(&self.events);
+            if ready.is_empty() {
+                break;
+            }
+            for event in ready {
+                released.push(event.event_id.clone());
+                match self.events.admit(&event) {
+                    Ok(Admission::Fresh) => {
+                        let _ = self.commit_fresh_event(event, actor);
+                    }
+                    Ok(Admission::Replay { original_event_id, seq }) => {
+                        if let Err(_) = self.record_audit(GovernanceAudit {
+                            actor: actor.into(),
+                            actor_role: Some(role),
+                            action: Action::WorkflowAdvance,
+                            target: format!("event:{}", event.event_id),
+                            allowed: true,
+                            reason: format!(
+                                "{AUDIT_LABEL_EVENT_REPLAYED}: 补投事件 {} 命中幂等键 {}:{}:{}:{} 的已提交摘要，回放原结果（原事件 {original_event_id}，序号 {seq}），不重复创建业务成果",
+                                event.event_id, event.organization, event.workflow_id, event.step, event.attempt
+                            ),
+                        }) {
+                            break;
+                        }
+                    }
+                    Ok(Admission::Conflict { saved_digest }) => {
+                        if let Err(_) = self.record_audit(GovernanceAudit {
+                            actor: actor.into(),
+                            actor_role: Some(role),
+                            action: Action::WorkflowAdvance,
+                            target: format!("event:{}", event.event_id),
+                            allowed: false,
+                            reason: format!(
+                                "{AUDIT_LABEL_EVENT_DIGEST_CONFLICT}: 补投事件 {} 与幂等键 {}:{}:{}:{} 的已提交摘要冲突（同号异文，冲突事件拒绝）: 已提交 {saved_digest} ≠ 本次 {}",
+                                event.event_id, event.organization, event.workflow_id, event.step, event.attempt, event.digest
+                            ),
+                        }) {
+                            break;
+                        }
+                    }
+                    // 级联释放依赖“同批释放的事件都会提交”的假设：若其前驱应用失败
+                    // 未提交，这里按等待前驱重新持留（前驱由上游重投补齐）；
+                    // 校验失败的事件出队丢弃（重投会得到同样的拒绝）
+                    Ok(Admission::WaitForPredecessor(_)) => self.pending_events.hold(event),
+                    Err(_) => {}
+                }
+            }
+        }
+        released
+    }
+
+    /// 07.2 内部事件的构造：实例步骤完成时确定性生成——事件 ID = 实例.步骤.尝试号，
+    /// 因果 ID = 同工单最近一条已提交事件，摘要 = 规范化业务输入（模板身份与执行者，
+    /// 排除传输重试时间）。
+    fn build_internal_event(
+        &self,
+        inst: &TemplateInstance,
+        step: &str,
+        actor: &str,
+    ) -> Result<WorkflowEvent, String> {
+        let attempt = inst.nodes.get(step).map(|ni| ni.attempt).unwrap_or(0);
+        let causal_id = self.events.last_of(&inst.instance_id).map(|e| e.event_id.clone());
+        WorkflowEvent::new(
+            &inst.template.organization,
+            &inst.template.space_id,
+            &inst.instance_id,
+            step,
+            attempt,
+            &format!("{}@{}:{}:{}", inst.template.id, inst.template.version, step, actor),
+            &internal_event_id(&inst.instance_id, step, attempt),
+            causal_id.as_deref(),
+        )
     }
 
     fn workflow_reject_gate(&mut self, id: &str, reason: String) -> FactoryResponse {
@@ -6896,6 +7337,325 @@ role = "end_user"
         assert!(after[0].completed_at_ms.is_some());
         assert_eq!(after[1].nodes["review"].status, TemplateNodeStatus::TimedOut);
         assert_eq!(after[1].nodes["review"].attempt, 2);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 07.2 测试环境：双步骤链模板（a → b，b 以 a 为必需前驱）+ 实例
+    fn event_chain_env(name: &str, instance_id: &str) -> GovEnv {
+        use factory_core::workflow_template::{TemplateEdge, TemplateNodeDef};
+        let mut env = governed_env(name);
+        let node = |step: &str, preds: &[&str]| TemplateNodeDef {
+            step_id: step.into(),
+            name: format!("步骤 {step}"),
+            required_predecessors: preds.iter().map(|s| s.to_string()).collect(),
+            requires_approval: false,
+            timeout_ms: None,
+            compensation_step: None,
+            max_attempts: None,
+        };
+        let tpl = WorkflowTemplate {
+            id: "evt-line".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![node("a", &[]), node("b", &["a"])],
+            edges: vec![TemplateEdge { from: "a".into(), to: "b".into() }],
+        };
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), FactoryRequest::TemplateRegister(tpl)),
+            FactoryResponse::Template(_)
+        ));
+        assert!(
+            matches!(
+                env.svc.handle_uds(
+                    scoped_caller(1001),
+                    FactoryRequest::TemplateInstanceStart {
+                        instance_id: instance_id.into(),
+                        template_id: "evt-line".into(),
+                        version: "1.0.0".into(),
+                    },
+                ),
+                FactoryResponse::TemplateInstance(_)
+            ),
+            "实例创建必须成功"
+        );
+        env
+    }
+
+    fn deliver_event(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        uid: u32,
+        event_id: &str,
+        causal_id: Option<&str>,
+        workflow_id: &str,
+        step: &str,
+        attempt: u32,
+        payload: &str,
+    ) -> FactoryResponse {
+        svc.handle_uds(
+            scoped_caller(uid),
+            FactoryRequest::WorkflowEventDeliver {
+                event_id: event_id.into(),
+                causal_id: causal_id.map(str::to_string),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                workflow_id: workflow_id.into(),
+                step: step.into(),
+                attempt,
+                payload: payload.into(),
+            },
+        )
+    }
+
+    fn pull_events(svc: &mut FactoryService<MockRuntimeClient, MockExec>, uid: u32, after: u64, limit: u32) -> FactoryResponse {
+        svc.handle_uds(scoped_caller(uid), FactoryRequest::WorkflowEventPull { after, limit })
+    }
+
+    /// 6.02：同一事件重复/延迟投递不重复创建业务成果（replayed 审计 N−1 条），
+    /// 同幂等键异文拒绝（digest-conflict）且状态不变。
+    #[test]
+    fn event_redelivery_replays_and_digest_conflicts_leave_one_outcome() {
+        use factory_core::workflow_event::{AUDIT_LABEL_EVENT_DIGEST_CONFLICT, AUDIT_LABEL_EVENT_REPLAYED};
+        use factory_core::workflow_template::TemplateNodeStatus;
+        let mut env = event_chain_env("event-replay", "inst-e");
+
+        // 首次投递：应用（业务成果 = 步骤 a 完成、b 就绪），事件与结果同事务落盘
+        let first = deliver_event(&mut env.svc, 1001, "evt-a-1", None, "inst-e", "a", 1, "artifact-a-v1");
+        let FactoryResponse::EventDelivery { status, instance, released } = first else { panic!("{first:?}") };
+        assert_eq!(status, EventDeliveryStatus::Applied);
+        assert!(released.is_empty());
+        assert_eq!(instance.nodes["a"].status, TemplateNodeStatus::Completed);
+        assert_eq!(instance.nodes["b"].status, TemplateNodeStatus::Running);
+        assert_eq!(env.svc.events.len(), 1);
+        let wal_text = std::fs::read_to_string(env.dir.join("factory.state.wal.jsonl")).unwrap();
+        assert!(wal_text.contains("WorkflowEventCommit"), "事件必须与业务结果同条 WAL 落盘: {wal_text}");
+
+        // 同一事件重投两次：回放原结果，不重复创建业务成果
+        for redelivery in ["evt-a-1", "evt-a-1b-late"] {
+            let resp = deliver_event(&mut env.svc, 1001, redelivery, None, "inst-e", "a", 1, "artifact-a-v1");
+            let FactoryResponse::EventDelivery { status, instance, released } = resp else { panic!("{resp:?}") };
+            assert_eq!(status, EventDeliveryStatus::Replayed, "{redelivery}");
+            assert!(released.is_empty());
+            assert_eq!(instance.nodes["a"].status, TemplateNodeStatus::Completed);
+        }
+        assert_eq!(env.svc.events.len(), 1, "重投不得新增事件条目");
+        let inst = env.svc.template_instances.get("inst-e").unwrap();
+        assert_eq!(
+            inst.events.iter().filter(|e| e.step_id == "a" && e.action == "complete").count(),
+            1,
+            "业务成果仅 1 个（步骤 a 的完成事件只落一次）"
+        );
+        let replayed: Vec<_> = env
+            .svc
+            .audits
+            .iter()
+            .filter(|a| a.reason.starts_with(AUDIT_LABEL_EVENT_REPLAYED))
+            .collect();
+        assert_eq!(replayed.len(), 2, "重投 N=3 次 → replayed 审计 N−1=2 条");
+        assert!(replayed[0].reason.contains("evt-a-1") && replayed[0].reason.contains("原事件 evt-a-1"), "{}", replayed[0].reason);
+        assert!(replayed.iter().all(|a| a.allowed), "回放是成功路径，不是拒绝");
+
+        // 同幂等键异文：digest-conflict 拒绝且状态不变
+        let before = env.svc.template_instances.get("inst-e").unwrap().clone();
+        let conflict = deliver_event(&mut env.svc, 1001, "evt-a-evil", None, "inst-e", "a", 1, "artifact-a-TAMPERED");
+        assert!(
+            matches!(&conflict, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("digest-conflict")),
+            "{conflict:?}"
+        );
+        let denied = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| a.reason.starts_with(AUDIT_LABEL_EVENT_DIGEST_CONFLICT))
+            .expect("冲突须留 digest-conflict 审计");
+        assert!(!denied.allowed && denied.target == "event:evt-a-evil", "{}", denied.reason);
+        assert!(denied.reason.contains("inst-e") && denied.reason.contains('a'), "审计须带幂等键: {}", denied.reason);
+        assert_eq!(env.svc.template_instances.get("inst-e").unwrap(), &before, "冲突不得改状态");
+        assert_eq!(env.svc.events.len(), 1);
+
+        // 尝试号与实例步骤当前尝试号不一致：拒绝（幂等键与引擎尝试号对齐）
+        let mismatch = deliver_event(&mut env.svc, 1001, "evt-b-7", None, "inst-e", "b", 7, "artifact-b-v1");
+        assert!(
+            matches!(&mismatch, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("尝试号")),
+            "{mismatch:?}"
+        );
+        // 工单（实例）不存在：ESRCH
+        let missing = deliver_event(&mut env.svc, 1001, "evt-x", None, "ghost", "a", 1, "p");
+        assert!(matches!(&missing, FactoryResponse::Err { code, .. } if *code == abi::ESRCH), "{missing:?}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 6.02：乱序投递先等前驱，前驱就绪后按序补投。
+    #[test]
+    fn out_of_order_delivery_waits_for_the_predecessor_then_releases_in_order() {
+        use factory_core::workflow_template::TemplateNodeStatus;
+        let mut env = event_chain_env("event-order", "inst-o");
+
+        // 子事件（b，因果前驱 evt-a-1）先到：不投递，等待前驱
+        let early = deliver_event(&mut env.svc, 1001, "evt-b-1", Some("evt-a-1"), "inst-o", "b", 1, "artifact-b-v1");
+        assert!(
+            matches!(&early, FactoryResponse::Err { code, message } if *code == abi::EAGAIN && message.contains("evt-a-1")),
+            "{early:?}"
+        );
+        assert_eq!(env.svc.events.len(), 0, "前驱未就绪不得有任何提交");
+        assert_eq!(env.svc.template_instances.get("inst-o").unwrap().nodes["b"].status, TemplateNodeStatus::Pending);
+
+        // 前驱到达：应用并按序补投子事件
+        let parent = deliver_event(&mut env.svc, 1001, "evt-a-1", None, "inst-o", "a", 1, "artifact-a-v1");
+        let FactoryResponse::EventDelivery { status, instance, released } = parent else { panic!("{parent:?}") };
+        assert_eq!(status, EventDeliveryStatus::Applied);
+        assert_eq!(released, vec!["evt-b-1".to_string()], "前驱就绪后按序补投");
+        assert_eq!(instance.nodes["a"].status, TemplateNodeStatus::Completed);
+        assert_eq!(instance.nodes["b"].status, TemplateNodeStatus::Completed, "补投的子事件完成步骤 b");
+        assert_eq!(env.svc.events.len(), 2);
+        assert!(env.svc.events.seq_of("evt-a-1").unwrap() < env.svc.events.seq_of("evt-b-1").unwrap(), "按序投递：前驱序号在前");
+
+        // 补投后的重投（延迟投递）：回放原结果，不重复创建
+        let late = deliver_event(&mut env.svc, 1001, "evt-b-1", Some("evt-a-1"), "inst-o", "b", 1, "artifact-b-v1");
+        let FactoryResponse::EventDelivery { status, .. } = late else { panic!("{late:?}") };
+        assert_eq!(status, EventDeliveryStatus::Replayed);
+        assert_eq!(env.svc.events.len(), 2);
+        let inst = env.svc.template_instances.get("inst-o").unwrap();
+        assert_eq!(inst.events.iter().filter(|e| e.action == "complete").count(), 2, "恰好 a、b 两次完成");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 归档：重启（WAL 重放）后重投只产生一项业务成果。
+    #[test]
+    fn redelivery_after_restart_yields_a_single_outcome() {
+        use factory_core::workflow_template::TemplateNodeStatus;
+        let mut env = event_chain_env("event-restart", "inst-r");
+        assert!(matches!(
+            deliver_event(&mut env.svc, 1001, "evt-a-1", None, "inst-r", "a", 1, "artifact-a-v1"),
+            FactoryResponse::EventDelivery { status: EventDeliveryStatus::Applied, .. }
+        ));
+
+        // 重启：WAL 重放恢复事件日志与回执
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.events.len(), 1, "事件日志必须随 WAL 重放恢复");
+        assert!(restarted.pending_events.is_empty(), "持留队列是传输层状态，重启清空");
+
+        // 重启后重投：回放原结果，仍只有一项业务成果
+        let resp = deliver_event(&mut restarted, 1001, "evt-a-1", None, "inst-r", "a", 1, "artifact-a-v1");
+        let FactoryResponse::EventDelivery { status, instance, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!(status, EventDeliveryStatus::Replayed);
+        assert_eq!(instance.nodes["a"].status, TemplateNodeStatus::Completed);
+        assert_eq!(restarted.events.len(), 1);
+        let inst = restarted.template_instances.get("inst-r").unwrap();
+        assert_eq!(inst.events.iter().filter(|e| e.step_id == "a" && e.action == "complete").count(), 1);
+        let wal_text = std::fs::read_to_string(env.dir.join("factory.state.wal.jsonl")).unwrap();
+        assert_eq!(wal_text.matches("WorkflowEventCommit").count(), 1, "同幂等键只落一次事件提交");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 订阅面：游标增量拉取（游标前移后不重发已确认事件），按可见域过滤，
+    /// 响应不暴露 WAL 物理文件（路径或原始 WAL 记录格式）。
+    #[test]
+    fn subscription_pulls_incrementally_by_cursor_and_hides_the_wal() {
+        let mut env = event_chain_env("event-pull", "inst-p");
+
+        // 提交三条事件：inst-p 的 a、b，再开一个实例提交一条
+        assert!(matches!(
+            deliver_event(&mut env.svc, 1001, "evt-a-1", None, "inst-p", "a", 1, "artifact-a-v1"),
+            FactoryResponse::EventDelivery { status: EventDeliveryStatus::Applied, .. }
+        ));
+        assert!(matches!(
+            deliver_event(&mut env.svc, 1001, "evt-b-1", Some("evt-a-1"), "inst-p", "b", 1, "artifact-b-v1"),
+            FactoryResponse::EventDelivery { status: EventDeliveryStatus::Applied, .. }
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                scoped_caller(1001),
+                FactoryRequest::TemplateInstanceStart {
+                    instance_id: "inst-q".into(),
+                    template_id: "evt-line".into(),
+                    version: "1.0.0".into(),
+                },
+            ),
+            FactoryResponse::TemplateInstance(_)
+        ));
+        assert!(matches!(
+            deliver_event(&mut env.svc, 1001, "evt-q-1", None, "inst-q", "a", 1, "artifact-q-v1"),
+            FactoryResponse::EventDelivery { status: EventDeliveryStatus::Applied, .. }
+        ));
+
+        // 游标增量拉取：0 起分页，游标前移后不重发已确认事件
+        let page1 = pull_events(&mut env.svc, 1001, 0, 2);
+        let FactoryResponse::EventLog { entries, next_cursor } = page1 else { panic!() };
+        assert_eq!(entries.iter().map(|e| e.event.event_id.as_str()).collect::<Vec<_>>(), vec!["evt-a-1", "evt-b-1"]);
+        assert_eq!(next_cursor, 2);
+        let page2 = pull_events(&mut env.svc, 1001, 2, 2);
+        let FactoryResponse::EventLog { entries, next_cursor } = page2 else { panic!() };
+        assert_eq!(entries.iter().map(|e| e.event.event_id.as_str()).collect::<Vec<_>>(), vec!["evt-q-1"]);
+        assert_eq!(next_cursor, 3);
+        let drained = pull_events(&mut env.svc, 1001, 3, 8);
+        let FactoryResponse::EventLog { entries, next_cursor } = drained else { panic!() };
+        assert!(entries.is_empty());
+        assert_eq!(next_cursor, 3, "没有新条目时游标不动");
+        // 新事件提交后才出现
+        assert!(matches!(
+            deliver_event(&mut env.svc, 1001, "evt-q-2", Some("evt-q-1"), "inst-q", "b", 1, "artifact-q-v1"),
+            FactoryResponse::EventDelivery { status: EventDeliveryStatus::Applied, .. }
+        ));
+        let page3 = pull_events(&mut env.svc, 1001, 3, 8);
+        let FactoryResponse::EventLog { entries, next_cursor } = page3 else { panic!() };
+        assert_eq!(entries.iter().map(|e| e.event.event_id.as_str()).collect::<Vec<_>>(), vec!["evt-q-2"]);
+        assert_eq!(next_cursor, 4);
+
+        // 可见域过滤：bob（beta 组织）看不到 alpha 空间的事件
+        let foreign = pull_events(&mut env.svc, 1002, 0, 8);
+        let FactoryResponse::EventLog { entries, next_cursor } = foreign else { panic!() };
+        assert!(entries.is_empty());
+        assert_eq!(next_cursor, 0);
+
+        // 外部订阅面不暴露 WAL：响应序列化不含 WAL 路径、后缀或原始 WAL 记录格式
+        let resp = serde_json::to_string(&pull_events(&mut env.svc, 1001, 0, 8)).unwrap();
+        assert!(!resp.contains("wal"), "订阅响应不得含 WAL 字样: {resp}");
+        assert!(!resp.contains("jsonl"), "订阅响应不得含 WAL 文件后缀: {resp}");
+        let dir_text = env.dir.to_string_lossy();
+        assert!(!resp.contains(dir_text.as_ref()), "订阅响应不得暴露状态目录路径");
+        for op_tag in ["SpaceCreate", "TemplateInstanceStart", "TemplateInstanceState", "ToolGrant"] {
+            assert!(!resp.contains(op_tag), "订阅响应不得暴露原始 WAL 记录格式（{op_tag}）: {resp}");
+        }
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 07.2 生产侧：实例步骤完成（完成回调/审批放行）的业务结果与待发事件
+    /// 一次 WAL 事务落盘，内部事件进对外日志并与外部投递共用同一套幂等键。
+    #[test]
+    fn internal_step_completions_commit_events_transactionally() {
+        use factory_core::workflow_template::TemplateNodeStatus;
+        let mut env = event_chain_env("event-emit", "inst-i");
+
+        // 完成回调 a：业务结果与内部事件（inst-i.a.1，无前驱）同事务落盘
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeComplete { instance_id: "inst-i".into(), step_id: "a".into() },
+        );
+        assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{resp:?}");
+        assert_eq!(env.svc.events.len(), 1);
+        assert_eq!(env.svc.events.seq_of("inst-i.a.1"), Some(1), "内部事件 ID = 实例.步骤.尝试号");
+        let wal_text = std::fs::read_to_string(env.dir.join("factory.state.wal.jsonl")).unwrap();
+        assert!(wal_text.contains("WorkflowEventCommit") && wal_text.contains("inst-i.a.1"), "{wal_text}");
+
+        // 完成回调 b：事件因果链指向 a 的事件
+        let resp = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeComplete { instance_id: "inst-i".into(), step_id: "b".into() },
+        );
+        assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{resp:?}");
+        assert_eq!(env.svc.events.len(), 2);
+        let (entries, _) = env.svc.events.pull_after(0, 8, |_: &WorkflowEvent| true);
+        assert_eq!(entries[1].event.causal_id.as_deref(), Some("inst-i.a.1"), "因果 ID 指向前驱事件");
+        assert_eq!(env.svc.template_instances.get("inst-i").unwrap().nodes["b"].status, TemplateNodeStatus::Completed);
+
+        // 内部事件与外部投递共用幂等键：外部重投同键同摘要 → 回放（replayed 审计）
+        let resp = deliver_event(&mut env.svc, 1001, "evt-dup", None, "inst-i", "a", 1, "gate-line");
+        assert!(
+            matches!(&resp, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("digest-conflict")),
+            "外部事件的业务输入与内部完成不一致应按 digest-conflict 拒绝: {resp:?}"
+        );
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 
