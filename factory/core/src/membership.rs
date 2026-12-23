@@ -13,6 +13,7 @@
 //! 显式错误字符串带路径、拒绝 group/other 可写。
 
 use crate::ids::is_safe_id;
+use crate::revocation::RevocationWatermark;
 use crate::space::{SpaceKind, SpaceStore};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -252,6 +253,45 @@ impl MembershipStore {
     /// 已登记的组织，按 ID 升序
     pub fn organizations(&self) -> Vec<String> {
         self.organizations.keys().cloned().collect()
+    }
+
+    /// 全部成员关系记录（含任期与策略版本），按记录键升序
+    pub fn records(&self) -> Vec<MembershipRecord> {
+        self.memberships.iter().cloned().collect()
+    }
+
+    /// 新表里是否原样保留这条记录（完整键相同：含任期与策略版本）。
+    /// 原样保留的记录即使任期自然到期也不算撤销。
+    pub(crate) fn contains_exact(&self, record: &MembershipRecord) -> bool {
+        self.memberships.contains(record)
+    }
+
+    /// 新表里是否仍持有该记录对应的岗位：同一（组织、空间、主体、岗位）存在在岗
+    /// （`now` 时刻任期有效）且策略版本不更低的记录（续期与重新授予）。
+    pub(crate) fn holds_post_at_least(&self, record: &MembershipRecord, now: u64) -> bool {
+        self.memberships.iter().any(|r| {
+            r.organization == record.organization
+                && r.space == record.space
+                && r.principal == record.principal
+                && r.post == record.post
+                && r.policy_version >= record.policy_version
+                && r.term.active(now)
+        })
+    }
+
+    /// 按撤销水位过滤（05.3）：策略版本不高于水位的记录不生效（撤销优先于备份恢复），
+    /// 返回被剔除的记录供调用方留 `revoked` 审计。
+    pub fn retain_effective(&mut self, watermark: &RevocationWatermark) -> Vec<MembershipRecord> {
+        let mut dropped = Vec::new();
+        self.memberships.retain(|record| {
+            if watermark.is_revoked(record) {
+                dropped.push(record.clone());
+                false
+            } else {
+                true
+            }
+        });
+        dropped
     }
 
     /// 组织名下绑定的部门空间根，按 ID 升序（组织预算池视图的入口；未登记的组织为空）

@@ -76,6 +76,15 @@ impl ActorDirectory {
     pub fn is_empty(&self) -> bool {
         self.by_uid.is_empty()
     }
+
+    /// 已登记的（uid、name、角色）条目（不含恒为 root/Admin 的 uid 0），按 uid 升序。
+    /// 05.3 身份源重载比对新旧目录、给被注销的 uid 留 `revoked` 审计时用。
+    pub fn entries(&self) -> Vec<(u32, String, ActorRole)> {
+        self.by_uid
+            .iter()
+            .map(|(uid, (name, role))| (*uid, name.clone(), *role))
+            .collect()
+    }
 }
 
 /// 05.1 成员关系读侧管线：UDS 解析出的主体在指定组织内当前可见的空间集合。
@@ -152,6 +161,15 @@ impl TokenStore {
 
     pub fn is_empty(&self) -> bool {
         self.by_hash.is_empty()
+    }
+
+    /// 已登记的（sha256、actor、角色）条目，按哈希升序。
+    /// 05.3 身份源重载比对新旧令牌表、给被删除的令牌留 `revoked` 审计时用。
+    pub fn entries(&self) -> Vec<(String, String, ActorRole)> {
+        self.by_hash
+            .iter()
+            .map(|(hash, (actor, role))| (hash.clone(), actor.clone(), *role))
+            .collect()
     }
 
     /// 常量时间比较：遍历全部条目，不因命中位置提前返回。

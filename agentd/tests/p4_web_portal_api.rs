@@ -134,17 +134,33 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
     assert_eq!(pr["Pricing"]["history_sample_count"], serde_json::json!(1));
     assert_eq!(pr["Pricing"]["estimated_tokens"], serde_json::json!(70_000));
 
-    // 4. GET /api/v1/efficiency 与 GET /metrics 校验真实平均交付周期与空间 Token
-    let (st_ef, ef_body) = http_call(port, "GET", "/api/v1/efficiency", Some("user-token"), None);
+    // 4. GET /api/v1/efficiency 与 GET /metrics 校验真实平均交付周期与空间 Token。
+    // 05.3 起非 Admin 的绩效/计量按成员可见域过滤（本用例未配置成员关系，非 Admin 可见域为空），
+    // 故全量聚合校验改用 Admin 令牌；user-token 的空目录断言见下。
+    let (st_ef, ef_body) = http_call(port, "GET", "/api/v1/efficiency", Some("admin-token"), None);
     assert_eq!(st_ef, 200);
     let ef: serde_json::Value = serde_json::from_str(&ef_body).unwrap();
     assert_eq!(ef["Efficiency"]["avg_lead_time_ms"], serde_json::json!(5000));
     assert_eq!(ef["Efficiency"]["tokens_by_space"]["dept-web"], serde_json::json!(40000));
 
-    let (st_m, metrics) = http_call(port, "GET", "/metrics", Some("user-token"), None);
+    let (st_m, metrics) = http_call(port, "GET", "/metrics", Some("admin-token"), None);
     assert_eq!(st_m, 200);
     assert!(metrics.contains("rongos_factory_avg_lead_time_ms 5000"));
     assert!(metrics.contains("rongos_factory_space_tokens_total{space=\"dept-web\"} 40000"));
+
+    // 5. 05.3：EndUser（user-token，无成员关系）读空间目录仍可达但按可见域过滤为空列表
+    let (st_uf, uf_body) = http_call(port, "GET", "/api/v1/spaces", Some("user-token"), None);
+    assert_eq!(
+        (st_uf, serde_json::from_str::<serde_json::Value>(&uf_body).unwrap()["Spaces"].clone()),
+        (200, serde_json::json!([]))
+    );
+
+    // 6. 05.3：GET /api/v1/countersigns 路由可达，尚未会签时为空台账
+    let (st_cs, cs_body) = http_call(port, "GET", "/api/v1/countersigns", Some("admin-token"), None);
+    assert_eq!(
+        (st_cs, serde_json::from_str::<serde_json::Value>(&cs_body).unwrap()["Countersigns"].clone()),
+        (200, serde_json::json!([]))
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

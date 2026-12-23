@@ -10,7 +10,11 @@ use crate::cred::UdsCaller;
 use factory_core::assembler::{assemble, AssemblyResult};
 use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
 use factory_core::audit::{RotatingAuditLog, DEFAULT_AUDIT_MAX_BYTES};
-use factory_core::governance::{authorize, Action, ActorRole, GovernanceAudit};
+use factory_core::countersign::{CountersignLedger, CountersignRecord};
+use factory_core::governance::{
+    authorize, Action, ActorRole, GovernanceAudit, AUDIT_LABEL_INDEPENDENT_QA,
+    AUDIT_LABEL_REVOKED, AUDIT_LABEL_SELF_OR_FOREIGN,
+};
 use factory_core::ids::is_safe_id;
 use factory_core::lines::{AssemblyError, AssemblyPlan, DeploymentManifest, LineKind};
 use factory_core::metrics::{
@@ -21,6 +25,7 @@ use factory_core::roles::{profile_for, RoleKind, RoleProfile, Stage};
 use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
 use factory_core::budget::{self, BudgetStatus, BudgetStore};
 use factory_core::membership::MembershipStore;
+use factory_core::revocation::{revoked_between, RevocationKey, RevocationWatermark};
 use factory_core::review_scope::may_sign;
 use factory_core::space::{cap_quota, Space, SpaceKind, SpaceStore};
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
@@ -188,6 +193,8 @@ pub enum FactoryRequest {
         target: String,
     },
     AuditList,
+    /// 05.3 岗位会签台账查询（非 Admin 按可见域过滤）
+    CountersignList,
     PriceEstimate(PricingRequest),
     EfficiencyReport,
     TicketOpen {
@@ -237,8 +244,9 @@ fn default_true() -> bool {
     true
 }
 
-/// 05.2 独立质保签署认定的 QA 类岗位（05.1 六键成员关系里的 post；
-/// 岗位到职责的细则以评审后的专项规格为准，05.3 会签登记接入前先按字面 "qa" 认定）
+/// 05.2/05.3 独立质保签署与岗位会签认定的 QA 类岗位（05.1 六键成员关系里的 post）。
+/// 匹配只认这个精确字面量："QA"、"Qa" 等其他拼写一律不认定为 QA 岗位（fail-close）；
+/// 岗位到职责的细则以评审后的专项规格为准。
 const QA_POST: &str = "qa";
 
 /// 成员关系任期的当前时刻（epoch 秒，与 `membership::Term` 的口径一致）
@@ -344,6 +352,7 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::PriceEstimate(_)
         | FactoryRequest::EfficiencyReport
         | FactoryRequest::AuditList => Some((Action::MetricsRead, "metrics".into())),
+        FactoryRequest::CountersignList => Some((Action::MetricsRead, "countersign:list".into())),
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -389,6 +398,7 @@ pub enum FactoryResponse {
     Pricing(PricingEstimate),
     Efficiency(EfficiencySnapshot),
     Audits(Vec<GovernanceAudit>),
+    Countersigns(Vec<CountersignRecord>),
     Ticket(Ticket),
     Tickets(Vec<Ticket>),
     LineLoaded {
@@ -423,8 +433,16 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub actors: ActorDirectory,
     pub tokens: TokenStore,
     pub tokens_path: Option<PathBuf>,
+    /// 05.3 身份源文件路径：按每请求重载（fail-closed）与注销联动留审计的依据
+    pub actors_path: Option<PathBuf>,
     /// 组织与成员关系表（05.1 读侧管线）：组织绑定、成员可见域与任期过滤
     pub memberships: MembershipStore,
+    /// 05.3 成员关系表文件路径：按每请求重载（fail-closed）与岗位变化撤销审计的依据
+    pub memberships_path: Option<PathBuf>,
+    /// 05.3 撤销水位（WAL/快照侧；恢复备份后先比对它，撤销优先）
+    pub revocations: RevocationWatermark,
+    /// 05.3 岗位会签台账（WAL/快照侧）
+    pub countersigns: CountersignLedger,
     pub tools: ToolRegistry,
     pub proxy: ToolProxyEngine<E>,
     pub runtime: Arc<R>,
@@ -653,7 +671,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             actors: ActorDirectory::empty(),
             tokens: TokenStore::empty(),
             tokens_path: None,
+            actors_path: None,
             memberships: MembershipStore::empty(),
+            memberships_path: None,
+            revocations: recovered.revocations.clone(),
+            countersigns: recovered.countersigns.clone(),
             tools,
             app_registry_path,
             app_resources: Vec::new(),
@@ -677,12 +699,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     /// 加载 uid 映射表与令牌表。映射表文件不存在视为空表；令牌表路径为 None 时不加载。
+    /// 05.3：路径一并记下，之后每请求按文件重载（注销联动与目录不可用 fail-closed）。
     pub fn with_auth(
         mut self,
         actors_path: &Path,
         tokens_path: Option<&Path>,
     ) -> Result<Self, String> {
         self.actors = ActorDirectory::load(actors_path)?;
+        self.actors_path = Some(actors_path.to_path_buf());
         if let Some(p) = tokens_path {
             self.tokens = TokenStore::load(p)?;
             self.tokens_path = Some(p.to_path_buf());
@@ -692,9 +716,223 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// 加载组织与成员关系表（05.1 读侧管线）。文件不存在视为空表；
     /// 解析失败或权限不对则启动失败，不降级。
+    /// 05.3：加载（启动重载与备份恢复）先比对撤销水位，策略版本不高于水位的记录不生效
+    /// 并留 `revoked` 审计；路径记下供每请求重载。
     pub fn with_memberships(mut self, memberships_path: &Path) -> Result<Self, String> {
-        self.memberships = MembershipStore::load(memberships_path)?;
+        let mut loaded = MembershipStore::load(memberships_path)?;
+        let dropped = loaded.retain_effective(&self.revocations);
+        for record in dropped {
+            self.record_revoked_membership(&record)?;
+        }
+        self.memberships = loaded;
+        self.memberships_path = Some(memberships_path.to_path_buf());
         Ok(self)
+    }
+
+    /// 成员关系记录的策略版本不高于撤销水位：记录不生效（撤销优先于备份恢复），留 `revoked` 审计。
+    fn record_revoked_membership(&mut self, record: &factory_core::membership::MembershipRecord) -> Result<(), String> {
+        let audit = GovernanceAudit {
+            actor: record.principal.clone(),
+            actor_role: None,
+            action: Action::MembershipManage,
+            target: format!("membership:{}:{}:{}", record.organization, record.space, record.post),
+            allowed: false,
+            reason: format!(
+                "{}: 成员关系策略版本 {} 不高于撤销水位，不生效（撤销优先）: 主体 {} 在空间 {} 的 {} 岗位（组织 {}）",
+                AUDIT_LABEL_REVOKED,
+                record.policy_version,
+                record.principal,
+                record.space,
+                record.post,
+                record.organization
+            ),
+        };
+        if let Err(e) = self.record_audit(audit) {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// 05.3 身份源重载（UDS，持锁）：每请求按 actors 文件重新解析对端 uid，
+    /// 文件不可用即 fail-closed 拒绝放行；目录里被注销的 uid 留 `revoked` 审计
+    /// （原会话下次请求即被拒）。未配置路径（纯内存表）时不重载。
+    fn reload_actors_for(&mut self, uid: u32, request: &FactoryRequest) -> Option<FactoryResponse> {
+        let Some(path) = self.actors_path.clone() else { return None };
+        let (action, target) = required_action(request, &self.workflows)
+            .unwrap_or((Action::ToolManage, format!("uid:{uid}")));
+        let next = match ActorDirectory::load(&path) {
+            Ok(next) => next,
+            Err(e) => {
+                let msg = format!("身份源不可用，拒绝放行（fail-closed）: {e}");
+                if let Err(err) = self.record_audit(GovernanceAudit {
+                    actor: format!("uid:{uid}"),
+                    actor_role: None,
+                    action,
+                    target,
+                    allowed: false,
+                    reason: msg.clone(),
+                }) {
+                    return Some(FactoryResponse::Err { code: abi::EIO, message: err });
+                }
+                return Some(FactoryResponse::Err { code: abi::EPERM, message: msg });
+            }
+        };
+        let current: BTreeSet<u32> = next.entries().into_iter().map(|(u, _, _)| u).collect();
+        for (old_uid, name, old_role) in self.actors.entries() {
+            if current.contains(&old_uid) {
+                continue;
+            }
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: name.clone(),
+                actor_role: Some(old_role),
+                action: Action::MembershipManage,
+                target: format!("actor:{name}"),
+                allowed: false,
+                reason: format!(
+                    "{AUDIT_LABEL_REVOKED}: 身份源注销 uid={old_uid} 主体 {name}，原会话拒绝写入"
+                ),
+            }) {
+                return Some(FactoryResponse::Err { code: abi::EIO, message: e });
+            }
+        }
+        self.actors = next;
+        None
+    }
+
+    /// 05.3 令牌源重载（HTTP，持锁）：每请求按 tokens 文件重新校验 Bearer 令牌，
+    /// 文件不可用即 fail-closed 拒绝认证；被删除的令牌留 `revoked` 审计。
+    fn reload_tokens(&mut self) -> Result<(), String> {
+        let Some(path) = self.tokens_path.clone() else { return Ok(()) };
+        let next = match TokenStore::load(&path) {
+            Ok(next) => next,
+            Err(e) => {
+                let msg = format!("令牌身份源不可用，拒绝放行（fail-closed）: {e}");
+                if let Err(err) = self.record_audit(GovernanceAudit {
+                    actor: "http-anon".into(),
+                    actor_role: None,
+                    action: Action::TokenManage,
+                    target: "http:auth".into(),
+                    allowed: false,
+                    reason: msg.clone(),
+                }) {
+                    return Err(err);
+                }
+                return Err(msg);
+            }
+        };
+        let current: BTreeSet<String> = next.entries().into_iter().map(|(h, _, _)| h).collect();
+        for (hash, actor, role) in self.tokens.entries() {
+            if current.contains(&hash) {
+                continue;
+            }
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.clone(),
+                actor_role: Some(role),
+                action: Action::TokenManage,
+                target: format!("token:{hash}"),
+                allowed: false,
+                reason: format!(
+                    "{AUDIT_LABEL_REVOKED}: 令牌已从身份源注销（主体 {actor}），原会话拒绝写入"
+                ),
+            }) {
+                return Err(e);
+            }
+        }
+        self.tokens = next;
+        Ok(())
+    }
+
+    /// 05.3 成员关系目录重载（持锁，派发层前置）：每请求按文件重载。
+    /// - fail-closed：文件损坏、可被组写或不可读都拒绝放行本次请求，不停机、不放宽任期
+    ///   （任期判定只看记录与 now，目录不可用不续期）。
+    /// - 岗位变化（删除/提前终止）推进撤销水位（WAL-first，只增不减）并留 `revoked` 审计。
+    /// - 恢复备份带来的低版本记录经撤销水位过滤不生效并留 `revoked` 审计。
+    fn reload_memberships(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        governed: Option<&(Action, String)>,
+    ) -> Option<FactoryResponse> {
+        let Some(path) = self.memberships_path.clone() else { return None };
+        let now = now_secs();
+        let mut loaded = match MembershipStore::load(&path) {
+            Ok(store) => store,
+            Err(e) => {
+                let msg = format!("成员关系目录不可用，拒绝放行（fail-closed）: {e}");
+                let (action, target) = governed.cloned().unwrap_or((
+                    Action::MembershipManage,
+                    format!("membership:{}", path.display()),
+                ));
+                if let Err(err) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action,
+                    target,
+                    allowed: false,
+                    reason: msg.clone(),
+                }) {
+                    return Some(FactoryResponse::Err { code: abi::EIO, message: err });
+                }
+                return Some(FactoryResponse::Err { code: abi::EPERM, message: msg });
+            }
+        };
+        for record in revoked_between(&self.memberships, &loaded, now) {
+            let op = FactoryWalOp::RevocationAdvance {
+                organization: record.organization.clone(),
+                space: record.space.clone(),
+                principal: record.principal.clone(),
+                post: record.post.clone(),
+                revoked_through: record.policy_version,
+            };
+            let mut snap = self.snapshot();
+            if let Err(msg) = snap.apply(&op) {
+                let msg = format!("撤销水位记录未通过校验，未落盘: {msg}");
+                let (action, target) = governed.cloned().unwrap_or((
+                    Action::MembershipManage,
+                    format!("membership:{}:{}:{}", record.organization, record.space, record.post),
+                ));
+                if let Err(err) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action,
+                    target,
+                    allowed: false,
+                    reason: msg.clone(),
+                }) {
+                    return Some(FactoryResponse::Err { code: abi::EIO, message: err });
+                }
+                return Some(FactoryResponse::Err { code: abi::EINVAL, message: msg });
+            }
+            if let Err(msg) = self.wal_append(snap, &op) {
+                return Some(FactoryResponse::Err { code: abi::EIO, message: msg });
+            }
+            self.revocations.advance(&RevocationKey::of(&record), record.policy_version);
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: record.principal.clone(),
+                actor_role: None,
+                action: Action::MembershipManage,
+                target: format!("membership:{}:{}:{}", record.organization, record.space, record.post),
+                allowed: false,
+                reason: format!(
+                    "{}: 岗位变化撤销成员关系: 主体 {} 在空间 {} 的 {} 岗位（组织 {}）策略版本 {} 及以下不再生效",
+                    AUDIT_LABEL_REVOKED,
+                    record.principal,
+                    record.space,
+                    record.post,
+                    record.organization,
+                    record.policy_version
+                ),
+            }) {
+                return Some(FactoryResponse::Err { code: abi::EIO, message: e });
+            }
+        }
+        for record in loaded.retain_effective(&self.revocations) {
+            if let Err(e) = self.record_revoked_membership(&record) {
+                return Some(FactoryResponse::Err { code: abi::EIO, message: e });
+            }
+        }
+        self.memberships = loaded;
+        None
     }
 
     /// 让阶段退出等待线程能把退出状态写回本服务。
@@ -842,6 +1080,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 })
                 .collect(),
             compaction_id: None,
+            countersigns: self.countersigns.clone(),
+            revocations: self.revocations.clone(),
         }
     }
 
@@ -972,6 +1212,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             return self.begin_tool_proxy(preq);
         }
+        if let Some(denied) = self.reload_actors_for(caller.uid, &request) {
+            return Deferred::Immediate(denied);
+        }
         match self.actors.resolve(caller.uid) {
             Some((actor, role)) => self.begin_as(&actor, role, request),
             None => {
@@ -1031,6 +1274,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Some(msg) = &self.halted {
             return Err(format!("服务已停机: {msg}"));
         }
+        self.reload_tokens()?;
         let token = authorization
             .and_then(|h| h.split_once(' '))
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
@@ -1058,7 +1302,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// 第二阶段（持锁）：RBAC 授权与两条治理审计，然后按请求分流。
     pub fn begin_as(&mut self, actor: &str, role: ActorRole, request: FactoryRequest) -> Deferred<E> {
-        if let Some((action, target)) = required_action(&request, &self.workflows) {
+        let governed = required_action(&request, &self.workflows);
+        // 05.3 成员关系目录每请求重载（fail-closed）；目录不可用或记录被撤权的本次请求一律拒绝
+        if let Some(denied) = self.reload_memberships(actor, role, governed.as_ref()) {
+            return Deferred::Immediate(denied);
+        }
+        if let Some((action, target)) = governed {
             if let Err(msg) = authorize(role, action) {
                 if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: actor.into(),
@@ -1239,7 +1488,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Err((
                 abi::EPERM,
                 format!(
-                    "成员拦截: 主体 {actor} 在组织 {organization} 的可见空间不含 {space_id}（对象所属空间不在调用方 visible_spaces 内）"
+                    "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 在组织 {organization} 的可见空间不含 {space_id}（对象所属空间不在调用方 visible_spaces 内）"
                 ),
             ))
         }
@@ -1281,7 +1530,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         } else {
             format!("主体 {actor} 不满足独立签署的必要条件（空间 {space_id}）")
         };
-        Err((abi::EPERM, format!("独立签署拦截(self-or-foreign): {detail}")))
+        Err((abi::EPERM, format!("独立签署拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): {detail}")))
     }
 
     /// 目录读的过滤域：Admin 不受限（返回 `None`）；其他主体返回全部组织可见空间的并集。
@@ -1300,6 +1549,61 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             );
         }
         Ok(Some(visible))
+    }
+
+    /// 05.3 审计读过滤：Admin 全量；非 Admin 只看自己作为行为人的条目，
+    /// 以及审计目标能解析到调用方可见空间内的条目（解析不出空间的条目一律不外泄）。
+    fn scoped_audits(&self, actor: &str, role: ActorRole) -> Result<Vec<GovernanceAudit>, String> {
+        let Some(visible) = self.list_scope(actor, role)? else {
+            return Ok(self.audits.clone());
+        };
+        Ok(self
+            .audits
+            .iter()
+            .filter(|audit| {
+                audit.actor == actor
+                    || self
+                        .audit_target_space(audit)
+                        .is_some_and(|space| visible.contains(&space))
+            })
+            .cloned()
+            .collect())
+    }
+
+    /// 审计目标 → 对象所属空间。`space:`/`budget:`/`dispatch:` 直接给出空间；
+    /// `workflow:`/`gate:`/`ticket:`/`asset:` 反查对象；其余形状解析不出空间（返回 `None`）。
+    fn audit_target_space(&self, audit: &GovernanceAudit) -> Option<String> {
+        let (kind, id) = audit.target.split_once(':')?;
+        match kind {
+            "space" | "budget" | "dispatch" => Some(id.to_string()),
+            "workflow" | "gate" => self.workflows.get(id).map(|w| w.space_id.clone()),
+            "ticket" => self.tickets.tickets.get(id).map(|t| t.space_id.clone()),
+            "asset" => self.assets.assets.get(id).map(|a| a.space_id.clone()),
+            _ => None,
+        }
+    }
+
+    /// 05.3 效能聚合同步收窄：Admin 全量；非 Admin 只汇总可见域内的空间/工单/资产/运行工单
+    /// 与对应空间账本 token（与列表读同一数据源口径）。
+    fn scoped_efficiency(&self, actor: &str, role: ActorRole) -> Result<EfficiencySnapshot, String> {
+        let Some(visible) = self.list_scope(actor, role)? else {
+            return Ok(self.efficiency_snapshot());
+        };
+        let mut spaces = self.spaces.clone();
+        spaces.spaces.retain(|id, _| visible.contains(id));
+        let mut workflows = self.workflows.clone();
+        workflows.items.retain(|_, w| visible.contains(&w.space_id));
+        let mut assets = self.assets.clone();
+        assets
+            .assets
+            .retain(|_, a| !a.space_id.is_empty() && visible.contains(&a.space_id));
+        let mut tickets = self.tickets.clone();
+        tickets.tickets.retain(|_, t| visible.contains(&t.space_id));
+        let space_tokens = read_gateway_space_tokens(&self.gateway_ledger_path)
+            .into_iter()
+            .filter(|(space, _)| visible.contains(space))
+            .collect();
+        Ok(compute_efficiency(&spaces, &workflows, &assets, &tickets, space_tokens))
     }
 
     /// Tool Proxy 的第一阶段（持锁）：并发上限与七步校验。当场可答的请求在这里落审计。
@@ -1609,7 +1913,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::WorkflowPauseForGate { id, gate_reason } => {
                 self.workflow_pause_for_gate(&id, gate_reason)
             }
-            FactoryRequest::WorkflowApproveGate { id } => self.workflow_approve_gate(&id, actor),
+            FactoryRequest::WorkflowApproveGate { id } => self.workflow_approve_gate(&id, actor, role),
             FactoryRequest::WorkflowRejectGate { id, reason } => {
                 self.workflow_reject_gate(&id, reason)
             }
@@ -1685,7 +1989,22 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     FactoryResponse::Err { code: abi::EPERM, message: reason }
                 }
             }
-            FactoryRequest::AuditList => FactoryResponse::Audits(self.audits.clone()),
+            FactoryRequest::AuditList => match self.scoped_audits(actor, role) {
+                Ok(audits) => FactoryResponse::Audits(audits),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
+            FactoryRequest::CountersignList => match self.list_scope(actor, role) {
+                Ok(None) => FactoryResponse::Countersigns(self.countersigns.entries().to_vec()),
+                Ok(Some(visible)) => FactoryResponse::Countersigns(
+                    self.countersigns
+                        .entries()
+                        .iter()
+                        .filter(|record| visible.contains(&record.space_id))
+                        .cloned()
+                        .collect(),
+                ),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
             FactoryRequest::PriceEstimate(req) => {
                 let space_tokens = read_gateway_space_tokens(&self.gateway_ledger_path);
                 FactoryResponse::Pricing(estimate_pricing_calibrated(
@@ -1694,9 +2013,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     &space_tokens,
                 ))
             }
-            FactoryRequest::EfficiencyReport => {
-                FactoryResponse::Efficiency(self.efficiency_snapshot())
-            }
+            FactoryRequest::EfficiencyReport => match self.scoped_efficiency(actor, role) {
+                Ok(snapshot) => FactoryResponse::Efficiency(snapshot),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
             FactoryRequest::TicketOpen {
                 id,
                 space_id,
@@ -2302,7 +2622,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         FactoryResponse::Token { token }
     }
 
-    fn workflow_approve_gate(&mut self, id: &str, approver: &str) -> FactoryResponse {
+    fn workflow_approve_gate(&mut self, id: &str, approver: &str, approver_role: ActorRole) -> FactoryResponse {
         let (aid, stage) = match self.workflows.get(id) {
             Some(w) => match w.status {
                 WorkItemStatus::AwaitingApproval { aid, .. } => (aid, w.current_stage),
@@ -2354,6 +2674,15 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 };
             }
         };
+        // 05.3 岗位会签台账：以 QA 岗位完成独立签署时登记（主体、岗位、时间、对象）。
+        // 先落 WAL（快照副本重放校验）再改内存；校验失败拒绝本次请求不停机，
+        // 落盘失败已停机。Admin 不是成员关系主体，不产生岗位会签条目。
+        let countersign = self.qa_countersign(id, approver);
+        if let Some(record) = &countersign {
+            if let Err((code, message)) = self.append_countersign(record) {
+                return FactoryResponse::Err { code, message };
+            }
+        }
         let event = StageEvent {
             stage,
             action: "gate_approved".into(),
@@ -2376,10 +2705,65 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
+        if let Some(record) = &countersign {
+            let action = if stage == Stage::OpsMaintain {
+                Action::ApproveOpsGate
+            } else {
+                Action::ApproveDesignGate
+            };
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: approver.into(),
+                actor_role: Some(approver_role),
+                action,
+                target: format!("gate:{id}"),
+                allowed: true,
+                reason: format!(
+                    "{}: 审批人 {approver} 以岗位 {} 完成空间 {} 门禁 {id} 的独立会签（对象 {}）",
+                    AUDIT_LABEL_INDEPENDENT_QA, record.post, record.space_id, record.object
+                ),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+        }
         if resumed {
             return FactoryResponse::Workflow(self.workflows.get(id).unwrap().clone());
         }
         self.advance_to_next(id, aid)
+    }
+
+    /// 审批人若在该工单空间在岗担任 QA 岗位，返回待登记的会签记录（否则 `None`）
+    fn qa_countersign(&self, id: &str, approver: &str) -> Option<CountersignRecord> {
+        let w = self.workflows.get(id)?;
+        let now = now_secs();
+        let post = self
+            .memberships
+            .active_memberships(&w.space_id, now)
+            .into_iter()
+            .find(|record| record.principal == approver && record.post == QA_POST)
+            .map(|record| record.post.clone())?;
+        Some(CountersignRecord {
+            principal: approver.to_string(),
+            post,
+            space_id: w.space_id.clone(),
+            object: id.to_string(),
+            ts_ms: now_ms(),
+        })
+    }
+
+    /// 会签台账追加：先落 WAL，再改内存（沿 `grant_tools` 惯例）。
+    /// 校验不过返回 `EINVAL`（本次请求未落盘、不停机）；落盘失败已停机，返回 `EIO`。
+    fn append_countersign(&mut self, record: &CountersignRecord) -> Result<(), (u16, String)> {
+        let op = FactoryWalOp::CountersignAppend(record.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return Err((abi::EINVAL, format!("会签记录未通过校验，未落盘: {msg}")));
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return Err((abi::EIO, msg));
+        }
+        self.countersigns
+            .append(record.clone())
+            .map_err(|msg| (abi::EINVAL, msg))
     }
 
     fn workflow_reject_gate(&mut self, id: &str, reason: String) -> FactoryResponse {
@@ -4231,12 +4615,15 @@ mod tests {
         assert!(svc.handle_http(Some("Bearer wrong"), FactoryRequest::SpaceList).is_err());
         assert!(svc.handle_http(Some("Basic dXNlcjp4"), FactoryRequest::SpaceList).is_err());
 
+        // 05.3 起身份源按文件每请求重载（fail-closed）：内存表必须落在文件里才生效
+        let token_file = dir.join("tokens.toml");
         svc.tokens = TokenStore::from_entries(vec![(
             sha256_hex(b"dev-token"),
             "dev-tom".into(),
             ActorRole::Developer,
         )])
         .unwrap();
+        svc.tokens.save(&token_file).unwrap();
         assert!(matches!(
             svc.handle_http(
                 Some("Bearer dev-token"),
@@ -5531,5 +5918,767 @@ mod tests {
         assert_eq!(st.pool, None);
         assert_eq!(st.available, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // —— 05.3 岗位会签、撤权审计与注销联动（文件化身份与成员关系源）——
+
+    /// 文件化身份目录：alice/bob/carol/dave 是 Architect，erin 是 Developer，
+    /// frank/gina 是 EndUser（frank 有成员关系、gina 没有）
+    const GOV_ACTORS_TOML: &str = r#"[[actor]]
+uid = 1001
+name = "alice"
+role = "architect"
+[[actor]]
+uid = 1002
+name = "bob"
+role = "architect"
+[[actor]]
+uid = 1003
+name = "carol"
+role = "architect"
+[[actor]]
+uid = 1004
+name = "dave"
+role = "architect"
+[[actor]]
+uid = 1005
+name = "erin"
+role = "developer"
+[[actor]]
+uid = 1006
+name = "frank"
+role = "end_user"
+[[actor]]
+uid = 1007
+name = "gina"
+role = "end_user"
+"#;
+
+    /// 成员关系条目：（组织、空间、主体、岗位、策略版本、任期失效时刻）
+    type MemberSpec<'a> = (&'a str, &'a str, &'a str, &'a str, u64, Option<u64>);
+
+    /// 写一份自洽的成员关系表（alpha=dept-a→proj-a，beta=dept-b→proj-b），供改文件模拟
+    /// 岗位变化、恢复备份与目录故障。文件权限沿用默认 0644（组/其他不可写）。
+    fn write_memberships_file(path: &Path, members: &[MemberSpec]) {
+        let mut text = String::from(
+            "[[organization]]\nid = \"alpha\"\ndepartments = [\"dept-a\"]\n\
+             [[organization]]\nid = \"beta\"\ndepartments = [\"dept-b\"]\n",
+        );
+        for (organization, space, principal, post, version, not_after) in members {
+            text.push_str(&format!(
+                "[[membership]]\norganization = \"{organization}\"\nspace = \"{space}\"\nprincipal = \"{principal}\"\npost = \"{post}\"\nnot_before = 0\n"
+            ));
+            if let Some(until) = not_after {
+                text.push_str(&format!("not_after = {until}\n"));
+            }
+            text.push_str(&format!("policy_version = {version}\n"));
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// 双组织标准成员表：alice/carol 是 alpha 在 proj-a 的 QA，dave 是 PM，erin 是开发；
+    /// bob 是 beta 在 proj-b 的 QA（同名岗位跨项目），frank 是 beta 的普通成员
+    fn standard_members() -> Vec<MemberSpec<'static>> {
+        vec![
+            ("alpha", "proj-a", "alice", "qa", 1, None),
+            ("alpha", "proj-a", "carol", "qa", 1, None),
+            ("alpha", "proj-a", "dave", "pm", 1, None),
+            ("alpha", "proj-a", "erin", "dev", 1, None),
+            ("beta", "proj-b", "bob", "qa", 1, None),
+            ("beta", "proj-b", "frank", "user", 1, None),
+        ]
+    }
+
+    struct GovEnv {
+        dir: PathBuf,
+        svc: FactoryService<MockRuntimeClient, MockExec>,
+        ws: String,
+        actors_path: PathBuf,
+        tokens_path: PathBuf,
+        memberships_path: PathBuf,
+    }
+
+    /// 05.3 文件化治理环境：actors/tokens/memberships 都落文件（每请求重载的路径）
+    fn governed_env(name: &str) -> GovEnv {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-gov-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("workspaces").join("wf");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut svc = mk_svc(&dir);
+        for (id, kind, parent) in [
+            ("dept-a", SpaceKind::Department, None),
+            ("proj-a", SpaceKind::Project, Some("dept-a")),
+            ("dept-b", SpaceKind::Department, None),
+            ("proj-b", SpaceKind::Project, Some("dept-b")),
+        ] {
+            let mut sp = sample_space(id);
+            sp.kind = kind;
+            sp.parent_id = parent.map(String::from);
+            // 走 WAL 的 SpaceCreate（而非直接改内存表），重启重放时空间目录才在
+            assert!(matches!(
+                svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sp)),
+                FactoryResponse::Ok
+            ));
+        }
+        let actors_path = dir.join("actors.toml");
+        std::fs::write(&actors_path, GOV_ACTORS_TOML).unwrap();
+        let tokens_path = dir.join("tokens.toml");
+        let mut tokens = TokenStore::empty();
+        for (token, actor, role) in [
+            ("alice-token", "alice", ActorRole::Architect),
+            ("bob-token", "bob", ActorRole::Architect),
+            ("carol-token", "carol", ActorRole::Architect),
+            ("gina-token", "gina", ActorRole::EndUser),
+        ] {
+            tokens.insert(token, actor.into(), role).unwrap();
+        }
+        tokens.save(&tokens_path).unwrap();
+        let memberships_path = dir.join("memberships.toml");
+        write_memberships_file(&memberships_path, &standard_members());
+        let svc = svc
+            .with_auth(&actors_path, Some(&tokens_path))
+            .unwrap()
+            .with_memberships(&memberships_path)
+            .unwrap();
+        GovEnv {
+            dir,
+            svc,
+            ws: ws.to_string_lossy().into_owned(),
+            actors_path,
+            tokens_path,
+            memberships_path,
+        }
+    }
+
+    /// 在同一状态目录上重启（WAL 重放 + 各目录重新加载）
+    fn restart_governed(env: &GovEnv) -> FactoryService<MockRuntimeClient, MockExec> {
+        mk_svc(&env.dir)
+            .with_auth(&env.actors_path, Some(&env.tokens_path))
+            .unwrap()
+            .with_memberships(&env.memberships_path)
+            .unwrap()
+    }
+
+    /// 拒绝类 `revoked` 审计（reason 带归档标签 revoked）
+    fn revoked_audits(svc: &FactoryService<MockRuntimeClient, MockExec>) -> Vec<&GovernanceAudit> {
+        svc.audits
+            .iter()
+            .filter(|a| !a.allowed && a.reason.contains(AUDIT_LABEL_REVOKED))
+            .collect()
+    }
+
+    fn audits_of(svc: &mut FactoryService<MockRuntimeClient, MockExec>, caller: UdsCaller) -> Vec<GovernanceAudit> {
+        match svc.handle_uds(caller, FactoryRequest::AuditList) {
+            FactoryResponse::Audits(v) => v,
+            other => panic!("预期 Audits，得到 {other:?}"),
+        }
+    }
+
+    fn efficiency_of(svc: &mut FactoryService<MockRuntimeClient, MockExec>, caller: UdsCaller) -> EfficiencySnapshot {
+        match svc.handle_uds(caller, FactoryRequest::EfficiencyReport) {
+            FactoryResponse::Efficiency(s) => s,
+            other => panic!("预期 Efficiency，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn independent_qa_countersign_is_ledgered_audited_and_queryable() {
+        let mut env = governed_env("countersign");
+        scoped_to_gate(&mut env.svc, 1001, "wf-a", &env.ws);
+        assert!(env.svc.countersigns.entries().is_empty(), "会签前台账为空");
+
+        // carol 是 proj-a 在岗 QA（非提交人 alice）：独立会签成功并登记台账
+        let approved = env.svc.handle_uds(
+            scoped_caller(1003),
+            FactoryRequest::WorkflowApproveGate { id: "wf-a".into() },
+        );
+        assert!(
+            matches!(&approved, FactoryResponse::Workflow(w) if matches!(w.status, WorkItemStatus::Running { .. })),
+            "{approved:?}"
+        );
+        let entries = env.svc.countersigns.entries().to_vec();
+        assert_eq!(entries.len(), 1, "一次独立会签记一条台账");
+        let record = &entries[0];
+        assert_eq!(
+            (
+                record.principal.as_str(),
+                record.post.as_str(),
+                record.space_id.as_str(),
+                record.object.as_str()
+            ),
+            ("carol", "qa", "proj-a", "wf-a")
+        );
+        assert!(record.ts_ms > 0, "会签时间必须记录");
+
+        // 归档标签 independent-qa 落在审计 reason 里，并已落盘可被按标签检索
+        let audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| a.allowed && a.reason.contains(AUDIT_LABEL_INDEPENDENT_QA))
+            .expect("会签成功须有 independent-qa 审计");
+        assert_eq!((audit.actor.as_str(), audit.target.as_str()), ("carol", "gate:wf-a"));
+        let log = std::fs::read_to_string(env.dir.join("audit.jsonl")).unwrap();
+        assert!(log.contains(AUDIT_LABEL_INDEPENDENT_QA), "{log}");
+
+        // 查询：Admin 全量；非 Admin 按可见域过滤（beta 的 bob 看不到 alpha 的会签）
+        let all = match env.svc.handle_uds(UdsCaller::root(None), FactoryRequest::CountersignList) {
+            FactoryResponse::Countersigns(v) => v,
+            other => panic!("预期 Countersigns，得到 {other:?}"),
+        };
+        assert_eq!(all, entries);
+        let carol_view = match env.svc.handle_uds(scoped_caller(1003), FactoryRequest::CountersignList) {
+            FactoryResponse::Countersigns(v) => v,
+            other => panic!("预期 Countersigns，得到 {other:?}"),
+        };
+        assert_eq!(carol_view.len(), 1, "本组织可见域内的会签可见");
+        let bob_view = match env.svc.handle_uds(scoped_caller(1002), FactoryRequest::CountersignList) {
+            FactoryResponse::Countersigns(v) => v,
+            other => panic!("预期 Countersigns，得到 {other:?}"),
+        };
+        assert!(bob_view.is_empty(), "外组织的会签不可见");
+
+        // WAL-first 持久化：重启重放后台账仍在
+        let restarted = restart_governed(&env);
+        assert_eq!(restarted.countersigns.entries(), entries.as_slice());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn gate_rejections_carry_self_or_foreign_and_other_qa_spellings_fail_closed() {
+        let mut env = governed_env("labels");
+        scoped_to_gate(&mut env.svc, 1001, "wf-a", &env.ws);
+
+        // 提交人自签被拒 + self-or-foreign 归档标签，不登记会签
+        let self_sign = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::WorkflowApproveGate { id: "wf-a".into() },
+        );
+        assert!(
+            matches!(&self_sign, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM
+                    && message.contains("独立签署")
+                    && message.contains(AUDIT_LABEL_SELF_OR_FOREIGN)),
+            "{self_sign:?}"
+        );
+        let audit = env.svc.audits.last().unwrap();
+        assert!(!audit.allowed);
+        assert_eq!((audit.actor.as_str(), audit.target.as_str()), ("alice", "gate:wf-a"));
+        assert!(audit.reason.contains(AUDIT_LABEL_SELF_OR_FOREIGN), "{}", audit.reason);
+
+        // 非 QA 岗位（dave 是 pm）不能替别人会签
+        let foreign = env.svc.handle_uds(
+            scoped_caller(1004),
+            FactoryRequest::WorkflowApproveGate { id: "wf-a".into() },
+        );
+        assert!(
+            matches!(&foreign, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains(AUDIT_LABEL_SELF_OR_FOREIGN)),
+            "{foreign:?}"
+        );
+        assert!(env.svc.countersigns.entries().is_empty(), "被拒的签署不得登记会签");
+
+        // 同名岗位跨项目（bob 是 beta 的 QA）：跨项目读取与审批均被拒并留审计
+        let cross_read = env.svc.handle_uds(scoped_caller(1002), FactoryRequest::WorkflowGet { id: "wf-a".into() });
+        assert!(
+            matches!(&cross_read, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM
+                    && message.contains("成员拦截")
+                    && message.contains(AUDIT_LABEL_SELF_OR_FOREIGN)),
+            "{cross_read:?}"
+        );
+        let audit = env.svc.audits.last().unwrap();
+        assert!(!audit.allowed);
+        assert_eq!((audit.actor.as_str(), audit.target.as_str()), ("bob", "workflow:wf-a"));
+        assert!(audit.reason.contains(AUDIT_LABEL_SELF_OR_FOREIGN), "{}", audit.reason);
+        let cross_approve = env.svc.handle_uds(
+            scoped_caller(1002),
+            FactoryRequest::WorkflowApproveGate { id: "wf-a".into() },
+        );
+        assert!(
+            matches!(&cross_approve, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{cross_approve:?}"
+        );
+        let audit = env.svc.audits.last().unwrap();
+        assert_eq!((audit.actor.as_str(), audit.target.as_str()), ("bob", "gate:wf-a"));
+        assert!(audit.reason.contains(AUDIT_LABEL_SELF_OR_FOREIGN), "{}", audit.reason);
+
+        // 非精确 "qa" 拼写（qa-lead）不认定为 QA 岗位：fail-close，且岗位变化撤销旧 qa 岗位
+        let renamed: Vec<MemberSpec> = standard_members()
+            .into_iter()
+            .map(|(o, s, p, post, v, until)| (o, s, p, if p == "carol" { "qa-lead" } else { post }, v, until))
+            .collect();
+        write_memberships_file(&env.memberships_path, &renamed);
+        let spelling = env.svc.handle_uds(
+            scoped_caller(1003),
+            FactoryRequest::WorkflowApproveGate { id: "wf-a".into() },
+        );
+        assert!(
+            matches!(&spelling, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("独立签署")),
+            "{spelling:?}"
+        );
+        assert!(
+            revoked_audits(&env.svc).iter().any(|a| a.actor == "carol"),
+            "qa→qa-lead 的岗位变化须留 revoked 审计"
+        );
+        assert!(env.svc.countersigns.entries().is_empty());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn legacy_workflow_with_empty_author_fails_closed_for_non_admin_gate() {
+        let mut env = governed_env("legacy");
+        let item = WorkItem {
+            id: "wf-legacy".into(),
+            space_id: "proj-a".into(),
+            title: "legacy".into(),
+            description: "存量工单".into(),
+            workspace: env.ws.clone(),
+            line: "main".into(),
+            current_stage: Stage::ArchDesign,
+            status: WorkItemStatus::AwaitingApproval { aid: 77, gate_reason: "待审".into() },
+            author: String::new(),
+            created_at_ms: 0,
+            completed_at_ms: None,
+            artifacts: BTreeMap::new(),
+            history: vec![],
+            last_exit: None,
+        };
+        env.svc.workflows.create(item).unwrap();
+
+        // carol 是 proj-a 在岗 QA，但空提交人的 legacy 工单 may_sign 恒假：非 Admin 一律 fail-close
+        let resp = env.svc.handle_uds(
+            scoped_caller(1003),
+            FactoryRequest::WorkflowApproveGate { id: "wf-legacy".into() },
+        );
+        assert!(
+            matches!(&resp, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("独立签署")),
+            "{resp:?}"
+        );
+        let audit = env.svc.audits.last().unwrap();
+        assert!(!audit.allowed);
+        assert!(audit.reason.contains(AUDIT_LABEL_SELF_OR_FOREIGN));
+        assert!(env.svc.countersigns.entries().is_empty());
+        assert!(
+            matches!(env.svc.workflows.get("wf-legacy").unwrap().status, WorkItemStatus::AwaitingApproval { .. }),
+            "被拒的会签不得改动工单状态"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn membership_revocation_denies_next_request_and_revokes_before_restore() {
+        let mut env = governed_env("revoke");
+        scoped_create(&mut env.svc, 1001, "wf-a", "proj-a", &env.ws);
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowGet { id: "wf-a".into() }),
+            FactoryResponse::Workflow(_)
+        ));
+
+        // 岗位变化（成员关系删除）：下次请求被拒 + revoked 审计 + 撤销水位推进
+        let without_alice: Vec<MemberSpec> =
+            standard_members().into_iter().filter(|m| m.2 != "alice").collect();
+        write_memberships_file(&env.memberships_path, &without_alice);
+        let denied = env.svc.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowGet { id: "wf-a".into() });
+        assert!(
+            matches!(&denied, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM
+                    && message.contains("成员拦截")
+                    && message.contains(AUDIT_LABEL_SELF_OR_FOREIGN)),
+            "{denied:?}"
+        );
+        let audit = revoked_audits(&env.svc)
+            .into_iter()
+            .find(|a| a.actor == "alice")
+            .expect("撤销须留 revoked 审计");
+        assert_eq!(audit.target, "membership:alpha:proj-a:qa");
+        assert!(audit.reason.contains("岗位变化撤销"), "{}", audit.reason);
+        let key = RevocationKey {
+            organization: "alpha".into(),
+            space: "proj-a".into(),
+            principal: "alice".into(),
+            post: "qa".into(),
+        };
+        assert_eq!(env.svc.revocations.revoked_through(&key), 1, "水位推进到被撤记录的策略版本");
+
+        // 恢复备份：同版本（≤ 水位）的成员关系记录不生效（撤销优先），并留 revoked 审计
+        write_memberships_file(&env.memberships_path, &standard_members());
+        let restored = env.svc.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowGet { id: "wf-a".into() });
+        assert!(matches!(&restored, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{restored:?}");
+        assert!(
+            revoked_audits(&env.svc)
+                .iter()
+                .any(|a| a.actor == "alice" && a.reason.contains("不高于撤销水位")),
+            "恢复的低版本记录须留 revoked 审计"
+        );
+        assert!(
+            env.svc.memberships.records().iter().all(|r| r.principal != "alice"),
+            "被撤销记录不得生效"
+        );
+
+        // 任期提前终止同样是撤销；新策略版本的重新授予则生效（撤销不封死再授权）
+        let reworked: Vec<MemberSpec> = standard_members()
+            .into_iter()
+            .map(|(o, s, p, post, v, until)| match p {
+                "dave" => (o, s, p, post, v, Some(1)),
+                "alice" => (o, s, p, post, 2, until),
+                _ => (o, s, p, post, v, until),
+            })
+            .collect();
+        write_memberships_file(&env.memberships_path, &reworked);
+        let dave = env.svc.handle_uds(scoped_caller(1004), FactoryRequest::WorkflowGet { id: "wf-a".into() });
+        assert!(matches!(&dave, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{dave:?}");
+        let dave_key = RevocationKey {
+            organization: "alpha".into(),
+            space: "proj-a".into(),
+            principal: "dave".into(),
+            post: "pm".into(),
+        };
+        assert_eq!(env.svc.revocations.revoked_through(&dave_key), 1, "提前终止任期推进水位");
+        assert!(
+            matches!(
+                env.svc.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowGet { id: "wf-a".into() }),
+                FactoryResponse::Workflow(_)
+            ),
+            "策略版本 2 高于水位 1，重新授予应生效"
+        );
+
+        // 撤销水位经 WAL 持久化：重启重放后仍在
+        let restarted = restart_governed(&env);
+        assert_eq!(restarted.revocations.revoked_through(&key), 1);
+        assert_eq!(restarted.revocations.revoked_through(&dave_key), 1);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn restart_replay_filters_backup_restored_memberships_against_the_watermark() {
+        let mut env = governed_env("replay");
+        scoped_create(&mut env.svc, 1001, "wf-a", "proj-a", &env.ws);
+        let without_alice: Vec<MemberSpec> =
+            standard_members().into_iter().filter(|m| m.2 != "alice").collect();
+        write_memberships_file(&env.memberships_path, &without_alice);
+        let denied = env.svc.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowGet { id: "wf-a".into() });
+        assert!(matches!(&denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{denied:?}");
+
+        // 备份把含 alice 的旧成员表恢复回来，再重启（WAL 重放撤销水位 + TOML 重载）
+        write_memberships_file(&env.memberships_path, &standard_members());
+        let mut restarted = restart_governed(&env);
+        assert!(
+            restarted.memberships.records().iter().all(|r| r.principal != "alice"),
+            "恢复的低版本记录在启动重放时不得生效"
+        );
+        assert!(
+            restarted.audits.iter().any(|a| !a.allowed
+                && a.actor == "alice"
+                && a.reason.contains(AUDIT_LABEL_REVOKED)
+                && a.reason.contains("不高于撤销水位")),
+            "启动加载须留 revoked 审计"
+        );
+        // 重启后同一主体的请求仍被拒
+        let after = restarted.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowGet { id: "wf-a".into() });
+        assert!(matches!(&after, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{after:?}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn deregistered_identity_sessions_are_rejected_with_revoked_audit() {
+        let mut env = governed_env("dereg");
+        assert!(
+            matches!(env.svc.handle_uds(scoped_caller(1003), FactoryRequest::SpaceList), FactoryResponse::Spaces(_)),
+            "注销前 carol 可访问"
+        );
+        assert!(
+            matches!(
+                env.svc.handle_http(Some("Bearer carol-token"), FactoryRequest::SpaceList),
+                Ok(FactoryResponse::Spaces(_))
+            ),
+            "注销前令牌可访问"
+        );
+
+        // 账号禁用/删除：Actors 表移除 uid 1003 → 原 UDS 身份下次请求被拒 + revoked 审计
+        let without_carol: String = GOV_ACTORS_TOML
+            .split("[[actor]]")
+            .filter(|block| !block.trim().is_empty() && !block.contains("uid = 1003"))
+            .map(|block| format!("[[actor]]{block}"))
+            .collect();
+        std::fs::write(&env.actors_path, without_carol).unwrap();
+        let denied = env.svc.handle_uds(scoped_caller(1003), FactoryRequest::SpaceList);
+        assert!(
+            matches!(&denied, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("未登记的 uid=1003")),
+            "{denied:?}"
+        );
+        assert!(
+            revoked_audits(&env.svc)
+                .iter()
+                .any(|a| a.actor == "carol" && a.target == "actor:carol"),
+            "身份源注销须留 revoked 审计"
+        );
+
+        // 令牌删除：tokens 表移除 carol-token → 已持有的 Bearer 令牌下次请求被拒 + revoked 审计
+        let mut reduced = TokenStore::empty();
+        for (token, actor, role) in [
+            ("alice-token", "alice", ActorRole::Architect),
+            ("bob-token", "bob", ActorRole::Architect),
+            ("gina-token", "gina", ActorRole::EndUser),
+        ] {
+            reduced.insert(token, actor.into(), role).unwrap();
+        }
+        reduced.save(&env.tokens_path).unwrap();
+        assert!(
+            env.svc.handle_http(Some("Bearer carol-token"), FactoryRequest::SpaceList).is_err(),
+            "已注销令牌必须被拒"
+        );
+        assert!(
+            revoked_audits(&env.svc)
+                .iter()
+                .any(|a| a.actor == "carol" && a.target.starts_with("token:")),
+            "令牌删除须留 revoked 审计"
+        );
+        // 仍有效的令牌继续可用
+        assert!(matches!(
+            env.svc.handle_http(Some("Bearer alice-token"), FactoryRequest::SpaceList),
+            Ok(FactoryResponse::Spaces(_))
+        ));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn unavailable_directories_fail_closed_and_never_renew_expired_terms() {
+        let mut env = governed_env("broken");
+        assert!(matches!(
+            env.svc.handle_uds(
+                scoped_caller(1001),
+                FactoryRequest::SpaceEffectiveQuota { space_id: "proj-a".into() }
+            ),
+            FactoryResponse::EffectiveQuota(_)
+        ));
+
+        // 成员关系表损坏：拒绝放行（不停机、不放宽），错误显式带路径与原因
+        std::fs::write(&env.memberships_path, "[[membership]\n").unwrap();
+        let broken = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::SpaceEffectiveQuota { space_id: "proj-a".into() },
+        );
+        assert!(
+            matches!(&broken, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM
+                    && message.contains("成员关系目录不可用")
+                    && message.contains("fail-closed")
+                    && message.contains("memberships.toml")),
+            "{broken:?}"
+        );
+        assert!(!env.svc.is_halted(), "目录不可用是拒绝放行，不是落盘失败停机");
+        // 同一故障对所有调用方一致（Admin 也拒绝放行）
+        assert!(matches!(
+            env.svc.handle_uds(
+                UdsCaller::root(None),
+                FactoryRequest::SpaceEffectiveQuota { space_id: "proj-a".into() }
+            ),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        // 可被组写入同样拒绝加载
+        write_memberships_file(&env.memberships_path, &standard_members());
+        std::fs::set_permissions(&env.memberships_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(matches!(
+            env.svc.handle_uds(
+                scoped_caller(1001),
+                FactoryRequest::SpaceEffectiveQuota { space_id: "proj-a".into() }
+            ),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        std::fs::set_permissions(&env.memberships_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 过期任期不因目录不可用而续期：到期即失效，目录坏了也不放宽
+        let expired: Vec<MemberSpec> = standard_members()
+            .into_iter()
+            .map(|(o, s, p, post, v, until)| if p == "alice" { (o, s, p, post, v, Some(1)) } else { (o, s, p, post, v, until) })
+            .collect();
+        write_memberships_file(&env.memberships_path, &expired);
+        let term_denied = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::SpaceEffectiveQuota { space_id: "proj-a".into() },
+        );
+        assert!(matches!(&term_denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{term_denied:?}");
+        std::fs::set_permissions(&env.memberships_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let still_denied = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::SpaceEffectiveQuota { space_id: "proj-a".into() },
+        );
+        assert!(matches!(&still_denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{still_denied:?}");
+        std::fs::set_permissions(&env.memberships_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 身份源损坏：UDS 拒绝放行（带路径），恢复后可继续
+        std::fs::write(&env.actors_path, "[[actor]\nuid = 1\n").unwrap();
+        let actors_broken = env.svc.handle_uds(scoped_caller(1003), FactoryRequest::SpaceList);
+        assert!(
+            matches!(&actors_broken, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM
+                    && message.contains("身份源不可用")
+                    && message.contains("fail-closed")
+                    && message.contains("actors.toml")),
+            "{actors_broken:?}"
+        );
+        std::fs::write(&env.actors_path, GOV_ACTORS_TOML).unwrap();
+
+        // 令牌源损坏（权限不是 0600）：HTTP 认证 fail-closed 拒绝，恢复后可继续
+        std::fs::set_permissions(&env.tokens_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = env
+            .svc
+            .handle_http(Some("Bearer carol-token"), FactoryRequest::SpaceList)
+            .expect_err("令牌源不可用必须拒绝认证");
+        assert!(
+            err.contains("令牌身份源不可用") && err.contains("fail-closed") && err.contains("tokens.toml"),
+            "{err}"
+        );
+        std::fs::set_permissions(&env.tokens_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            env.svc.handle_http(Some("Bearer carol-token"), FactoryRequest::SpaceList),
+            Ok(FactoryResponse::Spaces(_))
+        ));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn audit_list_and_efficiency_report_narrow_to_the_visible_domain() {
+        let mut env = governed_env("filter");
+        let ledger = env.dir.join("ledger.json");
+        std::fs::write(&ledger, r#"{"accounts":{},"space_tokens":{"proj-a":100,"proj-b":200,"dept-b":7}}"#).unwrap();
+        env.svc.gateway_ledger_path = ledger;
+
+        // 两个组织各一份工单、运行工单与资产
+        let _ = scoped_create(&mut env.svc, 0, "wf-a", "proj-a", &env.ws);
+        let _ = scoped_create(&mut env.svc, 0, "wf-b", "proj-b", &env.ws);
+        for (id, space) in [("t-a", "proj-a"), ("t-b", "proj-b")] {
+            assert!(matches!(
+                env.svc.handle_uds(
+                    UdsCaller::root(None),
+                    FactoryRequest::TicketOpen {
+                        id: id.into(),
+                        space_id: space.into(),
+                        reporter: "customer".into(),
+                        reporter_party: TicketParty::EndUser,
+                        title: "t".into(),
+                        detail: "d".into(),
+                    }
+                ),
+                FactoryResponse::Ticket(_)
+            ));
+        }
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), FactoryRequest::AssetRegister(scoped_asset("comp-a", "proj-a"))),
+            FactoryResponse::Asset(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetRegister(scoped_asset("comp-b", "proj-b"))),
+            FactoryResponse::Asset(_)
+        ));
+
+        // AuditList：Admin 全量；非 Admin 只限自己作为行为人或可见域内对象的条目
+        let alice_audits = audits_of(&mut env.svc, scoped_caller(1001));
+        assert!(
+            alice_audits.iter().any(|a| a.target == "ticket:t-a"),
+            "可见域内的对象审计应可见"
+        );
+        assert!(
+            alice_audits
+                .iter()
+                .all(|a| a.target != "ticket:t-b" && a.target != "workflow:wf-b"),
+            "外组织条目不得外泄"
+        );
+        assert!(
+            alice_audits.iter().all(|a| a.actor == "alice" || a.target != "metrics"),
+            "解析不出可见域的通用条目只对行为人本人可见"
+        );
+        let root_audits = audits_of(&mut env.svc, UdsCaller::root(None));
+        assert!(root_audits.iter().any(|a| a.target == "ticket:t-b"), "Admin 看到全量");
+        let bob_audits = audits_of(&mut env.svc, scoped_caller(1002));
+        assert!(bob_audits.iter().any(|a| a.target == "ticket:t-b"));
+        assert!(bob_audits.iter().all(|a| a.target != "ticket:t-a"));
+
+        // EfficiencyReport 聚合同步收窄：空间/工单/资产/运行工单/token 账本同一可见域
+        let alice_ef = efficiency_of(&mut env.svc, scoped_caller(1001));
+        assert_eq!(
+            (alice_ef.total_spaces, alice_ef.total_workflows, alice_ef.open_tickets, alice_ef.total_assets),
+            (1, 1, 1, 1),
+            "{alice_ef:?}"
+        );
+        assert_eq!(alice_ef.tokens_by_space.len(), 1);
+        assert_eq!(alice_ef.tokens_by_space.get("proj-a"), Some(&100));
+        let bob_ef = efficiency_of(&mut env.svc, scoped_caller(1002));
+        assert_eq!(
+            (bob_ef.total_spaces, bob_ef.total_workflows, bob_ef.open_tickets, bob_ef.total_assets),
+            (1, 1, 1, 1),
+            "{bob_ef:?}"
+        );
+        assert_eq!(bob_ef.tokens_by_space.get("proj-b"), Some(&200));
+        assert!(!bob_ef.tokens_by_space.contains_key("proj-a"), "外组织账本不得进聚合");
+        let root_ef = efficiency_of(&mut env.svc, UdsCaller::root(None));
+        assert_eq!(
+            (root_ef.total_spaces, root_ef.total_workflows, root_ef.open_tickets, root_ef.total_assets),
+            (4, 2, 2, 2),
+            "{root_ef:?}"
+        );
+        assert_eq!(root_ef.tokens_by_space.len(), 3);
+
+        // EndUser 的 MetricsRead 可达性保留，但全部读路径按可见域过滤（无成员关系即空集）
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1007), FactoryRequest::SpaceList),
+            FactoryResponse::Spaces(v) if v.is_empty()
+        ));
+        let gina_ef = efficiency_of(&mut env.svc, scoped_caller(1007));
+        assert_eq!(
+            (gina_ef.total_spaces, gina_ef.total_workflows, gina_ef.open_tickets, gina_ef.total_assets),
+            (0, 0, 0, 0)
+        );
+        assert!(gina_ef.tokens_by_space.is_empty());
+        let gina_audits = audits_of(&mut env.svc, scoped_caller(1007));
+        assert!(
+            gina_audits.iter().all(|a| a.actor == "gina"),
+            "无可见域的 EndUser 只看到自己的审计"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn ticket_open_keeps_membership_requirement_for_non_admin_callers() {
+        let mut env = governed_env("ticketopen");
+        let open = |svc: &mut FactoryService<MockRuntimeClient, MockExec>, uid: u32, id: &str, space: &str| {
+            svc.handle_uds(
+                scoped_caller(uid),
+                FactoryRequest::TicketOpen {
+                    id: id.into(),
+                    space_id: space.into(),
+                    reporter: "customer".into(),
+                    reporter_party: TicketParty::EndUser,
+                    title: "t".into(),
+                    detail: "d".into(),
+                },
+            )
+        };
+
+        // 无成员关系的 EndUser（gina）在外部报障路径同样被成员层拒绝并留审计
+        let denied = open(&mut env.svc, 1007, "t-g", "proj-a");
+        assert!(
+            matches!(&denied, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM
+                    && message.contains("成员拦截")
+                    && message.contains(AUDIT_LABEL_SELF_OR_FOREIGN)),
+            "{denied:?}"
+        );
+        let audit = env.svc.audits.last().unwrap();
+        assert!(!audit.allowed);
+        assert_eq!((audit.actor.as_str(), audit.target.as_str()), ("gina", "space:proj-a"));
+
+        // 成员关系只在本组织生效：frank 可报 beta 的障，报 alpha 的障被拒
+        assert!(matches!(open(&mut env.svc, 1006, "t-b", "proj-b"), FactoryResponse::Ticket(_)));
+        assert!(matches!(
+            open(&mut env.svc, 1006, "t-a", "proj-a"),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

@@ -304,8 +304,18 @@ where
                     }
                     ("GET", "/metrics") => {
                         let mut g = svc.lock().unwrap();
-                        let text = match g.authenticate_http(authorization.as_deref()) {
-                            Ok(_) => Some(g.efficiency_snapshot().render_prometheus()),
+                        let text: Result<String, String> = match g.authenticate_http(authorization.as_deref()) {
+                            // 05.3 绩效指标与 EfficiencyReport 同一数据源、同一可见域口径
+                            Ok((actor, role)) => match g.scoped_efficiency(&actor, role) {
+                                Ok(snapshot) => Ok(snapshot.render_prometheus()),
+                                Err(msg) => {
+                                    let body = serde_json::json!({ "error": msg }).to_string();
+                                    drop(g);
+                                    write_http(&mut s, "400 Bad Request", "application/json", &body);
+                                    exit_if_halted(&svc);
+                                    return;
+                                }
+                            },
                             Err(msg) => {
                                 let halted = g.is_halted();
                                 let body = serde_json::json!({ "error": msg }).to_string();
@@ -320,7 +330,7 @@ where
                             }
                         };
                         drop(g);
-                        if let Some(text) = text {
+                        if let Ok(text) = text {
                             write_http(&mut s, "200 OK", "text/plain; version=0.0.4; charset=utf-8", &text);
                         }
                         exit_if_halted(&svc);
@@ -669,6 +679,7 @@ where
 
                 let req: Result<FactoryRequest, String> = match (method.as_str(), path.as_str()) {
                     ("GET", "/api/v1/efficiency") => Ok(FactoryRequest::EfficiencyReport),
+                    ("GET", "/api/v1/countersigns") => Ok(FactoryRequest::CountersignList),
                     ("GET", "/api/v1/spaces") => Ok(FactoryRequest::SpaceList),
                     ("POST", "/api/v1/spaces") => {
                         serde_json::from_str::<Space>(&body)

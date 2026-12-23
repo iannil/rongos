@@ -4,6 +4,8 @@
 
 use crate::assets::{AssetCatalog, AssetRecord};
 use crate::budget::BudgetStore;
+use crate::countersign::{CountersignLedger, CountersignRecord};
+use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::space::{Space, SpaceKind, SpaceStore};
 use crate::tickets::{Ticket, TicketStore};
 use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
@@ -65,6 +67,12 @@ pub struct FactoryStateSnapshot {
     /// 产生本快照的那次压缩的 ID；旧快照没有这个字段。
     #[serde(default)]
     pub compaction_id: Option<String>,
+    /// 05.3 岗位会签台账；旧快照没有这个字段。
+    #[serde(default)]
+    pub countersigns: CountersignLedger,
+    /// 05.3 撤销水位（只增不减）；旧快照没有这个字段。
+    #[serde(default)]
+    pub revocations: RevocationWatermark,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -101,6 +109,16 @@ pub enum FactoryWalOp {
     ToolGrant { aid: Aid, slots: Vec<String>, workspace: PathBuf },
     /// 撤销 aid 的全部工具授权
     ToolRevoke { aid: Aid },
+    /// 05.3 会签台账追加一条岗位会签记录
+    CountersignAppend(CountersignRecord),
+    /// 05.3 撤销水位推进（只增不减；低版本重放不得回退水位）
+    RevocationAdvance {
+        organization: String,
+        space: String,
+        principal: String,
+        post: String,
+        revoked_through: u64,
+    },
 }
 
 impl FactoryStateSnapshot {
@@ -181,6 +199,28 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::ToolRevoke { aid } => {
                 self.tool_grants.remove(aid);
+            }
+            FactoryWalOp::CountersignAppend(record) => {
+                self.countersigns.append(record.clone())?;
+            }
+            FactoryWalOp::RevocationAdvance {
+                organization,
+                space,
+                principal,
+                post,
+                revoked_through,
+            } => {
+                if *revoked_through == 0 {
+                    return Err("撤销水位必须不小于 1".into());
+                }
+                let key = RevocationKey {
+                    organization: organization.clone(),
+                    space: space.clone(),
+                    principal: principal.clone(),
+                    post: post.clone(),
+                };
+                key.validate()?;
+                self.revocations.advance(&key, *revoked_through);
             }
         }
         Ok(())
@@ -1102,5 +1142,81 @@ mod tests {
         assert!(snap_path.is_file(), "压缩必须写出快照");
         let recovered = FactoryWal::new(snap_path, 32).load().expect("加载应成功");
         assert_eq!(recovered.budgets.pool("dept-a"), Some(50_000));
+    }
+
+    #[test]
+    fn countersign_and_revocation_records_replay_and_validate() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-governance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let record = CountersignRecord {
+            principal: "carol".into(),
+            post: "qa".into(),
+            space_id: "proj-a".into(),
+            object: "wf-a".into(),
+            ts_ms: 10,
+        };
+        let op = FactoryWalOp::CountersignAppend(record.clone());
+        state.apply(&op).unwrap();
+        wal.append(&state, &op).unwrap();
+
+        let advance = |version| FactoryWalOp::RevocationAdvance {
+            organization: "alpha".into(),
+            space: "proj-a".into(),
+            principal: "alice".into(),
+            post: "qa".into(),
+            revoked_through: version,
+        };
+        let high = advance(2);
+        state.apply(&high).unwrap();
+        wal.append(&state, &high).unwrap();
+        // 低版本重放不得回退水位（撤销优先）
+        let low = advance(1);
+        state.apply(&low).unwrap();
+        wal.append(&state, &low).unwrap();
+
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(recovered.countersigns.entries(), &[record]);
+        let key = crate::revocation::RevocationKey {
+            organization: "alpha".into(),
+            space: "proj-a".into(),
+            principal: "alice".into(),
+            post: "qa".into(),
+        };
+        assert_eq!(recovered.revocations.revoked_through(&key), 2, "低版本记录不得回退撤销水位");
+
+        // 被当前校验拒绝的记录不进状态
+        let mut snap = FactoryStateSnapshot::default();
+        assert!(snap.apply(&FactoryWalOp::CountersignAppend(CountersignRecord {
+            principal: "carol".into(),
+            post: "QA".into(),
+            space_id: "proj-a".into(),
+            object: "wf-a".into(),
+            ts_ms: 1,
+        })).is_err(), "非精确 qa 拼写必须被拒");
+        assert!(snap.apply(&advance(0)).is_err());
+        assert!(snap.apply(&FactoryWalOp::RevocationAdvance {
+            organization: "Alpha".into(),
+            space: "proj-a".into(),
+            principal: "alice".into(),
+            post: "qa".into(),
+            revoked_through: 1,
+        }).is_err());
+        assert!(snap.countersigns.entries().is_empty());
+        assert!(snap.revocations.entries().is_empty());
+
+        // 旧快照（没有 countersigns / revocations）必须可读
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        v.as_object_mut().unwrap().remove("countersigns");
+        v.as_object_mut().unwrap().remove("revocations");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
+        assert!(old.countersigns.entries().is_empty());
+        assert!(old.revocations.entries().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

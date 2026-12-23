@@ -2,6 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 05.3 归档标签：会签与撤权审计的检索类别，逐字写入 `GovernanceAudit.reason`
+/// 开头（如 `independent-qa: ...`），证据脚本按字面检索审计 JSONL。
+/// - `independent-qa`：独立 QA 岗位会签成功
+/// - `self-or-foreign`：自签、跨项目或跨主体越权被拒
+/// - `revoked`：岗位变化、身份源注销，或恢复备份低于撤销水位被丢弃
+pub const AUDIT_LABEL_INDEPENDENT_QA: &str = "independent-qa";
+pub const AUDIT_LABEL_SELF_OR_FOREIGN: &str = "self-or-foreign";
+pub const AUDIT_LABEL_REVOKED: &str = "revoked";
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorRole {
@@ -29,6 +38,8 @@ pub enum Action {
     TicketEscalate,
     TicketResolve,
     MetricsRead,
+    /// 成员关系与身份源治理（撤权、注销；仅 Admin）
+    MembershipManage,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -71,6 +82,9 @@ pub fn authorize(role: ActorRole, action: Action) -> Result<(), String> {
                 | Action::TicketResolve
                 | Action::MetricsRead
         ),
+        // 05.3 保留 EndUser 的 MetricsRead 可达性：全部只读目录（空间/工单/资产/审计/绩效）
+        // 统一经 MetricsRead，并在派发层按成员可见域过滤（无成员关系即空集），写动作各自受
+        // RBAC 约束；收紧动作级可达性会连带剥夺工单提交方的只读目录能力，故保留并在过滤层收口。
         ActorRole::EndUser => matches!(action, Action::TicketOpen | Action::MetricsRead),
     };
     if ok {
@@ -96,5 +110,7 @@ mod tests {
         assert!(authorize(ActorRole::EndUser, Action::WorkflowCreate).is_err());
         assert!(authorize(ActorRole::Admin, Action::TokenManage).is_ok());
         assert!(authorize(ActorRole::Developer, Action::TokenManage).is_err());
+        assert!(authorize(ActorRole::Admin, Action::MembershipManage).is_ok());
+        assert!(authorize(ActorRole::Architect, Action::MembershipManage).is_err());
     }
 }
