@@ -3784,9 +3784,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         } else {
             Vec::new()
         };
-        let digest = report_digest(
-            specialist, organization, set_id, rev, attempt, summary, failure, &findings,
-        );
+        let digest = report_digest(specialist, organization, set_id, rev, attempt, summary, failure);
         let target = format!(
             "req-report:{organization}@{set_id}:{rev}:{}:{attempt}",
             specialist.as_label()

@@ -1767,7 +1767,7 @@ mod tests {
     fn requirement_records_replay_and_are_validated_on_the_wal_path() {
         use crate::requirements::{
             build_requirement_set, detect_findings, import_digest, report_digest, ImportAdmission,
-            ItemPlan, ReportRecord, ReportState, RequirementStore,
+            ItemPlan, ReportRecord, ReportState,
         };
         let dir = std::env::temp_dir().join(format!("rongos-fwal-req-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1818,7 +1818,7 @@ mod tests {
         let findings = detect_findings(&record.items);
         assert!(findings.is_empty(), "该条目集无重复/冲突: {findings:?}");
         let gov_digest = report_digest(
-            crate::compliance::ReqSpecialist::Governance, "alpha", "req-a", 1, 1, "治理通过", None, &findings,
+            crate::compliance::ReqSpecialist::Governance, "alpha", "req-a", 1, 1, "治理通过", None,
         );
         let gov = FactoryWalOp::RequirementReportSubmit {
             organization: "alpha".into(),
@@ -1859,7 +1859,7 @@ mod tests {
             record: ReportRecord {
                 attempt: 2,
                 digest: report_digest(
-                    crate::compliance::ReqSpecialist::Governance, "alpha", "req-a", 1, 2, "治理复审通过", None, &findings,
+                    crate::compliance::ReqSpecialist::Governance, "alpha", "req-a", 1, 2, "治理复审通过", None,
                 ),
                 aid: 15,
                 summary: "治理复审通过".into(),
@@ -1877,7 +1877,7 @@ mod tests {
             record: ReportRecord {
                 attempt: 1,
                 digest: report_digest(
-                    crate::compliance::ReqSpecialist::Doc, "alpha", "req-a", 1, 1, "上游超时", Some("模型供给超时"), &[],
+                    crate::compliance::ReqSpecialist::Doc, "alpha", "req-a", 1, 1, "上游超时", Some("模型供给超时"),
                 ),
                 aid: 12,
                 summary: "上游超时".into(),

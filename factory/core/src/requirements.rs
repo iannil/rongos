@@ -51,7 +51,9 @@ pub const MAX_ITEMS_PER_SET: usize = 512;
 pub const MAX_ACCEPTANCE_PER_ITEM: usize = 32;
 /// 报告摘要的字节上限（同 07.2 `MAX_EVENT_PAYLOAD_BYTES` 的量级）
 pub const MAX_REPORT_SUMMARY_BYTES: usize = 2048;
-/// 摘要串（digest）的字节上限
+/// 摘要串（digest）的字节上限——防呆护栏：本模块摘要恒为 SHA-256 小写十六进制
+/// （64 字节），任何合法输入都到不了上限；上限只拦“摘要不是 `digest_hex` 产物”的
+/// 内部错误，不得再承担“编码超长输入”的职责（那是输入上限自己的事）。
 pub const MAX_DIGEST_BYTES: usize = 8 * 1024;
 
 /// 条目在导入原文中的字节区间（锚点）：`&source_text[start..end]` 即条目原文片段。
@@ -435,8 +437,22 @@ fn has_forbid(acceptance: &[String]) -> bool {
     acceptance.iter().any(|a| has_word(a, &FORBID_WORDS))
 }
 
-/// 规范化导入业务输入并编码为摘要（排除导入时间与导入人——重投回放的成立前提）。
-/// 序列化失败（纯字符串与整数字段，理论上不可达）得到空摘要，由导入校验拒绝。
+/// 摘要编码：规范化输入的规范 JSON 再取 SHA-256 小写十六进制（64 字节定长，
+/// 编码口径同 `rongos-model::sha256_bytes`）。定长是关键——导入原文上限 64KB、
+/// 验收条目文本无逐条字节上限、治理发现按条目对数增长，任何把这些内容原样嵌进
+/// 摘要的编码都会让 `MAX_DIGEST_BYTES` 与输入上限互相矛盾（要么贴上限的合法
+/// 输入被“摘要超长”拒绝，要么重复密集集的治理报告永远无法提交）。哈希后摘要
+/// 恒为 64 字节，与所有输入上限自洽；`apply_once` 只做逐字节相等比较，语义不变。
+fn digest_hex(normalized: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(normalized.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+/// 规范化导入业务输入并编码为摘要（排除导入时间与导入人——重投回放的成立前提；
+/// 原文与条目元数据经 SHA-256 定长编码，摘要长度与输入规模无关）。序列化失败
+/// （纯字符串与整数字段，理论上不可达）得到空摘要，由导入校验拒绝。
 pub fn import_digest(
     organization: &str,
     space_id: &str,
@@ -458,7 +474,7 @@ pub fn import_digest(
         source_text: &'a str,
         items: &'a [ItemPlan],
     }
-    serde_json::to_string(&Normalized {
+    digest_hex(&serde_json::to_string(&Normalized {
         organization,
         space_id,
         set_id,
@@ -468,11 +484,14 @@ pub fn import_digest(
         source_text,
         items,
     })
-    .unwrap_or_default()
+    .unwrap_or_default())
 }
 
 /// 规范化报告业务输入并编码为摘要（排除传输重试时间与运行 aid——同槽重投携带相同
-/// 输入得到相同摘要，回放才成立）。
+/// 输入得到相同摘要，回放才成立）。**不含治理发现**：发现是服务端对条目集的确定性
+/// 推导，而（组织 + 需求集 + rev）已在摘要里钉死条目集，发现随输入集确定，进摘要
+/// 只会重复身份并把摘要顶过上限（重复密集集恰好是 3.02 要检出的场景）。发现本身
+/// 随 `ReportRecord.findings` 持久化，可追溯不依赖摘要。
 pub fn report_digest(
     specialist: ReqSpecialist,
     organization: &str,
@@ -481,7 +500,6 @@ pub fn report_digest(
     attempt: u32,
     summary: &str,
     failure: Option<&str>,
-    findings: &[GovernanceFinding],
 ) -> String {
     #[derive(Serialize)]
     struct Normalized<'a> {
@@ -492,9 +510,8 @@ pub fn report_digest(
         attempt: u32,
         summary: &'a str,
         failure: Option<&'a str>,
-        findings: &'a [GovernanceFinding],
     }
-    serde_json::to_string(&Normalized {
+    digest_hex(&serde_json::to_string(&Normalized {
         specialist,
         organization,
         set_id,
@@ -502,9 +519,8 @@ pub fn report_digest(
         attempt,
         summary,
         failure,
-        findings,
     })
-    .unwrap_or_default()
+    .unwrap_or_default())
 }
 
 /// 从原始输入构造需求集记录：确定性拆分 + 元数据对齐 + 三报告槽初始化 + 全量校验。
@@ -1157,7 +1173,7 @@ mod tests {
         let mut store = RequirementStore::default();
         store.import(record("set-a", 1, "1. 甲\n2. 乙", "src-1", 1, "alice")).unwrap();
         // 新键：写入
-        let d1 = report_digest(ReqSpecialist::Governance, "alpha", "set-a", 1, 1, "治理通过", None, &[]);
+        let d1 = report_digest(ReqSpecialist::Governance, "alpha", "set-a", 1, 1, "治理通过", None);
         assert_eq!(store.admit_report("alpha", "set-a", 1, ReqSpecialist::Governance, 1, &d1).unwrap(), ReportAdmission::Fresh);
         let rec1 = ReportRecord { attempt: 1, digest: d1.clone(), aid: 11, summary: "治理通过".into(), failure: None, findings: Vec::new() };
         store.record_report("alpha", "set-a", 1, ReqSpecialist::Governance, rec1.clone()).unwrap();
@@ -1165,7 +1181,7 @@ mod tests {
         assert_eq!(store.admit_report("alpha", "set-a", 1, ReqSpecialist::Governance, 1, &d1).unwrap(),
             ReportAdmission::Replay { report: rec1.clone() });
         // 同槽异文：冲突
-        let d2 = report_digest(ReqSpecialist::Governance, "alpha", "set-a", 1, 1, "治理改口", None, &[]);
+        let d2 = report_digest(ReqSpecialist::Governance, "alpha", "set-a", 1, 1, "治理改口", None);
         assert_eq!(store.admit_report("alpha", "set-a", 1, ReqSpecialist::Governance, 1, &d2).unwrap(),
             ReportAdmission::Conflict { saved_digest: d1.clone() });
         // 已提交后不经驳回换尝试号：拒绝
@@ -1173,7 +1189,7 @@ mod tests {
         // 重放记录不得再落槽（daemon 不写重放记录，防御性拒绝）
         assert!(store.record_report("alpha", "set-a", 1, ReqSpecialist::Governance, rec1).is_err());
         // 另一专家互不影响：Doc 的尝试号 1 仍是新键
-        let dd = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "文档就绪", None, &[]);
+        let dd = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "文档就绪", None);
         assert_eq!(store.admit_report("alpha", "set-a", 1, ReqSpecialist::Doc, 1, &dd).unwrap(), ReportAdmission::Fresh);
         // 需求集不存在 / 尝试号不匹配：显式失败
         assert!(store.admit_report("alpha", "nope", 1, ReqSpecialist::Doc, 1, &dd).is_err());
@@ -1184,7 +1200,7 @@ mod tests {
     fn failure_states_are_recorded_and_redone_with_a_higher_attempt() {
         let mut store = RequirementStore::default();
         store.import(record("set-a", 1, "1. 甲\n2. 乙", "src-1", 1, "alice")).unwrap();
-        let df = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "上游超时", Some("模型供给超时"), &[]);
+        let df = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "上游超时", Some("模型供给超时"));
         assert_eq!(store.admit_report("alpha", "set-a", 1, ReqSpecialist::Doc, 1, &df).unwrap(), ReportAdmission::Fresh);
         store.record_report("alpha", "set-a", 1, ReqSpecialist::Doc, ReportRecord {
             attempt: 1, digest: df.clone(), aid: 12, summary: "上游超时".into(),
@@ -1196,13 +1212,13 @@ mod tests {
         assert_eq!(slot.next_attempt, 2, "失败后下一次尝试号递增");
         assert_eq!(store.admit_report("alpha", "set-a", 1, ReqSpecialist::Doc, 1, &df).unwrap(),
             ReportAdmission::Replay { report: ReportRecord { attempt: 1, digest: df.clone(), aid: 12, summary: "上游超时".into(), failure: Some("模型供给超时".into()), findings: Vec::new() } });
-        let other = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "换了摘要", None, &[]);
+        let other = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "换了摘要", None);
         assert!(matches!(store.admit_report("alpha", "set-a", 1, ReqSpecialist::Doc, 1, &other).unwrap(),
             ReportAdmission::Conflict { .. }));
         // 失败记录不可驳回（直接以更高尝试号重做）
         assert!(store.reject_report("alpha", "set-a", 1, ReqSpecialist::Doc, "carol", "驳回失败记录", 1).is_err());
         // 更高尝试号重做：无需驳回，直接新键
-        let d2 = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 2, "文档就绪", None, &[]);
+        let d2 = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 2, "文档就绪", None);
         assert_eq!(store.admit_report("alpha", "set-a", 1, ReqSpecialist::Doc, 2, &d2).unwrap(), ReportAdmission::Fresh);
         store.record_report("alpha", "set-a", 1, ReqSpecialist::Doc, ReportRecord {
             attempt: 2, digest: d2, aid: 14, summary: "文档就绪".into(), failure: None, findings: Vec::new(),
@@ -1217,7 +1233,7 @@ mod tests {
         store.import(record("set-a", 1, "1. 甲\n2. 乙", "src-1", 1, "alice")).unwrap();
         store.confirm_item("alpha", "set-a", 1, "set-a-0001", "alice", 100).unwrap();
         for (idx, sp) in SPECIALIST_ORDER.iter().enumerate() {
-            let d = report_digest(*sp, "alpha", "set-a", 1, 1, &format!("报告-{idx}"), None, &[]);
+            let d = report_digest(*sp, "alpha", "set-a", 1, 1, &format!("报告-{idx}"), None);
             store.record_report("alpha", "set-a", 1, *sp, ReportRecord {
                 attempt: 1, digest: d, aid: 10 + idx as Aid, summary: format!("报告-{idx}"),
                 failure: None, findings: Vec::new(),
@@ -1239,7 +1255,7 @@ mod tests {
         // 重复驳回（槽已 Pending）：拒绝
         assert!(store.reject_report("alpha", "set-a", 1, ReqSpecialist::Doc, "carol", "再驳", 1000).is_err());
         // Doc 以尝试号 2 重做成功
-        let d2 = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 2, "文档复审", None, &[]);
+        let d2 = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 2, "文档复审", None);
         store.record_report("alpha", "set-a", 1, ReqSpecialist::Doc, ReportRecord {
             attempt: 2, digest: d2, aid: 20, summary: "文档复审".into(), failure: None, findings: Vec::new(),
         }).unwrap();
@@ -1265,11 +1281,74 @@ mod tests {
         assert_ne!(a, import_digest("alpha", "proj-a", "set-a", 1, "src-1", "p3#7", "1. 甲",
             &[ItemPlan { owner: "erin".into(), ..Default::default() }]));
         // 报告摘要：专家/尝试号/摘要/失败参与，运行 aid 不参与（重放成立前提）
-        let r1 = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "s", None, &[]);
-        assert_eq!(r1, report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "s", None, &[]));
-        assert_ne!(r1, report_digest(ReqSpecialist::Planner, "alpha", "set-a", 1, 1, "s", None, &[]));
-        assert_ne!(r1, report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 2, "s", None, &[]));
-        assert_ne!(r1, report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "t", None, &[]));
-        assert_ne!(r1, report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "s", Some("f"), &[]));
+        let r1 = report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "s", None);
+        assert_eq!(r1, report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "s", None));
+        assert_ne!(r1, report_digest(ReqSpecialist::Planner, "alpha", "set-a", 1, 1, "s", None));
+        assert_ne!(r1, report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 2, "s", None));
+        assert_ne!(r1, report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "t", None));
+        assert_ne!(r1, report_digest(ReqSpecialist::Doc, "alpha", "set-a", 1, 1, "s", Some("f")));
+    }
+
+    /// I-1 回归 A：贴近公告上限的原文（~61KB < 64KB，每条 < 8KB）必须能导入——
+    /// 摘要长度不得让 64KB 的原文上限变成实际 ~8KB。
+    #[test]
+    fn full_size_source_text_imports_within_the_advertised_caps() {
+        let unit = "离线推理成功率不低于 95% 的约束与验收"; // 53 字节
+        let mut text = String::new();
+        for n in 1..=8u32 {
+            text.push_str(&format!("{n}. {} \n", unit.repeat(145)));
+        }
+        assert!(text.len() > 60 * 1024 && text.len() < MAX_REQUIREMENT_TEXT_BYTES, "{}", text.len());
+        let record = build_requirement_set(
+            "alpha", "proj-a", "set-big", 1, "src-1", "p1#1", &text,
+            &vec![ItemPlan::default(); 8], "alice", 1,
+        )
+        .expect("贴近公告上限的原文必须可导入");
+        assert_eq!(record.items.len(), 8);
+        assert!(!record.import_digest.is_empty());
+        assert!(
+            record.import_digest.len() <= MAX_DIGEST_BYTES,
+            "导入摘要必须与输入上限自洽: {}",
+            record.import_digest.len()
+        );
+        RequirementStore::default().import(record).unwrap();
+    }
+
+    /// I-1 回归 B：重复密集条目集（3.02 的目标场景）的治理报告必须可提交——
+    /// 服务端推导的发现列表不得把报告摘要顶过上限，堵死 06.2 的三报告闸门。
+    #[test]
+    fn duplicate_heavy_findings_do_not_block_the_governance_report() {
+        let mut text = String::new();
+        let mut items = Vec::new();
+        for n in 1..=12u32 {
+            text.push_str(&format!("{n}. 第 {n} 条原始约束\n"));
+            items.push(ItemPlan {
+                acceptance: vec!["断网冷启成功率不低于 95%".into()],
+                ..Default::default()
+            });
+        }
+        let record = build_requirement_set(
+            "alpha", "proj-a", "set-dup", 1, "src-1", "p1#1", &text, &items, "alice", 1,
+        )
+        .unwrap();
+        let findings = detect_findings(&record.items);
+        assert!(findings.len() >= 66, "12 条同验收至少 66 对重复: {}", findings.len());
+        assert!(findings.iter().all(|f| f.confidence == 100 && !f.needs_manual));
+        let digest = report_digest(ReqSpecialist::Governance, "alpha", "set-dup", 1, 1, "重复集治理报告", None);
+        assert!(digest.len() <= MAX_DIGEST_BYTES, "报告摘要必须受上限保护: {}", digest.len());
+        let mut store = RequirementStore::default();
+        store.import(record).unwrap();
+        store
+            .record_report("alpha", "set-dup", 1, ReqSpecialist::Governance, ReportRecord {
+                attempt: 1,
+                digest,
+                aid: 7,
+                summary: "重复集治理报告".into(),
+                failure: None,
+                findings,
+            })
+            .expect("重复密集集的治理报告必须可提交（含显式失败记录的路径）");
+        assert!(matches!(&store.get("alpha", "set-dup", 1).unwrap().reports[0].state,
+            ReportState::Recorded(r) if r.findings.len() >= 66));
     }
 }
