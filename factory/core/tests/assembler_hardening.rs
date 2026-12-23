@@ -34,6 +34,7 @@ fn record(id: &str, rel_path: &str) -> AssetRecord {
         version: "1.0.0".into(),
         rel_path: rel_path.into(),
         source_line: "component".into(),
+        space_id: String::new(),
         shared_verified: false,
         tags: vec![],
     }

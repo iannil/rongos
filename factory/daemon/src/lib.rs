@@ -21,6 +21,7 @@ use factory_core::roles::{profile_for, RoleKind, RoleProfile, Stage};
 use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
 use factory_core::budget::{self, BudgetStatus, BudgetStore};
 use factory_core::membership::MembershipStore;
+use factory_core::review_scope::may_sign;
 use factory_core::space::{cap_quota, Space, SpaceKind, SpaceStore};
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
 use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp, ToolGrantRecord};
@@ -234,6 +235,18 @@ pub enum FactoryRequest {
 
 fn default_true() -> bool {
     true
+}
+
+/// 05.2 独立质保签署认定的 QA 类岗位（05.1 六键成员关系里的 post；
+/// 岗位到职责的细则以评审后的专项规格为准，05.3 会签登记接入前先按字面 "qa" 认定）
+const QA_POST: &str = "qa";
+
+/// 成员关系任期的当前时刻（epoch 秒，与 `membership::Term` 的口径一致）
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// 组装错误到控制面错误码的映射：构件资产不存在是 ESRCH，其余是 EINVAL
@@ -1059,6 +1072,26 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 return Deferred::Immediate(FactoryResponse::Err { code: abi::EPERM, message: msg });
             }
+            // 05.2 空间强制（服务派发层单点，HTTP/UDS/Portal 共用）：角色层放行后，
+            // 再校验对象存在性与成员可见性；门禁审批另做独立签署强制。
+            // 拒绝沿用同一条 GovernanceAudit 审计路径，reason 说明缺哪层。
+            if let Some((code, message, scope_target)) =
+                self.enforce_request_scope(actor, role, &request)
+            {
+                if code == abi::EPERM {
+                    if let Err(e) = self.record_audit(GovernanceAudit {
+                        actor: actor.into(),
+                        actor_role: Some(role),
+                        action,
+                        target: scope_target,
+                        allowed: false,
+                        reason: message.clone(),
+                    }) {
+                        return Deferred::Immediate(FactoryResponse::Err { code: abi::EIO, message: e });
+                    }
+                }
+                return Deferred::Immediate(FactoryResponse::Err { code, message });
+            }
             if let Err(e) = self.record_audit(GovernanceAudit {
                 actor: actor.into(),
                 actor_role: Some(role),
@@ -1080,6 +1113,193 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }),
             other => Deferred::Immediate(self.dispatch_inner(other, actor, role)),
         }
+    }
+
+    /// 05.2 请求路径空间强制：对带空间目标的请求做三重校验中的成员与对象两层
+    /// （角色层已由 `required_action` + `authorize` 完成）。返回 `Some((code, message, target))`
+    /// 表示拒绝：对象缺失是 `ESRCH`，成员/签署不满足是 `EPERM`，目录漂移显式 `EINVAL`；
+    /// `target` 是带对象标识的审计目标（供成员/签署层拒绝落审计，比 `required_action`
+    /// 的通用读目标更具体）。Admin（root 是系统管理员而非成员关系主体）不受成员层约束；
+    /// 未挂组织的空间树不在多组织隔离模型内，沿用既有 RBAC。
+    fn enforce_request_scope(
+        &self,
+        actor: &str,
+        role: ActorRole,
+        req: &FactoryRequest,
+    ) -> Option<(u16, String, String)> {
+        if role == ActorRole::Admin {
+            return None;
+        }
+        let now = now_secs();
+        match req {
+            // 直接点名空间的读写：空间即对象
+            FactoryRequest::SpaceEffectiveQuota { space_id }
+            | FactoryRequest::SpaceBudget { space_id, .. }
+            | FactoryRequest::DispatchTask { space_id, .. }
+            | FactoryRequest::WorkflowCreate { space_id, .. }
+            | FactoryRequest::TicketOpen { space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("space:{space_id}"))),
+            // 工单（五态）：先反查工单，再反查其空间
+            FactoryRequest::WorkflowGet { id }
+            | FactoryRequest::WorkflowAdvance { id, .. }
+            | FactoryRequest::WorkflowPauseForGate { id, .. }
+            | FactoryRequest::WorkflowRejectGate { id, .. }
+            | FactoryRequest::WorkflowRetryStage { id } => {
+                let Some(w) = self.workflows.get(id) else {
+                    return Some((abi::ESRCH, format!("工单不存在: {id}"), format!("workflow:{id}")));
+                };
+                self.scope_check_space(actor, &w.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("workflow:{id}")))
+            }
+            // 门禁审批：成员校验之后再做独立签署强制（9.01）
+            FactoryRequest::WorkflowApproveGate { id } => {
+                let Some(w) = self.workflows.get(id) else {
+                    return Some((abi::ESRCH, format!("工单不存在: {id}"), format!("gate:{id}")));
+                };
+                let denial = self
+                    .scope_check_space(actor, &w.space_id, now)
+                    .err()
+                    .or_else(|| {
+                        self.scope_check_independent_signoff(actor, &w.space_id, &w.author, now)
+                            .err()
+                    });
+                denial.map(|(code, message)| (code, message, format!("gate:{id}")))
+            }
+            // 运行工单：先反查工单，再反查其空间
+            FactoryRequest::TicketTriage { id, .. }
+            | FactoryRequest::TicketResolve { id, .. }
+            | FactoryRequest::TicketClose { id }
+            | FactoryRequest::TicketEscalateToWorkflow { ticket_id: id, .. } => {
+                let Some(t) = self.tickets.tickets.get(id) else {
+                    return Some((abi::ESRCH, format!("运行工单不存在: {id}"), format!("ticket:{id}")));
+                };
+                self.scope_check_space(actor, &t.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("ticket:{id}")))
+            }
+            // 资产：space_id 为空的存量资产不参与成员校验
+            FactoryRequest::AssetRegister(asset) => {
+                if asset.space_id.is_empty() {
+                    return None;
+                }
+                self.scope_check_space(actor, &asset.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("asset:{}", asset.id)))
+            }
+            FactoryRequest::AssetPromote { id } => {
+                let Some(a) = self.assets.assets.get(id) else {
+                    return Some((abi::ESRCH, format!("资产不存在: {id}"), format!("asset:{id}")));
+                };
+                if a.space_id.is_empty() {
+                    return None;
+                }
+                self.scope_check_space(actor, &a.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("asset:{id}")))
+            }
+            // 组装：空间不存在时交给既有校验顺序（蓝图校验先行、落盘组装报 ESRCH）；
+            // 空间存在且挂组织才做成员校验
+            FactoryRequest::AssemblyBuildDeployment { plan, .. }
+            | FactoryRequest::AssemblyExecute { plan } => {
+                if self.spaces.get(&plan.space_id).is_none() {
+                    return None;
+                }
+                self.scope_check_space(actor, &plan.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("deploy:{}", plan.app_id)))
+            }
+            _ => None,
+        }
+    }
+
+    /// 成员与对象两层校验。对象所属空间必须存在，且（挂组织时）在调用方
+    /// 由 `visible_spaces` 给出的可见域内；成员关系与空间目录漂移显式失败。
+    fn scope_check_space(&self, actor: &str, space_id: &str, now: u64) -> Result<(), (u16, String)> {
+        if self.spaces.get(space_id).is_none() {
+            return Err((abi::ESRCH, format!("空间不存在: {space_id}")));
+        }
+        let organization = self
+            .memberships
+            .organization_of(&self.spaces, space_id)
+            .map_err(|e| (abi::EINVAL, format!("成员关系表与空间目录漂移: {e}")))?;
+        let Some(organization) = organization else {
+            // 未挂组织的空间树不在多组织隔离模型内
+            return Ok(());
+        };
+        let visible = self
+            .memberships
+            .visible_spaces(&self.spaces, actor, &organization, now)
+            .map_err(|e| (abi::EINVAL, format!("成员关系表与空间目录漂移: {e}")))?;
+        if visible.contains(space_id) {
+            Ok(())
+        } else {
+            Err((
+                abi::EPERM,
+                format!(
+                    "成员拦截: 主体 {actor} 在组织 {organization} 的可见空间不含 {space_id}（对象所属空间不在调用方 visible_spaces 内）"
+                ),
+            ))
+        }
+    }
+
+    /// 独立签署强制（9.01）：门禁审批人须为目标空间当前在岗的 QA 类岗位成员，
+    /// 且不得签署自己提交的制品（`review_scope::may_sign`，qa 列表由 `active_memberships`
+    /// 派生）。只在挂组织的空间树上强制；空提交人（存量工单）按无作者处理，may_sign 恒假。
+    fn scope_check_independent_signoff(
+        &self,
+        actor: &str,
+        space_id: &str,
+        author: &str,
+        now: u64,
+    ) -> Result<(), (u16, String)> {
+        if self
+            .memberships
+            .organization_of(&self.spaces, space_id)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return Ok(());
+        }
+        let qa: Vec<(&str, &str)> = self
+            .memberships
+            .active_memberships(space_id, now)
+            .iter()
+            .filter(|record| record.post == QA_POST)
+            .map(|record| (record.principal.as_str(), space_id))
+            .collect();
+        if may_sign(actor, author, space_id, &qa) {
+            return Ok(());
+        }
+        let detail = if actor == author {
+            format!("提交人 {actor} 不得签署空间 {space_id} 自己提交的制品")
+        } else if !qa.contains(&(actor, space_id)) {
+            format!("主体 {actor} 不是空间 {space_id} 的在岗 QA（岗位 {QA_POST}）")
+        } else {
+            format!("主体 {actor} 不满足独立签署的必要条件（空间 {space_id}）")
+        };
+        Err((abi::EPERM, format!("独立签署拦截(self-or-foreign): {detail}")))
+    }
+
+    /// 目录读的过滤域：Admin 不受限（返回 `None`）；其他主体返回全部组织可见空间的并集。
+    /// 成员关系与空间目录的漂移显式失败，不悄悄缩圈。
+    fn list_scope(&self, actor: &str, role: ActorRole) -> Result<Option<BTreeSet<String>>, String> {
+        if role == ActorRole::Admin {
+            return Ok(None);
+        }
+        let now = now_secs();
+        let mut visible = BTreeSet::new();
+        for organization in self.memberships.organizations() {
+            visible.extend(
+                self.memberships
+                    .visible_spaces(&self.spaces, actor, &organization, now)
+                    .map_err(|e| format!("成员关系表与空间目录漂移: {e}"))?,
+            );
+        }
+        Ok(Some(visible))
     }
 
     /// Tool Proxy 的第一阶段（持锁）：并发上限与七步校验。当场可答的请求在这里落审计。
@@ -1294,9 +1514,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 FactoryResponse::Ok
             }
-            FactoryRequest::SpaceList => {
-                FactoryResponse::Spaces(self.spaces.list().into_iter().cloned().collect())
-            }
+            FactoryRequest::SpaceList => match self.list_scope(actor, role) {
+                Ok(None) => FactoryResponse::Spaces(self.spaces.list().into_iter().cloned().collect()),
+                Ok(Some(visible)) => FactoryResponse::Spaces(
+                    self.spaces
+                        .list()
+                        .into_iter()
+                        .filter(|sp| visible.contains(&sp.id))
+                        .cloned()
+                        .collect(),
+                ),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
             FactoryRequest::SpaceEffectiveQuota { space_id } => {
                 match self.spaces.effective_quota(&space_id) {
                     Ok(q) => FactoryResponse::EffectiveQuota(q),
@@ -1357,10 +1586,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 description,
                 workspace,
                 line,
-            } => self.workflow_create(id, space_id, title, description, workspace, line),
-            FactoryRequest::WorkflowList => {
-                FactoryResponse::Workflows(self.workflows.list().into_iter().cloned().collect())
-            }
+            } => self.workflow_create(id, space_id, title, description, workspace, line, actor),
+            FactoryRequest::WorkflowList => match self.list_scope(actor, role) {
+                Ok(None) => {
+                    FactoryResponse::Workflows(self.workflows.list().into_iter().cloned().collect())
+                }
+                Ok(Some(visible)) => FactoryResponse::Workflows(
+                    self.workflows
+                        .list()
+                        .into_iter()
+                        .filter(|w| visible.contains(&w.space_id))
+                        .cloned()
+                        .collect(),
+                ),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
             FactoryRequest::WorkflowGet { id } => match self.workflows.get(&id) {
                 Some(w) => FactoryResponse::Workflow(w.clone()),
                 None => FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
@@ -1404,13 +1644,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 Err(msg) => FactoryResponse::Err { code: abi::ESRCH, message: msg },
             },
             FactoryRequest::AssetSearch { kind, keyword, verified_only } => {
-                let list = self
-                    .assets
-                    .search(kind, keyword.as_deref(), verified_only)
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                FactoryResponse::Assets(list)
+                let list = match self.list_scope(actor, role) {
+                    Ok(None) => self.assets.search(kind, keyword.as_deref(), verified_only),
+                    Ok(Some(visible)) => self
+                        .assets
+                        .search(kind, keyword.as_deref(), verified_only)
+                        .into_iter()
+                        // 无空间归属的存量资产不进非 Admin 的目录结果
+                        .filter(|a| !a.space_id.is_empty() && visible.contains(&a.space_id))
+                        .collect(),
+                    Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                };
+                FactoryResponse::Assets(list.into_iter().cloned().collect())
             }
 
             FactoryRequest::ToolProxy(_) => FactoryResponse::Err {
@@ -1510,6 +1755,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     detail,
                     workspace,
                     line,
+                    actor,
                 );
                 if let FactoryResponse::Err { .. } = wf_resp {
                     return wf_resp;
@@ -1547,9 +1793,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
-            FactoryRequest::TicketList => {
-                FactoryResponse::Tickets(self.tickets.list().into_iter().cloned().collect())
-            }
+            FactoryRequest::TicketList => match self.list_scope(actor, role) {
+                Ok(None) => FactoryResponse::Tickets(self.tickets.list().into_iter().cloned().collect()),
+                Ok(Some(visible)) => FactoryResponse::Tickets(
+                    self.tickets
+                        .list()
+                        .into_iter()
+                        .filter(|t| visible.contains(&t.space_id))
+                        .cloned()
+                        .collect(),
+                ),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
 
             FactoryRequest::LineLoadPack { kind } => {
                 let plugins = factory_toolbus::lines::plugins_for_line(kind);
@@ -1916,6 +2171,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         description: String,
         workspace: String,
         line: Option<String>,
+        author: &str,
     ) -> FactoryResponse {
         let line_val = line.unwrap_or_else(|| "main".into());
         let prompt = format!("[项目管理态] 需求工单 {id}: {title} — {description}");
@@ -1940,6 +2196,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             line: line_val,
             current_stage: Stage::ProjectMgmt,
             status: WorkItemStatus::Running { aid },
+            author: author.into(),
             created_at_ms: now_ms(),
             completed_at_ms: None,
             artifacts: BTreeMap::new(),
@@ -4120,6 +4377,399 @@ mod tests {
         // 可被组写入的成员关系表让启动失败，不降级
         std::fs::set_permissions(&memberships_path, std::fs::Permissions::from_mode(0o664)).unwrap();
         assert!(svc.with_memberships(&memberships_path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // —— 05.2 请求路径空间强制：双组织同名岗位、列表过滤与独立签署 ——
+
+    /// 05.2 双组织受控环境：alpha(dept-a→proj-a) 与 beta(dept-b→proj-b)。
+    /// alice/carol 是 alpha 在 proj-a 的在岗 QA，dave 是 proj-a 的 PM，erin 是 proj-a 的开发，
+    /// bob 是 beta 在 proj-b 的在岗 QA（与 alice 同名岗位）。返回 (目录, 服务, 工作区路径)。
+    fn scoped_env(name: &str) -> (PathBuf, FactoryService<MockRuntimeClient, MockExec>, String) {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-scope-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("workspaces").join("wf");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut svc = mk_svc(&dir);
+        svc.actors = ActorDirectory::from_entries(vec![
+            (1001, "alice".into(), ActorRole::Architect),
+            (1002, "bob".into(), ActorRole::Architect),
+            (1003, "carol".into(), ActorRole::Architect),
+            (1004, "dave".into(), ActorRole::Architect),
+            (1005, "erin".into(), ActorRole::Developer),
+        ])
+        .unwrap();
+        svc.tokens = TokenStore::from_entries(vec![
+            (sha256_hex(b"alice-token"), "alice".into(), ActorRole::Architect),
+            (sha256_hex(b"bob-token"), "bob".into(), ActorRole::Architect),
+            (sha256_hex(b"erin-token"), "erin".into(), ActorRole::Developer),
+        ])
+        .unwrap();
+        for (id, kind, parent) in [
+            ("dept-a", SpaceKind::Department, None),
+            ("proj-a", SpaceKind::Project, Some("dept-a")),
+            ("dept-b", SpaceKind::Department, None),
+            ("proj-b", SpaceKind::Project, Some("dept-b")),
+        ] {
+            let mut sp = sample_space(id);
+            sp.kind = kind;
+            sp.parent_id = parent.map(String::from);
+            svc.spaces.create(sp).unwrap();
+        }
+        svc.memberships.bind_department(&svc.spaces, "alpha", "dept-a").unwrap();
+        svc.memberships.bind_department(&svc.spaces, "beta", "dept-b").unwrap();
+        for (organization, space, principal, post) in [
+            ("alpha", "proj-a", "alice", "qa"),
+            ("alpha", "proj-a", "carol", "qa"),
+            ("alpha", "proj-a", "dave", "pm"),
+            ("alpha", "proj-a", "erin", "dev"),
+            ("beta", "proj-b", "bob", "qa"),
+        ] {
+            svc.memberships
+                .add_membership(
+                    &svc.spaces,
+                    factory_core::membership::MembershipRecord {
+                        organization: organization.into(),
+                        space: space.into(),
+                        principal: principal.into(),
+                        post: post.into(),
+                        term: factory_core::membership::Term { not_before: 0, not_after: None },
+                        policy_version: 1,
+                    },
+                )
+                .unwrap();
+        }
+        (dir, svc, ws.to_string_lossy().into_owned())
+    }
+
+    fn scoped_caller(uid: u32) -> UdsCaller {
+        UdsCaller { uid, gid: uid, pid: None }
+    }
+
+    /// 以 uid 身份在指定空间创建工单，返回首阶段 Agent 的 aid
+    fn scoped_create(svc: &mut FactoryService<MockRuntimeClient, MockExec>, uid: u32, id: &str, space: &str, ws: &str) -> Aid {
+        match svc.handle_uds(
+            scoped_caller(uid),
+            FactoryRequest::WorkflowCreate {
+                id: id.into(),
+                space_id: space.into(),
+                title: "t".into(),
+                description: "d".into(),
+                workspace: ws.into(),
+                line: None,
+            },
+        ) {
+            FactoryResponse::Workflow(item) => match item.status {
+                WorkItemStatus::Running { aid } => aid,
+                other => panic!("预期 Running，得到 {other:?}"),
+            },
+            other => panic!("WorkflowCreate 失败: {other:?}"),
+        }
+    }
+
+    /// 在 proj-a 创建工单并推进到设计门禁待审（项目管理态 → 架构设计态 → 出口门禁）
+    fn scoped_to_gate(svc: &mut FactoryService<MockRuntimeClient, MockExec>, uid: u32, id: &str, ws: &str) {
+        let advance = |svc: &mut FactoryService<MockRuntimeClient, MockExec>| {
+            svc.handle_uds(scoped_caller(uid), FactoryRequest::WorkflowAdvance { id: id.into(), artifact: None })
+        };
+        let first = scoped_create(svc, uid, id, "proj-a", ws);
+        svc.runtime.exit(first, 0);
+        let second = match advance(svc) {
+            FactoryResponse::Workflow(item) => match item.status {
+                WorkItemStatus::Running { aid } => aid,
+                other => panic!("预期推进到架构设计态，得到 {other:?}"),
+            },
+            other => panic!("推进失败: {other:?}"),
+        };
+        svc.runtime.exit(second, 0);
+        match advance(svc) {
+            FactoryResponse::Workflow(item) => assert!(
+                matches!(item.status, WorkItemStatus::AwaitingApproval { .. }),
+                "预期进入设计门禁，得到 {:?}",
+                item.status
+            ),
+            other => panic!("推进失败: {other:?}"),
+        }
+    }
+
+    fn space_ids(resp: FactoryResponse) -> Vec<String> {
+        match resp {
+            FactoryResponse::Spaces(v) => v.into_iter().map(|s| s.id).collect(),
+            other => panic!("预期 Spaces，得到 {other:?}"),
+        }
+    }
+
+    fn workflow_ids(resp: FactoryResponse) -> Vec<String> {
+        match resp {
+            FactoryResponse::Workflows(v) => v.into_iter().map(|w| w.id).collect(),
+            other => panic!("预期 Workflows，得到 {other:?}"),
+        }
+    }
+
+    fn ticket_ids(resp: FactoryResponse) -> Vec<String> {
+        match resp {
+            FactoryResponse::Tickets(v) => v.into_iter().map(|t| t.id).collect(),
+            other => panic!("预期 Tickets，得到 {other:?}"),
+        }
+    }
+
+    fn scoped_asset(id: &str, space: &str) -> factory_core::assets::AssetRecord {
+        factory_core::assets::AssetRecord {
+            id: id.into(),
+            kind: factory_core::assets::AssetKind::Component,
+            name: id.into(),
+            version: "1.0.0".into(),
+            rel_path: format!("components/{id}"),
+            source_line: "component".into(),
+            shared_verified: false,
+            tags: vec![],
+            space_id: space.into(),
+        }
+    }
+
+    #[test]
+    fn space_lists_and_catalog_reads_filter_to_visible_spaces() {
+        let (dir, mut svc, ws) = scoped_env("list");
+        scoped_create(&mut svc, 0, "wf-a", "proj-a", &ws);
+        scoped_create(&mut svc, 0, "wf-b", "proj-b", &ws);
+        for (id, space) in [("t-a", "proj-a"), ("t-b", "proj-b")] {
+            assert!(matches!(
+                svc.handle_uds(
+                    UdsCaller::root(None),
+                    FactoryRequest::TicketOpen {
+                        id: id.into(),
+                        space_id: space.into(),
+                        reporter: "customer".into(),
+                        reporter_party: TicketParty::EndUser,
+                        title: "t".into(),
+                        detail: "d".into(),
+                    }
+                ),
+                FactoryResponse::Ticket(_))
+            );
+        }
+        assert!(matches!(
+            svc.handle_uds(scoped_caller(1001), FactoryRequest::AssetRegister(scoped_asset("comp-a", "proj-a"))),
+            FactoryResponse::Asset(_)
+        ));
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetRegister(scoped_asset("comp-b", "proj-b"))),
+            FactoryResponse::Asset(_)
+        ));
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetRegister(scoped_asset("comp-legacy", ""))),
+            FactoryResponse::Asset(_)
+        ));
+
+        // alice（QA 锚定 proj-a）只见锚定子树：不见 alpha 的部门根，更不见 beta 的任何空间
+        assert_eq!(
+            space_ids(svc.handle_uds(scoped_caller(1001), FactoryRequest::SpaceList)),
+            vec!["proj-a".to_string()]
+        );
+        // root（系统管理员）不受成员层约束
+        assert_eq!(
+            space_ids(svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceList)),
+            vec!["dept-a".to_string(), "dept-b".to_string(), "proj-a".to_string(), "proj-b".to_string()]
+        );
+        // HTTP 入口走同一条派发路径，结果一致
+        assert_eq!(
+            space_ids(svc.handle_http(Some("Bearer alice-token"), FactoryRequest::SpaceList).unwrap()),
+            vec!["proj-a".to_string()]
+        );
+        // 工单与运行工单目录同样过滤
+        assert_eq!(
+            workflow_ids(svc.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowList)),
+            vec!["wf-a".to_string()]
+        );
+        assert_eq!(
+            ticket_ids(svc.handle_uds(scoped_caller(1001), FactoryRequest::TicketList)),
+            vec!["t-a".to_string()]
+        );
+        // 资产目录：可见空间内的可见，外组织与无空间归属的存量资产不可见
+        let assets = match svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::AssetSearch { kind: None, keyword: None, verified_only: false },
+        ) {
+            FactoryResponse::Assets(v) => v.into_iter().map(|a| a.id).collect::<Vec<_>>(),
+            other => panic!("预期 Assets，得到 {other:?}"),
+        };
+        assert_eq!(assets, vec!["comp-a".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_project_same_post_reads_and_approvals_are_denied_with_audit() {
+        let (dir, mut svc, ws) = scoped_env("cross");
+        scoped_to_gate(&mut svc, 1001, "wf-a", &ws);
+        scoped_create(&mut svc, 1002, "wf-b", "proj-b", &ws);
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::TicketOpen {
+                id: "t-a".into(),
+                space_id: "proj-a".into(),
+                reporter: "customer".into(),
+                reporter_party: TicketParty::EndUser,
+                title: "t".into(),
+                detail: "d".into(),
+            }),
+            FactoryResponse::Ticket(_)
+        ));
+        assert!(matches!(
+            svc.handle_uds(UdsCaller::root(None), FactoryRequest::TicketOpen {
+                id: "t-b".into(),
+                space_id: "proj-b".into(),
+                reporter: "customer".into(),
+                reporter_party: TicketParty::EndUser,
+                title: "t".into(),
+                detail: "d".into(),
+            }),
+            FactoryResponse::Ticket(_)
+        ));
+
+        // bob 是 beta 的在岗 QA（与 alice 同名岗位）：跨项目读 alpha 的工单被拒
+        let denied_read = svc.handle_uds(scoped_caller(1002), FactoryRequest::WorkflowGet { id: "wf-a".into() });
+        assert!(
+            matches!(&denied_read, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截") && message.contains("proj-a")),
+            "{denied_read:?}"
+        );
+        // 成员层拒绝的审计目标必须带对象标识
+        let read_audit = svc.audits.last().expect("跨项目读拒绝也要落审计");
+        assert_eq!(read_audit.target, "workflow:wf-a");
+        assert!(!read_audit.allowed);
+        // 反向：alice 读 beta 的工单同样被拒
+        let denied_back = svc.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowGet { id: "wf-b".into() });
+        assert!(matches!(&denied_back, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{denied_back:?}");
+
+        // 同名岗位跨项目审批也被拒，并有审计
+        let denied_approve = svc.handle_uds(scoped_caller(1002), FactoryRequest::WorkflowApproveGate { id: "wf-a".into() });
+        assert!(
+            matches!(&denied_approve, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{denied_approve:?}"
+        );
+        let last = svc.audits.last().expect("成员层拒绝也要落审计");
+        assert_eq!(last.actor, "bob");
+        assert_eq!(last.actor_role, Some(ActorRole::Architect));
+        assert_eq!(last.target, "gate:wf-a");
+        assert!(!last.allowed);
+        assert!(last.reason.contains("成员拦截"), "{}", last.reason);
+        // 工单状态未动
+        assert!(matches!(
+            svc.workflows.get("wf-a").unwrap().status,
+            WorkItemStatus::AwaitingApproval { .. }
+        ));
+
+        // HTTP 入口对同一请求给出同样的拒绝
+        let http_approve = svc
+            .handle_http(Some("Bearer bob-token"), FactoryRequest::WorkflowApproveGate { id: "wf-a".into() })
+            .unwrap();
+        match (&denied_approve, &http_approve) {
+            (
+                FactoryResponse::Err { code: c1, message: m1 },
+                FactoryResponse::Err { code: c2, message: m2 },
+            ) => {
+                assert_eq!(c1, c2, "HTTP 与 UDS 的拒绝码必须一致");
+                assert_eq!(m1, m2, "HTTP 与 UDS 的拒绝理由必须一致");
+            }
+            other => panic!("两入口都应拒绝: {other:?}"),
+        }
+
+        // 跨项目解决运行工单同样被拒；自己组织内的可以
+        let denied_resolve = svc.handle_uds(
+            scoped_caller(1005),
+            FactoryRequest::TicketResolve { id: "t-b".into(), resolution: "fixed".into() },
+        );
+        assert!(
+            matches!(&denied_resolve, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{denied_resolve:?}"
+        );
+        assert!(matches!(
+            svc.handle_uds(
+                scoped_caller(1005),
+                FactoryRequest::TicketResolve { id: "t-a".into(), resolution: "fixed".into() }
+            ),
+            FactoryResponse::Ticket(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitter_cannot_self_sign_the_independent_qa_gate() {
+        let (dir, mut svc, ws) = scoped_env("sign");
+        scoped_to_gate(&mut svc, 1001, "wf-a", &ws);
+
+        // 提交人 alice 即便兼任 proj-a 的在岗 QA，也不能签自己的制品
+        let self_sign = svc.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowApproveGate { id: "wf-a".into() });
+        assert!(
+            matches!(&self_sign, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM
+                    && message.contains("独立签署")
+                    && message.contains("提交人 alice 不得签署空间 proj-a 自己提交的制品")),
+            "{self_sign:?}"
+        );
+        let last = svc.audits.last().expect("独立签署拒绝也要落审计");
+        assert_eq!(last.actor, "alice");
+        assert_eq!(last.target, "gate:wf-a");
+        assert!(!last.allowed);
+        assert!(last.reason.contains("独立签署"), "{}", last.reason);
+        assert!(matches!(
+            svc.workflows.get("wf-a").unwrap().status,
+            WorkItemStatus::AwaitingApproval { .. }
+        ));
+
+        // 非 QA 岗位（dave 是 proj-a 的 PM）不能替别人完成独立质保签字
+        let foreign = svc.handle_uds(scoped_caller(1004), FactoryRequest::WorkflowApproveGate { id: "wf-a".into() });
+        assert!(
+            matches!(&foreign, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("独立签署") && message.contains("不是空间 proj-a 的在岗 QA")),
+            "{foreign:?}"
+        );
+
+        // 独立 QA（carol，同空间在岗、非提交人）放行
+        let approved = svc.handle_uds(scoped_caller(1003), FactoryRequest::WorkflowApproveGate { id: "wf-a".into() });
+        match &approved {
+            FactoryResponse::Workflow(item) => {
+                assert_eq!(item.current_stage, Stage::DevBuild);
+                assert!(matches!(item.status, WorkItemStatus::Running { .. }), "{:?}", item.status);
+            }
+            other => panic!("独立 QA 应能放行: {other:?}"),
+        }
+
+        // HTTP 入口同样拒绝提交人自签
+        scoped_to_gate(&mut svc, 1001, "wf-a2", &ws);
+        let http_self = svc
+            .handle_http(Some("Bearer alice-token"), FactoryRequest::WorkflowApproveGate { id: "wf-a2".into() })
+            .unwrap();
+        assert!(
+            matches!(&http_self, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("独立签署")),
+            "{http_self:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn membership_drift_fails_explicitly_on_the_request_path() {
+        let (dir, mut svc, ws) = scoped_env("drift");
+        scoped_create(&mut svc, 1001, "wf-a", "proj-a", &ws);
+        // 目录漂移：成员关系锚定的空间被删掉
+        svc.spaces.spaces.remove("proj-a");
+
+        // 目录读显式失败，不悄悄缩圈
+        let listed = svc.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowList);
+        assert!(
+            matches!(&listed, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("成员关系")),
+            "{listed:?}"
+        );
+        // 单项读也显式失败（工单存在，但其空间对象已不存在）
+        let single = svc.handle_uds(scoped_caller(1001), FactoryRequest::WorkflowGet { id: "wf-a".into() });
+        assert!(
+            matches!(&single, FactoryResponse::Err { code, message }
+                if *code == abi::ESRCH && message.contains("空间不存在")),
+            "{single:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

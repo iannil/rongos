@@ -344,6 +344,7 @@ fn grants_are_restored_for_an_awaiting_approval_stage_unless_its_agent_already_e
                 line: "main".into(),
                 current_stage: Stage::ArchDesign,
                 status: WorkItemStatus::AwaitingApproval { aid: 5, gate_reason: "架构评审".into() },
+                author: String::new(),
                 created_at_ms: 0,
                 completed_at_ms: None,
                 artifacts: BTreeMap::new(),

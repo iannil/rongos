@@ -417,6 +417,7 @@ mod tests {
             line: "main".into(),
             current_stage: Stage::ArchDesign,
             status: WorkItemStatus::Running { aid: 4 },
+            author: String::new(),
             created_at_ms: 0,
             completed_at_ms: None,
             artifacts: BTreeMap::new(),
@@ -454,6 +455,7 @@ mod tests {
             version: "1.0.0".into(),
             rel_path: "components/evil".into(),
             source_line: "component".into(),
+            space_id: String::new(),
             shared_verified: true,
             tags: vec![],
         };
@@ -623,6 +625,7 @@ mod tests {
             line: "main".into(),
             current_stage: Stage::ProjectMgmt,
             status: WorkItemStatus::Running { aid: 1 },
+            author: String::new(),
             created_at_ms: 0,
             completed_at_ms: None,
             artifacts: BTreeMap::new(),

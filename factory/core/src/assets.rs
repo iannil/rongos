@@ -28,6 +28,10 @@ pub struct AssetRecord {
     pub rel_path: String,
     /// 来源产线："main"（总厂）或 "embedded" / "component"（分厂）
     pub source_line: String,
+    /// 空间归属（05.2 空间反查）：资产所属空间；空串表示未挂空间的存量资产
+    /// （不参与目录过滤与成员校验）
+    #[serde(default)]
+    pub space_id: String,
     /// 是否已通过总厂「组件集成及共享 + 集成质量验证」晋升为公共资产
     #[serde(default)]
     pub shared_verified: bool,
@@ -50,6 +54,9 @@ impl AssetCatalog {
         }
         if !is_safe_rel_path(&asset.rel_path, 8) {
             return Err(format!("非法共享资产相对路径: {:?}", asset.rel_path));
+        }
+        if !asset.space_id.is_empty() && !is_safe_id(&asset.space_id, 48) {
+            return Err(format!("非法空间 ID: {:?}", asset.space_id));
         }
         if self.assets.contains_key(&asset.id) {
             return Err(format!("资产已存在: {}", asset.id));
@@ -132,6 +139,7 @@ mod tests {
                 version: "0.1.0".into(),
                 rel_path: "../etc".into(),
                 source_line: "embedded".into(),
+                space_id: String::new(),
                 shared_verified: false,
                 tags: vec![],
             })
@@ -144,6 +152,7 @@ mod tests {
             version: "1.0.0".into(),
             rel_path: "components/uart-driver".into(),
             source_line: "embedded".into(),
+            space_id: String::new(),
             shared_verified: false,
             tags: vec!["arm64".into(), "embedded".into()],
         })
@@ -166,6 +175,7 @@ mod tests {
             version: version.into(),
             rel_path: rel_path.into(),
             source_line: "component".into(),
+            space_id: String::new(),
             shared_verified: true,
             tags: vec![],
         };

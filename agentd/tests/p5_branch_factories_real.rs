@@ -134,6 +134,7 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
         version: "1.0.0".into(),
         rel_path: "components/biz-sensor".into(),
         source_line: "component".into(),
+        space_id: String::new(),
         shared_verified: false,
         tags: vec!["edge".into()],
     }));
@@ -144,6 +145,7 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
         version: "1.0.0".into(),
         rel_path: "components/integ-mqtt".into(),
         source_line: "component".into(),
+        space_id: String::new(),
         shared_verified: false,
         tags: vec!["mqtt".into()],
     }));

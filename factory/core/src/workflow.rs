@@ -66,6 +66,10 @@ pub struct WorkItem {
     pub line: String,
     pub current_stage: Stage,
     pub status: WorkItemStatus,
+    /// 提交人（05.2 独立签署）：创建该工单的认证主体；空串表示存量工单（无提交人），
+    /// 独立签署按无作者处理（may_sign 恒假）
+    #[serde(default)]
+    pub author: String,
     /// 当前阶段 Agent 的退出状态
     #[serde(default)]
     pub last_exit: Option<AgentExit>,
@@ -202,6 +206,7 @@ mod tests {
                 line: "main".into(),
                 current_stage: Stage::ProjectMgmt,
                 status: WorkItemStatus::Pending,
+                author: "req-owner".into(),
                 created_at_ms: now_ms(),
                 completed_at_ms: None,
                 artifacts: BTreeMap::new(),

@@ -365,6 +365,7 @@ fn state_grants_audits_and_watchers_survive_sigkill() {
         version: "1.0.0".into(),
         rel_path: "components/comp-a".into(),
         source_line: "component".into(),
+        space_id: String::new(),
         shared_verified: false,
         tags: vec![],
     };

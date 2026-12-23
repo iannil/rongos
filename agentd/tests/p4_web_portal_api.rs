@@ -88,6 +88,7 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
             line: "main".into(),
             current_stage: Stage::OpsMaintain,
             status: WorkItemStatus::Completed,
+            author: String::new(),
             created_at_ms: t0,
             completed_at_ms: Some(t0 + 5000),
             artifacts: BTreeMap::new(),
@@ -116,10 +117,11 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
     let (st_deny, _) = http_call(port, "POST", "/api/v1/spaces", Some("dev-token"), Some(space_json));
     assert_eq!(st_deny, 403, "Developer 越权建空间必须返回 403");
 
-    // Admin 创建空间成功，GET /api/v1/spaces 可查到
+    // Admin 创建空间成功，GET /api/v1/spaces 可查到（05.2 起非 Admin 的目录读
+    // 按成员可见域过滤，无成员关系的 EndUser 查不到，故用 Admin 验证可查）
     let (st_ok, _) = http_call(port, "POST", "/api/v1/spaces", Some("admin-token"), Some(space_json));
     assert_eq!(st_ok, 200);
-    let (st_ls, ls_body) = http_call(port, "GET", "/api/v1/spaces", Some("user-token"), None);
+    let (st_ls, ls_body) = http_call(port, "GET", "/api/v1/spaces", Some("admin-token"), None);
     assert_eq!(st_ls, 200);
     assert!(ls_body.contains("dept-web"));
 

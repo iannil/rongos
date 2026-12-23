@@ -179,6 +179,7 @@ mod tests {
                 version: "1.0.0".into(),
                 rel_path: "components/biz-sensor".into(),
                 source_line: "component".into(),
+                space_id: String::new(),
                 shared_verified: true,
                 tags: vec!["iot".into()],
             }],

@@ -95,6 +95,7 @@ fn asset(id: &str, version: &str, rel_path: &str, shared_verified: bool) -> Asse
         version: version.into(),
         rel_path: rel_path.into(),
         source_line: "component".into(),
+        space_id: String::new(),
         shared_verified,
         tags: vec![],
     }

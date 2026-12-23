@@ -159,6 +159,7 @@ mod tests {
             version: "1.2.0".into(),
             rel_path: "components/biz-telemetry".into(),
             source_line: "component".into(),
+            space_id: String::new(),
             shared_verified: false,
             tags: vec!["biz".into()],
         })
@@ -189,6 +190,7 @@ mod tests {
             version: "1.0.0".into(),
             rel_path: format!("components/{id}"),
             source_line: "component".into(),
+            space_id: String::new(),
             shared_verified: false,
             tags: vec![],
         };
