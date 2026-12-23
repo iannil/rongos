@@ -10,6 +10,7 @@ use std::{
     process::Stdio,
 };
 
+mod crash;
 const SOCKET: &str = "/svc/alpha.sock";
 const CONF: &str = "/root/case-51/config";
 const PIN: &str = "/root/case-51/authority";
@@ -401,6 +402,12 @@ pub(super) fn role(role: &str) {
         return client();
     }
     assert_eq!(unsafe { libc::geteuid() }, 0);
+    if let Some(point) = role.strip_prefix("exercise-") {
+        return crash::exercise(point);
+    }
+    if let Some(point) = role.strip_prefix("crash-") {
+        return crash::owner(point);
+    }
     match role {
         "restart" => run(false),
         "late" => run(true),

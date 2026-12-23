@@ -60,7 +60,8 @@ impl Record {
     fn validate_started(&self, seal: &Seal, grant: &Grant) -> io::Result<()> {
         let c = self.child.as_ref().ok_or_else(invalid)?;
         require(
-            self.format == 3
+            matches!(self.format, 3 | 4)
+                && self.wait_status.is_none()
                 && self.request_wall_ms > self.wall_ms
                 && self.request_boot_ms > self.boot_ms
                 && self.phase == Phase::Started
@@ -228,7 +229,7 @@ impl Evidence {
     }
 }
 
-fn open_log(base: &Path, id: (u64, u64)) -> io::Result<File> {
+pub(super) fn open_log(base: &Path, id: (u64, u64)) -> io::Result<File> {
     let dir = private(base)?;
     let log = File::options()
         .read(true)
@@ -337,6 +338,7 @@ pub(crate) struct Startup {
     pub authority: Option<Authority>,
     pub sweep: bool,
     pub templates: Vec<PathBuf>,
+    pub reconciliation: super::Reconciliation,
 }
 
 pub(crate) fn restore(
@@ -348,13 +350,19 @@ pub(crate) fn restore(
         authority: None,
         sweep: true,
         templates: Vec::new(),
+        reconciliation: Default::default(),
     };
-    let (_catalog_lock, roots) = catalog::load().unwrap_or_else(|_| {
+    let mut inventory = catalog::load().unwrap_or_else(|_| {
         outcome.sweep = false;
-        (None, Vec::new())
+        outcome.reconciliation.pending = 1;
+        None
     });
     let mut matched = false;
-    for root in &roots {
+    let roots = inventory
+        .as_ref()
+        .map(|(_, i)| i.roots.clone())
+        .unwrap_or_default();
+    for root in roots.values() {
         outcome.templates.push(root.cfg.template_dir.clone());
         for (name, seal) in &root.tasks {
             if name != &seal.task.instance_id
@@ -375,34 +383,71 @@ pub(crate) fn restore(
         );
         table.quarantine_recovery();
     }
-    for root in roots {
+    for (key, root) in roots {
         let selected = configured.is_some_and(|(cfg, pin)| {
             pin == root.pin && serde_json::to_vec(cfg).ok() == serde_json::to_vec(&root.cfg).ok()
         });
         matched |= selected;
-        let Ok(auth) = freeze(&root.cfg, &root.pin) else {
+        let stopping = inventory
+            .as_ref()
+            .is_some_and(|(_, i)| i.stopping.is_some());
+        let authority = freeze(&root.cfg, &root.pin).and_then(|auth| {
+            // Resume a stop interrupted between its global fence and the last
+            // individual revocation. This never reopens a listener.
+            if stopping {
+                auth.stop_for_downgrade()?;
+            }
+            Ok(auth)
+        });
+        let Ok(auth) = authority else {
+            outcome.reconciliation.pending += root.tasks.len().max(1);
             continue;
         };
-        if !outcome.sweep || !selected || root.check().is_err() {
+        if !outcome.sweep || root.check().is_err() {
+            outcome.reconciliation.pending += root.tasks.len().max(1);
             continue;
         }
         let Ok(_records) = private(&root.path).and_then(|d| Writer::acquire(d, 0, false)) else {
+            outcome.reconciliation.pending += root.tasks.len().max(1);
             continue;
         };
-        for seal in root.tasks.values() {
-            if conflicts(&seal.task, seal.pid) {
-                continue;
-            }
-            if let Ok(row) = candidate(&root, seal, &auth) {
+        let Some((index, inventory)) = inventory.as_mut() else {
+            continue;
+        };
+        let Ok(counts) = super::reconcile::scan(index, inventory, &key, &conflicts) else {
+            outcome.reconciliation.pending += root.tasks.len().max(1);
+            outcome.authority = None;
+            outcome.sweep = false;
+            table.quarantine_recovery();
+            return outcome;
+        };
+        outcome.reconciliation.terminal += counts.terminal;
+        outcome.reconciliation.pending += counts.pending;
+        if !selected || inventory.stopping.is_some() {
+            continue;
+        }
+        let updated = &inventory.roots[&key];
+        for seal in updated
+            .tasks
+            .values()
+            .filter(|s| s.observed == Some(super::reconcile::Finding::Started))
+        {
+            if let Ok(row) = candidate(updated, seal, &auth) {
                 if table.publish_restored(row).is_err() {
                     return outcome;
                 }
+                outcome.reconciliation.pending -= 1;
+                outcome.reconciliation.active += 1;
             }
         }
         outcome.authority = Some(auth);
     }
     if let Some((cfg, pin)) = configured {
-        if !matched {
+        if !matched
+            && !inventory
+                .as_ref()
+                .is_some_and(|(_, i)| i.stopping.is_some())
+        {
             let auth = freeze(cfg, pin);
             if outcome.sweep {
                 outcome.authority = auth.ok();

@@ -11,6 +11,8 @@ mod freeze_tests;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
+mod stop_tests;
+#[cfg(test)]
 mod tests;
 
 use super::{
@@ -102,6 +104,13 @@ impl Settings {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Downgrade {
+    Stopping,
+    Stopped(u64),
+}
+
 // Only the Store pin binds the grant contents. Epoch deadlines survive agentd
 // restarts and cannot be reset by reconnecting or by moving wall time back.
 #[derive(Serialize, Deserialize)]
@@ -114,6 +123,8 @@ struct History {
     // Omit until the first explicit freeze to preserve the original checksum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frozen_through: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    downgrade: Option<Downgrade>,
 }
 impl History {
     fn frozen(&self, epoch: u64) -> bool {
@@ -207,6 +218,26 @@ impl Locked {
             capacity: cfg.audit_max_bytes,
             history,
         })
+    }
+
+    fn stopped_high(&self) -> io::Result<u64> {
+        let h = &self.history;
+        let Some(Downgrade::Stopped(high)) = h.downgrade else {
+            return Err(invalid());
+        };
+        if !h.deadlines.is_empty()
+            || h.frozen_through.is_some_and(|old| old > high)
+            || Store::revoked_high(
+                self.state.try_clone()?,
+                h.settings.policy()?,
+                self.capacity,
+                h.pin.clone(),
+                h.clock()?.wall,
+            )? != high
+        {
+            return Err(invalid());
+        }
+        Ok(high)
     }
 
     fn current(&self, now: Clock) -> io::Result<Vec<Grant>> {
@@ -309,6 +340,7 @@ impl Authority {
             boot_floor: now.boot,
             deadlines: BTreeMap::new(),
             frozen_through: None,
+            downgrade: None,
         };
         history.publish(&writer)?;
         Ok(Self {
@@ -330,7 +362,17 @@ impl Authority {
         })
     }
 
+    // Every request, publication and issuance (including on old handles) must
+    // check the independent fence under the same lock as final delivery.
     fn lock(&self) -> io::Result<Locked> {
+        let locked = self.management_lock()?;
+        if locked.history.downgrade.is_some() {
+            return Err(invalid());
+        }
+        Ok(locked)
+    }
+
+    fn management_lock(&self) -> io::Result<Locked> {
         let locked = Locked::read(&self.config, &self.path)?;
         if self.settings_digest != digest(&locked.history.settings)? {
             return Err(invalid());
@@ -338,9 +380,39 @@ impl Authority {
         Ok(locked)
     }
 
-    /// Only daemon recovery freezes creation. Opening a management handle does not.
+    /// Publish the one-way fence before even attempting to acquire the Store.
+    /// Keep the authority flock through revocation and confirmation.
+    pub(in crate::scoped) fn stop_for_downgrade(&self) -> io::Result<u64> {
+        let mut locked = self.management_lock()?;
+        if locked.history.downgrade.is_none() {
+            locked.writer.begin_handoff()?;
+            locked.history.downgrade = Some(Downgrade::Stopping);
+            locked.history.publish(&locked.writer)?;
+        }
+        if matches!(locked.history.downgrade, Some(Downgrade::Stopping)) {
+            locked.update(|store, h, now| {
+                let high = store.revoke_all(now.wall)?;
+                if h.frozen_through.is_some_and(|old| old > high) {
+                    return Err(invalid());
+                }
+                h.deadlines.clear();
+                // Confirmation and the post-revocation Pin publish atomically.
+                h.downgrade = Some(Downgrade::Stopped(high));
+                Ok(())
+            })?;
+        }
+        locked.stopped_high()
+    }
+
+    /// Read-only evidence for this authority. Task reconciliation is separate.
+    pub(in crate::scoped) fn stopped_high(&self) -> io::Result<u64> {
+        self.management_lock()?.stopped_high()
+    }
+
+    /// Startup still needs to freeze before reconciliation during a stop.
+    /// This cannot clear the fence or substitute for stopped_high().
     pub(in crate::scoped) fn freeze_for_restart(&self) -> io::Result<u64> {
-        self.lock()?.update(|store, h, now| {
+        self.management_lock()?.update(|store, h, now| {
             let high = store.high(now.wall)?;
             if h.frozen_through.is_some_and(|old| old > high) {
                 return Err(invalid());
@@ -390,6 +462,7 @@ impl Authority {
     }
 
     fn issue_bound(&self, record: GrantRecord, approval: Option<&str>) -> io::Result<u64> {
+        let _admission = super::recovery::admit()?;
         self.lock()?.update(|store, h, now| {
             if h.settings.probe.as_deref() != approval {
                 return Err(invalid());
@@ -420,6 +493,7 @@ impl Authority {
         &self,
         use_grants: impl FnOnce(&File, Vec<Grant>) -> T,
     ) -> io::Result<T> {
+        let _admission = super::recovery::admit()?;
         let locked = self.lock()?;
         let grants = locked.current(locked.history.clock()?)?;
         Ok(use_grants(&locked.socket, grants))
@@ -487,6 +561,7 @@ impl Authority {
             target: target.as_ref(),
             template_id: template.as_deref(),
         };
+        let _admission = super::recovery::admit()?;
         let mut locked = self.lock()?;
         let authorized = locked.update(|store, h, now| {
             let current = store
@@ -714,6 +789,7 @@ impl Probe {
             target: None,
         };
         let start = Clock::read().map_err(storage)?;
+        let _admission = super::recovery::admit().map_err(storage)?;
         let mut locked = self.authority.lock().map_err(storage)?;
         let floor = locked
             .update(|store, h, now| {
@@ -799,6 +875,7 @@ impl Probe {
         peer: &'a ProcessIdentity,
         cred: PeerCred,
     ) -> io::Result<template::Context<'a>> {
+        let _admission = super::recovery::admit()?;
         let locked = self.authority.lock()?;
         let now = locked.history.clock()?;
         if locked.history.frozen(self.grant.epoch)
@@ -919,6 +996,9 @@ impl Probe {
             return Err(invalid());
         }
         journal.save(record)?;
+        // save() updates the catalog itself. Reacquire only after it returns,
+        // then keep this guard through the final release, not just verification.
+        let _admission = Self::wait_for_writer(deadline, super::recovery::admit)?;
         verify(g)?;
         let _state = locked.recheck(&self.authority)?;
         journal.check(record)?;

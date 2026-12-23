@@ -25,6 +25,23 @@ fn budget(floor: [u64; 2], end: [u64; 2], now: [u64; 2]) -> Option<u64> {
     Some(left)
 }
 
+/// Snapshot from one locked pass. A count alone never authorizes a downgrade.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reconciliation {
+    pub(crate) active: usize,
+    pub(crate) pending: usize,
+    pub(crate) terminal: usize,
+    sealed: bool,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Reconciliation {
+    fn permits_downgrade(self) -> bool {
+        self.sealed && self.active == 0 && self.pending == 0
+    }
+}
+
 #[cfg(target_os = "linux")]
 use super::journal::CreateRecord as Record;
 #[cfg(target_os = "linux")]
@@ -32,7 +49,11 @@ mod catalog;
 #[cfg(target_os = "linux")]
 mod live;
 #[cfg(target_os = "linux")]
+mod reconcile;
+#[cfg(target_os = "linux")]
 mod startup;
+#[cfg(target_os = "linux")]
+pub use reconcile::{prepare_downgrade, DowngradeGuard};
 #[cfg(target_os = "linux")]
 pub(crate) use startup::restore;
 #[cfg(target_os = "linux")]
@@ -44,11 +65,27 @@ pub(super) fn visible(_: &super::owned::OwnedTask, _: &super::identity::Grant) -
 #[cfg(target_os = "linux")]
 pub(crate) use catalog::enrolled;
 #[cfg(target_os = "linux")]
-pub(super) use catalog::Registration;
+pub(super) use catalog::{admit, Registration};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn downgrade_requires_complete_inventory_and_no_inflight_records() {
+        let mut counts = Reconciliation::default();
+        assert!(!counts.permits_downgrade());
+        counts.sealed = true;
+        assert!(counts.permits_downgrade());
+        counts.pending = 1;
+        assert!(!counts.permits_downgrade());
+        counts.pending = 0;
+        counts.active = 1;
+        assert!(!counts.permits_downgrade());
+        counts.active = 0;
+        counts.terminal = 12;
+        assert!(counts.permits_downgrade());
+    }
+
     #[test]
     fn recovery_restricts_even_explicit_grants() {
         let g = ["list", "spawn", "wait", "logs"].map(String::from);

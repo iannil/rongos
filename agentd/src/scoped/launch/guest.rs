@@ -75,7 +75,7 @@ fn attempt(
     mkdir("");
     let cfg = Config {
         version: 1,
-        socket_dir: if n == 51 {
+        socket_dir: if n == 51 || n == 52 {
             "/svc".into()
         } else {
             mkdir("socket")
@@ -87,7 +87,7 @@ fn attempt(
         request_timeout_ms: 15000,
         audit_max_bytes: 1048576,
     };
-    if n == 51 {
+    if n == 51 || n == 52 {
         fs::write(root.join("config"), toml::to_string(&cfg).unwrap()).unwrap();
     }
     let pin = mkdir("authority");
@@ -150,7 +150,9 @@ fn attempt(
         request_id: "same-request".into(),
         template_id: "probe".into(),
         workspace_id: "ws".into(),
-        run_ms: if n == 51 {
+        run_ms: if n == 52 && std::env::var("A51_TEST_ROLE").unwrap() != "crash-reaped" {
+            12000
+        } else if n == 51 {
             20000
         } else if n == 1 {
             1800
@@ -181,6 +183,24 @@ fn attempt(
         observe: None,
         on_lookup: None,
     };
+    if n == 52 {
+        // This entire module is test-only. The owning test process must exit
+        // at the armed boundary, never return normally or poll in production.
+        thread::scope(|s| {
+            let (tx, rx) = mpsc::channel::<()>();
+            s.spawn(move || {
+                while matches!(
+                    rx.recv_timeout(Duration::from_millis(2)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    while crate::server::reap_probe_for_test(table) {}
+                }
+            });
+            let result = manager.submit(call, |_| Ok(()));
+            drop(tx);
+            panic!("owner returned before interruption: {result:?}");
+        });
+    }
     if n == 51 {
         manager
             .submit(call, |reply| {
@@ -294,13 +314,29 @@ fn attempt(
                         .state(),
                     TaskState::Running
                 );
-                // Hold a reader past both exit and the old two-second grace period.
-                let rows = view.read().unwrap();
-                thread::sleep(Duration::from_secs(4));
+                // Hold a real duplicate lookup and a query reader across waitpid.
+                // Neither may prevent the original owner committing its receipt.
+                let inspect = || {
+                    let rows = view.read().unwrap();
+                    thread::sleep(Duration::from_secs(4));
+                    assert_eq!(
+                        rows.lookup(task.aid, &task.instance_id).unwrap().state(),
+                        TaskState::Exited
+                    );
+                    let file = Path::new("/root/case-1/records")
+                        .join(&task.instance_id)
+                        .join("journal/state");
+                    let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+                    assert_eq!(saved["phase"], "Exited", "lookup blocked the exit commit");
+                };
                 assert_eq!(
-                    rows.lookup(task.aid, &task.instance_id).unwrap().state(),
-                    TaskState::Exited
+                    retry(Call {
+                        on_lookup: Some(&inspect),
+                        ..call
+                    }),
+                    Ok(first.clone())
                 );
+                println!("A52 concurrent_replay=original receipt_commit=unblocked");
             })
         });
         let result = manager.submit(

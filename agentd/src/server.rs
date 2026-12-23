@@ -121,6 +121,11 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     );
     #[cfg(target_os = "linux")]
     let sweep = recovery.sweep;
+    #[cfg(target_os = "linux")]
+    if recovery.reconciliation.pending > 0 {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "agentd: scoped: {} unresolved transaction(s)", recovery.reconciliation.pending);
+    }
     #[cfg(not(target_os = "linux"))]
     let sweep = true;
     let adopted_deep = table.adopt_suspended(scanned);

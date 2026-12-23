@@ -10,6 +10,7 @@ net, IPC and UTS namespaces and seccomp filters. No USER_NS dependency.
   rustc --edition=2021 --target aarch64-unknown-linux-musl -C relocation-model=static \
       -C strip=symbols agentd/tests/fixtures/scoped_probe.rs -o scoped-probe
   python3 -I agentd/tests/fixtures/scoped_guest.py Image busybox agentd-TEST scoped-probe
+  python3 -I agentd/tests/fixtures/scoped_guest.py --reconcile ready Image busybox agentd-TEST scoped-probe
 """
 import argparse
 import gzip
@@ -63,6 +64,9 @@ def initramfs(args):
     init = INIT.replace(b'/guest-test --ignored', b'A51_TEST_ROLE=restart /guest-test --ignored') if args.recovery else INIT
     if args.expired:
         init = INIT.replace(b'/guest-test --ignored', b'A51_TEST_ROLE=late /guest-test --ignored')
+    if args.reconcile:
+        role = ('A51_TEST_ROLE=exercise-' + args.reconcile).encode()
+        init = INIT.replace(b'/guest-test --ignored', role + b' /guest-test --ignored')
     add('init', stat.S_IFREG | 0o755, init)
     add('TRAILER!!!', 0)
     return gzip.compress(data, compresslevel=1)
@@ -75,6 +79,9 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--expired', action='store_true', help='Restart after the request deadline (A5.1)')
     mode.add_argument('--recovery', action='store_true', help='Restart the server with a live probe (A5.1)')
+    mode.add_argument('--reconcile', choices=('prepared', 'bound', 'launching', 'ready',
+                                               'started', 'reaped', 'damaged', 'replaced', 'orphan'),
+                      help='Interrupt the disposable owner at this A5.2 boundary')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         image = Path(tmp) / 'initramfs.gz'
@@ -91,6 +98,8 @@ def main():
     evidence = 'A51-RECOVERY-PASS' if args.recovery else 'A43-PROBE-PASS'
     if args.expired:
         evidence = 'A51-LATE-PASS'
+    if args.reconcile:
+        evidence = 'A52-PASS case=' + args.reconcile + ' '
     if evidence not in output or 'A43-GUEST-DONE' not in output:
         raise SystemExit('Missing probe or guest completion evidence')
 

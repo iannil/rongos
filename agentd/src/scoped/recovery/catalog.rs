@@ -18,16 +18,18 @@ use std::{
 
 const CATALOG: &str = "/var/lib/rongos/agentd-recovery";
 type Id = (u64, u64);
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Seal {
     pub task: TaskRef,
     pub log: Id,
     pub pid: Option<u32>,
     pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<super::reconcile::Finding>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Root {
     pub cfg: Config,
@@ -37,12 +39,16 @@ pub(super) struct Root {
     pub tasks: BTreeMap<String, Seal>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Inventory {
+pub(super) struct Inventory {
     version: u8,
     identity: Id,
-    roots: BTreeMap<String, Root>,
+    pub roots: BTreeMap<String, Root>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopping: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub revoked: BTreeMap<String, u64>,
 }
 
 fn invalid() -> io::Error {
@@ -74,6 +80,12 @@ impl Inventory {
         let digest = sha256_hex(&serde_json::to_vec(self)?);
         Ok(serde_json::to_vec(&(self, digest))?)
     }
+    pub(super) fn verify(&self, w: &Writer) -> io::Result<()> {
+        if self.identity != w.lock_id()? || self.bytes()? != w.read()? {
+            return Err(invalid());
+        }
+        Ok(())
+    }
     fn decode(bytes: &[u8], identity: Id) -> io::Result<Self> {
         let (value, _): (Self, String) = serde_json::from_slice(bytes)?;
         if value.version != 1
@@ -94,13 +106,15 @@ impl Inventory {
                 version: 1,
                 identity,
                 roots: BTreeMap::new(),
+                stopping: None,
+                revoked: BTreeMap::new(),
             }
         } else {
             Self::decode(&writer.read()?, identity)?
         };
         Ok((writer, inventory))
     }
-    fn save(&self, w: &Writer) -> io::Result<()> {
+    pub(super) fn save(&self, w: &Writer) -> io::Result<()> {
         let bytes = self.bytes()?;
         w.begin_handoff()?;
         w.commit(&bytes)?;
@@ -143,7 +157,11 @@ impl Registration {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
             Err(e) => return Err(e),
         };
+        let _admission = admit()?.ok_or_else(invalid)?;
         let (writer, mut inventory) = Inventory::open(first)?;
+        if inventory.stopping.is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let ids = [
             id(&private(&cfg.state_dir)?)?,
             id(&private(pin)?)?,
@@ -178,7 +196,21 @@ impl Registration {
         prior: Option<&[u8]>,
         bytes: &[u8],
     ) -> io::Result<()> {
+        let admission = matches!(
+            r.phase,
+            crate::scoped::journal::Phase::Prepared
+                | crate::scoped::journal::Phase::Bound
+                | crate::scoped::journal::Phase::Launching
+        );
+        let _gate = if admission {
+            Some(admit()?.ok_or_else(invalid)?)
+        } else {
+            None
+        };
         let (writer, mut inventory) = Inventory::open(false)?;
+        if inventory.stopping.is_some() && admission {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         if inventory.identity != self.identity {
             return Err(invalid());
         }
@@ -200,10 +232,79 @@ impl Registration {
                     .filter(|_| r.cleanup.is_none())
                     .map(|c| c.pid),
                 digest: sha256_hex(bytes),
+                observed: None,
             },
         );
         inventory.save(&writer)
     }
+}
+
+/// The directory flock protects only the one-way stop marker. Requests hold
+/// a shared lock across delivery, never the journal's catalog writer. Thus a
+/// retry cannot contend with a Bound, Started or wait-status commit.
+fn gate(exclusive: bool) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    let dir = private(Path::new(CATALOG))?;
+    let mode = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    if unsafe { libc::flock(dir.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if id(&private(Path::new(CATALOG))?)? != id(&dir)? {
+        return Err(invalid());
+    }
+    Ok(dir)
+}
+
+fn stopped(dir: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    match fs::symlink_metadata(format!("/proc/self/fd/{}/stopping", dir.as_raw_fd())) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(_) => Ok(true),
+    }
+}
+
+pub(in crate::scoped) fn admit() -> io::Result<Option<File>> {
+    if !enrolled() {
+        return Ok(None);
+    }
+    let dir = gate(false)?;
+    if stopped(&dir)? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(Some(dir))
+}
+
+/// Persist the deny-only marker before opening individual roots. If the
+/// inventory handoff fails, admission stays closed even after restart.
+pub(super) fn stop() -> io::Result<(Writer, Inventory)> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let dir = gate(true)?;
+    let path = format!("/proc/self/fd/{}/stopping", dir.as_raw_fd());
+    if !stopped(&dir)? {
+        File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?
+            .sync_all()?;
+    }
+    let m = fs::symlink_metadata(&path)?;
+    if !m.is_file() || m.nlink() != 1 || m.uid() != 0 || m.mode() & 0o7777 != 0o600 || m.len() != 0
+    {
+        return Err(invalid());
+    }
+    dir.sync_all()?;
+    let (index, mut inventory) = Inventory::open(false)?;
+    if inventory.stopping.is_none() {
+        inventory.stopping = Some(true);
+        inventory.save(&index)?;
+    }
+    Ok((index, inventory))
 }
 
 /// An unreadable registry is never proof that this is an unconfigured system.
@@ -213,14 +314,22 @@ pub(crate) fn enrolled() -> bool {
 
 // Keep the snapshot locked through the exclusion and freeze passes. An
 // in-flight manager cannot seal a new Bound child behind this scan.
-pub(super) fn load() -> io::Result<(Option<Writer>, Vec<Root>)> {
+pub(super) fn load() -> io::Result<Option<(Writer, Inventory)>> {
     match fs::symlink_metadata(CATALOG) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, Vec::new())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
         Ok(_) => (),
     }
-    let (guard, inventory) = Inventory::open(false)?;
-    Ok((Some(guard), inventory.roots.into_values().collect()))
+    let gate = gate(false)?;
+    let (index, mut inventory) = Inventory::open(false)?;
+    if stopped(&gate)? && inventory.stopping.is_none() {
+        inventory.stopping = Some(true);
+        inventory.save(&index)?;
+    }
+    if inventory.stopping.is_some() && !stopped(&gate)? {
+        return Err(invalid());
+    }
+    Ok(Some((index, inventory)))
 }
 
 #[cfg(test)]
@@ -252,6 +361,8 @@ mod tests {
             version: 1,
             identity: (8, 9),
             roots,
+            stopping: None,
+            revoked: BTreeMap::new(),
         };
         let mut b = v.bytes().unwrap();
         assert!(Inventory::decode(&b, (8, 9)).is_ok());

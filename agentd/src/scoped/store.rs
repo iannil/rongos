@@ -109,6 +109,13 @@ fn known_action(action: &str) -> bool {
 }
 
 impl Snapshot {
+    #[cfg(target_os = "linux")]
+    fn all_revoked(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|e| e.revoked_through == e.record.epoch)
+    }
+
     fn current(&self) -> Vec<GrantRecord> {
         self.entries
             .iter()
@@ -302,6 +309,39 @@ impl Store {
     pub(super) fn high(&mut self, now: u64) -> io::Result<u64> {
         Ok(self.checked(now)?.high)
     }
+    /// One commit under the authority handoff, including every expired epoch.
+    #[cfg(target_os = "linux")]
+    pub(super) fn revoke_all(&mut self, now: u64) -> io::Result<u64> {
+        let mut state = self.checked(now)?;
+        let high = state.high;
+        if !state.all_revoked() {
+            for entry in &mut state.entries {
+                entry.revoked_through = entry.record.epoch;
+            }
+            state.last_ms = now;
+            self.save(state)?;
+        }
+        Ok(high)
+    }
+
+    /// An empty set of current grants is insufficient: expired entries still
+    /// require explicit revocation. Do not advance the clock or the Pin here.
+    #[cfg(target_os = "linux")]
+    pub(super) fn revoked_high(
+        dir: File,
+        policy: Policy,
+        capacity: u64,
+        pin: Pin,
+        now: u64,
+    ) -> io::Result<u64> {
+        let mut store = Self::acquire(dir, policy, capacity, Some(pin), 0)?;
+        let state = store.checked(now)?;
+        if !state.all_revoked() {
+            return Err(invalid());
+        }
+        Ok(state.high)
+    }
+
     /// Read-only polling under the manager lock. Never advances the durable floor.
     #[cfg(target_os = "linux")]
     pub(super) fn inspect(

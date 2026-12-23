@@ -97,6 +97,7 @@ pub(super) enum Phase {
 #[serde(tag = "kind")]
 pub(super) enum Cleanup {
     NoFork,
+    Unreleased,
     Reaped { status: i32 },
 }
 
@@ -139,14 +140,114 @@ pub(super) struct CreateRecord {
     pub(super) grant_expires_ms: u64,
     pub(super) grant_boot_deadline_ms: u64,
     pub(super) log_id: (u64, u64),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) group: Option<(String, (u64, u64))>,
     pub(super) child: Option<Child>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wait_status: Option<i32>,
     pub(super) response: Option<Response>,
     pub(super) cleanup: Option<Cleanup>,
     pub(super) phase: Phase,
     pub(super) audit: Vec<Audit>,
 }
 
+/// Linux waitpid reports an exit code in the high byte, or a signal and
+/// optional core bit in the low byte. Stops and continuations are not exits.
+pub(in crate::scoped) fn valid_wait_status(status: i32) -> bool {
+    (u16::try_from(status).is_ok() && status & 0xff == 0)
+        || (u8::try_from(status).is_ok()
+            && (1..=libc::SIGRTMAX()).contains(&libc::WTERMSIG(status)))
+}
+
 impl CreateRecord {
+    fn check_group(&self) -> io::Result<()> {
+        // recovery_group and reconcile_empty verify the delegated parent on
+        // disk. Compare its original path here without normalizing aliases.
+        let (path, (dev, ino)) = self.group.as_ref().ok_or_else(invalid)?;
+        let (parent, leaf) = path
+            .strip_prefix('/')
+            .and_then(|s| s.rsplit_once('/'))
+            .ok_or_else(invalid)?;
+        if self.format != 4
+            || *ino == 0
+            || parent
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            || !probe_instance(&self.task.instance_id)
+            || leaf.strip_prefix("task-") != Some(self.task.instance_id.as_str())
+            || self.child.as_ref().is_some_and(|c| {
+                c.cgroup != *path
+                    || c.cgroup_id.0 != *dev
+                    || c.cgroup_id.1 == 0
+                    || c.cgroup_id.1 == *ino
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Recovery has verified resource absence and excluded any release. A
+    /// blocked child may have existed, so neither NoFork nor a status is known.
+    pub(in crate::scoped) fn finish_unreleased(&mut self) -> io::Result<()> {
+        self.check_group()?;
+        let phases: &[Phase] = match (self.phase, &self.child) {
+            (Phase::Prepared, None) => &[Phase::Prepared],
+            (Phase::Bound, Some(_)) => &[Phase::Prepared, Phase::Bound],
+            _ => return Err(invalid()),
+        };
+        if self.cleanup.is_some()
+            || self.response.is_some()
+            || self.wait_status.is_some()
+            || !self
+                .audit
+                .iter()
+                .map(|a| a.phase)
+                .eq(phases.iter().copied())
+        {
+            return Err(invalid());
+        }
+        self.advance(Phase::Failed)?;
+        self.cleanup = Some(Cleanup::Unreleased);
+        self.response = Some(Response::Error {
+            version: 1,
+            request_id: self.key.2.clone(),
+            code: abi::EIO,
+        });
+        Ok(())
+    }
+
+    fn check_started(&self) -> io::Result<()> {
+        self.check_group()?;
+        if self.phase != Phase::Started
+            || self.child.is_none()
+            || self.cleanup.is_some()
+            || !self.audit.iter().map(|a| a.phase).eq([
+                Phase::Prepared,
+                Phase::Bound,
+                Phase::Launching,
+                Phase::Started,
+            ])
+            || !matches!(&self.response, Some(Response::Spawned {version: 1, request_id, task})
+                if request_id == &self.key.2 && task == &self.task)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Called only once the original leaf is confirmed removed.
+    pub(in crate::scoped) fn finish_reaped(&mut self) -> io::Result<()> {
+        self.check_started()?;
+        let status = self
+            .wait_status
+            .filter(|s| valid_wait_status(*s))
+            .ok_or_else(invalid)?;
+        self.advance(Phase::Exited)?;
+        self.cleanup = Some(Cleanup::Reaped { status });
+        Ok(())
+    }
+
     /// The latest phase was sampled before taking the authority lock. A later
     /// wall clock must not regress even if it still exceeds preflight time.
     pub(super) fn wall_floor(&self) -> io::Result<u64> {
@@ -293,7 +394,7 @@ impl Probe {
         input: Input<'_>,
         verify: impl FnMut(&Grant) -> io::Result<()>,
     ) -> io::Result<Transaction> {
-        Arc::new(self).prepare_shared(None, input, verify)
+        Arc::new(self).prepare_shared(None, None, input, verify)
     }
 
     /// Verify the same real service by pidfd before and after the commit. The
@@ -301,6 +402,7 @@ impl Probe {
     pub(in crate::scoped) fn prepare_shared(
         self: &Arc<Self>,
         registration: Option<super::recovery::Registration>,
+        group: Option<(String, (u64, u64))>,
         input: Input<'_>,
         verify: impl FnMut(&Grant) -> io::Result<()>,
     ) -> io::Result<Transaction> {
@@ -322,7 +424,9 @@ impl Probe {
         )
         .map_err(|_| invalid())?;
         let mut record = CreateRecord {
-            format: 3,
+            format: if group.is_some() { 4 } else { 3 },
+            group,
+            wait_status: None,
             request_wall_ms: wall.checked_add(left).ok_or_else(invalid)?,
             request_boot_ms: boot.checked_add(left).ok_or_else(invalid)?,
             key: (g.principal.clone(), g.epoch, p.request_id.clone()),
@@ -353,12 +457,15 @@ impl Probe {
             phase: Phase::Prepared,
             audit: vec![],
         };
-        record.advance(Phase::Prepared)?;
-        let mut journal = Journal::fresh(input.dir, input.log)?;
         #[cfg(not(test))]
         if registration.is_none() {
             return Err(invalid());
         }
+        if registration.is_some() || record.group.is_some() {
+            record.check_group()?;
+        }
+        record.advance(Phase::Prepared)?;
+        let mut journal = Journal::fresh(input.dir, input.log)?;
         journal.registration = registration;
         self.authorized(&record, input.deadline, verify, &mut journal, || Ok(()))?;
         Ok(Transaction(Some(Active {
@@ -392,8 +499,11 @@ impl Transaction {
         {
             return Err(invalid());
         }
-        r.advance(Phase::Bound)?;
         r.child = Some(child);
+        if r.group.is_some() {
+            r.check_group()?;
+        }
+        r.advance(Phase::Bound)?;
         t.journal.save(r)?;
         self.0 = Some(t);
         Ok(())
@@ -477,20 +587,42 @@ impl Released {
 }
 
 impl Saved {
-    /// Only after the parent consumes the matching reaper event and cleans up.
-    /// Take first: even a late sync failure permanently fences this result.
-    pub(in crate::scoped) fn exited(&mut self, status: i32) -> io::Result<()> {
+    /// Consume the sole reaper receipt before cleanup. A failed sync fences
+    /// the result even if the new bytes became visible on disk.
+    pub(in crate::scoped) fn save_wait_status(&mut self, status: i32) -> io::Result<()> {
         let (mut record, mut journal) = self.0.take().ok_or_else(invalid)?;
-        // Linux waitpid: exit code in the high byte, or signal and core bit
-        // in the low byte. Reject stops, continuations and malformed values.
-        let normal = u16::try_from(status).is_ok() && status & 0xff == 0;
-        let signaled = u8::try_from(status).is_ok()
-            && (1..=libc::SIGRTMAX()).contains(&libc::WTERMSIG(status));
-        if !normal && !signaled {
+        record.check_started()?;
+        if record.wait_status.is_some() || !valid_wait_status(status) {
             return Err(invalid());
         }
-        record.advance(Phase::Exited)?;
-        record.cleanup = Some(Cleanup::Reaped { status });
+        record.wait_status = Some(status);
+        journal.save(&record)?;
+        self.0 = Some((record, journal));
+        Ok(())
+    }
+
+    /// Only after cleanup. Never turn a failed receipt commit into Exited.
+    pub(in crate::scoped) fn exited(&mut self, status: i32) -> io::Result<()> {
+        let (mut record, mut journal) = self.0.take().ok_or_else(invalid)?;
+        if record.wait_status == Some(status) {
+            record.finish_reaped()?;
+        } else {
+            // Only the legacy synthetic fixtures have no group or receipt step.
+            #[cfg(not(test))]
+            return Err(invalid());
+            #[cfg(test)]
+            {
+                if record.format != 3
+                    || record.group.is_some()
+                    || record.wait_status.is_some()
+                    || !valid_wait_status(status)
+                {
+                    return Err(invalid());
+                }
+                record.advance(Phase::Exited)?;
+                record.cleanup = Some(Cleanup::Reaped { status });
+            }
+        }
         journal.save(&record)?;
         self.0 = Some((record, journal));
         Ok(())
@@ -509,4 +641,253 @@ thread_local! {static FAIL:std::cell::Cell<Option<(Phase,super::store::Fault)>>=
 #[cfg(test)]
 pub(super) fn fail_commit(phase: Phase, fault: super::store::Fault) {
     FAIL.set(Some((phase, fault)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn prepared() -> Value {
+        json!({
+            "format": 4, "key": ["service", 1, "req"], "input_sha256": "a".repeat(64),
+            "grant_sha256": "b".repeat(64), "uid": 1001, "scope": "area",
+            "service": {"pid": 42, "start_ticks": 9, "boot_id": "boot",
+                        "unit_instance": "unit", "cgroup": "/service"},
+            "task": {"aid": 4, "instance_id": "ab".repeat(16)}, "template_id": "probe",
+            "manifest_sha256": "c".repeat(64), "entry_sha256": "d".repeat(64),
+            "asset_sha256": null, "workspace_id": "area", "worker_uid": 2000, "worker_gid": 2002,
+            "limits": {"cpu_ms": 50, "mem_bytes": 67108864, "pids_max": 1, "wall_ms": 1000},
+            "wall_ms": 10, "boot_ms": 2, "request_wall_ms": 500, "request_boot_ms": 492,
+            "wall_deadline_ms": 1010, "boot_deadline_ms": 1002, "grant_expires_ms": 2000,
+            "grant_boot_deadline_ms": 1992, "log_id": [8, 9], "child": null,
+            "group": [format!("/scoped/task-{}", "ab".repeat(16)), [7, 10]],
+            "response": null, "cleanup": null, "phase": "Prepared",
+            "audit": [{"phase": "Prepared", "time_ms": 11}]
+        })
+    }
+
+    fn bound() -> Value {
+        let mut data = prepared();
+        data["child"] = json!({"pid": 55, "start_ticks": 77, "boot_id": "boot",
+                              "cgroup": data["group"][0], "cgroup_id": [7, 11]});
+        data["phase"] = json!("Bound");
+        data["audit"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"phase":"Bound", "time_ms":12}));
+        data
+    }
+
+    fn started() -> Value {
+        let mut data = bound();
+        data["phase"] = json!("Started");
+        data["audit"].as_array_mut().unwrap().extend([
+            json!({"phase":"Launching", "time_ms":13}),
+            json!({"phase":"Started", "time_ms":14}),
+        ]);
+        data["response"] =
+            json!({"result":"spawned", "version":1, "request_id":"req", "task":data["task"]});
+        data
+    }
+
+    #[test]
+    fn durable_group_roundtrips_without_changing_legacy_records() {
+        let mut data = prepared();
+        for format in [4, 3] {
+            if format == 3 {
+                data["format"] = json!(3);
+                data.as_object_mut().unwrap().remove("group");
+            }
+            let record: CreateRecord = serde_json::from_value(data.clone()).unwrap();
+            assert_eq!(serde_json::to_value(record).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn group_binds_exact_delegated_path_and_independent_parent() {
+        for (parent, valid) in [
+            ("/managed/scoped", true),
+            ("/workers", true),
+            ("/managed//scoped", false),
+            ("/managed/./scoped", false),
+            ("/managed/../scoped", false),
+            ("managed", false),
+            ("", false),
+            ("/managed/", false),
+        ] {
+            let mut data = bound();
+            let path = json!(format!("{parent}/task-{}", "ab".repeat(16)));
+            data["group"][0] = path.clone();
+            data["child"]["cgroup"] = path;
+            let mut r: CreateRecord = serde_json::from_value(data).unwrap();
+            assert_eq!(r.finish_unreleased().is_ok(), valid, "{parent}");
+        }
+        for id in [[7, 11], [8, 10], [7, 0]] {
+            let mut data = bound();
+            data["group"][1] = json!(id);
+            let mut r: CreateRecord = serde_json::from_value(data).unwrap();
+            assert!(r.finish_unreleased().is_err());
+        }
+    }
+
+    #[test]
+    fn unreleased_is_audited_without_inventing_a_wait_status() {
+        for data in [prepared(), bound()] {
+            let mut r: CreateRecord = serde_json::from_value(data.clone()).unwrap();
+            r.finish_unreleased().unwrap();
+            let after = serde_json::to_value(&r).unwrap();
+            assert_eq!(after["phase"], "Failed");
+            assert_eq!(
+                after["audit"].as_array().unwrap().last().unwrap()["phase"],
+                "Failed"
+            );
+            assert_eq!(
+                after["response"],
+                json!({"result":"error","version":1,"request_id":"req","code":abi::EIO})
+            );
+            assert_eq!(after["cleanup"], json!({"kind":"Unreleased"}));
+            assert!(after.get("wait_status").is_none());
+            assert_eq!(after["child"], data["child"]);
+            assert!(r.finish_unreleased().is_err());
+        }
+        for (key, value) in [
+            ("phase", json!("Launching")),
+            ("wait_status", json!(0)),
+            ("response", started()["response"].clone()),
+            ("cleanup", json!({"kind":"NoFork"})),
+            ("audit", started()["audit"].clone()),
+            ("child", Value::Null),
+        ] {
+            let mut data = bound();
+            data[key] = value;
+            let mut r: CreateRecord = serde_json::from_value(data.clone()).unwrap();
+            assert!(r.finish_unreleased().is_err(), "{key}");
+            assert_eq!(serde_json::to_value(r).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn reaped_requires_exact_started_response_and_terminal_wait_encoding() {
+        for status in [
+            0,
+            255 << 8,
+            libc::SIGKILL,
+            libc::SIGSEGV | 0x80,
+            libc::SIGRTMAX(),
+        ] {
+            let mut data = started();
+            data["wait_status"] = json!(status);
+            let mut r: CreateRecord = serde_json::from_value(data.clone()).unwrap();
+            assert!(r.finish_unreleased().is_err());
+            r.finish_reaped().unwrap();
+            let after = serde_json::to_value(&r).unwrap();
+            assert_eq!(after["phase"], "Exited");
+            assert_eq!(after["audit"][4]["phase"], "Exited");
+            assert_eq!(after["response"], data["response"]);
+            assert_eq!(after["wait_status"], status);
+            assert_eq!(after["cleanup"], json!({"kind":"Reaped", "status":status}));
+            assert!(r.finish_reaped().is_err());
+        }
+        for status in [
+            -1,
+            0x80,
+            0x101,
+            0x137f,
+            0xffff,
+            0x10000,
+            libc::SIGRTMAX() + 1,
+        ] {
+            assert!(!valid_wait_status(status));
+        }
+        let mut missing: CreateRecord = serde_json::from_value(started()).unwrap();
+        assert!(missing.finish_reaped().is_err());
+        for (pointer, value) in [
+            ("/phase", json!("Launching")),
+            ("/wait_status", json!(0xffff)),
+            ("/response/request_id", json!("other")),
+            ("/response/version", json!(2)),
+            ("/response/task/aid", json!(5)),
+            ("/response/task/instance_id", json!("cd".repeat(16))),
+            ("/response", Value::Null),
+            ("/cleanup", json!({"kind":"NoFork"})),
+            ("/child", Value::Null),
+            ("/group/0", json!("/other")),
+            ("/format", json!(3)),
+        ] {
+            let mut data = started();
+            data["wait_status"] = json!(0);
+            *data.pointer_mut(pointer).unwrap() = value;
+            let mut r: CreateRecord = serde_json::from_value(data.clone()).unwrap();
+            assert!(r.finish_reaped().is_err(), "{pointer}");
+            assert_eq!(serde_json::to_value(r).unwrap(), data);
+        }
+    }
+
+    #[test]
+    #[ignore = "disposable Linux container root only"]
+    fn wait_commit_precedes_cleanup_and_fences_failed_or_duplicate_writes() {
+        use super::super::store::Fault;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let root = Path::new("/root").join(std::thread::current().name().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let log = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join("log"))
+            .unwrap();
+        for case in [
+            "success",
+            "duplicate",
+            "invalid",
+            "wait_fault",
+            "exit_fault",
+            "mismatch",
+        ] {
+            let path = root.join(case);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            let mut r: CreateRecord = serde_json::from_value(started()).unwrap();
+            r.log_id = log_id(&log).unwrap();
+            let mut journal = Journal::fresh(&path, &log).unwrap();
+            journal.save(&r).unwrap();
+            let mut saved = Saved(Some((r, journal)));
+            let state =
+                || serde_json::from_slice::<Value>(&fs::read(path.join("state")).unwrap()).unwrap();
+            if case == "wait_fault" {
+                fail_commit(Phase::Started, Fault::FileSync);
+            } else if case == "exit_fault" {
+                fail_commit(Phase::Exited, Fault::FileSync);
+            }
+            if matches!(case, "wait_fault" | "invalid") {
+                assert!(saved
+                    .save_wait_status(if case == "invalid" { 0x137f } else { 9 })
+                    .is_err());
+                assert!(state().get("wait_status").is_none());
+            } else {
+                saved.save_wait_status(9).unwrap();
+                let pending = state();
+                assert_eq!(pending["phase"], "Started");
+                assert_eq!(pending["wait_status"], 9);
+                assert_eq!(pending["audit"].as_array().unwrap().len(), 4);
+                assert!(pending["cleanup"].is_null());
+                match case {
+                    "success" => {
+                        saved.exited(9).unwrap();
+                        assert_eq!(state()["phase"], "Exited");
+                        assert_eq!(state()["wait_status"], 9);
+                        continue;
+                    }
+                    "mismatch" => assert!(saved.exited(0).is_err()),
+                    "duplicate" => assert!(saved.save_wait_status(9).is_err()),
+                    _ => assert!(saved.exited(9).is_err()),
+                }
+                assert_eq!(state(), pending);
+            }
+            assert!(saved.exited(9).is_err());
+            assert!(saved.response().is_err());
+            assert_eq!(state()["phase"], "Started");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }

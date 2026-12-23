@@ -56,6 +56,26 @@ pub(super) enum Stop {
     ServiceExit,
 }
 
+#[cfg(test)]
+thread_local! {
+    static CRASH_POINT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_crash_point(point: &'static str) {
+    CRASH_POINT.set(Some(point));
+}
+
+#[cfg(test)]
+fn crash_point(point: &str) {
+    if CRASH_POINT.get() == Some(point) {
+        // Only the dedicated guest daemon arms this thread. _exit drops all
+        // parent fds. Before Bound the child has already closed inherited locks
+        // and the write end of its release barrier via descriptors().
+        unsafe { libc::_exit(86) }
+    }
+}
+
 // Grace for exit accounting only. No extension of the execution budget.
 const REAP_GRACE: Duration = Duration::from_secs(2);
 
@@ -180,6 +200,7 @@ pub(super) fn run(
     require((rm.dev(), rm.ino()) == (m.dev(), m.ino()))?;
     let mut tx = probe.prepare_shared(
         Some(registration.clone()),
+        Some(pre.recovery_group()?),
         Input {
             plan: pre.files().plan(),
             peer,
@@ -192,6 +213,8 @@ pub(super) fn run(
         },
         verify,
     )?;
+    #[cfg(test)]
+    crash_point("prepared");
     let mut publish = Some(publish);
     // A partially configured or unidentified leaf cannot prove clean rollback.
     let guard = pre.create_leaf()?;
@@ -261,6 +284,8 @@ pub(super) fn run(
             let child = inspect()?;
             tx.bind(child.clone())?;
             #[cfg(test)]
+            crash_point("bound");
+            #[cfg(test)]
             if let Some(authority) = revoke {
                 authority.revoke(&grant.principal, grant.epoch)?;
                 assert!(authority.current()?.is_empty());
@@ -311,13 +336,21 @@ pub(super) fn run(
                     // Durable state was re-read since verify(g). Poll the original
                     // service pidfd once more immediately before the timed send.
                     service.alive()?;
+                    #[cfg(test)]
+                    crash_point("launching");
                     release.send()
                 },
             )?;
             let saved = Arc::new(Mutex::new(released.confirm_saved(|| {
                 ready.receive()?;
+                #[cfg(test)]
+                crash_point("ready");
                 Ok((task.clone(), child))
             })?));
+            #[cfg(test)]
+            crash_point("started");
+            // Even a failed publication must retain the durable Started for exit accounting.
+            started = Some(Arc::clone(&saved));
             let plan = r.preflight().files().plan();
             update_view(|| {
                 let row = OwnedTask::new(
@@ -332,7 +365,6 @@ pub(super) fn run(
                 .map_err(|_| io::ErrorKind::InvalidData)?;
                 Ok(lock()?.publish_probe(row, pid))
             })?;
-            started = Some(Arc::clone(&saved));
             publish.take().ok_or(io::ErrorKind::InvalidData)?(saved)
         });
         let status = receipt(table, &task, pid)?;
@@ -352,18 +384,23 @@ pub(super) fn run(
     if !safe_to_remove {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    // Once the sole reaper confirms exit, cleanup must not depend on the
-    // availability of the query view. Recheck identity before removing the leaf.
-    guard.cleanup()?;
     if let (Some(saved), Some((pid, status))) = (started, reaped) {
-        // A real wait status and confirmed removal are required for Exited.
-        // A lost response or later timeout cannot revoke an observed Started.
-        saved
+        // Serialize replay across both commits. Even lock or receipt failures
+        // cannot discharge the parent's responsibility to remove the empty leaf.
+        let receipt = saved
             .lock()
-            .map_err(|_| io::ErrorKind::Other)?
-            .exited(status)?;
+            .map_err(|_| io::Error::from(io::ErrorKind::Other))
+            .and_then(|mut saved| {
+                saved.save_wait_status(status)?;
+                #[cfg(test)]
+                crash_point("reaped");
+                Ok(saved)
+            });
+        guard.cleanup()?;
+        receipt?.exited(status)?;
         return update_view(|| Ok(lock()?.finish_probe(&task, pid)));
     }
+    guard.cleanup()?;
     lock()?
         .retire_scoped(&task)
         .map_err(|_| io::ErrorKind::Other)?;
@@ -379,6 +416,16 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_point_is_local_to_the_armed_test_thread() {
+        set_crash_point("bound");
+        thread::spawn(|| assert_eq!(CRASH_POINT.get(), None))
+            .join()
+            .unwrap();
+        crash_point("prepared");
+        assert_eq!(CRASH_POINT.take(), Some("bound"));
+    }
 
     #[test]
     fn private_log_conflicts_with_ordinary_and_other_probe_writers() {

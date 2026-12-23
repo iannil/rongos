@@ -274,6 +274,15 @@ mod linux {
             &self.leaf_name
         }
 
+        /// Pin the expected name and parent identity before Prepared, without creating a leaf.
+        pub(in crate::scoped) fn recovery_group(&self) -> io::Result<(String, (u64, u64))> {
+            let path = format!("/{}/{}", self.relative, self.leaf_name);
+            recovery_parts(&path, &self.profile.argv[1])?;
+            require(writable_cgroup2(&self.parent).is_ok())?;
+            check_parent(&self.parent, &self.relative)?;
+            Ok((path, id(&self.parent)?))
+        }
+
         pub fn recheck(&self) -> Result<(), Error> {
             writable_cgroup2(&self.parent)?;
             check_parent(&self.parent, &self.relative).map_err(|_| Error::Parent)?;
@@ -323,9 +332,7 @@ mod linux {
         pub fn bind_empty(self) -> Result<Resources, Error> {
             self.recheck()?;
             let leaf = directory(&self.parent, &self.leaf_name).map_err(|_| Error::Leaf)?;
-            if unsafe { libc::flock(leaf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Err(Error::Leaf);
-            }
+            lock_leaf(&leaf).map_err(|_| Error::Leaf)?;
             let procs =
                 open(&leaf, "cgroup.procs", libc::O_RDWR, 0o600).map_err(|_| Error::Leaf)?;
             let bound = Resources {
@@ -531,6 +538,207 @@ mod linux {
                 assert!(!absent_interface(&thread, name).unwrap());
             }
             assert_eq!(may_setgroups(&thread).unwrap(), control == "allow\n");
+        }
+    }
+
+    // Match the raw procfs path before lookup. Path components must not be normalized.
+    fn recovery_parts<'a>(path: &'a str, instance: &str) -> io::Result<(&'a str, &'a str)> {
+        let (relative, name) = path
+            .strip_prefix('/')
+            .and_then(|s| s.rsplit_once('/'))
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        require(
+            path.len() < 4096
+                && !relative.chars().any(char::is_control)
+                && relative.split('/').all(|s| s.len() <= 255)
+                && delegated(relative)
+                && crate::scoped::store::probe_instance(instance)
+                && name.strip_prefix("task-") == Some(instance),
+        )?;
+        Ok((relative, name))
+    }
+
+    // Only ENOENT from the single-component lookup proves absence. Never
+    // reinterpret an error inspecting an opened object as a missing leaf.
+    fn known_leaf(
+        lookup: io::Result<File>,
+        expected: Option<(u64, u64)>,
+    ) -> io::Result<Option<File>> {
+        let leaf = match lookup {
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+            result => result?,
+        };
+        let m = leaf.metadata()?;
+        require(
+            expected == Some((m.dev(), m.ino())) && controlled(m.uid(), m.gid(), m.mode(), 0o700),
+        )?;
+        Ok(Some(leaf))
+    }
+
+    fn lock_leaf(leaf: &File) -> io::Result<()> {
+        // SAFETY: the caller keeps this open description through cleanup or binding.
+        if unsafe { libc::flock(leaf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn recovery_leaf(
+        parent: &File,
+        parent_id: (u64, u64),
+        name: &str,
+        expected: Option<(u64, u64)>,
+    ) -> io::Result<Option<File>> {
+        require(id(parent)? == parent_id)?;
+        if let Some((dev, ino)) = expected {
+            require(dev == parent_id.0 && ino != 0 && ino != parent_id.1)?;
+        }
+        known_leaf(
+            cgroup::open_beneath(parent, name, libc::O_DIRECTORY),
+            expected,
+        )
+    }
+
+    /// The manager serializes the name and proves it is safe to retire. A
+    /// Prepared record without a pinned leaf can only attest to absence.
+    pub(in crate::scoped) fn reconcile_empty(
+        path: &str,
+        parent_id: (u64, u64),
+        leaf_id: Option<(u64, u64)>,
+        instance: &str,
+    ) -> io::Result<()> {
+        let (relative, name) = recovery_parts(path, instance)?;
+        let parent = directory(&File::open(cgroup::CGROUP_BASE)?, relative)?;
+        require(writable_cgroup2(&parent).is_ok())?;
+        check_parent(&parent, relative)?;
+        if let Some(leaf) = recovery_leaf(&parent, parent_id, name, leaf_id)? {
+            lock_leaf(&leaf)?;
+            LeafGuard {
+                parent: parent.try_clone()?,
+                relative: relative.into(),
+                name: name.into(),
+                leaf,
+            }
+            .cleanup()?;
+            // With no expected identity any replacement is a conflict.
+            recovery_leaf(&parent, parent_id, name, None)?;
+        }
+        // ENOENT in a detached parent does not prove absence in the delegation.
+        check_parent(&parent, relative)
+    }
+
+    #[cfg(test)]
+    mod recovery_tests {
+        use super::*;
+
+        const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+
+        #[test]
+        fn recovery_preserves_nondefault_and_nested_delegations() {
+            let leaf = "task-0123456789abcdef0123456789abcdef";
+            for relative in [
+                "scoped",
+                "workers",
+                "managed/scoped",
+                "system.slice/workers",
+            ] {
+                let path = format!("/{relative}/{leaf}");
+                assert_eq!(recovery_parts(&path, INSTANCE).unwrap(), (relative, leaf));
+            }
+        }
+
+        #[test]
+        fn recovery_rejects_path_aliases_and_wrong_instances() {
+            let path = "/scoped/task-0123456789abcdef0123456789abcdef";
+            for other in [
+                format!("/agents/task-{INSTANCE}"),
+                format!("/agents{path}"),
+                format!("/managed/42/task-{INSTANCE}"),
+                format!("/task-{INSTANCE}"),
+                format!("managed{path}"),
+                format!("/{path}"),
+                format!("/managed/..{path}"),
+                format!("/managed/.{path}"),
+                format!("/managed/{path}"),
+                format!("/managed\0{path}"),
+                format!("/managed\n{path}"),
+                format!("/{}{path}", "a".repeat(256)),
+                format!("/{}{path}", "dir/".repeat(1024) + "sub"),
+                format!("/scoped/./task-{INSTANCE}"),
+                format!("/scoped//task-{INSTANCE}"),
+                format!("{path}/"),
+                format!("{path}\0"),
+                format!("/scoped/task-{}", "0".repeat(32)),
+            ] {
+                assert!(recovery_parts(&other, INSTANCE).is_err(), "{other:?}");
+            }
+            for bad in [
+                "",
+                &INSTANCE[..31],
+                &format!("{INSTANCE}0"),
+                &INSTANCE.to_uppercase(),
+                &format!("/{}", &INSTANCE[1..]),
+                &"g".repeat(32),
+            ] {
+                assert!(recovery_parts(&format!("/scoped/task-{bad}"), bad).is_err());
+            }
+        }
+
+        #[test]
+        fn absent_leaf_still_requires_the_original_parent_and_consistent_ids() {
+            // Use a private procfs directory for the negative openat2 lookup.
+            let parent = File::open("/proc/thread-self").unwrap();
+            let (dev, ino) = id(&parent).unwrap();
+            let name = format!("task-{INSTANCE}");
+            let check = |p, leaf| recovery_leaf(&parent, p, &name, leaf);
+            for leaf in [None, Some((dev, ino + 1))] {
+                assert!(check((dev, ino), leaf).unwrap().is_none());
+                assert!(check((dev ^ 1, ino), leaf).is_err());
+                assert!(check((dev, ino ^ 1), leaf).is_err());
+            }
+            for bad in [(dev, 0), (dev, ino), (dev ^ 1, ino + 1)] {
+                assert!(check((dev, ino), Some(bad)).is_err());
+            }
+        }
+
+        #[test]
+        fn cleanup_lock_cannot_steal_an_active_binding() {
+            // Independent open descriptions for this test thread's own directory.
+            let first = File::open("/proc/thread-self").unwrap();
+            let other = File::open("/proc/thread-self").unwrap();
+            lock_leaf(&first).unwrap();
+            assert_eq!(
+                lock_leaf(&other).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            drop(first);
+            lock_leaf(&other).unwrap();
+        }
+
+        #[test]
+        fn recovery_only_accepts_absence_or_the_recorded_leaf() {
+            let dir = || File::open("/");
+            let (dev, ino) = id(&dir().unwrap()).unwrap();
+            assert!(known_leaf(dir(), None).is_err());
+            assert!(known_leaf(dir(), Some((dev ^ 1, ino))).is_err());
+            assert!(known_leaf(dir(), Some((dev, ino ^ 1))).is_err());
+            assert!(known_leaf(dir(), Some((dev, ino))).unwrap().is_some());
+            for expected in [None, Some((dev, ino))] {
+                let lookup = |errno| Err(io::Error::from_raw_os_error(errno));
+                assert!(known_leaf(lookup(libc::ENOENT), expected)
+                    .unwrap()
+                    .is_none());
+                for errno in [
+                    libc::EACCES,
+                    libc::EPERM,
+                    libc::EIO,
+                    libc::ENOTDIR,
+                    libc::EXDEV,
+                    libc::ELOOP,
+                ] {
+                    assert!(known_leaf(lookup(errno), expected).is_err());
+                }
+            }
         }
     }
 
