@@ -9,7 +9,7 @@ use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::space::{Space, SpaceKind, SpaceStore};
 use crate::tickets::{Ticket, TicketStore};
 use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
-use crate::workflow_template::{TemplateStore, WorkflowTemplate};
+use crate::workflow_template::{TemplateInstance, TemplateStore, WorkflowTemplate};
 use crate::roles::Stage;
 use abi::Aid;
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,10 @@ pub struct FactoryStateSnapshot {
     /// 07.1 版本化流程模板注册表；旧快照没有这个字段。
     #[serde(default)]
     pub templates: TemplateStore,
+    /// 07.1 模板实例（按实例 ID 保存，含内嵌模板定义、节点状态、事件与审计）；
+    /// 旧快照没有这个字段。
+    #[serde(default)]
+    pub template_instances: BTreeMap<String, TemplateInstance>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -126,6 +130,12 @@ pub enum FactoryWalOp {
     /// 07.1 注册（或更新）版本化流程模板；重放走与注册同一套入库校验，
     /// 被当前校验拒绝的记录不进入状态（悬空边、无上限回环等）。
     TemplateRegister(WorkflowTemplate),
+    /// 07.1 创建模板实例（重放走 `TemplateInstance::validate` 同一校验；
+    /// 实例 ID 已存在时拒绝）
+    TemplateInstanceStart(TemplateInstance),
+    /// 07.1 模板实例状态更新（完成/重试/审批/超时巡检后的落盘形态；
+    /// 实例不存在或结构不自洽时拒绝）
+    TemplateInstanceState(TemplateInstance),
 }
 
 impl FactoryStateSnapshot {
@@ -231,6 +241,20 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::TemplateRegister(template) => {
                 self.templates.register(template.clone())?;
+            }
+            FactoryWalOp::TemplateInstanceStart(inst) => {
+                inst.validate()?;
+                if self.template_instances.contains_key(&inst.instance_id) {
+                    return Err(format!("模板实例已存在，拒绝重复创建: {}", inst.instance_id));
+                }
+                self.template_instances.insert(inst.instance_id.clone(), inst.clone());
+            }
+            FactoryWalOp::TemplateInstanceState(inst) => {
+                inst.validate()?;
+                if !self.template_instances.contains_key(&inst.instance_id) {
+                    return Err(format!("模板实例不存在，状态更新被拒: {}", inst.instance_id));
+                }
+                self.template_instances.insert(inst.instance_id.clone(), inst.clone());
             }
         }
         Ok(())
@@ -1296,6 +1320,99 @@ mod tests {
         std::fs::write(&old_path, v.to_string()).unwrap();
         let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
         assert!(old.templates.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_instance_records_replay_and_validate() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-tplinst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let tpl = WorkflowTemplate {
+            id: "gate".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![
+                TemplateNodeDef {
+                    step_id: "start".into(),
+                    name: "开始".into(),
+                    required_predecessors: vec![],
+                    requires_approval: false,
+                    timeout_ms: None,
+                    compensation_step: None,
+                    max_attempts: None,
+                },
+                TemplateNodeDef {
+                    step_id: "review".into(),
+                    name: "审批".into(),
+                    required_predecessors: vec!["start".into()],
+                    requires_approval: true,
+                    timeout_ms: Some(1),
+                    compensation_step: Some("rollback".into()),
+                    max_attempts: Some(2),
+                },
+                TemplateNodeDef {
+                    step_id: "rollback".into(),
+                    name: "回滚".into(),
+                    required_predecessors: vec![],
+                    requires_approval: false,
+                    timeout_ms: None,
+                    compensation_step: None,
+                    max_attempts: None,
+                },
+            ],
+            edges: vec![TemplateEdge { from: "start".into(), to: "review".into() }],
+        };
+        state.apply(&FactoryWalOp::TemplateRegister(tpl.clone())).unwrap();
+        wal.append(&state, &FactoryWalOp::TemplateRegister(tpl.clone())).unwrap();
+
+        // 创建实例：重放路径与 live 路径同一校验
+        let mut inst = TemplateInstance::start(tpl.clone(), "inst-1", "alice", 1_000).unwrap();
+        let op = FactoryWalOp::TemplateInstanceStart(inst.clone());
+        state.apply(&op).unwrap();
+        wal.append(&state, &op).unwrap();
+
+        // 推进一次并落状态更新
+        inst.complete_node("start", 1_100, "driver").unwrap();
+        let op = FactoryWalOp::TemplateInstanceState(inst.clone());
+        state.apply(&op).unwrap();
+        wal.append(&state, &op).unwrap();
+
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        let back = recovered.template_instances.get("inst-1").expect("实例必须恢复");
+        assert_eq!(back, &inst, "重放后的实例与落盘前一致");
+        assert_eq!(back.author, "alice");
+        assert!(back.audits.is_empty(), "入口推进不产生审计");
+
+        // 重复创建同 ID 实例：拒绝
+        let mut again = inst.clone();
+        again.completed_at_ms = None;
+        let dup = FactoryWalOp::TemplateInstanceStart(again);
+        assert!(state.apply(&dup).is_err(), "重复创建实例必须被拒");
+
+        // 不存在实例的状态更新：拒绝
+        let mut orphan = inst.clone();
+        orphan.instance_id = "ghost".into();
+        assert!(state.apply(&FactoryWalOp::TemplateInstanceState(orphan)).is_err());
+
+        // 结构不自洽的实例（节点表缺步骤）：拒绝且不进状态
+        let mut broken = inst.clone();
+        broken.nodes.remove("rollback");
+        assert!(state.apply(&FactoryWalOp::TemplateInstanceState(broken)).is_err());
+        assert_eq!(state.template_instances.len(), 1);
+        assert!(state.template_instances.get("inst-1").is_some());
+
+        // 旧快照（没有 template_instances）必须可读
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        v.as_object_mut().unwrap().remove("template_instances");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
+        assert!(old.template_instances.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

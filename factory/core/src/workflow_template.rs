@@ -151,6 +151,9 @@ impl WorkflowTemplate {
                 if !steps.contains(c.as_str()) {
                     return Err(format!("模板 {tag} 步骤 {} 的补偿步骤不存在: {c}", n.step_id));
                 }
+                if c == &n.step_id {
+                    return Err(format!("模板 {tag} 步骤 {} 的补偿步骤不能是自身", n.step_id));
+                }
             }
         }
         for cycle in self.cyclic_components() {
@@ -351,10 +354,14 @@ pub struct TemplateEvent {
     pub ts_ms: u64,
 }
 
-/// 模板实例：创建时把模板定义钉进实例（之后同版本模板更新不影响已建实例）。
+/// 模板实例：创建时把模板定义钉进实例（之后同版本模板更新不影响已建实例），
+/// 并记录提交人（author，创建实例的认证主体；审批节点独立签署 `may_sign` 的
+/// 比对对象，空串按无作者处理——may_sign 恒假）。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TemplateInstance {
     pub instance_id: String,
+    #[serde(default)]
+    pub author: String,
     pub template: WorkflowTemplate,
     pub nodes: BTreeMap<String, NodeInstance>,
     pub events: Vec<TemplateEvent>,
@@ -364,12 +371,80 @@ pub struct TemplateInstance {
 }
 
 impl TemplateInstance {
+    /// 实例持久化校验（daemon live 路径与 WAL 快照重放共用同一函数）：
+    /// 实例 ID / 提交人形状、内嵌模板过入库校验、节点表与模板步骤一一对应、
+    /// 尝试号与状态/时间字段自洽、收口时间与完成度不矛盾。
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_safe_id(&self.instance_id, 64) {
+            return Err(format!("非法模板实例 ID: {:?}", self.instance_id));
+        }
+        if self.author.len() > 64 {
+            return Err(format!("模板实例 {} 的提交人名非法: {:?}", self.instance_id, self.author));
+        }
+        self.template.validate()?;
+        if self.nodes.len() != self.template.nodes.len() {
+            return Err(format!(
+                "模板实例 {} 的节点数与模板 {}@{} 不一致: {} ≠ {}",
+                self.instance_id,
+                self.template.id,
+                self.template.version,
+                self.nodes.len(),
+                self.template.nodes.len()
+            ));
+        }
+        for def in &self.template.nodes {
+            let Some(ni) = self.nodes.get(&def.step_id) else {
+                return Err(format!("模板实例 {} 缺步骤节点: {}", self.instance_id, def.step_id));
+            };
+            if ni.step_id != def.step_id {
+                return Err(format!(
+                    "模板实例 {} 步骤 {} 的节点标识不一致: {}",
+                    self.instance_id, def.step_id, ni.step_id
+                ));
+            }
+            match ni.status {
+                TemplateNodeStatus::Pending => {
+                    if ni.attempt != 0 || ni.started_at_ms != 0 || ni.needs_compensation {
+                        return Err(format!(
+                            "模板实例 {} 步骤 {} 处于等待必需前驱态却带执行痕迹（尝试 {}，开始 {}，待补偿 {}）",
+                            self.instance_id, ni.step_id, ni.attempt, ni.started_at_ms, ni.needs_compensation
+                        ));
+                    }
+                }
+                TemplateNodeStatus::Running
+                | TemplateNodeStatus::AwaitingApproval
+                | TemplateNodeStatus::TimedOut
+                | TemplateNodeStatus::Completed => {
+                    if ni.attempt == 0 {
+                        return Err(format!(
+                            "模板实例 {} 步骤 {} 已{}却无尝试号",
+                            self.instance_id, ni.step_id, ni.status.label()
+                        ));
+                    }
+                    if ni.needs_compensation && ni.status != TemplateNodeStatus::TimedOut {
+                        return Err(format!(
+                            "模板实例 {} 步骤 {} 只有超时态才能带待补偿标记（当前{}）",
+                            self.instance_id, ni.step_id, ni.status.label()
+                        ));
+                    }
+                }
+            }
+        }
+        if self.completed_at_ms.is_some() && !self.instance_complete() {
+            return Err(format!("模板实例 {} 标了收口时间但仍有未完成步骤", self.instance_id));
+        }
+        Ok(())
+    }
+
     /// 按模板建实例：先过模板校验，必需前驱为空且不是补偿目标的节点就地绪激活
     /// （尝试号 1）。返回的实例已内嵌模板定义（版本钉死）。
-    pub fn start(template: WorkflowTemplate, instance_id: &str, now_ms: u64) -> Result<Self, String> {
+    pub fn start(template: WorkflowTemplate, instance_id: &str, author: &str, now_ms: u64) -> Result<Self, String> {
         template.validate()?;
         if !is_safe_id(instance_id, 64) {
             return Err(format!("非法模板实例 ID: {instance_id:?}"));
+        }
+        if author.len() > 64 {
+            return Err(format!("模板实例 {instance_id} 的提交人名非法: {author:?}"));
         }
         let nodes: BTreeMap<String, NodeInstance> = template
             .nodes
@@ -389,6 +464,7 @@ impl TemplateInstance {
             .collect();
         let mut inst = Self {
             instance_id: instance_id.to_string(),
+            author: author.to_string(),
             template,
             nodes,
             events: Vec::new(),
@@ -754,6 +830,7 @@ mod tests {
     use super::*;
 
     const ACTOR: &str = "driver";
+    const AUTHOR: &str = "author";
 
     fn node(step: &str, preds: &[&str]) -> TemplateNodeDef {
         TemplateNodeDef {
@@ -886,7 +963,7 @@ mod tests {
 
     #[test]
     fn parallel_branches_join_only_after_all_required_predecessors() {
-        let mut inst = TemplateInstance::start(diamond(), "inst-1", 1_000).unwrap();
+        let mut inst = TemplateInstance::start(diamond(), "inst-1", AUTHOR, 1_000).unwrap();
         assert_eq!(status_of(&inst, "start"), &TemplateNodeStatus::Running);
         assert_eq!(attempt_of(&inst, "start"), 1);
         assert_eq!(status_of(&inst, "left"), &TemplateNodeStatus::Pending);
@@ -937,7 +1014,7 @@ mod tests {
                 edge("right", "merge"),
             ],
         );
-        let mut inst = TemplateInstance::start(tpl, "inst-opt", 1_000).unwrap();
+        let mut inst = TemplateInstance::start(tpl, "inst-opt", AUTHOR, 1_000).unwrap();
         inst.complete_node("start", 1_100, ACTOR).unwrap();
         assert_eq!(inst.complete_node("left", 1_200, ACTOR).unwrap(), vec!["merge"]);
         assert_eq!(status_of(&inst, "merge"), &TemplateNodeStatus::Running);
@@ -952,7 +1029,7 @@ mod tests {
             vec![TemplateNodeDef { max_attempts: Some(2), ..node("work", &[]) }],
             vec![],
         );
-        let mut inst = TemplateInstance::start(capped, "inst-retry", 1_000).unwrap();
+        let mut inst = TemplateInstance::start(capped, "inst-retry", AUTHOR, 1_000).unwrap();
         assert_eq!(attempt_of(&inst, "work"), 1);
         inst.retry_node("work", 1_100, ACTOR).unwrap();
         assert_eq!(attempt_of(&inst, "work"), 2);
@@ -969,7 +1046,7 @@ mod tests {
             vec![node("work", &[])],
             vec![],
         );
-        let mut inst = TemplateInstance::start(capped_out, "inst-noretry", 1_000).unwrap();
+        let mut inst = TemplateInstance::start(capped_out, "inst-noretry", AUTHOR, 1_000).unwrap();
         let err = inst.retry_node("work", 1_100, ACTOR).unwrap_err();
         assert!(err.contains("不允许重试"), "{err}");
     }
@@ -997,7 +1074,7 @@ mod tests {
             ],
             vec![edge("start", "review"), edge("review", "final")],
         );
-        let mut inst = TemplateInstance::start(tpl, "inst-to", 1_000).unwrap();
+        let mut inst = TemplateInstance::start(tpl, "inst-to", AUTHOR, 1_000).unwrap();
         assert_eq!(
             status_of(&inst, "rollback"),
             &TemplateNodeStatus::Pending,
@@ -1048,7 +1125,7 @@ mod tests {
 
     #[test]
     fn duplicate_completion_callback_is_audited_and_rejected() {
-        let mut inst = TemplateInstance::start(diamond(), "inst-dup", 1_000).unwrap();
+        let mut inst = TemplateInstance::start(diamond(), "inst-dup", AUTHOR, 1_000).unwrap();
         inst.complete_node("start", 1_100, ACTOR).unwrap();
         inst.complete_node("left", 1_200, ACTOR).unwrap();
 
@@ -1076,7 +1153,7 @@ mod tests {
             ],
             vec![edge("start", "review"), edge("review", "final")],
         );
-        let mut inst = TemplateInstance::start(tpl, "inst-approve", 1_000).unwrap();
+        let mut inst = TemplateInstance::start(tpl, "inst-approve", AUTHOR, 1_000).unwrap();
         inst.complete_node("start", 1_100, ACTOR).unwrap();
 
         // 审批节点完成工作后进入人工等待，不直接完成，也不放行下游
@@ -1103,7 +1180,7 @@ mod tests {
         assert_eq!(store.list().len(), 2);
 
         // 实例钉死创建时的版本定义：之后同版本模板更新不影响已建实例
-        let inst = TemplateInstance::start(v1.clone(), "inst-v1", 1_000).unwrap();
+        let inst = TemplateInstance::start(v1.clone(), "inst-v1", AUTHOR, 1_000).unwrap();
         let redefined = template("line", "1.0.0", vec![node("a", &[])], vec![]);
         store.register(redefined).unwrap();
         assert_eq!(inst.template, v1, "已建实例的内嵌定义不得被同版本更新改写");
@@ -1134,8 +1211,8 @@ mod tests {
         store.register(alpha.clone()).unwrap();
         store.register(beta.clone()).unwrap();
 
-        let mut inst_a = TemplateInstance::start(alpha.clone(), "inst-a", 1_000).unwrap();
-        let mut inst_b = TemplateInstance::start(beta.clone(), "inst-b", 1_000).unwrap();
+        let mut inst_a = TemplateInstance::start(alpha.clone(), "inst-a", AUTHOR, 1_000).unwrap();
+        let mut inst_b = TemplateInstance::start(beta.clone(), "inst-b", AUTHOR, 1_000).unwrap();
 
         // a 产线推进不影响 b 产线的节点状态
         inst_a.complete_node("start", 1_100, ACTOR).unwrap();
@@ -1156,5 +1233,61 @@ mod tests {
         assert!(store.register(broken).is_err());
         assert_eq!(store.get("tpl", "1.0.0"), Some(&alpha));
         assert_eq!(store.get("beta-line", "1.0.0"), Some(&beta));
+    }
+
+    /// 实例持久化校验：结构不自洽的状态（WAL 篡改、损坏重放）必须被拒，
+    /// 正常推进后的实例必须可再校验通过（daemon live 路径与重放共用）。
+    #[test]
+    fn instance_persistence_validation_rejects_inconsistent_state() {
+        let mut inst = TemplateInstance::start(diamond(), "inst-v", AUTHOR, 1_000).unwrap();
+        inst.validate().unwrap();
+        inst.complete_node("start", 1_100, ACTOR).unwrap();
+        inst.complete_node("left", 1_200, ACTOR).unwrap();
+        inst.validate().unwrap();
+
+        // 节点表与模板步骤不一致（缺步骤）
+        let mut broken = inst.clone();
+        broken.nodes.remove("final");
+        let err = broken.validate().unwrap_err();
+        assert!(err.contains("inst-v") && (err.contains("不一致") || err.contains("缺步骤")), "{err}");
+
+        // 等待态带执行痕迹（尝试号不为 0）：join 仍 Pending
+        let mut broken = inst.clone();
+        broken.nodes.get_mut("join").unwrap().attempt = 2;
+        let err = broken.validate().unwrap_err();
+        assert!(err.contains("join") && err.contains("等待"), "{err}");
+
+        // 已开始却无尝试号
+        let mut broken = inst.clone();
+        broken.nodes.get_mut("left").unwrap().attempt = 0;
+        let err = broken.validate().unwrap_err();
+        assert!(err.contains("left") && err.contains("尝试号"), "{err}");
+
+        // 待补偿标记只允许出现在超时态
+        let mut broken = inst.clone();
+        broken.nodes.get_mut("left").unwrap().needs_compensation = true;
+        let err = broken.validate().unwrap_err();
+        assert!(err.contains("left") && err.contains("待补偿"), "{err}");
+
+        // 收口时间与未完成矛盾
+        let mut broken = inst.clone();
+        broken.completed_at_ms = Some(1_234);
+        let err = broken.validate().unwrap_err();
+        assert!(err.contains("收口"), "{err}");
+
+        // 补偿步骤不能是自身（模板层）
+        let self_comp = template(
+            "tpl",
+            "1.0.0",
+            vec![TemplateNodeDef { compensation_step: Some("a".into()), ..node("a", &[]) }],
+            vec![],
+        );
+        let err = self_comp.validate().unwrap_err();
+        assert!(err.contains("补偿步骤不能是自身") && err.contains('a'), "{err}");
+
+        // 提交人超长
+        let long_author = "x".repeat(65);
+        let err = TemplateInstance::start(diamond(), "inst-x", &long_author, 1_000).unwrap_err();
+        assert!(err.contains("提交人"), "{err}");
     }
 }

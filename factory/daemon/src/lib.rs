@@ -34,7 +34,7 @@ use factory_core::workflow::{
     next_stage, now_ms, primary_role_for_stage, AgentExit, ArtifactRef, StageEvent, WorkItem,
     WorkItemStatus, WorkflowStore,
 };
-use factory_core::workflow_template::{TemplateStore, WorkflowTemplate};
+use factory_core::workflow_template::{TemplateInstance, TemplateStore, WorkflowTemplate};
 use factory_toolbus::proxy::{
     LocalToolExecutor, Prepared, PreparedCall, ToolAuditEntry, ToolExecError, ToolExecutor,
     ToolProxyEngine, AUDIT_MEM_CAP,
@@ -182,6 +182,36 @@ pub enum FactoryRequest {
     TemplateList {
         #[serde(default)]
         template_id: Option<String>,
+    },
+    /// 07.1 从模板版本创建实例（提交人为认证调用方，供审批节点独立签署比对）
+    TemplateInstanceStart {
+        instance_id: String,
+        template_id: String,
+        version: String,
+    },
+    /// 实例节点完成回调（汇合传播、重复回调拒绝与审计）
+    TemplateNodeComplete {
+        instance_id: String,
+        step_id: String,
+    },
+    /// 实例节点重试（按模板 max_attempts 上限递增尝试号）
+    TemplateNodeRetry {
+        instance_id: String,
+        step_id: String,
+    },
+    /// 审批节点人工放行（走五态门禁同款 `may_sign` 独立签署强制）
+    TemplateNodeApprove {
+        instance_id: String,
+        step_id: String,
+    },
+    /// 实例超时巡检（记录超时事件并触发补偿，不自动推进审批）
+    TemplateInstanceTick {
+        instance_id: String,
+    },
+    /// 实例查询：可按实例 ID 过滤；非 Admin 按可见域过滤
+    TemplateInstanceList {
+        #[serde(default)]
+        instance_id: Option<String>,
     },
     // —— 共享资源库 ——
     AssetRegister(AssetRecord),
@@ -342,6 +372,21 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Some((Action::WorkflowCreate, format!("template:{}@{}", t.id, t.version)))
         }
         FactoryRequest::TemplateList { .. } => Some((Action::MetricsRead, "template:list".into())),
+        FactoryRequest::TemplateInstanceStart { instance_id, .. } => {
+            Some((Action::WorkflowCreate, format!("instance:{instance_id}")))
+        }
+        FactoryRequest::TemplateNodeComplete { instance_id, .. }
+        | FactoryRequest::TemplateNodeRetry { instance_id, .. }
+        | FactoryRequest::TemplateInstanceTick { instance_id } => {
+            Some((Action::WorkflowAdvance, format!("instance:{instance_id}")))
+        }
+        // 模板审批节点统一按设计门禁动作授权；独立签署（may_sign）在成员层强制
+        FactoryRequest::TemplateNodeApprove { instance_id, step_id } => {
+            Some((Action::ApproveDesignGate, format!("instance:{instance_id}#{step_id}")))
+        }
+        FactoryRequest::TemplateInstanceList { .. } => {
+            Some((Action::MetricsRead, "instance:list".into()))
+        }
         FactoryRequest::AssetRegister(a) => {
             Some((Action::WorkflowAdvance, format!("asset:{}", a.id)))
         }
@@ -416,6 +461,8 @@ pub enum FactoryResponse {
     Tickets(Vec<Ticket>),
     Template(WorkflowTemplate),
     Templates(Vec<WorkflowTemplate>),
+    TemplateInstance(TemplateInstance),
+    TemplateInstances(Vec<TemplateInstance>),
     LineLoaded {
         kind: LineKind,
         loaded_plugins: usize,
@@ -427,6 +474,14 @@ pub enum FactoryResponse {
         message: String,
     },
     AppResources(Vec<apps::AppResource>),
+}
+
+/// 07.1 模板实例节点驱动动作（完成/重试/审批/超时巡检）
+enum TemplateNodeOp<'a> {
+    Complete(&'a str),
+    Retry(&'a str),
+    Approve(&'a str),
+    Tick,
 }
 
 /// 入口的第一阶段结果：当场可答，或需要放到锁外执行的慢工作。
@@ -460,6 +515,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub countersigns: CountersignLedger,
     /// 07.1 版本化流程模板注册表（WAL/快照侧）
     pub templates: TemplateStore,
+    /// 07.1 模板实例（WAL/快照侧，按实例 ID 保存）
+    pub template_instances: BTreeMap<String, TemplateInstance>,
     pub tools: ToolRegistry,
     pub proxy: ToolProxyEngine<E>,
     pub runtime: Arc<R>,
@@ -694,6 +751,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             revocations: recovered.revocations.clone(),
             countersigns: recovered.countersigns.clone(),
             templates: recovered.templates,
+            template_instances: recovered.template_instances,
             tools,
             app_registry_path,
             app_resources: Vec::new(),
@@ -1101,6 +1159,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             countersigns: self.countersigns.clone(),
             revocations: self.revocations.clone(),
             templates: self.templates.clone(),
+            template_instances: self.template_instances.clone(),
         }
     }
 
@@ -1427,6 +1486,50 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 .scope_check_space(actor, &t.space_id, now)
                 .err()
                 .map(|(code, message)| (code, message, format!("template:{}@{}", t.id, t.version))),
+            // 07.1 模板实例：创建按模板空间，节点驱动按实例空间；审批另做独立签署强制
+            FactoryRequest::TemplateInstanceStart { instance_id, template_id, version } => {
+                let Some(t) = self.templates.get(template_id, version) else {
+                    return Some((
+                        abi::ESRCH,
+                        format!("流程模板不存在: {template_id}@{version}"),
+                        format!("instance:{instance_id}"),
+                    ));
+                };
+                self.scope_check_space(actor, &t.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("instance:{instance_id}")))
+            }
+            FactoryRequest::TemplateNodeComplete { instance_id, .. }
+            | FactoryRequest::TemplateNodeRetry { instance_id, .. }
+            | FactoryRequest::TemplateInstanceTick { instance_id } => {
+                let Some(inst) = self.template_instances.get(instance_id) else {
+                    return Some((
+                        abi::ESRCH,
+                        format!("模板实例不存在: {instance_id}"),
+                        format!("instance:{instance_id}"),
+                    ));
+                };
+                self.scope_check_space(actor, &inst.template.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("instance:{instance_id}")))
+            }
+            FactoryRequest::TemplateNodeApprove { instance_id, step_id } => {
+                let Some(inst) = self.template_instances.get(instance_id) else {
+                    return Some((
+                        abi::ESRCH,
+                        format!("模板实例不存在: {instance_id}"),
+                        format!("instance:{instance_id}#{step_id}"),
+                    ));
+                };
+                let denial = self
+                    .scope_check_space(actor, &inst.template.space_id, now)
+                    .err()
+                    .or_else(|| {
+                        self.scope_check_independent_signoff(actor, &inst.template.space_id, &inst.author, now)
+                            .err()
+                    });
+                denial.map(|(code, message)| (code, message, format!("instance:{instance_id}#{step_id}")))
+            }
             // 门禁审批：成员校验之后再做独立签署强制（9.01）
             FactoryRequest::WorkflowApproveGate { id } => {
                 let Some(w) = self.workflows.get(id) else {
@@ -1628,6 +1731,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 // （template:<ID>@<版本>#<步骤>），解析空间时先剥掉步骤后缀
                 let key = id.split('#').next().unwrap_or(id);
                 self.templates.resolve(key).map(|t| t.space_id.clone())
+            }
+            "instance" => {
+                // 实例审计形如 instance:<实例>#<步骤>（审批拒绝带步骤后缀）
+                let key = id.split('#').next().unwrap_or(id);
+                self.template_instances.get(key).map(|i| i.template.space_id.clone())
             }
             _ => None,
         }
@@ -2000,6 +2108,41 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         .into_iter()
                         .filter(|t| visible.contains(&t.space_id))
                         .filter(|t| template_id.as_deref().is_none_or(|id| t.id == id))
+                        .cloned()
+                        .collect(),
+                ),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
+
+            FactoryRequest::TemplateInstanceStart { instance_id, template_id, version } => {
+                self.template_instance_start(&instance_id, &template_id, &version, actor)
+            }
+            FactoryRequest::TemplateNodeComplete { instance_id, step_id } => {
+                self.template_instance_step(&instance_id, TemplateNodeOp::Complete(&step_id), actor)
+            }
+            FactoryRequest::TemplateNodeRetry { instance_id, step_id } => {
+                self.template_instance_step(&instance_id, TemplateNodeOp::Retry(&step_id), actor)
+            }
+            FactoryRequest::TemplateNodeApprove { instance_id, step_id } => {
+                self.template_instance_step(&instance_id, TemplateNodeOp::Approve(&step_id), actor)
+            }
+            FactoryRequest::TemplateInstanceTick { instance_id } => {
+                self.template_instance_step(&instance_id, TemplateNodeOp::Tick, actor)
+            }
+            FactoryRequest::TemplateInstanceList { instance_id } => match self.list_scope(actor, role) {
+                Ok(None) => FactoryResponse::TemplateInstances(
+                    self.template_instances
+                        .values()
+                        .filter(|i| instance_id.as_deref().is_none_or(|id| i.instance_id == id))
+                        .cloned()
+                        .collect(),
+                ),
+                // 非 Admin：只看可见空间内的实例（查询口径与目录读一致）
+                Ok(Some(visible)) => FactoryResponse::TemplateInstances(
+                    self.template_instances
+                        .values()
+                        .filter(|i| visible.contains(&i.template.space_id))
+                        .filter(|i| instance_id.as_deref().is_none_or(|id| i.instance_id == id))
                         .cloned()
                         .collect(),
                 ),
@@ -2873,6 +3016,103 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Ok(stored) => FactoryResponse::Template(stored),
             Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
         }
+    }
+
+    /// 07.1 模板实例落盘：先快照副本重放过 `TemplateInstance::validate`（与重启后
+    /// WAL 重放同一套校验），再落 WAL；校验失败只拒本次请求，落盘失败已停机。
+    fn persist_template_instance_op(&mut self, op: FactoryWalOp) -> Result<(), (u16, String)> {
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return Err((abi::EINVAL, format!("模板实例未通过校验，未落盘: {msg}")));
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return Err((abi::EIO, msg));
+        }
+        Ok(())
+    }
+
+    /// 把实例新产生的引擎审计同步进 daemon 审计流（9.05 从系统可观测）；
+    /// 写审计失败沿 05.3 停机策略（`record_audit` 内部已停机）。
+    fn record_instance_audits(&mut self, audits: &[GovernanceAudit]) -> Result<(), String> {
+        for audit in audits {
+            if let Err(e) = self.record_audit(audit.clone()) {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// 07.1 从模板版本创建实例：模板缺失 ESRCH；校验不过 EINVAL 不落盘；
+    /// WAL-first 后进内存。提交人取认证调用方（审批节点 `may_sign` 的比对对象）。
+    fn template_instance_start(
+        &mut self,
+        instance_id: &str,
+        template_id: &str,
+        version: &str,
+        author: &str,
+    ) -> FactoryResponse {
+        let Some(template) = self.templates.get(template_id, version).cloned() else {
+            return FactoryResponse::Err {
+                code: abi::ESRCH,
+                message: format!("流程模板不存在: {template_id}@{version}"),
+            };
+        };
+        let inst = match TemplateInstance::start(template, instance_id, author, now_ms()) {
+            Ok(inst) => inst,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Err((code, message)) =
+            self.persist_template_instance_op(FactoryWalOp::TemplateInstanceStart(inst.clone()))
+        {
+            return FactoryResponse::Err { code, message };
+        }
+        self.template_instances.insert(inst.instance_id.clone(), inst.clone());
+        FactoryResponse::TemplateInstance(inst)
+    }
+
+    /// 07.1 实例节点驱动：在克隆副本上推进引擎；拒绝时也要把新产生的审计（如重复回调）
+    /// 同步进审计流但不落盘状态；成功后 WAL-first 持久化状态并同步审计。
+    fn template_instance_step(
+        &mut self,
+        instance_id: &str,
+        op: TemplateNodeOp,
+        actor: &str,
+    ) -> FactoryResponse {
+        let Some(mut inst) = self.template_instances.get(instance_id).cloned() else {
+            return FactoryResponse::Err {
+                code: abi::ESRCH,
+                message: format!("模板实例不存在: {instance_id}"),
+            };
+        };
+        let before = inst.audits.len();
+        let now = now_ms();
+        let outcome: Result<bool, String> = match op {
+            TemplateNodeOp::Complete(step) => inst.complete_node(step, now, actor).map(|_| true),
+            TemplateNodeOp::Retry(step) => inst.retry_node(step, now, actor).map(|_| true),
+            TemplateNodeOp::Approve(step) => inst.approve_node(step, now, actor).map(|_| true),
+            TemplateNodeOp::Tick => Ok(!inst.check_timeouts(now, actor).is_empty()),
+        };
+        let changed = match outcome {
+            Ok(changed) => changed,
+            Err(msg) => {
+                if let Err(e) = self.record_instance_audits(&inst.audits[before..]) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+            }
+        };
+        if changed {
+            if let Err((code, message)) =
+                self.persist_template_instance_op(FactoryWalOp::TemplateInstanceState(inst.clone()))
+            {
+                return FactoryResponse::Err { code, message };
+            }
+            self.template_instances.insert(inst.instance_id.clone(), inst.clone());
+        }
+        if let Err(e) = self.record_instance_audits(&inst.audits[before..]) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::TemplateInstance(inst)
     }
 
     fn workflow_reject_gate(&mut self, id: &str, reason: String) -> FactoryResponse {
@@ -6265,6 +6505,17 @@ role = "end_user"
         }
     }
 
+    fn instances_of(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        instance_id: Option<&str>,
+    ) -> Vec<TemplateInstance> {
+        match svc.handle_uds(caller, FactoryRequest::TemplateInstanceList { instance_id: instance_id.map(str::to_string) }) {
+            FactoryResponse::TemplateInstances(v) => v,
+            other => panic!("预期 TemplateInstances，得到 {other:?}"),
+        }
+    }
+
     /// 07.1 模板注册：入库校验失败只拒本次、跨组织注册被成员层拦截、
     /// 查询按可见域过滤、同 ID 多版本共存、WAL-first 持久化重启后仍在。
     #[test]
@@ -6356,6 +6607,295 @@ role = "end_user"
         assert!(restarted.templates.get("line-a", "1.0.0").is_some());
         assert!(restarted.templates.get("line-a", "2.0.0").is_some());
         assert!(restarted.templates.get("line-c", "1.0.0").is_none());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 07.1 模板实例端到端：并行推进与汇合、审批节点 `may_sign` 拒绝自签/放行独立 QA、
+    /// 超时补偿与重试、重复回调拒绝、引擎审计入 daemon 审计流、WAL 重放只读一致。
+    #[test]
+    fn template_instances_drive_join_signoff_timeout_and_audits() {
+        use factory_core::workflow_template::{
+            TemplateEdge, TemplateNodeDef, TemplateNodeStatus, AUDIT_LABEL_TEMPLATE_COMPENSATION,
+            AUDIT_LABEL_TEMPLATE_DUPLICATE, AUDIT_LABEL_TEMPLATE_JOIN, AUDIT_LABEL_TEMPLATE_RETRY,
+            AUDIT_LABEL_TEMPLATE_TIMEOUT,
+        };
+        let mut env = governed_env("template-instances");
+
+        let node = |step: &str, preds: &[&str], approval: bool, timeout_ms: Option<u64>, compensation: Option<&str>, max_attempts: Option<u32>| TemplateNodeDef {
+            step_id: step.into(),
+            name: format!("步骤 {step}"),
+            required_predecessors: preds.iter().map(|s| s.to_string()).collect(),
+            requires_approval: approval,
+            timeout_ms,
+            compensation_step: compensation.map(str::to_string),
+            max_attempts,
+        };
+        let tpl = WorkflowTemplate {
+            id: "gate-line".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            nodes: vec![
+                node("start", &[], false, None, None, None),
+                node("left", &["start"], false, None, None, None),
+                node("right", &["start"], false, None, None, None),
+                node("review", &["left", "right"], true, Some(1), Some("rollback"), Some(2)),
+                node("rollback", &[], false, None, None, None),
+                node("final", &["review"], false, None, None, None),
+            ],
+            edges: vec![
+                TemplateEdge { from: "start".into(), to: "left".into() },
+                TemplateEdge { from: "start".into(), to: "right".into() },
+                TemplateEdge { from: "left".into(), to: "review".into() },
+                TemplateEdge { from: "right".into(), to: "review".into() },
+                TemplateEdge { from: "review".into(), to: "final".into() },
+            ],
+        };
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), FactoryRequest::TemplateRegister(tpl)),
+            FactoryResponse::Template(_)
+        ));
+
+        // 创建实例：author 取认证主体，入口 start 就绪
+        let started = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateInstanceStart {
+                instance_id: "inst-a".into(),
+                template_id: "gate-line".into(),
+                version: "1.0.0".into(),
+            },
+        );
+        let FactoryResponse::TemplateInstance(inst) = started else { panic!("{started:?}") };
+        assert_eq!(inst.author, "alice");
+        assert_eq!(inst.nodes["start"].status, TemplateNodeStatus::Running);
+        // 未知模板：ESRCH；跨组织创建：成员拦截；重复实例 ID：EINVAL 且不落盘
+        let missing = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateInstanceStart {
+                instance_id: "inst-x".into(),
+                template_id: "gate-line".into(),
+                version: "9.9.9".into(),
+            },
+        );
+        assert!(matches!(&missing, FactoryResponse::Err { code, .. } if *code == abi::ESRCH), "{missing:?}");
+        let foreign_start = env.svc.handle_uds(
+            scoped_caller(1002),
+            FactoryRequest::TemplateInstanceStart {
+                instance_id: "inst-f".into(),
+                template_id: "gate-line".into(),
+                version: "1.0.0".into(),
+            },
+        );
+        assert!(
+            matches!(&foreign_start, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{foreign_start:?}"
+        );
+        let dup_start = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateInstanceStart {
+                instance_id: "inst-a".into(),
+                template_id: "gate-line".into(),
+                version: "1.0.0".into(),
+            },
+        );
+        assert!(matches!(&dup_start, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{dup_start:?}");
+
+        // 并行推进：start 完成后 left/right 同时就绪；等齐 left+right 才汇合激活 review
+        let done_a = |svc: &mut FactoryService<MockRuntimeClient, MockExec>, step: &str| {
+            svc.handle_uds(
+                scoped_caller(1001),
+                FactoryRequest::TemplateNodeComplete { instance_id: "inst-a".into(), step_id: step.into() },
+            )
+        };
+        let FactoryResponse::TemplateInstance(inst) = done_a(&mut env.svc, "start") else { panic!() };
+        assert_eq!(inst.nodes["left"].status, TemplateNodeStatus::Running);
+        assert_eq!(inst.nodes["right"].status, TemplateNodeStatus::Running);
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::Pending);
+        let FactoryResponse::TemplateInstance(inst) = done_a(&mut env.svc, "left") else { panic!() };
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::Pending, "只到齐一半前驱不得汇合");
+        let FactoryResponse::TemplateInstance(inst) = done_a(&mut env.svc, "right") else { panic!() };
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::Running);
+        let join = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| a.reason.contains(AUDIT_LABEL_TEMPLATE_JOIN))
+            .expect("分支汇合须有审计");
+        assert_eq!((join.actor.as_str(), join.target.as_str()), ("alice", "template:gate-line@1.0.0#review"));
+
+        // 审批节点：完成工作后进入 AwaitingApproval，不自动放行
+        let FactoryResponse::TemplateInstance(inst) = done_a(&mut env.svc, "review") else { panic!() };
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::AwaitingApproval);
+        assert_eq!(inst.nodes["final"].status, TemplateNodeStatus::Pending);
+
+        // 提交人 alice（同时是 QA）自签：走同门禁 `may_sign` 独立签署路径被拒并留 self-or-foreign 审计
+        let self_sign = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeApprove { instance_id: "inst-a".into(), step_id: "review".into() },
+        );
+        assert!(
+            matches!(&self_sign, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("独立签署") && message.contains(AUDIT_LABEL_SELF_OR_FOREIGN)),
+            "{self_sign:?}"
+        );
+        let denial = env.svc.audits.last().unwrap();
+        assert!(!denial.allowed);
+        assert_eq!((denial.actor.as_str(), denial.target.as_str()), ("alice", "instance:inst-a#review"));
+        // 非 QA 岗位（dave 是 pm）同样被拒
+        let foreign_approver = env.svc.handle_uds(
+            scoped_caller(1004),
+            FactoryRequest::TemplateNodeApprove { instance_id: "inst-a".into(), step_id: "review".into() },
+        );
+        assert!(
+            matches!(&foreign_approver, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains(AUDIT_LABEL_SELF_OR_FOREIGN)),
+            "{foreign_approver:?}"
+        );
+
+        // 独立 QA carol 放行：审批节点完成，final 就绪并完成收口
+        let approval = env.svc.handle_uds(
+            scoped_caller(1003),
+            FactoryRequest::TemplateNodeApprove { instance_id: "inst-a".into(), step_id: "review".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = approval else { panic!("{approval:?}") };
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::Completed);
+        assert_eq!(inst.nodes["final"].status, TemplateNodeStatus::Running);
+        let FactoryResponse::TemplateInstance(inst) = done_a(&mut env.svc, "final") else { panic!() };
+        assert_eq!(inst.nodes["final"].status, TemplateNodeStatus::Completed);
+        assert!(inst.completed_at_ms.is_some(), "全部完成后收口");
+
+        // 重复回调：拒绝 EINVAL 并留重复回调审计（不改状态）
+        let dup_cb = done_a(&mut env.svc, "final");
+        assert!(
+            matches!(&dup_cb, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("重复完成回调")),
+            "{dup_cb:?}"
+        );
+        let dup_audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| a.reason.contains(AUDIT_LABEL_TEMPLATE_DUPLICATE))
+            .expect("重复回调须有审计");
+        assert_eq!((dup_audit.actor.as_str(), dup_audit.target.as_str()), ("alice", "template:gate-line@1.0.0#final"));
+
+        // 第二个实例：推进到审批等待后超时 → 不自动推进审批，触发补偿步骤 rollback
+        let start_b = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateInstanceStart {
+                instance_id: "inst-b".into(),
+                template_id: "gate-line".into(),
+                version: "1.0.0".into(),
+            },
+        );
+        assert!(matches!(start_b, FactoryResponse::TemplateInstance(_)), "{start_b:?}");
+        for step in ["start", "left", "right"] {
+            let resp = env.svc.handle_uds(
+                scoped_caller(1001),
+                FactoryRequest::TemplateNodeComplete { instance_id: "inst-b".into(), step_id: step.into() },
+            );
+            assert!(matches!(resp, FactoryResponse::TemplateInstance(_)), "{step}: {resp:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let tick = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateInstanceTick { instance_id: "inst-b".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = tick else { panic!("{tick:?}") };
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::TimedOut);
+        assert_eq!(inst.nodes["review"].attempt, 1);
+        assert_eq!(inst.nodes["rollback"].status, TemplateNodeStatus::Running, "超时触发补偿步骤");
+        assert_eq!(inst.nodes["final"].status, TemplateNodeStatus::Pending, "超时不自动推进审批/下游");
+
+        // 超时后审批放行被拒（审批节点超时不视为放行）
+        let late_approve = env.svc.handle_uds(
+            scoped_caller(1003),
+            FactoryRequest::TemplateNodeApprove { instance_id: "inst-b".into(), step_id: "review".into() },
+        );
+        assert!(
+            matches!(&late_approve, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("超时")),
+            "{late_approve:?}"
+        );
+
+        // 完成补偿后可重试：尝试号递增 1 → 2
+        let comp_done = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeComplete { instance_id: "inst-b".into(), step_id: "rollback".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = comp_done else { panic!("{comp_done:?}") };
+        assert_eq!(inst.nodes["rollback"].status, TemplateNodeStatus::Completed);
+        let retry = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeRetry { instance_id: "inst-b".into(), step_id: "review".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = retry else { panic!("{retry:?}") };
+        assert_eq!(inst.nodes["review"].attempt, 2);
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::Running);
+
+        // 再次超时：补偿步骤已执行且无上限 → 标记待补偿；已达最大尝试次数不得再重试
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let tick2 = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateInstanceTick { instance_id: "inst-b".into() },
+        );
+        let FactoryResponse::TemplateInstance(inst) = tick2 else { panic!("{tick2:?}") };
+        assert_eq!(inst.nodes["review"].status, TemplateNodeStatus::TimedOut);
+        assert_eq!(inst.nodes["review"].attempt, 2);
+        assert!(inst.nodes["review"].needs_compensation, "补偿步骤无法再次执行 → 标记待补偿");
+        let retry_again = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::TemplateNodeRetry { instance_id: "inst-b".into(), step_id: "review".into() },
+        );
+        assert!(
+            matches!(&retry_again, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("最大尝试次数")),
+            "{retry_again:?}"
+        );
+
+        // 9.05 审计从系统可观测：内存审计流与 audit.jsonl 都含汇合/超时/重试/重复回调/补偿与自签拒绝
+        let log = std::fs::read_to_string(env.dir.join("audit.jsonl")).unwrap();
+        for label in [
+            AUDIT_LABEL_TEMPLATE_JOIN,
+            AUDIT_LABEL_TEMPLATE_TIMEOUT,
+            AUDIT_LABEL_TEMPLATE_RETRY,
+            AUDIT_LABEL_TEMPLATE_DUPLICATE,
+            AUDIT_LABEL_TEMPLATE_COMPENSATION,
+            AUDIT_LABEL_SELF_OR_FOREIGN,
+        ] {
+            assert!(log.contains(label), "audit.jsonl 缺 {label}:\n{log}");
+            assert!(env.svc.audits.iter().any(|a| a.reason.contains(label)), "内存审计流缺 {label}");
+        }
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.reason.contains(AUDIT_LABEL_SELF_OR_FOREIGN)));
+        // 引擎审计目标按模板反查空间：同可见域成员可读
+        let carol_audits = audits_of(&mut env.svc, scoped_caller(1003));
+        assert!(
+            carol_audits.iter().any(|a| a.reason.contains(AUDIT_LABEL_TEMPLATE_JOIN)),
+            "引擎审计须对同可见域成员可见"
+        );
+
+        // 查询按可见域过滤：Admin 全量；alice 同域可见 2；bob（beta）不可见；可按实例 ID 过滤
+        assert_eq!(instances_of(&mut env.svc, UdsCaller::root(None), None).len(), 2);
+        assert_eq!(instances_of(&mut env.svc, scoped_caller(1001), None).len(), 2);
+        assert!(instances_of(&mut env.svc, scoped_caller(1002), None).is_empty());
+        let filtered = instances_of(&mut env.svc, scoped_caller(1001), Some("inst-a"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].instance_id, "inst-a");
+        assert!(instances_of(&mut env.svc, scoped_caller(1001), Some("nope")).is_empty());
+
+        // WAL-first：重启重放后实例一致、查询仍可见（深重启语义 07.3）
+        let before = env.svc.template_instances.clone();
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.template_instances, before);
+        let after = instances_of(&mut restarted, UdsCaller::root(None), None);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].instance_id, "inst-a");
+        assert!(after[0].completed_at_ms.is_some());
+        assert_eq!(after[1].nodes["review"].status, TemplateNodeStatus::TimedOut);
+        assert_eq!(after[1].nodes["review"].attempt, 2);
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 
