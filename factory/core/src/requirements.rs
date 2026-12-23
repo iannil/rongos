@@ -255,6 +255,11 @@ pub struct FrozenBaseline {
     pub at_ms: u64,
     /// 三份报告快照（固定顺序 Governance/Doc/Planner）
     pub reports: [ReportSnapshot; 3],
+    /// 06.3 变更确认后的批准失效留痕：Some = 该基线的批准已显式失效（撤批准标记，
+    /// 不删除、可追溯；失效后的排期/草案/签发/版本计划一律拒绝，重新评审走新版本）。
+    /// 旧快照没有这个字段。
+    #[serde(default)]
+    pub invalidated: Option<crate::change::Invalidation>
 }
 
 /// 三专家之一的独立报告槽。
@@ -842,6 +847,15 @@ impl RequirementSetRecord {
             if !self.freezable() {
                 return Err(format!("{who} 的冻结态与三报告闸门不自洽: {}", self.freeze_blockers()));
             }
+            // 06.3 批准失效留痕的形状校验（重放面防篡改）
+            if let Some(inv) = &b.invalidated {
+                if inv.by.trim().is_empty() {
+                    return Err(format!("{who} 的基线失效留痕缺失效操作人"));
+                }
+                if inv.change_key.trim().is_empty() || inv.reason.trim().is_empty() {
+                    return Err(format!("{who} 的基线失效留痕缺变更键或原因"));
+                }
+            }
         }
         Ok(())
     }
@@ -1319,6 +1333,7 @@ impl RequirementStore {
             frozen_by: frozen_by.to_string(),
             at_ms,
             reports,
+            invalidated: None,
         };
         record.frozen = Some(baseline.clone());
         record.validate()?;

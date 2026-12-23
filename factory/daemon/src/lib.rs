@@ -24,6 +24,12 @@ use factory_core::metrics::{
 use factory_core::roles::{profile_for, RoleKind, RoleProfile, Stage};
 use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
 use factory_core::budget::{self, BudgetStatus, BudgetStore};
+use factory_core::change::{
+    AnalysisAdmission, ChangeKind, ChangeRecord, ChangeState, ChangeStore, ExternalAdmission,
+    ExternalDelivery, ExternalDeliveryStatus, InvalidatedApproval, SourceEntry,
+    AUDIT_LABEL_REQ_APPROVAL_INVALIDATED, AUDIT_LABEL_REQ_CHANGE_ANALYZED, AUDIT_LABEL_REQ_REVISED,
+    DEFAULT_IMPACT_MAX_DEPTH,
+};
 use factory_core::compliance::ReqSpecialist;
 use factory_core::membership::MembershipStore;
 use factory_core::planning::{
@@ -403,6 +409,52 @@ pub enum FactoryRequest {
         item_id: String,
         action: DispatchAction,
     },
+    // —— 06.3 变更影响域：变更分析/确认、外部需求更新去重与按来源定位（3.05/9.06）——
+    /// 变更分析触发：对同需求集的新版本（rev）与上一版本做条目级 diff，并用影响闭包
+    /// 计算受影响对象（设计/提交/测试/文档/发布/工单），深度截断标影响未知；
+    /// 同键回放原结果（`replayed` 审计），不重复计算
+    RequirementChangeAnalyze {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        /// 影响闭包深度上限（0 = 默认 `DEFAULT_IMPACT_MAX_DEPTH`）
+        #[serde(default)]
+        max_depth: u32,
+    },
+    /// 变更记录查询：可按需求集 ID 过滤；非 Admin 按可见域过滤
+    RequirementChangeList {
+        #[serde(default)]
+        set_id: Option<String>,
+    },
+    /// 变更确认（接受变更）：上一版冻结基线与已签发草案的批准态显式失效
+    /// （影响未知对象同样不得保留批准）；按批准类动作授权
+    RequirementChangeConfirm {
+        organization: String,
+        set_id: String,
+        rev: u64,
+    },
+    /// 外部需求更新投递（9.06）：按（来源 ID × 修订号）去重——同键同摘要回放
+    /// （`replayed`，不重复触发变更分析）、同键异文冲突拒绝；新修订导入并自动
+    /// 触发变更分析。真实外部协议适配属专项规格，本请求以进程内调用建模
+    RequirementExternalUpdate {
+        organization: String,
+        space_id: String,
+        set_id: String,
+        source_id: String,
+        rev: u64,
+        source_anchor: String,
+        source_text: String,
+        #[serde(default)]
+        items: Vec<ItemPlan>,
+        /// 影响闭包深度上限（0 = 默认 `DEFAULT_IMPACT_MAX_DEPTH`）
+        #[serde(default)]
+        max_depth: u32,
+    },
+    /// 按来源定位（9.06）：该来源交付的全部需求集/版本与历次变更状态；
+    /// 非 Admin 按可见域过滤（受影响的项目与版本从该查询面取得）
+    RequirementSourceQuery {
+        source_id: String,
+    },
     // —— 共享资源库 ——
     AssetRegister(AssetRecord),
     AssetPromote { id: String },
@@ -496,6 +548,15 @@ fn assembly_err(err: AssemblyError) -> FactoryResponse {
     match err {
         AssemblyError::NotFound(msg) => FactoryResponse::Err { code: abi::ESRCH, message: msg },
         AssemblyError::Invalid(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+    }
+}
+
+/// 06.3 变更类型的审计/展示标签
+fn change_kind_label(kind: &ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "added",
+        ChangeKind::Removed => "removed",
+        ChangeKind::Modified { .. } => "modified",
     }
 }
 
@@ -643,6 +704,23 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::RequirementDispatchUpdate { plan_id, item_id, .. } => {
             Some((Action::WorkflowAdvance, format!("plan:{plan_id}#{item_id}")))
         }
+        // 06.3 变更影响域：分析按推进类动作，确认（批准失效/接受变更）按批准类动作，
+        // 外部更新投递按创建类动作，查询按只读动作（成员可见域在派发层过滤）
+        FactoryRequest::RequirementChangeAnalyze { organization, set_id, rev, .. } => {
+            Some((Action::WorkflowAdvance, format!("req-change:{organization}@{set_id}:{rev}")))
+        }
+        FactoryRequest::RequirementChangeList { .. } => {
+            Some((Action::MetricsRead, "req-change:list".into()))
+        }
+        FactoryRequest::RequirementChangeConfirm { organization, set_id, rev } => {
+            Some((Action::ApproveDesignGate, format!("req-change:{organization}@{set_id}:{rev}")))
+        }
+        FactoryRequest::RequirementExternalUpdate { organization, set_id, rev, .. } => {
+            Some((Action::WorkflowCreate, format!("requirement:{organization}@{set_id}:{rev}")))
+        }
+        FactoryRequest::RequirementSourceQuery { .. } => {
+            Some((Action::MetricsRead, "requirement:source:query".into()))
+        }
         FactoryRequest::AssetRegister(a) => {
             Some((Action::WorkflowAdvance, format!("asset:{}", a.id)))
         }
@@ -754,6 +832,14 @@ pub enum FactoryResponse {
     Draft(LinkedDraft),
     /// 06.2 版本计划（生成或派发更新后的最新形态）
     Plan(VersionPlan),
+    /// 06.3 变更记录（分析或确认后的最新形态）
+    RequirementChange(ChangeRecord),
+    /// 06.3 变更记录查询
+    RequirementChanges(Vec<ChangeRecord>),
+    /// 06.3 外部需求更新投递结果（新修订应用或幂等回放）
+    RequirementExternalUpdate(ExternalDelivery),
+    /// 06.3 按来源定位查询（该来源的全部需求集/版本与变更状态）
+    RequirementSource(Vec<SourceEntry>),
     LineLoaded {
         kind: LineKind,
         loaded_plugins: usize,
@@ -835,6 +921,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub requirements: RequirementStore,
     /// 06.2 规划域（里程碑、需求池回池记录、文档草案与版本计划；WAL/快照侧）
     pub plans: PlanStore,
+    /// 06.3 变更域（变更记录与外部更新回执；WAL/快照侧）
+    pub changes: ChangeStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -1079,6 +1167,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             events: recovered.events,
             requirements: recovered.requirements,
             plans: recovered.plans,
+            changes: recovered.changes,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -1491,6 +1580,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             events: self.events.clone(),
             requirements: self.requirements.clone(),
             plans: self.plans.clone(),
+            changes: self.changes.clone(),
         }
     }
 
@@ -1881,7 +1971,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             // 条目确认/报告提交/报告驳回/裁决/冻结/草案按需求集记录反查空间（组织一致性
             // 在派发层校验）；里程碑排期同理按需求集反查；版本计划与派发更新按计划/
             // 里程碑反查空间（组织一致性在派发层校验）；查询类（列表）在派发层过滤
-            FactoryRequest::RequirementImport { organization, set_id, rev, space_id, .. } => self
+            FactoryRequest::RequirementImport { organization, set_id, rev, space_id, .. }
+            | FactoryRequest::RequirementExternalUpdate { organization, set_id, rev, space_id, .. } => self
                 .scope_check_space(actor, space_id, now)
                 .err()
                 .map(|(code, message)| (code, message, format!("requirement:{organization}@{set_id}:{rev}"))),
@@ -1892,7 +1983,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             | FactoryRequest::RequirementFreeze { organization, set_id, rev }
             | FactoryRequest::MilestoneSchedule { organization, set_id, rev, .. }
             | FactoryRequest::RequirementDraftGenerate { organization, set_id, rev }
-            | FactoryRequest::RequirementDraftIssue { organization, set_id, rev, .. } => {
+            | FactoryRequest::RequirementDraftIssue { organization, set_id, rev, .. }
+            | FactoryRequest::RequirementChangeAnalyze { organization, set_id, rev, .. }
+            | FactoryRequest::RequirementChangeConfirm { organization, set_id, rev } => {
                 let Some(record) = self.requirements.get(organization, set_id, *rev) else {
                     return Some((
                         abi::ESRCH,
@@ -2142,7 +2235,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     .and_then(|seq| self.events.get(seq))
                     .map(|e| e.space_id.clone())
             }
-            "requirement" | "req-report" | "req-draft" => {
+            "requirement" | "req-report" | "req-draft" | "req-change" => {
                 // 06.1/06.2 审计形如 requirement:<org>@<set>:<rev>[#<条目>]、
                 // req-report:<org>@<set>:<rev>:<专家标签>[:<尝试号>] 或
                 // req-draft:<org>@<set>:<rev>——解析出 org/set/rev 反查需求集记录所属空间
@@ -2739,6 +2832,59 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 item_id,
                 action,
             } => self.requirement_dispatch_update(&organization, &set_id, rev, &plan_id, &item_id, action, actor, role),
+            FactoryRequest::RequirementChangeAnalyze { organization, set_id, rev, max_depth } => {
+                self.requirement_change_analyze(&organization, &set_id, rev, max_depth, actor, role)
+            }
+            FactoryRequest::RequirementChangeList { set_id } => match self.list_scope(actor, role) {
+                Ok(None) => FactoryResponse::RequirementChanges(
+                    self.changes
+                        .changes
+                        .values()
+                        .filter(|c| set_id.as_deref().is_none_or(|id| c.set_id == id))
+                        .cloned()
+                        .collect(),
+                ),
+                // 非 Admin：只看可见空间内的变更（查询口径与目录读一致）
+                Ok(Some(visible)) => FactoryResponse::RequirementChanges(
+                    self.changes
+                        .changes
+                        .values()
+                        .filter(|c| visible.contains(&c.space_id))
+                        .filter(|c| set_id.as_deref().is_none_or(|id| c.set_id == id))
+                        .cloned()
+                        .collect(),
+                ),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
+            FactoryRequest::RequirementChangeConfirm { organization, set_id, rev } => {
+                self.requirement_change_confirm(&organization, &set_id, rev, actor, role)
+            }
+            FactoryRequest::RequirementExternalUpdate {
+                organization,
+                space_id,
+                set_id,
+                source_id,
+                rev,
+                source_anchor,
+                source_text,
+                items,
+                max_depth,
+            } => self.requirement_external_update(
+                &organization,
+                &space_id,
+                &set_id,
+                &source_id,
+                rev,
+                &source_anchor,
+                &source_text,
+                &items,
+                max_depth,
+                actor,
+                role,
+            ),
+            FactoryRequest::RequirementSourceQuery { source_id } => {
+                self.requirement_source_query(&source_id, actor, role)
+            }
             FactoryRequest::RequirementList { set_id } => match self.list_scope(actor, role) {
                 Ok(None) => FactoryResponse::Requirements(
                     self.requirements
@@ -4376,6 +4522,32 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }) {
             return FactoryResponse::Err { code: abi::EIO, message: e };
         }
+        // 06.3 重新签署闭环：该版本的变更已确认时，冻结即闭环 revised（归档标签 revised）
+        let revised = match self.changes.note_revised(&self.requirements, organization, set_id, rev, actor, at) {
+            Ok(closed) => closed,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("基线落盘后变更闭环判定失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        if let Some(closed) = &revised {
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.into(),
+                actor_role: Some(role),
+                action: Action::ApproveDesignGate,
+                target: format!("req-change:{organization}@{set_id}:{rev}"),
+                allowed: true,
+                reason: format!(
+                    "{AUDIT_LABEL_REQ_REVISED}: 需求集 {organization}@{set_id}:{rev} 重新评审通过并冻结为基线（重新签署完成）：变更（上一版 {}，{} 条变更条目）闭环 revised，旧版本留存、旧批准失效留痕",
+                    closed.prev_rev,
+                    closed.changes.len()
+                ),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+        }
         let record = self
             .requirements
             .get(organization, set_id, rev)
@@ -4843,6 +5015,428 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return FactoryResponse::Err { code: abi::EIO, message: e };
         }
         FactoryResponse::Plan(plan)
+    }
+
+    /// 06.3 变更分析触发（3.05 第 1/2/3 步）：条目级 diff + 影响闭包（按 kind 分组、
+    /// 遗漏标注、深度截断标影响未知）。同键在档回放原结果（`replayed` 审计），不重复
+    /// 计算；WAL-first；分析完成入审计（`change-analyzed`）。
+    fn requirement_change_analyze(
+        &mut self,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+        max_depth: u32,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("req-change:{organization}@{set_id}:{rev}");
+        if self.requirements.get(organization, set_id, rev).is_none() {
+            return FactoryResponse::Err {
+                code: abi::ESRCH,
+                message: format!("需求集版本不存在: {organization}@{set_id}:{rev}"),
+            };
+        }
+        let depth = if max_depth == 0 { DEFAULT_IMPACT_MAX_DEPTH } else { max_depth as usize };
+        let at = now_ms();
+        match self.changes.admit_analysis(
+            &self.requirements,
+            &self.plans,
+            organization,
+            set_id,
+            rev,
+            None,
+            depth,
+            actor,
+            at,
+        ) {
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            Ok(AnalysisAdmission::Replayed(existing)) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowAdvance,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_EVENT_REPLAYED}: 变更 {organization}@{set_id}:{rev} 的分析已在档（分析人 {} / 时刻 {}），回放原结果，不重复计算",
+                        existing.analyzed_by, existing.analyzed_at_ms
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::RequirementChange(existing)
+            }
+            Ok(AnalysisAdmission::Fresh(record)) => {
+                let op = FactoryWalOp::RequirementChangeAnalyze {
+                    organization: organization.into(),
+                    set_id: set_id.into(),
+                    next_rev: rev,
+                    max_depth: depth,
+                    by: actor.into(),
+                    at_ms: at,
+                };
+                let mut snap = self.snapshot();
+                if let Err(msg) = snap.apply(&op) {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("变更分析未通过校验，未落盘: {msg}"),
+                    };
+                }
+                if let Err(msg) = self.wal_append(snap, &op) {
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                }
+                // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
+                if let Err(msg) = self.changes.record_analysis(record.clone()) {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("变更分析落盘后内存写入失败（内部不一致）: {msg}"),
+                    };
+                }
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowAdvance,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_REQ_CHANGE_ANALYZED}: 变更分析 {organization}@{set_id}:{rev}（上一版 {} → 新版本 {rev}，闭包深度 {depth}）: {} 条变更条目（{}）；影响分组 {}；影响未知 {}；遗漏 {}",
+                        record.prev_rev,
+                        record.changes.len(),
+                        record
+                            .changes
+                            .iter()
+                            .map(|c| format!("{} {}", c.item_id, change_kind_label(&c.kind)))
+                            .collect::<Vec<_>>()
+                            .join("、"),
+                        record
+                            .impact
+                            .by_group
+                            .iter()
+                            .map(|(k, v)| format!("{k}={}", v.len()))
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                        if record.impact.unknown.is_empty() {
+                            "无".to_string()
+                        } else {
+                            record.impact.unknown.join("、")
+                        },
+                        if record.impact.omissions.is_empty() {
+                            "无".to_string()
+                        } else {
+                            record
+                                .impact
+                                .omissions
+                                .iter()
+                                .map(|o| format!("{} 缺 {}", o.item_id, o.missing_kind))
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        },
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::RequirementChange(record)
+            }
+        }
+    }
+
+    /// 06.3 变更确认（3.05 第 3/4 步）：接受变更——上一版冻结基线与已签发草案的
+    /// 批准态显式失效（影响未知的对象同样不得保留原批准，逐对象入审计）；确认时
+    /// 新版本若已冻结（先冻结后确认的次序）即闭环 `revised`。WAL-first（确认与
+    /// 闭环判定与重放同一校验）。
+    fn requirement_change_confirm(
+        &mut self,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("req-change:{organization}@{set_id}:{rev}");
+        if self.requirements.get(organization, set_id, rev).is_none() {
+            return FactoryResponse::Err {
+                code: abi::ESRCH,
+                message: format!("需求集版本不存在: {organization}@{set_id}:{rev}"),
+            };
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::RequirementChangeConfirm {
+            organization: organization.into(),
+            set_id: set_id.into(),
+            next_rev: rev,
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("变更确认未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
+        let confirmed = match self.changes.confirm(
+            &mut self.requirements,
+            &mut self.plans,
+            organization,
+            set_id,
+            rev,
+            actor,
+            at,
+        ) {
+            Ok(record) => record,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("变更确认落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        // 确认时新版本若已冻结（先冻结后确认的次序），确认即闭环 revised（与重放同一判定）
+        let closed = match self.changes.note_revised(&self.requirements, organization, set_id, rev, actor, at) {
+            Ok(closed) => closed,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("变更确认落盘后闭环判定失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        // 批准失效逐对象入审计（`approval-invalidated`）：已知受影响与影响未知的对象
+        // 一律不得静默保留原批准
+        let invalidated: &[InvalidatedApproval] = match &confirmed.state {
+            ChangeState::Confirmed { invalidated, .. } => invalidated,
+            _ => &[],
+        };
+        for item in invalidated {
+            let (obj_target, obj_desc) = if item.kind == "draft" {
+                (
+                    format!("req-draft:{organization}@{set_id}:{}", confirmed.prev_rev),
+                    format!("已签发草案 {} 的签发批准", item.id),
+                )
+            } else {
+                (
+                    format!("requirement:{organization}@{set_id}:{}", confirmed.prev_rev),
+                    format!("冻结基线 {} 的冻结批准", item.id),
+                )
+            };
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.into(),
+                actor_role: Some(role),
+                action: Action::ApproveDesignGate,
+                target: obj_target,
+                allowed: true,
+                reason: format!(
+                    "{AUDIT_LABEL_REQ_APPROVAL_INVALIDATED}: 变更确认 {target}（接受 {} 条变更条目）使上一版 {} 的{}显式失效（失效人 {actor}）；已知受影响与影响未知对象一律不得保留原批准，重新评审走新版本",
+                    confirmed.changes.len(),
+                    confirmed.prev_rev,
+                    obj_desc
+                ),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+        }
+        if let Some(revised) = &closed {
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.into(),
+                actor_role: Some(role),
+                action: Action::ApproveDesignGate,
+                target: format!("req-change:{organization}@{set_id}:{rev}"),
+                allowed: true,
+                reason: format!(
+                    "{AUDIT_LABEL_REQ_REVISED}: 变更 {organization}@{set_id}:{rev} 闭环 revised——重新评审后的新版本基线已冻结（重新签署生效），旧版 {} 留存且批准失效留痕",
+                    revised.prev_rev
+                ),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+        }
+        FactoryResponse::RequirementChange(closed.unwrap_or(confirmed))
+    }
+
+    /// 06.3 外部需求更新投递（9.06）：按（来源 ID × 修订号）去重——同键同摘要回放
+    /// 原结果（`replayed` 审计，不重复导入、不重复触发变更分析）、同键异文冲突拒绝
+    /// （`digest-conflict` 审计）；内部已导入修订的外部补投补记回执（不分析）；新修订
+    /// 导入并自动触发变更分析（`change-analyzed` 审计）。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn requirement_external_update(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        set_id: &str,
+        source_id: &str,
+        rev: u64,
+        source_anchor: &str,
+        source_text: &str,
+        items: &[ItemPlan],
+        max_depth: u32,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        if self.spaces.get(space_id).is_none() {
+            return FactoryResponse::Err { code: abi::ESRCH, message: format!("空间不存在: {space_id}") };
+        }
+        // 组织与空间所属组织一致（数据一致性不是权限问题，Admin 也不放过）
+        if let Ok(Some(space_org)) = self.memberships.organization_of(&self.spaces, space_id) {
+            if space_org != organization {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!(
+                        "外部需求更新 {organization}@{set_id}:{rev} 的组织与空间 {space_id} 所属组织 {space_org} 不一致"
+                    ),
+                };
+            }
+        }
+        let depth = if max_depth == 0 { DEFAULT_IMPACT_MAX_DEPTH } else { max_depth as usize };
+        let digest =
+            import_digest(organization, space_id, set_id, rev, source_id, source_anchor, source_text, items);
+        let target = format!("requirement:{organization}@{set_id}:{rev}");
+        let at = now_ms();
+        match self.changes.admit_external(&self.requirements, organization, set_id, source_id, rev, &digest) {
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            Ok(ExternalAdmission::Conflict { saved_digest }) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowCreate,
+                    target,
+                    allowed: false,
+                    reason: format!(
+                        "{AUDIT_LABEL_EVENT_DIGEST_CONFLICT}: 外部需求更新 {organization}@{set_id}:{source_id}:{rev} 同键异文，冲突拒绝（状态不变）: 已交付 {saved_digest} ≠ 本次 {digest}"
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!(
+                        "{AUDIT_LABEL_EVENT_DIGEST_CONFLICT}: 外部需求更新 {organization}@{set_id}:{source_id}:{rev} 与已交付摘要冲突，拒绝（状态不变）"
+                    ),
+                }
+            }
+            Ok(ExternalAdmission::Replayed { record }) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowCreate,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_EVENT_REPLAYED}: 外部需求更新 {organization}@{set_id}:{source_id}:{rev} 同（来源, 修订）同摘要重复投递（首次交付 {}），回放原结果，不重复导入、不重复触发变更分析",
+                        record.delivered_by
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::RequirementExternalUpdate(ExternalDelivery {
+                    status: ExternalDeliveryStatus::Replayed,
+                    record,
+                    imported: None,
+                    analysis: None,
+                })
+            }
+            Ok(ExternalAdmission::InternalMatch) | Ok(ExternalAdmission::Fresh) => {
+                // 内部已导入修订的补记与全新修订都走 WAL-first（补记要落外部回执）
+                let op = FactoryWalOp::RequirementExternalUpdate {
+                    organization: organization.into(),
+                    space_id: space_id.into(),
+                    set_id: set_id.into(),
+                    source_id: source_id.into(),
+                    rev,
+                    source_anchor: source_anchor.into(),
+                    source_text: source_text.into(),
+                    items: items.to_vec(),
+                    delivered_by: actor.into(),
+                    at_ms: at,
+                    max_depth: depth,
+                };
+                let mut snap = self.snapshot();
+                if let Err(msg) = snap.apply(&op) {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("外部需求更新未通过校验，未落盘: {msg}"),
+                    };
+                }
+                if let Err(msg) = self.wal_append(snap, &op) {
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                }
+                // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
+                let delivery = match self.changes.deliver_external(
+                    &mut self.requirements,
+                    &self.plans,
+                    organization,
+                    space_id,
+                    set_id,
+                    source_id,
+                    rev,
+                    source_anchor,
+                    source_text,
+                    items,
+                    actor,
+                    at,
+                    depth,
+                ) {
+                    Ok(delivery) => delivery,
+                    Err(msg) => {
+                        return FactoryResponse::Err {
+                            code: abi::EINVAL,
+                            message: format!("外部需求更新落盘后内存写入失败（内部不一致）: {msg}"),
+                        }
+                    }
+                };
+                let reason = if delivery.status == ExternalDeliveryStatus::Replayed {
+                    format!(
+                        "{AUDIT_LABEL_EVENT_REPLAYED}: 外部需求更新 {organization}@{set_id}:{source_id}:{rev} 是内部已导入修订的外部补投（同源同文），补记回执，不重建、不重复分析"
+                    )
+                } else {
+                    match &delivery.analysis {
+                        Some(rec) => format!(
+                            "{AUDIT_LABEL_REQ_CHANGE_ANALYZED}: 外部需求更新 {organization}@{set_id}:{source_id}:{rev} 新修订导入并自动触发变更分析（上一版 {} → {rev}）: {} 条变更条目，影响未知 {}，遗漏 {}",
+                            rec.prev_rev,
+                            rec.changes.len(),
+                            if rec.impact.unknown.is_empty() {
+                                "无".to_string()
+                            } else {
+                                rec.impact.unknown.join("、")
+                            },
+                            rec.impact.omissions.len(),
+                        ),
+                        None => format!(
+                            "外部需求更新 {organization}@{set_id}:{source_id}:{rev} 新修订导入（该需求集首版，无上一版可对照，不触发变更分析）"
+                        ),
+                    }
+                };
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowCreate,
+                    target,
+                    allowed: true,
+                    reason,
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::RequirementExternalUpdate(delivery)
+            }
+        }
+    }
+
+    /// 06.3 按来源定位（9.06）：该来源交付的全部需求集/版本与历次变更状态；非 Admin
+    /// 只看到可见空间内的条目（受影响的项目和版本从该查询面取得）。
+    fn requirement_source_query(&mut self, source_id: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        let entries = match self.changes.list_by_source(&self.requirements, source_id) {
+            Ok(entries) => entries,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let entries = match self.list_scope(actor, role) {
+            Ok(None) => entries,
+            Ok(Some(visible)) => entries.into_iter().filter(|e| visible.contains(&e.space_id)).collect(),
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        FactoryResponse::RequirementSource(entries)
     }
 
     /// 07.2 事件投递/重投（6.02 核心）：幂等键 = 组织 + 工单 + 步骤 + 尝试号，
@@ -11897,6 +12491,488 @@ role = "end_user"
             }),
             FactoryResponse::Err { code, .. } if code == abi::EINVAL
         ));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+    // —— 06.3 变更影响域：条目 diff + 影响闭包分组/遗漏/影响未知、确认失效、revised 闭环、外部更新去重与按来源定位 ——
+
+    fn v2_plans() -> Vec<ItemPlan> {
+        vec![
+            ItemPlan { acceptance: vec!["离线推理可验证".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 2 },
+            ItemPlan { acceptance: vec!["审计留存 365 天可验证".into()], owner: "erin".into(), iteration: "iter-2".into(), capacity: 4 },
+            ItemPlan { acceptance: vec!["权限可验证".into()], owner: "dave".into(), iteration: "iter-2".into(), capacity: 1 },
+        ]
+    }
+
+    /// 06.3 无冲突需求集导入请求（三条目，验收互不重复/冲突，可直接冻结）。
+    fn clean_import(set: &str, rev: u64, source: &str, changed: bool) -> FactoryRequest {
+        let (text, items) = if changed {
+            (
+                "1. 支持离线推理\n2. 审计日志留存 365 天\n3. 密钥文件权限 0600",
+                v2_plans(),
+            )
+        } else {
+            (
+                "1. 支持离线推理\n2. 审计日志留存 180 天\n3. 密钥文件权限 0600",
+                vec![
+                    ItemPlan { acceptance: vec!["离线推理可验证".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 2 },
+                    ItemPlan { acceptance: vec!["审计留存可验证".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 3 },
+                    ItemPlan { acceptance: vec!["权限可验证".into()], owner: "dave".into(), iteration: "iter-2".into(), capacity: 1 },
+                ],
+            )
+        };
+        FactoryRequest::RequirementImport {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            set_id: set.into(),
+            rev,
+            source_id: source.into(),
+            source_anchor: format!("p{rev}#1"),
+            source_text: text.into(),
+            items,
+        }
+    }
+
+    /// 给指定需求集版本交齐三份同版报告（尝试号 1）。
+    fn submit_reports_rev(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        set: &str,
+        rev: u64,
+    ) {
+        for (idx, sp) in SPECIALIST_ORDER.iter().enumerate() {
+            let resp = svc.handle_uds(
+                caller,
+                FactoryRequest::RequirementReportSubmit {
+                    organization: "alpha".into(),
+                    set_id: set.into(),
+                    rev,
+                    specialist: *sp,
+                    attempt: 1,
+                    aid: 40 + idx as Aid,
+                    summary: format!("报告-{rev}-{idx}"),
+                    failure: None,
+                },
+            );
+            assert!(
+                matches!(&resp, FactoryResponse::RequirementReport { status: RequirementReportStatus::Submitted, .. }),
+                "三份报告必须提交成功: {resp:?}"
+            );
+        }
+    }
+
+    /// 06.3 端到端（3.05 + 归档 revised）：导入 v1 → 冻结 → 已批准下游（排期/草案签发/版本计划）
+    /// → 导入 v2 → 变更分析（diff + 分组 + 遗漏）→ 确认（批准失效 + 审计）→ 失效闸门拒绝
+    /// 旧版 → 重新评审（三报告 + 冻结）→ `revised` 闭环 → 新版重新签署下游 → 两代留存可查
+    /// → 重启（WAL 重放）一致。
+    #[test]
+    fn requirement_change_closure_invalidation_revision_and_restart_end_to_end() {
+        let mut env = governed_env("req-change-e2e");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let set = "req-v";
+
+        // v1 导入 → 三报告 → 冻结 → 排期 → 草案生成并签发 → 版本计划（全部已批准下游）
+        assert!(matches!(env.svc.handle_uds(alice, clean_import(set, 1, "src-1", false)), FactoryResponse::Requirement(_)));
+        submit_reports_rev(&mut env.svc, alice, set, 1);
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementFreeze { organization: "alpha".into(), set_id: set.into(), rev: 1 }),
+            FactoryResponse::Requirement(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::MilestoneSchedule {
+                organization: "alpha".into(), set_id: set.into(), rev: 1,
+                milestone_id: "ms-1".into(), iteration: "iter-1".into(), release: "rel-1".into(), capacity: 9,
+            }),
+            FactoryResponse::MilestoneScheduled { .. }
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementDraftGenerate { organization: "alpha".into(), set_id: set.into(), rev: 1 }),
+            FactoryResponse::Draft(_)
+        ));
+        let sections = env.svc.plans.drafts.get(&PlanStore::draft_key("alpha", set, 1)).unwrap().sections.clone();
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementDraftIssue { organization: "alpha".into(), set_id: set.into(), rev: 1, sections: sections.clone() }),
+            FactoryResponse::Draft(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementVersionPlan {
+                organization: "alpha".into(), set_id: set.into(), rev: 1,
+                milestone_id: "ms-1".into(), plan_id: "vp-1".into(), role: "ai-code".into(), group_capacity: [3, 4],
+            }),
+            FactoryResponse::Plan(_)
+        ));
+
+        // v2 导入（改第 2 条：文本/验收/迭代/容量）
+        assert!(matches!(env.svc.handle_uds(alice, clean_import(set, 2, "src-1", true)), FactoryResponse::Requirement(_)));
+
+        // 变更分析：diff 只含第 2 条；闭包分组（文档/发布/工单）；遗漏标缺失测试实体
+        let analyzed = match env.svc.handle_uds(
+            alice,
+            FactoryRequest::RequirementChangeAnalyze { organization: "alpha".into(), set_id: set.into(), rev: 2, max_depth: 0 },
+        ) {
+            FactoryResponse::RequirementChange(rec) => rec,
+            other => panic!("预期变更记录，得到 {other:?}"),
+        };
+        assert_eq!(analyzed.prev_rev, 1);
+        assert_eq!(analyzed.changes.len(), 1, "未变化条目不得进变更集: {:?}", analyzed.changes);
+        assert_eq!(analyzed.changes[0].item_id, "req-v-0002");
+        assert!(matches!(analyzed.changes[0].kind, ChangeKind::Modified { .. }));
+        assert_eq!(analyzed.impact.by_group["document"], vec!["req-v-draft-0001".to_string()]);
+        assert_eq!(
+            analyzed.impact.by_group["release"],
+            vec!["ms-1".to_string(), "req-v-b0001".to_string(), "vp-1".to_string()],
+            "发布组含发布基线、里程碑与版本计划"
+        );
+        assert_eq!(
+            analyzed.impact.by_group["ticket"],
+            vec!["vp-1.0001".to_string(), "vp-1.0002".to_string(), "vp-1.0003".to_string()]
+        );
+        assert!(analyzed.impact.by_group["test"].is_empty());
+        assert_eq!(analyzed.impact.omissions.len(), 1, "遗漏未标: {:?}", analyzed.impact.omissions);
+        assert_eq!(
+            (analyzed.impact.omissions[0].item_id.as_str(), analyzed.impact.omissions[0].missing_kind.as_str()),
+            ("req-v-0002", "test")
+        );
+        assert!(!analyzed.impact.truncated && analyzed.impact.unknown.is_empty());
+        assert!(env.svc.audits.iter().any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_REQ_CHANGE_ANALYZED)));
+
+        // 同键重分析：回放原结果，不重复计算（replayed 审计）
+        let replayed = match env.svc.handle_uds(
+            alice,
+            FactoryRequest::RequirementChangeAnalyze { organization: "alpha".into(), set_id: set.into(), rev: 2, max_depth: 0 },
+        ) {
+            FactoryResponse::RequirementChange(rec) => rec,
+            other => panic!("预期变更记录（回放），得到 {other:?}"),
+        };
+        assert_eq!(replayed, analyzed);
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_EVENT_REPLAYED) && a.reason.contains("req-v")));
+
+        // 确认（接受变更）：上一版基线与已签发草案的批准态显式失效
+        let confirmed = match env.svc.handle_uds(
+            carol,
+            FactoryRequest::RequirementChangeConfirm { organization: "alpha".into(), set_id: set.into(), rev: 2 },
+        ) {
+            FactoryResponse::RequirementChange(rec) => rec,
+            other => panic!("预期变更记录，得到 {other:?}"),
+        };
+        let ChangeState::Confirmed { by, invalidated, .. } = &confirmed.state else {
+            panic!("确认后应处于 Confirmed: {:?}", confirmed.state)
+        };
+        assert_eq!(by, "carol");
+        assert_eq!(
+            invalidated.iter().map(|i| (i.kind.as_str(), i.id.as_str())).collect::<Vec<_>>(),
+            vec![("baseline", "req-v-b0001"), ("draft", "alpha@req-v:1")]
+        );
+        let prev = env.svc.requirements.get("alpha", set, 1).unwrap();
+        let inv = prev.frozen.as_ref().unwrap().invalidated.as_ref().unwrap();
+        assert_eq!((inv.by.as_str(), inv.change_key.as_str()), ("carol", "alpha@req-v:2"));
+        assert!(env.svc.plans.drafts.get(&PlanStore::draft_key("alpha", set, 1)).unwrap().invalidated.is_some());
+        // 批准失效入审计（逐对象 approval-invalidated）
+        let inval_audits: Vec<_> = env
+            .svc
+            .audits
+            .iter()
+            .filter(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_REQ_APPROVAL_INVALIDATED))
+            .collect();
+        assert_eq!(inval_audits.len(), 2, "{inval_audits:?}");
+        assert!(inval_audits.iter().any(|a| a.target == "requirement:alpha@req-v:1" && a.reason.contains("req-v-b0001")));
+        assert!(inval_audits.iter().any(|a| a.target == "req-draft:alpha@req-v:1" && a.reason.contains("alpha@req-v:1")));
+
+        // 重复确认：拒绝
+        assert!(matches!(
+            env.svc.handle_uds(carol, FactoryRequest::RequirementChangeConfirm { organization: "alpha".into(), set_id: set.into(), rev: 2 }),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+
+        // 失效后的批准消费闸门：旧版排期/草案生成/签发/版本计划一律拒绝（重新评审走新版本）
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::MilestoneSchedule {
+                organization: "alpha".into(), set_id: set.into(), rev: 1,
+                milestone_id: "ms-x".into(), iteration: "iter-2".into(), release: "rel-x".into(), capacity: 9,
+            }),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementDraftGenerate { organization: "alpha".into(), set_id: set.into(), rev: 1 }),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementDraftIssue { organization: "alpha".into(), set_id: set.into(), rev: 1, sections: sections.clone() }),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementVersionPlan {
+                organization: "alpha".into(), set_id: set.into(), rev: 1,
+                milestone_id: "ms-1".into(), plan_id: "vp-x".into(), role: "ai-code".into(), group_capacity: [3, 4],
+            }),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+
+        // 重新评审（复用 06.2 闸门）：新版三报告 → 冻结 → 闭环 revised（归档标签 revised）
+        submit_reports_rev(&mut env.svc, alice, set, 2);
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementFreeze { organization: "alpha".into(), set_id: set.into(), rev: 2 }),
+            FactoryResponse::Requirement(_)
+        ));
+        let closed = env.svc.changes.get("alpha", set, 2).unwrap().clone();
+        assert!(matches!(closed.state, ChangeState::Revised { .. }), "新版冻结后应闭环 revised: {:?}", closed.state);
+        assert!(env.svc.audits.iter().any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_REQ_REVISED)));
+        // 两代基线共存：旧版失效留痕、新版有效
+        assert!(env.svc.requirements.get("alpha", set, 1).unwrap().frozen.as_ref().unwrap().invalidated.is_some());
+        assert!(env.svc.requirements.get("alpha", set, 2).unwrap().frozen.as_ref().unwrap().invalidated.is_none());
+
+        // 新版本重新签署下游：草案生成+签发、排期、版本计划全部放行
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementDraftGenerate { organization: "alpha".into(), set_id: set.into(), rev: 2 }),
+            FactoryResponse::Draft(_)
+        ));
+        let sections2 = env.svc.plans.drafts.get(&PlanStore::draft_key("alpha", set, 2)).unwrap().sections.clone();
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementDraftIssue { organization: "alpha".into(), set_id: set.into(), rev: 2, sections: sections2 }),
+            FactoryResponse::Draft(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::MilestoneSchedule {
+                organization: "alpha".into(), set_id: set.into(), rev: 2,
+                milestone_id: "ms-2".into(), iteration: "iter-1".into(), release: "rel-2".into(), capacity: 9,
+            }),
+            FactoryResponse::MilestoneScheduled { .. }
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementVersionPlan {
+                organization: "alpha".into(), set_id: set.into(), rev: 2,
+                milestone_id: "ms-2".into(), plan_id: "vp-2".into(), role: "ai-code".into(), group_capacity: [3, 4],
+            }),
+            FactoryResponse::Plan(_)
+        ));
+
+        // 重启（WAL 重放）：需求域、规划域、变更域一致；分析回放同记录；两代留存可查
+        let (req_before, plans_before, changes_before) =
+            (env.svc.requirements.clone(), env.svc.plans.clone(), env.svc.changes.clone());
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.requirements, req_before, "重启后需求域一致（含失效留痕）");
+        assert_eq!(restarted.plans, plans_before, "重启后规划域一致（含草案失效留痕）");
+        assert_eq!(restarted.changes, changes_before, "重启后变更域一致（含 revised 闭环）");
+        match restarted.handle_uds(
+            alice,
+            FactoryRequest::RequirementChangeAnalyze { organization: "alpha".into(), set_id: set.into(), rev: 2, max_depth: 0 },
+        ) {
+            FactoryResponse::RequirementChange(rec) => assert_eq!(rec, closed),
+            other => panic!("重启后重分析应收敛到在档记录，得到 {other:?}"),
+        }
+        match restarted.handle_uds(alice, FactoryRequest::RequirementList { set_id: Some(set.into()) }) {
+            FactoryResponse::Requirements(sets) => assert_eq!(sets.len(), 2, "两代需求集留存可查"),
+            other => panic!("预期 Requirements，得到 {other:?}"),
+        }
+        match restarted.handle_uds(alice, FactoryRequest::RequirementChangeList { set_id: Some(set.into()) }) {
+            FactoryResponse::RequirementChanges(list) => assert_eq!(list, vec![closed]),
+            other => panic!("预期 RequirementChanges，得到 {other:?}"),
+        }
+        assert!(restarted.plans.drafts.contains_key(&PlanStore::draft_key("alpha", set, 1)));
+        assert!(restarted.plans.drafts.contains_key(&PlanStore::draft_key("alpha", set, 2)));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 06.3 外部更新去重（9.06）：按（来源 ID × 修订号）独立幂等键——重复投递只分析一次、
+    /// 同键异文冲突拒绝、同 rev 拒换源、不存在的低版本回退拒绝（共享 rev 单调）；
+    /// 按来源定位查询受成员可见域过滤；新变体角色闸门。
+    #[test]
+    fn requirement_external_update_dedupes_by_source_and_rev_and_source_query_is_scoped() {
+        let mut env = governed_env("req-change-ext");
+        let alice = scoped_caller(1001);
+        let set = "req-ext";
+
+        // 内部导入 rev 1（来源 src-1）
+        assert!(matches!(env.svc.handle_uds(alice, clean_import(set, 1, "src-1", false)), FactoryResponse::Requirement(_)));
+
+        // 外部更新 rev 2（来源 pm-ext）：新修订导入 + 自动触发变更分析
+        let ext2 = FactoryRequest::RequirementExternalUpdate {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            set_id: set.into(),
+            source_id: "pm-ext".into(),
+            rev: 2,
+            source_anchor: "p2#1".into(),
+            source_text: "1. 支持离线推理\n2. 审计日志留存 365 天\n3. 密钥文件权限 0600".into(),
+            items: v2_plans(),
+            max_depth: 0,
+        };
+        let first = match env.svc.handle_uds(alice, ext2.clone()) {
+            FactoryResponse::RequirementExternalUpdate(d) => d,
+            other => panic!("预期外部更新回执，得到 {other:?}"),
+        };
+        assert_eq!(first.status, ExternalDeliveryStatus::Applied);
+        assert!(first.analysis.is_some(), "新修订必须自动触发变更分析");
+        assert_eq!(first.analysis.unwrap().changes.len(), 1);
+        assert!(env.svc.requirements.get("alpha", set, 2).is_some());
+        assert_eq!(env.svc.changes.changes.len(), 1);
+        assert!(env.svc.audits.iter().any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_REQ_CHANGE_ANALYZED)));
+
+        // 同 (来源, 修订) 同摘要重复投递：幂等回放（replayed 审计），不重复导入、不重复触发变更分析
+        let audits_before = env.svc.audits.len();
+        let second = match env.svc.handle_uds(alice, ext2.clone()) {
+            FactoryResponse::RequirementExternalUpdate(d) => d,
+            other => panic!("预期外部更新回执（回放），得到 {other:?}"),
+        };
+        assert_eq!(second.status, ExternalDeliveryStatus::Replayed);
+        assert!(second.analysis.is_none() && second.imported.is_none());
+        assert_eq!(env.svc.changes.changes.len(), 1, "重复投递不得重复触发变更分析");
+        assert!(env.svc.audits[audits_before..]
+            .iter()
+            .any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_EVENT_REPLAYED) && a.reason.contains("pm-ext")));
+
+        // 同键异文：冲突拒绝（digest-conflict 审计），状态不变
+        let mut conflict = ext2.clone();
+        if let FactoryRequest::RequirementExternalUpdate { source_text, .. } = &mut conflict {
+            *source_text = "1. 改过的原文\n2. 审计日志留存 180 天\n3. 密钥文件权限 0600".into();
+        }
+        assert!(matches!(
+            env.svc.handle_uds(alice, conflict),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.reason.starts_with(AUDIT_LABEL_EVENT_DIGEST_CONFLICT)));
+        assert_eq!(env.svc.changes.changes.len(), 1);
+
+        // 同 rev 换源：拒绝（与内部导入同一规则）；不同来源的新 rev 允许（独立复合键）
+        let mut other_source = ext2.clone();
+        if let FactoryRequest::RequirementExternalUpdate { source_id, .. } = &mut other_source {
+            *source_id = "pm-other".into();
+        }
+        assert!(matches!(
+            env.svc.handle_uds(alice, other_source.clone()),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+        // 新来源的下一修订（rev 3）仍按独立键落库并可再次分析
+        let ext3 = FactoryRequest::RequirementExternalUpdate {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            set_id: set.into(),
+            source_id: "pm-ext".into(),
+            rev: 3,
+            source_anchor: "p3#1".into(),
+            source_text: "1. 支持离线推理\n2. 审计日志留存 365 天\n3. 密钥文件权限 0600\n4. 新增离线打包".into(),
+            items: {
+                let mut items = v2_plans();
+                items.push(ItemPlan { acceptance: vec!["打包可验证".into()], owner: "dave".into(), iteration: "iter-3".into(), capacity: 2 });
+                items
+            },
+            max_depth: 0,
+        };
+        let third = match env.svc.handle_uds(alice, ext3) {
+            FactoryResponse::RequirementExternalUpdate(d) => d,
+            other => panic!("预期外部更新回执（rev 3），得到 {other:?}"),
+        };
+        assert_eq!(third.status, ExternalDeliveryStatus::Applied);
+        assert!(third.analysis.is_some());
+        assert_eq!(env.svc.changes.changes.len(), 2);
+
+        // 版本回退（新来源、新键但 rev 低于该集已有最高版）
+        let reg = FactoryRequest::RequirementImport {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            set_id: "req-reg".into(),
+            rev: 2,
+            source_id: "src-1".into(),
+            source_anchor: "p2#1".into(),
+            source_text: "1. 支持离线推理".into(),
+            items: vec![ItemPlan { acceptance: vec!["离线推理可验证".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 2 }],
+        };
+        assert!(matches!(env.svc.handle_uds(alice, reg), FactoryResponse::Requirement(_)));
+        let regress = FactoryRequest::RequirementExternalUpdate {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            set_id: "req-reg".into(),
+            source_id: "pm-new".into(),
+            rev: 1,
+            source_anchor: "p1#1".into(),
+            source_text: "1. 支持离线推理".into(),
+            items: vec![ItemPlan { acceptance: vec!["离线推理可验证".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 2 }],
+            max_depth: 0,
+        };
+        assert!(matches!(
+            env.svc.handle_uds(alice, regress),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+
+        // 按来源定位：pm-ext 两代（rev 2/3）+ 变更状态；内部来源 src-1 一代（无外部回执）;
+        // 未知来源空视图；空来源 ID EINVAL
+        let view = match env.svc.handle_uds(alice, FactoryRequest::RequirementSourceQuery { source_id: "pm-ext".into() }) {
+            FactoryResponse::RequirementSource(v) => v,
+            other => panic!("预期 RequirementSource，得到 {other:?}"),
+        };
+        assert_eq!(
+            view.iter().map(|e| (e.set_id.as_str(), e.rev, e.external.is_some())).collect::<Vec<_>>(),
+            vec![("req-ext", 2u64, true), ("req-ext", 3u64, true)]
+        );
+        assert!(view.iter().all(|e| e.change_state.is_some()));
+        assert_eq!(view[0].space_id, "proj-a");
+        let internal = match env.svc.handle_uds(alice, FactoryRequest::RequirementSourceQuery { source_id: "src-1".into() }) {
+            FactoryResponse::RequirementSource(v) => v,
+            other => panic!("预期 RequirementSource，得到 {other:?}"),
+        };
+        assert!(internal.iter().any(|e| e.set_id == "req-ext" && e.rev == 1 && e.external.is_none() && e.change_state.is_none()));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementSourceQuery { source_id: "ghost".into() }),
+            FactoryResponse::RequirementSource(v) if v.is_empty()
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementSourceQuery { source_id: " ".into() }),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+
+        // 新变体角色闸门：EndUser 不得分析/确认/外部投递（EPERM）；Developer 不得确认（批准类）；
+        // 外组织成员与无成员读查询不出本空间数据；Admin 可见全量
+        let gina = scoped_caller(1007);
+        let erin = scoped_caller(1005);
+        let bob = scoped_caller(1002);
+        for req in [
+            FactoryRequest::RequirementChangeAnalyze { organization: "alpha".into(), set_id: set.into(), rev: 2, max_depth: 0 },
+            FactoryRequest::RequirementChangeConfirm { organization: "alpha".into(), set_id: set.into(), rev: 2 },
+            ext2.clone(),
+        ] {
+            assert!(
+                matches!(env.svc.handle_uds(gina, req), FactoryResponse::Err { code, .. } if code == abi::EPERM),
+                "EndUser 必须被角色闸门拦截"
+            );
+        }
+        assert!(matches!(
+            env.svc.handle_uds(erin, FactoryRequest::RequirementChangeConfirm { organization: "alpha".into(), set_id: set.into(), rev: 2 }),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        // Developer 可触发分析（推进类动作 + proj-a 成员）：命中在档回放
+        assert!(matches!(
+            env.svc.handle_uds(erin, FactoryRequest::RequirementChangeAnalyze { organization: "alpha".into(), set_id: set.into(), rev: 2, max_depth: 0 }),
+            FactoryResponse::RequirementChange(_)
+        ));
+        // 外组织成员（bob：beta → proj-b）写请求按对象空间成员层拦截；读查询只见可见域（空）
+        assert!(matches!(
+            env.svc.handle_uds(bob, FactoryRequest::RequirementChangeAnalyze { organization: "alpha".into(), set_id: set.into(), rev: 2, max_depth: 0 }),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(bob, FactoryRequest::RequirementChangeList { set_id: Some(set.into()) }),
+            FactoryResponse::RequirementChanges(v) if v.is_empty()
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(bob, FactoryRequest::RequirementSourceQuery { source_id: "pm-ext".into() }),
+            FactoryResponse::RequirementSource(v) if v.is_empty()
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(gina, FactoryRequest::RequirementSourceQuery { source_id: "pm-ext".into() }),
+            FactoryResponse::RequirementSource(v) if v.is_empty()
+        ));
+        match env.svc.handle_uds(UdsCaller::root(None), FactoryRequest::RequirementChangeList { set_id: None }) {
+            FactoryResponse::RequirementChanges(list) => assert_eq!(list.len(), 2, "Admin 可见全量变更记录: {list:?}"),
+            other => panic!("预期 RequirementChanges，得到 {other:?}"),
+        }
+        match env.svc.handle_uds(UdsCaller::root(None), FactoryRequest::RequirementSourceQuery { source_id: "pm-ext".into() }) {
+            FactoryResponse::RequirementSource(v) => assert_eq!(v.len(), 2),
+            other => panic!("预期 RequirementSource，得到 {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

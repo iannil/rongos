@@ -81,6 +81,57 @@ impl OntologyGraph {
         }
         out
     }
+
+    /// 实体是否有出边（截断边界判定：边界上仍有出边 = 影响可能继续外溢，无法核实）。
+    fn has_out_edges(&self, id: &str) -> bool {
+        self.relations.iter().any(|r| r.from == id)
+    }
+
+    /// 带截断标记的影响闭包（06.3）：
+    /// - `known`：深度 < max_depth 的可达对象（影响已知，并入受影响清单）；
+    /// - `unknown`：恰在 max_depth 边界上的可达对象中仍有出边者——其下游未被探索，
+    ///   影响范围无法核实，标为**影响未知**（单列，不并入 known）；
+    /// - 边界上的叶子实体（无出边）没有东西被截断，仍归 known；
+    /// - `known ∪ unknown` 与 `impact_closure` 的输出按集合相等（既有口径不回归）。
+    ///
+    /// 保守口径（fail-closed）：边界实体只要还有任何出边就按影响未知处理——即使该
+    /// 出边指向已访问实体，也不据此把边界实体降级为已知（判定不依赖遍历顺序）。
+    pub fn impact_closure_marked(&self, start_id: &str, max_depth: usize) -> MarkedClosure {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(start_id.to_string());
+        queue.push_back((start_id.to_string(), 0usize));
+        let mut marked = MarkedClosure::default();
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= max_depth {
+                continue;
+            }
+            for r in &self.relations {
+                if r.from == cur && visited.insert(r.to.clone()) {
+                    if depth + 1 == max_depth && self.has_out_edges(&r.to) {
+                        // 截断边界：该实体的下游未探索 → 影响未知（单列）
+                        marked.unknown.push(r.to.clone());
+                    } else {
+                        marked.known.push(r.to.clone());
+                    }
+                    queue.push_back((r.to.clone(), depth + 1));
+                }
+            }
+        }
+        marked.truncated = !marked.unknown.is_empty();
+        marked
+    }
+}
+
+/// 带截断标记的影响闭包结果（06.3）：影响已知 / 影响未知单列 + 是否发生截断。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MarkedClosure {
+    /// 影响已知的可达对象 ID（深度 < max_depth，或边界上的叶子实体）
+    pub known: Vec<String>,
+    /// 影响未知的可达对象 ID（恰在 max_depth 边界上且仍有出边；单列不并入 known）
+    pub unknown: Vec<String>,
+    /// 是否发生深度截断（unknown 非空）
+    pub truncated: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -166,6 +217,59 @@ mod tests {
                 to: "missing".into(),
             })
             .is_err());
+    }
+
+    #[test]
+    fn marked_closure_single_lists_boundary_as_unknown() {
+        let mut g = OntologyGraph::default();
+        // 链：req-1 → svc → app → edge（四层）+ svc 的叶子下游 svc-log
+        for (id, kind) in [
+            ("req-1", "requirement"),
+            ("svc", "service"),
+            ("app", "app"),
+            ("edge", "device"),
+            ("svc-log", "log"),
+        ] {
+            g.add_entity(OntologyEntity {
+                id: id.into(),
+                kind: kind.into(),
+                label: id.into(),
+                attrs: BTreeMap::new(),
+            })
+            .unwrap();
+        }
+        for (from, to) in [("req-1", "svc"), ("svc", "app"), ("app", "edge"), ("svc", "svc-log")] {
+            g.add_relation(OntologyRelation { from: from.into(), relation: "drives".into(), to: to.into() })
+                .unwrap();
+        }
+
+        // max_depth=2：svc（深度 1）已知；app（深度 2）在边界上且有出边 → 影响未知单列；
+        // svc-log（深度 2）在边界上但是叶子 → 已知；edge 不可达。
+        let m = g.impact_closure_marked("req-1", 2);
+        assert_eq!(m.known, vec!["svc", "svc-log"], "{m:?}");
+        assert_eq!(m.unknown, vec!["app"], "{m:?}");
+        assert!(m.truncated);
+
+        // 深度盖过全图：无截断，全部已知
+        let full = g.impact_closure_marked("req-1", 10);
+        assert!(full.unknown.is_empty() && !full.truncated);
+        assert_eq!(full.known, g.impact_closure("req-1", 10), "无截断时与既有闭包一致");
+
+        // 口径不回归：known ∪ unknown 与 impact_closure(max_depth) 按集合相等
+        for depth in [0usize, 1, 2, 3, 4] {
+            let m = g.impact_closure_marked("req-1", depth);
+            let mut merged = m.known.clone();
+            merged.extend(m.unknown.iter().cloned());
+            merged.sort();
+            let mut plain = g.impact_closure("req-1", depth);
+            plain.sort();
+            assert_eq!(merged, plain, "depth={depth}");
+            assert_eq!(m.truncated, !m.unknown.is_empty());
+        }
+
+        // 深度 0：什么都不可达；不存在的起点：空结果
+        assert!(g.impact_closure_marked("req-1", 0).known.is_empty());
+        assert!(g.impact_closure_marked("missing", 3).known.is_empty());
     }
 
     #[test]

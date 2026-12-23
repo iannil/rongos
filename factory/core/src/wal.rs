@@ -4,12 +4,13 @@
 
 use crate::assets::{AssetCatalog, AssetRecord};
 use crate::budget::BudgetStore;
+use crate::change::ChangeStore;
 use crate::countersign::{CountersignLedger, CountersignRecord};
 use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::compliance::ReqSpecialist;
 use crate::planning::{DispatchAction, DraftSection, PlanStore};
 use crate::requirements::{
-    AdjudicationOutcome, ReportRecord, RequirementSetRecord, RequirementStore,
+    AdjudicationOutcome, ItemPlan, ReportRecord, RequirementSetRecord, RequirementStore,
 };
 use crate::space::{Space, SpaceKind, SpaceStore};
 use crate::tickets::{Ticket, TicketStore};
@@ -96,6 +97,9 @@ pub struct FactoryStateSnapshot {
     /// 06.2 规划域：里程碑、需求池回池记录、文档草案与版本计划；旧快照没有这个字段。
     #[serde(default)]
     pub plans: PlanStore,
+    /// 06.3 变更域：变更记录与外部更新回执；旧快照没有这个字段。
+    #[serde(default)]
+    pub changes: ChangeStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -279,6 +283,41 @@ pub enum FactoryWalOp {
         action: DispatchAction,
         at_ms: u64,
     },
+    /// 06.3 变更分析落档：条目 diff + 影响闭包在档（重放走 `ChangeStore` 同一校验：
+    /// 由已落地数据确定性重建分析后 `record_analysis`——同键同容幂等、同键异容拒绝；
+    /// 分析内容不随 op 携带，重放始终同源）
+    RequirementChangeAnalyze {
+        organization: String,
+        set_id: String,
+        next_rev: u64,
+        max_depth: usize,
+        by: String,
+        at_ms: u64,
+    },
+    /// 06.3 变更确认：上一版冻结基线与已签发草案的批准态显式失效（重放走
+    /// `ChangeStore::confirm` 同一校验；确认时新版本若已冻结则一并闭环 `revised`）
+    RequirementChangeConfirm {
+        organization: String,
+        set_id: String,
+        next_rev: u64,
+        by: String,
+        at_ms: u64,
+    },
+    /// 06.3 外部需求更新投递（重放走 `ChangeStore::deliver_external` 同一校验：
+    /// 同键同摘要回放、同键异文冲突拒绝、新修订导入并自动触发变更分析）
+    RequirementExternalUpdate {
+        organization: String,
+        space_id: String,
+        set_id: String,
+        source_id: String,
+        rev: u64,
+        source_anchor: String,
+        source_text: String,
+        items: Vec<ItemPlan>,
+        delivered_by: String,
+        at_ms: u64,
+        max_depth: usize,
+    },
 }
 
 impl FactoryStateSnapshot {
@@ -452,6 +491,9 @@ impl FactoryStateSnapshot {
             FactoryWalOp::RequirementFreeze { organization, set_id, rev, frozen_by, at_ms } => {
                 self.requirements
                     .freeze_baseline(organization, set_id, *rev, frozen_by, *at_ms)?;
+                // 06.3 重新签署闭环：该版本的变更已确认时，冻结即闭环 revised
+                self.changes
+                    .note_revised(&self.requirements, organization, set_id, *rev, frozen_by, *at_ms)?;
             }
             FactoryWalOp::MilestoneSchedule {
                 milestone_id,
@@ -519,6 +561,77 @@ impl FactoryStateSnapshot {
             } => {
                 self.plans
                     .dispatch_update(organization, set_id, *rev, plan_id, item_id, action.clone(), *at_ms)?;
+            }
+            FactoryWalOp::RequirementChangeAnalyze {
+                organization,
+                set_id,
+                next_rev,
+                max_depth,
+                by,
+                at_ms,
+            } => {
+                // 重放与写路径同源：由已落地数据确定性重建分析，再走同一落档校验
+                let record = self.changes.compute_analysis(
+                    &self.requirements,
+                    &self.plans,
+                    organization,
+                    set_id,
+                    *next_rev,
+                    None,
+                    *max_depth,
+                    by,
+                    *at_ms,
+                )?;
+                self.changes.record_analysis(record)?;
+            }
+            FactoryWalOp::RequirementChangeConfirm {
+                organization,
+                set_id,
+                next_rev,
+                by,
+                at_ms,
+            } => {
+                self.changes.confirm(
+                    &mut self.requirements,
+                    &mut self.plans,
+                    organization,
+                    set_id,
+                    *next_rev,
+                    by,
+                    *at_ms,
+                )?;
+                // 确认时新版本若已冻结（先冻结后确认的次序），确认即闭环 revised
+                self.changes
+                    .note_revised(&self.requirements, organization, set_id, *next_rev, by, *at_ms)?;
+            }
+            FactoryWalOp::RequirementExternalUpdate {
+                organization,
+                space_id,
+                set_id,
+                source_id,
+                rev,
+                source_anchor,
+                source_text,
+                items,
+                delivered_by,
+                at_ms,
+                max_depth,
+            } => {
+                self.changes.deliver_external(
+                    &mut self.requirements,
+                    &self.plans,
+                    organization,
+                    space_id,
+                    set_id,
+                    source_id,
+                    *rev,
+                    source_anchor,
+                    source_text,
+                    items,
+                    delivered_by,
+                    *at_ms,
+                    *max_depth,
+                )?;
             }
         }
         Ok(())

@@ -17,6 +17,7 @@
 //!   **人工锁定项不动**（锁定标志显式设置/解除，重排保留其组位）；阻塞项标记后
 //!   回计划表（显式状态与记录，不静默丢弃），重排与派发不再计入。
 
+use crate::change::AUDIT_LABEL_REQ_APPROVAL_INVALIDATED;
 use crate::ids::is_safe_id;
 use crate::requirements::{RequirementItem, RequirementSetRecord, RequirementStore};
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,10 @@ pub struct LinkedDraft {
     /// None = 未签发；Some = 已签发（签发后不可重建覆盖，变更走新版本）
     #[serde(default)]
     pub issued: Option<DraftIssuance>,
+    /// 06.3 变更确认后的签发失效留痕：Some = 该签发的批准已显式失效（不删除、
+    /// 可追溯；失效后的签发路径一律拒绝，重新评审走新版本）。旧快照没有这个字段。
+    #[serde(default)]
+    pub invalidated: Option<crate::change::Invalidation>,
 }
 
 /// 派发项故障记录（06.2 3.04）：显式记录，不静默丢弃。
@@ -283,6 +288,15 @@ impl LinkedDraft {
                 return Err(format!("{who} 的签发人为空"));
             }
         }
+        // 06.3 签发失效留痕的形状校验（重放面防篡改）
+        if let Some(inv) = &self.invalidated {
+            if inv.by.trim().is_empty() {
+                return Err(format!("{who} 的签发失效留痕缺失效操作人"));
+            }
+            if inv.change_key.trim().is_empty() || inv.reason.trim().is_empty() {
+                return Err(format!("{who} 的签发失效留痕缺变更键或原因"));
+            }
+        }
         Ok(())
     }
 }
@@ -381,6 +395,12 @@ impl PlanStore {
         let Some(baseline) = &record.frozen else {
             return Err(format!("需求集 {key} 未冻结为基线，禁止排期（里程碑只装已批准条目）"));
         };
+        if let Some(inv) = &baseline.invalidated {
+            return Err(format!(
+                "需求集 {key} 的基线 {} 已因需求变更失效（{AUDIT_LABEL_REQ_APPROVAL_INVALIDATED}，失效人 {}），禁止排期；重新评审走新版本",
+                baseline.baseline_id, inv.by
+            ));
+        }
         if self.milestones.contains_key(milestone_id) {
             return Err(format!("里程碑已存在，拒绝重复排期: {milestone_id}"));
         }
@@ -491,6 +511,12 @@ impl PlanStore {
         let Some(baseline) = &record.frozen else {
             return Err(format!("需求集 {key} 未冻结为基线，无批准条目可生成草案"));
         };
+        if let Some(inv) = &baseline.invalidated {
+            return Err(format!(
+                "需求集 {key} 的基线 {} 已因需求变更失效（{AUDIT_LABEL_REQ_APPROVAL_INVALIDATED}，失效人 {}），禁止生成草案；重新评审走新版本",
+                baseline.baseline_id, inv.by
+            ));
+        }
         let draft_key = Self::draft_key(organization, set_id, rev);
         if let Some(issued) = self.drafts.get(&draft_key).and_then(|d| d.issued.as_ref()) {
             return Err(format!(
@@ -508,6 +534,7 @@ impl PlanStore {
             body: Self::render_body(organization, set_id, rev, &baseline.baseline_id, &sections),
             generated_at_ms: at_ms,
             issued: None,
+            invalidated: None,
             sections,
         };
         draft.validate()?;
@@ -539,6 +566,12 @@ impl PlanStore {
         let Some(baseline) = &record.frozen else {
             return Err(format!("需求集 {key} 未冻结为基线，无批准条目可签发"));
         };
+        if let Some(inv) = &baseline.invalidated {
+            return Err(format!(
+                "需求集 {key} 的基线 {} 已因需求变更失效（{AUDIT_LABEL_REQ_APPROVAL_INVALIDATED}，失效人 {}），禁止签发；重新评审走新版本",
+                baseline.baseline_id, inv.by
+            ));
+        }
         let draft_key = Self::draft_key(organization, set_id, rev);
         if let Some(existing) = self.drafts.get(&draft_key) {
             if let Some(issued) = &existing.issued {
@@ -590,6 +623,7 @@ impl PlanStore {
             body: Self::render_body(organization, set_id, rev, &baseline.baseline_id, &canonical),
             generated_at_ms: at_ms,
             issued: None,
+            invalidated: None,
             sections: canonical,
         };
         draft.issued = Some(DraftIssuance { by: by.to_string(), at_ms });
@@ -629,6 +663,12 @@ impl PlanStore {
         let Some(baseline) = &record.frozen else {
             return Err(format!("需求集 {key} 未冻结为基线，迭代未批准，禁止生成版本计划"));
         };
+        if let Some(inv) = &baseline.invalidated {
+            return Err(format!(
+                "需求集 {key} 的基线 {} 已因需求变更失效（{AUDIT_LABEL_REQ_APPROVAL_INVALIDATED}，失效人 {}），禁止生成版本计划；重新评审走新版本",
+                baseline.baseline_id, inv.by
+            ));
+        }
         let milestone = self
             .milestones
             .get(milestone_id)

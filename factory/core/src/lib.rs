@@ -15,6 +15,7 @@ pub mod assets;
 pub mod audit;
 pub mod baseline;
 pub mod budget;
+pub mod change;
 pub mod compliance;
 pub mod countersign;
 pub mod dsl;
