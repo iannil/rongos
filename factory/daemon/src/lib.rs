@@ -24,7 +24,13 @@ use factory_core::metrics::{
 use factory_core::roles::{profile_for, RoleKind, RoleProfile, Stage};
 use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
 use factory_core::budget::{self, BudgetStatus, BudgetStore};
+use factory_core::compliance::ReqSpecialist;
 use factory_core::membership::MembershipStore;
+use factory_core::requirements::{
+    build_requirement_set, detect_findings, import_digest, report_digest, ImportAdmission,
+    ItemPlan, ReportAdmission, ReportRecord, ReportSlot, RequirementSetRecord, RequirementStore,
+    AUDIT_LABEL_REQ_REPORT_REJECTED,
+};
 use factory_core::revocation::{revoked_between, RevocationKey, RevocationWatermark};
 use factory_core::review_scope::may_sign;
 use factory_core::space::{cap_quota, Space, SpaceKind, SpaceStore};
@@ -263,6 +269,60 @@ pub enum FactoryRequest {
         subscriber: String,
         cursor: u64,
     },
+    // —— 06.1 需求工作台：导入、条目确认与三专家独立报告（3.01/3.02/3.06/6.05）——
+    /// 需求集导入：原文按确定性规则拆为编号条目（core 纯函数）；同（组织+需求集+
+    /// 来源+版本）重复导入不重建需求——回放原结果（`replayed` 审计），同键异文冲突
+    /// 拒绝；同来源新版本（rev 递增）新建一代记录，旧版本留存
+    RequirementImport {
+        organization: String,
+        space_id: String,
+        set_id: String,
+        rev: u64,
+        source_id: String,
+        /// 原文锚点：页段或时间码（如 "p3#7"、"00:12:34"）
+        source_anchor: String,
+        /// 导入原文（一段含多约束的文本）
+        source_text: String,
+        /// 条目元数据（按拆分序号对齐：验收条目/负责人/迭代容量；空 = 全部默认）
+        #[serde(default)]
+        items: Vec<ItemPlan>,
+    },
+    /// 条目确认（draft → confirmed，记录确认人；对照原文锚点逐条确认）
+    RequirementItemConfirm {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        item_id: String,
+    },
+    /// 专家报告提交：按（需求集版本 × 专家 × 尝试号）单槽幂等——同摘要回放原结果
+    /// （`replayed`）、异文冲突拒绝（`digest-conflict`）；`failure` 显式记录失败状态，
+    /// 不静默丢弃。治理专家的重复/冲突检测结果由服务端对当前条目集确定性推导
+    RequirementReportSubmit {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        specialist: ReqSpecialist,
+        attempt: u32,
+        /// 该专家本次运行的独立 aid
+        aid: Aid,
+        summary: String,
+        #[serde(default)]
+        failure: Option<String>,
+    },
+    /// 专家报告驳回（裁决人 = 认证调用方）：仅该专家槽尝试号递增重做，
+    /// 另两份报告与已确认条目不动
+    RequirementReportReject {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        specialist: ReqSpecialist,
+        reason: String,
+    },
+    /// 需求集查询：可按需求集 ID 过滤；非 Admin 按可见域过滤
+    RequirementList {
+        #[serde(default)]
+        set_id: Option<String>,
+    },
     // —— 共享资源库 ——
     AssetRegister(AssetRecord),
     AssetPromote { id: String },
@@ -452,6 +512,29 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::WorkflowEventConfirm { subscriber, .. } => {
             Some((Action::WorkflowAdvance, format!("events:confirm:{subscriber}")))
         }
+        // 06.1 需求工作台：导入按创建类动作，确认/报告提交按推进类动作，
+        // 报告驳回按驳回类动作（角色闸门），查询按只读动作（成员可见域在派发层过滤）
+        FactoryRequest::RequirementImport { organization, set_id, rev, .. } => {
+            Some((Action::WorkflowCreate, format!("requirement:{organization}@{set_id}:{rev}")))
+        }
+        FactoryRequest::RequirementItemConfirm { organization, set_id, rev, item_id } => {
+            Some((Action::WorkflowAdvance, format!("requirement:{organization}@{set_id}:{rev}#{item_id}")))
+        }
+        FactoryRequest::RequirementReportSubmit { organization, set_id, rev, specialist, attempt, .. } => {
+            Some((
+                Action::WorkflowAdvance,
+                format!("req-report:{organization}@{set_id}:{rev}:{}:{attempt}", specialist.as_label()),
+            ))
+        }
+        FactoryRequest::RequirementReportReject { organization, set_id, rev, specialist, .. } => {
+            Some((
+                Action::RejectGate,
+                format!("req-report:{organization}@{set_id}:{rev}:{}", specialist.as_label()),
+            ))
+        }
+        FactoryRequest::RequirementList { .. } => {
+            Some((Action::MetricsRead, "requirement:list".into()))
+        }
         FactoryRequest::AssetRegister(a) => {
             Some((Action::WorkflowAdvance, format!("asset:{}", a.id)))
         }
@@ -544,6 +627,14 @@ pub enum FactoryResponse {
     EventRetention {
         watermark: u64,
     },
+    /// 06.1 需求集（导入/确认/驳回后的最新记录；重复导入回放原结果）
+    Requirement(RequirementSetRecord),
+    Requirements(Vec<RequirementSetRecord>),
+    /// 06.1 专家报告提交结果：新提交或回放（回放返回原结果的在档记录）+ 该专家槽现状
+    RequirementReport {
+        status: RequirementReportStatus,
+        slot: ReportSlot,
+    },
     LineLoaded {
         kind: LineKind,
         loaded_plugins: usize,
@@ -574,6 +665,15 @@ pub enum EventDeliveryStatus {
     /// 新键：已应用（业务结果与事件同事务落盘）
     Applied,
     /// 同幂等键同摘要：回放原结果（不重复创建业务成果）
+    Replayed,
+}
+
+/// 06.1 专家报告提交判定给调用方的结果（沿 07.2 `EventDeliveryStatus` 口径）：
+/// 新（专家 × 尝试号）已提交（含显式失败记录），或同槽同摘要回放原结果。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RequirementReportStatus {
+    Submitted,
     Replayed,
 }
 
@@ -612,6 +712,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub template_instances: BTreeMap<String, TemplateInstance>,
     /// 07.2 已提交事件的对外日志（outbox：事件 + 幂等回执；WAL/快照侧）
     pub events: WorkflowEventLog,
+    /// 06.1 需求集存储（需求条目、确认状态与三专家报告槽；WAL/快照侧）
+    pub requirements: RequirementStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -854,6 +956,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             templates: recovered.templates,
             template_instances: recovered.template_instances,
             events: recovered.events,
+            requirements: recovered.requirements,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -1264,6 +1367,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             templates: self.templates.clone(),
             template_instances: self.template_instances.clone(),
             events: self.events.clone(),
+            requirements: self.requirements.clone(),
         }
     }
 
@@ -1650,6 +1754,26 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     .err()
                     .map(|(code, message)| (code, message, format!("event-workflow:{workflow_id}")))
             }
+            // 06.1 需求工作台：导入按自带空间做成员与对象两层校验；
+            // 条目确认/报告提交/报告驳回按需求集记录反查空间（组织一致性在派发层校验）
+            FactoryRequest::RequirementImport { organization, set_id, rev, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("requirement:{organization}@{set_id}:{rev}"))),
+            FactoryRequest::RequirementItemConfirm { organization, set_id, rev, .. }
+            | FactoryRequest::RequirementReportSubmit { organization, set_id, rev, .. }
+            | FactoryRequest::RequirementReportReject { organization, set_id, rev, .. } => {
+                let Some(record) = self.requirements.get(organization, set_id, *rev) else {
+                    return Some((
+                        abi::ESRCH,
+                        format!("需求集版本不存在: {organization}@{set_id}:{rev}"),
+                        format!("requirement:{organization}@{set_id}:{rev}"),
+                    ));
+                };
+                self.scope_check_space(actor, &record.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("requirement:{organization}@{set_id}:{rev}")))
+            }
             // 门禁审批：成员校验之后再做独立签署强制（9.01）
             FactoryRequest::WorkflowApproveGate { id } => {
                 let Some(w) = self.workflows.get(id) else {
@@ -1863,6 +1987,15 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     .seq_of(id)
                     .and_then(|seq| self.events.get(seq))
                     .map(|e| e.space_id.clone())
+            }
+            "requirement" | "req-report" => {
+                // 06.1 审计形如 requirement:<org>@<set>:<rev>[#<条目>] 或
+                // req-report:<org>@<set>:<rev>:<专家标签>[:<尝试号>]——解析出
+                // org/set/rev 反查需求集记录所属空间
+                let (organization, rest) = id.split_once('@')?;
+                let (set_id, tail) = rest.split_once(':')?;
+                let rev: u64 = tail.split([':', '#']).next()?.parse().ok()?;
+                self.requirements.get(organization, set_id, rev).map(|r| r.space_id.clone())
             }
             _ => None,
         }
@@ -2316,6 +2449,76 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::WorkflowEventConfirm { subscriber, cursor } => {
                 self.workflow_event_confirm(&subscriber, cursor)
             }
+
+            FactoryRequest::RequirementImport {
+                organization,
+                space_id,
+                set_id,
+                rev,
+                source_id,
+                source_anchor,
+                source_text,
+                items,
+            } => self.requirement_import(
+                &organization,
+                &space_id,
+                &set_id,
+                rev,
+                &source_id,
+                &source_anchor,
+                &source_text,
+                &items,
+                actor,
+                role,
+            ),
+            FactoryRequest::RequirementItemConfirm { organization, set_id, rev, item_id } => {
+                self.requirement_item_confirm(&organization, &set_id, rev, &item_id, actor, role)
+            }
+            FactoryRequest::RequirementReportSubmit {
+                organization,
+                set_id,
+                rev,
+                specialist,
+                attempt,
+                aid,
+                summary,
+                failure,
+            } => self.requirement_report_submit(
+                &organization,
+                &set_id,
+                rev,
+                specialist,
+                attempt,
+                aid,
+                &summary,
+                failure.as_deref(),
+                actor,
+                role,
+            ),
+            FactoryRequest::RequirementReportReject { organization, set_id, rev, specialist, reason } => {
+                self.requirement_report_reject(&organization, &set_id, rev, specialist, &reason, actor, role)
+            }
+            FactoryRequest::RequirementList { set_id } => match self.list_scope(actor, role) {
+                Ok(None) => FactoryResponse::Requirements(
+                    self.requirements
+                        .list()
+                        .into_iter()
+                        .filter(|r| set_id.as_deref().is_none_or(|id| r.set_id == id))
+                        .cloned()
+                        .collect(),
+                ),
+                // 非 Admin：只看可见空间内的需求集（查询口径与目录读一致）
+                Ok(Some(visible)) => FactoryResponse::Requirements(
+                    self.requirements
+                        .list()
+                        .into_iter()
+                        .filter(|r| visible.contains(&r.space_id))
+                        .filter(|r| set_id.as_deref().is_none_or(|id| r.set_id == id))
+                        .cloned()
+                        .collect(),
+                ),
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
 
             FactoryRequest::AssetRegister(asset) => {
                 if let Err(msg) = self.assets.register(asset.clone()) {
@@ -3358,6 +3561,415 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Ok(watermark) => FactoryResponse::EventRetention { watermark },
             Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
         }
+    }
+
+    /// 06.1 需求集导入（3.01/6.05 数据面）：拆分在 core 确定性完成；同（组织+需求集+
+    /// 来源+版本）重复导入不重建需求——回放原结果（`replayed` 审计，条目确认状态与
+    /// 专家报告全部保持），同键异文冲突拒绝（`digest-conflict` 审计）；同来源新版本
+    /// 走变更路径数据入口（旧版本留存，两代可追溯）。WAL-first：快照副本重放同校验
+    /// 后落盘，校验失败只拒本次请求，落盘失败停机。
+    fn requirement_import(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        set_id: &str,
+        rev: u64,
+        source_id: &str,
+        source_anchor: &str,
+        source_text: &str,
+        items: &[ItemPlan],
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        if self.spaces.get(space_id).is_none() {
+            return FactoryResponse::Err { code: abi::ESRCH, message: format!("空间不存在: {space_id}") };
+        }
+        // 组织与空间所属组织一致（数据一致性不是权限问题，Admin 也不放过）
+        if let Ok(Some(space_org)) = self.memberships.organization_of(&self.spaces, space_id) {
+            if space_org != organization {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!(
+                        "需求集 {organization}@{set_id}:{rev} 的组织与空间 {space_id} 所属组织 {space_org} 不一致"
+                    ),
+                };
+            }
+        }
+        let digest = import_digest(
+            organization, space_id, set_id, rev, source_id, source_anchor, source_text, items,
+        );
+        let target = format!("requirement:{organization}@{set_id}:{rev}");
+        match self.requirements.admit_import(organization, set_id, source_id, rev, &digest) {
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            Ok(ImportAdmission::Conflict { saved_digest }) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowCreate,
+                    target,
+                    allowed: false,
+                    reason: format!(
+                        "{AUDIT_LABEL_EVENT_DIGEST_CONFLICT}: 需求集 {organization}@{set_id}:{rev} 与已导入版本同键异文，冲突拒绝（状态不变）: 已导入 {saved_digest} ≠ 本次 {digest}"
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!(
+                        "{AUDIT_LABEL_EVENT_DIGEST_CONFLICT}: 需求集 {organization}@{set_id}:{rev} 与已导入版本冲突，拒绝（状态不变）"
+                    ),
+                }
+            }
+            Ok(ImportAdmission::Replayed) => {
+                let original = self
+                    .requirements
+                    .get(organization, set_id, rev)
+                    .expect("回放的需求集版本必须在")
+                    .clone();
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowCreate,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_EVENT_REPLAYED}: 需求集 {organization}@{set_id}:{rev} 重复导入（来源 {source_id}），回放原结果（条目 {} 条、导入人 {}），不重建需求",
+                        original.items.len(),
+                        original.importer
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::Requirement(original)
+            }
+            Ok(ImportAdmission::Fresh) => {
+                let record = match build_requirement_set(
+                    organization,
+                    space_id,
+                    set_id,
+                    rev,
+                    source_id,
+                    source_anchor,
+                    source_text,
+                    items,
+                    actor,
+                    now_ms(),
+                ) {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        return FactoryResponse::Err {
+                            code: abi::EINVAL,
+                            message: format!("需求集导入校验失败: {msg}"),
+                        }
+                    }
+                };
+                let op = FactoryWalOp::RequirementImport(record.clone());
+                let mut snap = self.snapshot();
+                if let Err(msg) = snap.apply(&op) {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("需求集未通过校验，未落盘: {msg}"),
+                    };
+                }
+                if let Err(msg) = self.wal_append(snap, &op) {
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                }
+                // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
+                if let Err(msg) = self.requirements.import(record.clone()) {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("需求集落盘后内存导入失败（内部不一致）: {msg}"),
+                    };
+                }
+                FactoryResponse::Requirement(record)
+            }
+        }
+    }
+
+    /// 06.1 条目确认（3.01/6.05）：draft → confirmed，记录确认人；锚点回指原文可
+    /// 逐条对照。快照副本重放同校验后落 WAL；校验失败只拒本次，落盘失败停机。
+    fn requirement_item_confirm(
+        &mut self,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+        item_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        if self.requirements.get(organization, set_id, rev).is_none() {
+            return FactoryResponse::Err {
+                code: abi::ESRCH,
+                message: format!("需求集版本不存在: {organization}@{set_id}:{rev}"),
+            };
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::RequirementItemConfirm {
+            organization: organization.into(),
+            set_id: set_id.into(),
+            rev,
+            item_id: item_id.into(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("条目确认未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
+        if let Err(msg) = self.requirements.confirm_item(organization, set_id, rev, item_id, actor, at) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("条目落盘后内存确认失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowAdvance,
+            target: format!("requirement:{organization}@{set_id}:{rev}#{item_id}"),
+            allowed: true,
+            reason: format!(
+                "条目确认（06.1 3.01/6.05）：确认人 {actor} 对照原文锚点确认条目 {item_id}"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        let record = self
+            .requirements
+            .get(organization, set_id, rev)
+            .expect("确认后的需求集版本必须在")
+            .clone();
+        FactoryResponse::Requirement(record)
+    }
+
+    /// 06.1 专家报告提交（3.06）：按（需求集版本 × 专家 × 尝试号）单槽幂等——
+    /// 新键与报告同 WAL 事务落盘；同摘要回放原结果（`replayed` 审计）；异文冲突
+    /// 拒绝（`digest-conflict` 审计）。治理专家的重复/冲突检测结果由服务端对当前
+    /// 条目集确定性推导，不采信调用方自带；失败状态（`failure`）显式记录不静默丢弃。
+    fn requirement_report_submit(
+        &mut self,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+        specialist: ReqSpecialist,
+        attempt: u32,
+        aid: Aid,
+        summary: &str,
+        failure: Option<&str>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let Some(record) = self.requirements.get(organization, set_id, rev).cloned() else {
+            return FactoryResponse::Err {
+                code: abi::ESRCH,
+                message: format!("需求集版本不存在: {organization}@{set_id}:{rev}"),
+            };
+        };
+        if aid == 0 {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("专家 {} 的报告提交 aid 不能为 0", specialist.as_label()),
+            };
+        }
+        let findings = if specialist == ReqSpecialist::Governance {
+            detect_findings(&record.items)
+        } else {
+            Vec::new()
+        };
+        let digest = report_digest(
+            specialist, organization, set_id, rev, attempt, summary, failure, &findings,
+        );
+        let target = format!(
+            "req-report:{organization}@{set_id}:{rev}:{}:{attempt}",
+            specialist.as_label()
+        );
+        match self.requirements.admit_report(organization, set_id, rev, specialist, attempt, &digest) {
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            Ok(ReportAdmission::Conflict { saved_digest }) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowAdvance,
+                    target,
+                    allowed: false,
+                    reason: format!(
+                        "{AUDIT_LABEL_EVENT_DIGEST_CONFLICT}: 专家 {} 对需求集 {organization}@{set_id}:{rev} 的报告尝试号 {attempt} 与同槽已提交摘要冲突（同号异文，冲突拒绝，状态不变）: 已提交 {saved_digest} ≠ 本次 {digest}",
+                        specialist.as_label()
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!(
+                        "{AUDIT_LABEL_EVENT_DIGEST_CONFLICT}: 专家 {} 尝试号 {attempt} 的报告与同槽已提交摘要冲突，拒绝（状态不变）",
+                        specialist.as_label()
+                    ),
+                }
+            }
+            Ok(ReportAdmission::Replay { report }) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowAdvance,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_EVENT_REPLAYED}: 专家 {} 对需求集 {organization}@{set_id}:{rev} 的报告（尝试号 {attempt}）命中同槽已提交摘要，回放原结果（原提交 aid {}，摘要 {}），不重复记录",
+                        specialist.as_label(),
+                        report.aid,
+                        report.digest
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                let slot = self
+                    .requirements
+                    .report_slot(organization, set_id, rev, specialist)
+                    .expect("回放的报告槽必须在");
+                FactoryResponse::RequirementReport { status: RequirementReportStatus::Replayed, slot }
+            }
+            Ok(ReportAdmission::Fresh) => {
+                let rec = ReportRecord {
+                    attempt,
+                    digest,
+                    aid,
+                    summary: summary.to_string(),
+                    failure: failure.map(str::to_string),
+                    findings,
+                };
+                let op = FactoryWalOp::RequirementReportSubmit {
+                    organization: organization.into(),
+                    set_id: set_id.into(),
+                    rev,
+                    specialist,
+                    record: rec.clone(),
+                };
+                let mut snap = self.snapshot();
+                if let Err(msg) = snap.apply(&op) {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("专家报告未通过校验，未落盘: {msg}"),
+                    };
+                }
+                if let Err(msg) = self.wal_append(snap, &op) {
+                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                }
+                // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
+                if let Err(msg) = self.requirements.record_report(organization, set_id, rev, specialist, rec.clone()) {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("报告落盘后内存提交失败（内部不一致）: {msg}"),
+                    };
+                }
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::WorkflowAdvance,
+                    target,
+                    allowed: true,
+                    reason: match failure {
+                        Some(reason) => format!(
+                            "专家报告提交（06.1 3.06）：专家 {}（独立 aid {aid}）对需求集 {organization}@{set_id}:{rev} 的尝试号 {attempt} 显式失败（不静默丢弃）: {reason}",
+                            specialist.as_label()
+                        ),
+                        None => format!(
+                            "专家报告提交（06.1 3.06）：专家 {}（独立 aid {aid}）对需求集 {organization}@{set_id}:{rev} 提交尝试号 {attempt} 的结果摘要",
+                            specialist.as_label()
+                        ),
+                    },
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                let slot = self
+                    .requirements
+                    .report_slot(organization, set_id, rev, specialist)
+                    .expect("提交后的报告槽必须在");
+                FactoryResponse::RequirementReport { status: RequirementReportStatus::Submitted, slot }
+            }
+        }
+    }
+
+    /// 06.1 专家报告驳回（3.06）：仅该专家槽尝试号递增重做，另两份报告与已确认条目
+    /// 不动；驳回记录裁决人与原因，被驳回报告进历史（审计 + 持久化状态可追溯，
+    /// 不依赖内存态）。快照副本重放同校验后落 WAL。
+    fn requirement_report_reject(
+        &mut self,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+        specialist: ReqSpecialist,
+        reason: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        if reason.trim().is_empty() {
+            return FactoryResponse::Err { code: abi::EINVAL, message: "报告驳回原因不能为空".into() };
+        }
+        if self.requirements.get(organization, set_id, rev).is_none() {
+            return FactoryResponse::Err {
+                code: abi::ESRCH,
+                message: format!("需求集版本不存在: {organization}@{set_id}:{rev}"),
+            };
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::RequirementReportReject {
+            organization: organization.into(),
+            set_id: set_id.into(),
+            rev,
+            specialist,
+            adjudicator: actor.into(),
+            reason: reason.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("报告驳回未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
+        let rejected = match self.requirements.reject_report(organization, set_id, rev, specialist, actor, reason, at) {
+            Ok(rejected) => rejected,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("报告落盘后内存驳回失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::RejectGate,
+            target: format!("req-report:{organization}@{set_id}:{rev}:{}", specialist.as_label()),
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_REQ_REPORT_REJECTED}: 裁决人 {actor} 驳回专家 {} 对需求集 {organization}@{set_id}:{rev} 的报告（尝试号 {}），仅该专家槽以更高尝试号重做: {reason}",
+                specialist.as_label(),
+                rejected.report.attempt
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        let record = self
+            .requirements
+            .get(organization, set_id, rev)
+            .expect("驳回后的需求集版本必须在")
+            .clone();
+        FactoryResponse::Requirement(record)
     }
 
     /// 07.2 事件投递/重投（6.02 核心）：幂等键 = 组织 + 工单 + 步骤 + 尝试号，
@@ -9338,6 +9950,415 @@ role = "end_user"
             open(&mut env.svc, 1006, "t-a", "proj-a"),
             FactoryResponse::Err { code, .. } if code == abi::EPERM
         ));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 06.1 需求工作台：导入、条目确认与三专家独立报告 ——
+
+    use factory_core::requirements::ReportState;
+    use factory_core::requirements::SPECIALIST_ORDER;
+
+    /// 标准导入请求：5 条拆分条目（行/分号/编号前缀边界）+ 对齐的条目元数据（proj-a，alpha）
+    fn req_import(set: &str, rev: u64, org: &str, space: &str) -> FactoryRequest {
+        FactoryRequest::RequirementImport {
+            organization: org.into(),
+            space_id: space.into(),
+            set_id: set.into(),
+            rev,
+            source_id: "src-1".into(),
+            source_anchor: "p3#7".into(),
+            source_text: "1. 支持离线推理；断网冷启成功率不低于 95%\n2. 审计日志留存 180 天\n（3）密钥文件权限 0600\n(4) 禁止明文回显密钥".into(),
+            items: vec![
+                ItemPlan { acceptance: vec!["支持离线推理".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 2 },
+                ItemPlan { acceptance: vec!["断网冷启成功率不低于 95%".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 2 },
+                ItemPlan { acceptance: vec!["审计留存 180 天".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 3 },
+                ItemPlan { acceptance: vec!["密钥文件权限 0600".into()], owner: "dave".into(), iteration: "iter-2".into(), capacity: 1 },
+                ItemPlan { acceptance: vec!["不回显明文密钥".into()], owner: "dave".into(), iteration: "iter-2".into(), capacity: 1 },
+            ],
+        }
+    }
+
+    fn req_submit(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        specialist: ReqSpecialist,
+        attempt: u32,
+        aid: Aid,
+        summary: &str,
+        failure: Option<&str>,
+    ) -> FactoryResponse {
+        svc.handle_uds(
+            caller,
+            FactoryRequest::RequirementReportSubmit {
+                organization: "alpha".into(),
+                set_id: "req-a".into(),
+                rev: 1,
+                specialist,
+                attempt,
+                aid,
+                summary: summary.into(),
+                failure: failure.map(|f| f.to_string()),
+            },
+        )
+    }
+
+    /// 06.1 端到端（3.01/6.05）：导入拆分 + 锚点回指 + 逐条确认 + 重复导入不重建
+    /// （状态与审计断言）+ 同键异文冲突 + 新版本两代留存。
+    #[test]
+    fn requirements_import_split_confirm_and_replay_without_rebuild() {
+        let mut env = governed_env("req-import");
+        // alice（Architect，alpha/proj-a 可见）导入：拆为 5 条编号条目
+        let resp = env.svc.handle_uds(scoped_caller(1001), req_import("req-a", 1, "alpha", "proj-a"));
+        let FactoryResponse::Requirement(record) = resp else { panic!("{resp:?}") };
+        assert_eq!(record.items.len(), 5);
+        assert_eq!(record.items[0].item_id, "req-a-0001");
+        for item in &record.items {
+            assert_eq!(&record.source_text[item.span.start..item.span.end], item.text, "锚点逐字节回指");
+            assert!(item.confirmed.is_none(), "导入后待确认");
+        }
+        // 三专家槽就位：固定顺序 + profile 默认配额（记录面）
+        for (slot, sp) in record.reports.iter().zip(SPECIALIST_ORDER) {
+            assert_eq!(slot.specialist, sp);
+            assert_eq!(slot.quota, factory_core::compliance::req_specialist_profile(sp).default_quota);
+            assert_eq!(slot.next_attempt, 1);
+            assert!(matches!(slot.state, ReportState::Pending));
+        }
+
+        // 用户逐条确认（3.01）：确认人入档与审计
+        let confirmed = env.svc.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::RequirementItemConfirm {
+                organization: "alpha".into(),
+                set_id: "req-a".into(),
+                rev: 1,
+                item_id: "req-a-0002".into(),
+            },
+        );
+        let FactoryResponse::Requirement(after) = confirmed else { panic!("{confirmed:?}") };
+        assert_eq!(after.items[1].confirmed.as_ref().unwrap().by, "alice");
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| a.allowed && a.target == "requirement:alpha@req-a:1#req-a-0002" && a.actor == "alice"));
+
+        // 重复导入同一来源版本：不重建需求——原导入时间不变、确认状态保持、replayed 审计
+        let again = env.svc.handle_uds(scoped_caller(1001), req_import("req-a", 1, "alpha", "proj-a"));
+        let FactoryResponse::Requirement(replayed) = again else { panic!("{again:?}") };
+        assert_eq!(replayed.imported_at_ms, record.imported_at_ms, "回放原结果，不重建");
+        assert!(replayed.items[1].confirmed.is_some(), "确认状态保持");
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| a.allowed
+                && a.reason.starts_with(AUDIT_LABEL_EVENT_REPLAYED)
+                && a.target == "requirement:alpha@req-a:1"));
+
+        // 同键异文（原文被改）：冲突拒绝，状态不变
+        let mut tampered = req_import("req-a", 1, "alpha", "proj-a");
+        if let FactoryRequest::RequirementImport { source_text, .. } = &mut tampered {
+            source_text.push_str("\n5. 追加约束");
+        } else {
+            unreachable!("req_import 构造的是 RequirementImport");
+        }
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), tampered),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.reason.starts_with(AUDIT_LABEL_EVENT_DIGEST_CONFLICT)));
+        assert_eq!(env.svc.requirements.get("alpha", "req-a", 1).unwrap().items.len(), 5, "冲突不得改状态");
+
+        // 元数据不对齐：EINVAL 不落盘
+        let mut misaligned = req_import("req-m", 1, "alpha", "proj-a");
+        if let FactoryRequest::RequirementImport { items, .. } = &mut misaligned {
+            items.truncate(2);
+        }
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), misaligned),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+        assert!(env.svc.requirements.get("alpha", "req-m", 1).is_none());
+
+        // 新版本导入：旧版本留存（两代可追溯），查询两条都在
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), req_import("req-a", 2, "alpha", "proj-a")),
+            FactoryResponse::Requirement(_)
+        ));
+        let both = match env.svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::RequirementList { set_id: Some("req-a".into()) },
+        ) {
+            FactoryResponse::Requirements(v) => v,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(both.len(), 2, "两代共存");
+        assert!(both.iter().any(|r| r.rev == 1 && r.items[1].confirmed.is_some()), "旧版本确认状态不丢");
+        assert_eq!(both.iter().any(|r| r.rev == 2), true);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 06.1 三专家报告（3.06）：独立提交、显式失败状态、重投回放、同槽异文冲突、
+    /// 驳回后只重做被驳专家（另两份与已确认条目不动）。
+    #[test]
+    fn requirement_reports_submit_fail_reject_and_redo_only_the_rejected_specialist() {
+        let mut env = governed_env("req-reports");
+        let FactoryResponse::Requirement(record) =
+            env.svc.handle_uds(scoped_caller(1001), req_import("req-a", 1, "alpha", "proj-a")) else {
+                panic!("导入应成功")
+            };
+        // 先确认一条目：驳回重做不得动已确认条目
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementItemConfirm {
+                organization: "alpha".into(), set_id: "req-a".into(), rev: 1, item_id: "req-a-0001".into(),
+            }),
+            FactoryResponse::Requirement(_)
+        ));
+
+        // 治理专家（独立 aid 11）提交：含服务端推导的确定性检测结果
+        let gov = req_submit(&mut env.svc, scoped_caller(1001), ReqSpecialist::Governance, 1, 11, "治理通过", None);
+        let FactoryResponse::RequirementReport { status, slot } = gov else { panic!("{gov:?}") };
+        assert_eq!(status, RequirementReportStatus::Submitted);
+        assert!(matches!(&slot.state, ReportState::Recorded(r) if r.aid == 11 && r.failure.is_none()));
+
+        // 文档专家：显式失败记录（不静默丢弃），失败后尝试号递增
+        let doc_fail = req_submit(&mut env.svc, scoped_caller(1001), ReqSpecialist::Doc, 1, 12, "上游超时", Some("模型供给超时"));
+        let FactoryResponse::RequirementReport { status, slot } = doc_fail else { panic!("{doc_fail:?}") };
+        assert_eq!(status, RequirementReportStatus::Submitted);
+        assert!(matches!(&slot.state, ReportState::Recorded(r) if r.failure.as_deref() == Some("模型供给超时")));
+        assert_eq!(slot.next_attempt, 2);
+
+        // 规划专家提交
+        assert!(matches!(
+            req_submit(&mut env.svc, scoped_caller(1001), ReqSpecialist::Planner, 1, 13, "规划完成", None),
+            FactoryResponse::RequirementReport { status: RequirementReportStatus::Submitted, .. }
+        ));
+
+        // 重投同摘要：回放原结果（replayed 审计）
+        let replay = req_submit(&mut env.svc, scoped_caller(1001), ReqSpecialist::Doc, 1, 12, "上游超时", Some("模型供给超时"));
+        assert!(matches!(
+            &replay,
+            FactoryResponse::RequirementReport { status: RequirementReportStatus::Replayed, .. }
+        ));
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| a.allowed
+                && a.reason.starts_with(AUDIT_LABEL_EVENT_REPLAYED)
+                && a.target == "req-report:alpha@req-a:1:req-doc:1"));
+
+        // 同槽异文：冲突拒绝（digest-conflict 审计）
+        assert!(matches!(
+            req_submit(&mut env.svc, scoped_caller(1001), ReqSpecialist::Doc, 1, 12, "换了摘要", None),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed
+                && a.reason.starts_with(AUDIT_LABEL_EVENT_DIGEST_CONFLICT)
+                && a.target == "req-report:alpha@req-a:1:req-doc:1"));
+
+        // 已提交成功后不经驳回直接换尝试号：拒绝
+        assert!(matches!(
+            req_submit(&mut env.svc, scoped_caller(1001), ReqSpecialist::Planner, 2, 13, "规划v2", None),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+
+        // 失败后的重做：更高尝试号直接可提（无需驳回）
+        assert!(matches!(
+            req_submit(&mut env.svc, scoped_caller(1001), ReqSpecialist::Doc, 2, 14, "文档就绪", None),
+            FactoryResponse::RequirementReport { status: RequirementReportStatus::Submitted, .. }
+        ));
+
+        // 驳回治理报告（裁决人 carol，Architect + RejectGate）：仅治理槽重做
+        let reject = env.svc.handle_uds(
+            scoped_caller(1003),
+            FactoryRequest::RequirementReportReject {
+                organization: "alpha".into(),
+                set_id: "req-a".into(),
+                rev: 1,
+                specialist: ReqSpecialist::Governance,
+                reason: "检测口径需复核".into(),
+            },
+        );
+        let FactoryResponse::Requirement(after_reject) = reject else { panic!("{reject:?}") };
+        let gov_slot = &after_reject.reports[0];
+        assert_eq!((gov_slot.next_attempt, gov_slot.rejected.len()), (2, 1));
+        assert_eq!(gov_slot.state, ReportState::Pending);
+        assert_eq!((gov_slot.rejected[0].adjudicator.as_str(), gov_slot.rejected[0].report.attempt), ("carol", 1));
+        // 另两份报告与已确认条目不动
+        assert!(matches!(&after_reject.reports[1].state, ReportState::Recorded(r) if r.attempt == 2));
+        assert!(matches!(&after_reject.reports[2].state, ReportState::Recorded(r) if r.attempt == 1));
+        assert_eq!(after_reject.reports[1].rejected.len() + after_reject.reports[2].rejected.len(), 0);
+        assert!(after_reject.items[0].confirmed.is_some(), "已确认条目不动");
+        // 驳回审计（裁决人、原因、专家、尝试号）
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| a.allowed
+                && a.actor == "carol"
+                && a.reason.starts_with(AUDIT_LABEL_REQ_REPORT_REJECTED)
+                && a.target == "req-report:alpha@req-a:1:req-governance"));
+
+        // 引擎里槽已 Pending（等待重做）：重复驳回拒绝
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1003), FactoryRequest::RequirementReportReject {
+                organization: "alpha".into(), set_id: "req-a".into(), rev: 1,
+                specialist: ReqSpecialist::Governance, reason: "再驳".into(),
+            }),
+            FactoryResponse::Err { code, .. } if code == abi::EINVAL
+        ));
+        // 治理槽以尝试号 2 重做成功
+        assert!(matches!(
+            req_submit(&mut env.svc, scoped_caller(1001), ReqSpecialist::Governance, 2, 15, "治理复审通过", None),
+            FactoryResponse::RequirementReport { status: RequirementReportStatus::Submitted, .. }
+        ));
+        let _ = record; // 导入记录与驳回后视图同源
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 06.1 WAL-first：重启（WAL 重放）后需求集/条目/报告一致；追溯不依赖内存态——
+    /// 重启后重复导入仍回放原结果，驳回后的重做仍可用。
+    #[test]
+    fn requirements_survive_restart_via_wal_replay() {
+        let mut env = governed_env("req-restart");
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), req_import("req-a", 1, "alpha", "proj-a")),
+            FactoryResponse::Requirement(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementItemConfirm {
+                organization: "alpha".into(), set_id: "req-a".into(), rev: 1, item_id: "req-a-0001".into(),
+            }),
+            FactoryResponse::Requirement(_)
+        ));
+        assert!(matches!(
+            req_submit(&mut env.svc, scoped_caller(1001), ReqSpecialist::Governance, 1, 11, "治理通过", None),
+            FactoryResponse::RequirementReport { status: RequirementReportStatus::Submitted, .. }
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1003), FactoryRequest::RequirementReportReject {
+                organization: "alpha".into(), set_id: "req-a".into(), rev: 1,
+                specialist: ReqSpecialist::Governance, reason: "检测口径需复核".into(),
+            }),
+            FactoryResponse::Requirement(_)
+        ));
+        let before = env.svc.requirements.clone();
+
+        // 重启：WAL 重放后需求集/条目/报告一致
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.requirements, before, "重启后需求集状态一致");
+        // 追溯不依赖内存态：重复导入回放原结果（原导入时间不变）
+        let again = restarted.handle_uds(scoped_caller(1001), req_import("req-a", 1, "alpha", "proj-a"));
+        assert!(matches!(&again, FactoryResponse::Requirement(r) if r.imported_at_ms == before
+            .get("alpha", "req-a", 1)
+            .unwrap()
+            .imported_at_ms));
+        // 驳回后的重做在重启后仍可用：治理槽尝试号 2 提交成功
+        assert!(matches!(
+            restarted.handle_uds(
+                scoped_caller(1001),
+                FactoryRequest::RequirementReportSubmit {
+                    organization: "alpha".into(),
+                    set_id: "req-a".into(),
+                    rev: 1,
+                    specialist: ReqSpecialist::Governance,
+                    attempt: 2,
+                    aid: 15,
+                    summary: "治理复审通过".into(),
+                    failure: None,
+                }
+            ),
+            FactoryResponse::RequirementReport { status: RequirementReportStatus::Submitted, .. }
+        ));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 06.1 角色闸门与可见域：EndUser 不得导入/提交报告（RBAC），Developer 不得驳回
+    /// （RejectGate）；跨组织导入/确认被成员层拦截并留审计；组织与空间所属组织不
+    /// 一致显式 EINVAL；列表按空间可见域过滤。
+    #[test]
+    fn requirements_enforce_role_gates_and_scope_filtering() {
+        let mut env = governed_env("req-gates");
+        // EndUser（gina，无成员关系）导入：WorkflowCreate 被 RBAC 拒绝
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1007), req_import("req-g", 1, "alpha", "proj-a")),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        // 跨组织（beta 的 bob）导入 alpha 的空间：成员层拦截并留审计
+        let cross = env.svc.handle_uds(scoped_caller(1002), req_import("req-b", 1, "alpha", "proj-a"));
+        assert!(
+            matches!(&cross, FactoryResponse::Err { code, message } if *code == abi::EPERM && message.contains("成员拦截")),
+            "{cross:?}"
+        );
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.actor == "bob" && a.target == "requirement:alpha@req-b:1"));
+        // 组织与空间所属组织不一致：显式 EINVAL（Admin 也不放过）
+        assert!(matches!(
+            env.svc.handle_uds(UdsCaller::root(None), req_import("req-m", 1, "beta", "proj-a")),
+            FactoryResponse::Err { code, message } if code == abi::EINVAL && message.contains("不一致")
+        ));
+        // 空间不存在：ESRCH
+        assert!(matches!(
+            env.svc.handle_uds(UdsCaller::root(None), req_import("req-x", 1, "alpha", "ghost")),
+            FactoryResponse::Err { code, .. } if code == abi::ESRCH
+        ));
+
+        // alice 导入成功
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), req_import("req-a", 1, "alpha", "proj-a")),
+            FactoryResponse::Requirement(_)
+        ));
+        // EndUser 提交报告：WorkflowAdvance 被 RBAC 拒绝
+        assert!(matches!(
+            req_submit(&mut env.svc, scoped_caller(1007), ReqSpecialist::Doc, 1, 12, "文档", None),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        // Developer（erin）驳回：RejectGate 被 RBAC 拒绝
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1005), FactoryRequest::RequirementReportReject {
+                organization: "alpha".into(), set_id: "req-a".into(), rev: 1,
+                specialist: ReqSpecialist::Doc, reason: "developer 不得驳回".into(),
+            }),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        // bob（beta）反查 alpha 的需求集做确认：成员层拦截（对象空间不可见）
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1002), FactoryRequest::RequirementItemConfirm {
+                organization: "alpha".into(), set_id: "req-a".into(), rev: 1, item_id: "req-a-0001".into(),
+            }),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        // 不存在的需求集：ESRCH
+        assert!(matches!(
+            env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementItemConfirm {
+                organization: "alpha".into(), set_id: "nope".into(), rev: 9, item_id: "x".into(),
+            }),
+            FactoryResponse::Err { code, .. } if code == abi::ESRCH
+        ));
+
+        // 列表过滤：alice（alpha/proj-a 可见）一条；bob（beta）看不到 alpha 的需求集
+        let alice_view = match env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementList { set_id: None }) {
+            FactoryResponse::Requirements(v) => v,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(alice_view.len(), 1);
+        let bob_view = match env.svc.handle_uds(scoped_caller(1002), FactoryRequest::RequirementList { set_id: None }) {
+            FactoryResponse::Requirements(v) => v,
+            other => panic!("{other:?}"),
+        };
+        assert!(bob_view.is_empty(), "外组织的需求集不可见");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

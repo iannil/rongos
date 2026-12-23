@@ -29,6 +29,7 @@ pub mod metrics;
 pub mod ontology;
 pub mod roles;
 pub mod revocation;
+pub mod requirements;
 pub mod review_scope;
 pub mod runtime;
 pub mod space;

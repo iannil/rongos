@@ -6,6 +6,8 @@ use crate::assets::{AssetCatalog, AssetRecord};
 use crate::budget::BudgetStore;
 use crate::countersign::{CountersignLedger, CountersignRecord};
 use crate::revocation::{RevocationKey, RevocationWatermark};
+use crate::compliance::ReqSpecialist;
+use crate::requirements::{ReportRecord, RequirementSetRecord, RequirementStore};
 use crate::space::{Space, SpaceKind, SpaceStore};
 use crate::tickets::{Ticket, TicketStore};
 use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
@@ -85,6 +87,9 @@ pub struct FactoryStateSnapshot {
     /// 07.2 已提交事件的对外日志（outbox：事件 + 幂等回执）；旧快照没有这个字段。
     #[serde(default)]
     pub events: WorkflowEventLog,
+    /// 06.1 需求集（按 组织@需求集:版本 键保存）；旧快照没有这个字段。
+    #[serde(default)]
+    pub requirements: RequirementStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -156,6 +161,40 @@ pub enum FactoryWalOp {
     EventCursorConfirm {
         subscriber: String,
         cursor: u64,
+    },
+    /// 06.1 需求集导入（全新版本；重放走 `RequirementStore::import` 同一校验，
+    /// 键已存在拒绝——daemon 不写重放/冲突记录）
+    RequirementImport(RequirementSetRecord),
+    /// 06.1 条目确认（draft → confirmed，记录确认人；重放走
+    /// `RequirementStore::confirm_item` 同一校验：条目必须存在且未确认）
+    RequirementItemConfirm {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        item_id: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 06.1 专家报告提交（全新（专家 × 尝试号）落槽；重放走
+    /// `RequirementStore::record_report` 同一校验：需求集存在、尝试号匹配、
+    /// `apply_once` 判定为新键——重放/冲突记录拒绝落盘）
+    RequirementReportSubmit {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        specialist: ReqSpecialist,
+        record: ReportRecord,
+    },
+    /// 06.1 专家报告驳回：仅该专家槽尝试号递增重做，被驳回报告进历史
+    /// （重放走 `RequirementStore::reject_report` 同一校验）
+    RequirementReportReject {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        specialist: ReqSpecialist,
+        adjudicator: String,
+        reason: String,
+        at_ms: u64,
     },
 }
 
@@ -290,6 +329,28 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::EventCursorConfirm { subscriber, cursor } => {
                 self.events.confirm(subscriber, *cursor)?;
+            }
+            FactoryWalOp::RequirementImport(record) => {
+                self.requirements.import(record.clone())?;
+            }
+            FactoryWalOp::RequirementItemConfirm { organization, set_id, rev, item_id, by, at_ms } => {
+                self.requirements.confirm_item(organization, set_id, *rev, item_id, by, *at_ms)?;
+            }
+            FactoryWalOp::RequirementReportSubmit { organization, set_id, rev, specialist, record } => {
+                self.requirements
+                    .record_report(organization, set_id, *rev, *specialist, record.clone())?;
+            }
+            FactoryWalOp::RequirementReportReject {
+                organization,
+                set_id,
+                rev,
+                specialist,
+                adjudicator,
+                reason,
+                at_ms,
+            } => {
+                self.requirements
+                    .reject_report(organization, set_id, *rev, *specialist, adjudicator, reason, *at_ms)?;
             }
         }
         Ok(())
@@ -1696,6 +1757,199 @@ mod tests {
         assert!(replayed_state
             .apply(&FactoryWalOp::EventCursorConfirm { subscriber: "sub".into(), cursor: 0 })
             .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 06.1 需求工作台：WAL 落盘与重放走同一套校验——导入、条目确认、报告提交/
+    /// 驳回重做重启后一致；被当前校验拒绝的记录（重复导入、重复确认、重放报告、
+    /// 驳回无在档报告的槽）不进状态；旧快照（没有 requirements）必须可读。
+    #[test]
+    fn requirement_records_replay_and_are_validated_on_the_wal_path() {
+        use crate::requirements::{
+            build_requirement_set, detect_findings, import_digest, report_digest, ImportAdmission,
+            ItemPlan, ReportRecord, ReportState, RequirementStore,
+        };
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-req-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let plans = [
+            ItemPlan { acceptance: vec!["网关必须记录审计日志".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 2 },
+            ItemPlan { acceptance: vec!["审计留存 180 天".into()], owner: "dave".into(), iteration: "iter-1".into(), capacity: 3 },
+        ];
+        let record = build_requirement_set(
+            "alpha",
+            "proj-a",
+            "req-a",
+            1,
+            "src-1",
+            "p3#7",
+            "1. 网关必须记录审计日志\n2. 审计留存 180 天",
+            &plans,
+            "alice",
+            1_000,
+        )
+        .unwrap();
+        let digest = import_digest(
+            "alpha", "proj-a", "req-a", 1, "src-1", "p3#7",
+            "1. 网关必须记录审计日志\n2. 审计留存 180 天", &plans,
+        );
+        assert_eq!(record.import_digest, digest);
+
+        let op = FactoryWalOp::RequirementImport(record.clone());
+        state.apply(&op).unwrap();
+        wal.append(&state, &op).unwrap();
+
+        // 条目确认（确认人入档）
+        let confirm = FactoryWalOp::RequirementItemConfirm {
+            organization: "alpha".into(),
+            set_id: "req-a".into(),
+            rev: 1,
+            item_id: "req-a-0001".into(),
+            by: "alice".into(),
+            at_ms: 1_100,
+        };
+        state.apply(&confirm).unwrap();
+        wal.append(&state, &confirm).unwrap();
+
+        // 治理专家报告（尝试号 1）：检测结果由服务端确定性推导
+        let findings = detect_findings(&record.items);
+        assert!(findings.is_empty(), "该条目集无重复/冲突: {findings:?}");
+        let gov_digest = report_digest(
+            crate::compliance::ReqSpecialist::Governance, "alpha", "req-a", 1, 1, "治理通过", None, &findings,
+        );
+        let gov = FactoryWalOp::RequirementReportSubmit {
+            organization: "alpha".into(),
+            set_id: "req-a".into(),
+            rev: 1,
+            specialist: crate::compliance::ReqSpecialist::Governance,
+            record: ReportRecord {
+                attempt: 1,
+                digest: gov_digest,
+                aid: 11,
+                summary: "治理通过".into(),
+                failure: None,
+                findings: findings.clone(),
+            },
+        };
+        state.apply(&gov).unwrap();
+        wal.append(&state, &gov).unwrap();
+
+        // 驳回治理报告（裁决人 carol）：仅该槽尝试号递增
+        let reject = FactoryWalOp::RequirementReportReject {
+            organization: "alpha".into(),
+            set_id: "req-a".into(),
+            rev: 1,
+            specialist: crate::compliance::ReqSpecialist::Governance,
+            adjudicator: "carol".into(),
+            reason: "检测口径需复核".into(),
+            at_ms: 1_200,
+        };
+        state.apply(&reject).unwrap();
+        wal.append(&state, &reject).unwrap();
+
+        // 治理槽以尝试号 2 重做 + 文档专家显式失败记录
+        let gov2 = FactoryWalOp::RequirementReportSubmit {
+            organization: "alpha".into(),
+            set_id: "req-a".into(),
+            rev: 1,
+            specialist: crate::compliance::ReqSpecialist::Governance,
+            record: ReportRecord {
+                attempt: 2,
+                digest: report_digest(
+                    crate::compliance::ReqSpecialist::Governance, "alpha", "req-a", 1, 2, "治理复审通过", None, &findings,
+                ),
+                aid: 15,
+                summary: "治理复审通过".into(),
+                failure: None,
+                findings: findings.clone(),
+            },
+        };
+        state.apply(&gov2).unwrap();
+        wal.append(&state, &gov2).unwrap();
+        let doc_fail = FactoryWalOp::RequirementReportSubmit {
+            organization: "alpha".into(),
+            set_id: "req-a".into(),
+            rev: 1,
+            specialist: crate::compliance::ReqSpecialist::Doc,
+            record: ReportRecord {
+                attempt: 1,
+                digest: report_digest(
+                    crate::compliance::ReqSpecialist::Doc, "alpha", "req-a", 1, 1, "上游超时", Some("模型供给超时"), &[],
+                ),
+                aid: 12,
+                summary: "上游超时".into(),
+                failure: Some("模型供给超时".into()),
+                findings: Vec::new(),
+            },
+        };
+        state.apply(&doc_fail).unwrap();
+        wal.append(&state, &doc_fail).unwrap();
+
+        // 重放（重启）：需求集、条目确认、报告槽与驳回历史全部一致
+        let recovered = FactoryWal::new(snap_path.clone(), 100).load().expect("加载应成功");
+        assert_eq!(recovered.requirements, state.requirements, "WAL 重放后需求集状态一致");
+        let back = recovered.requirements.get("alpha", "req-a", 1).expect("需求集必须恢复");
+        assert_eq!(back.items[0].confirmed.as_ref().map(|c| (c.by.as_str(), c.at_ms)), Some(("alice", 1_100)));
+        assert!(back.items[1].confirmed.is_none());
+        let gov_slot = &back.reports[0];
+        assert!(matches!(&gov_slot.state, ReportState::Recorded(r) if r.attempt == 2 && r.aid == 15));
+        assert_eq!(gov_slot.rejected.len(), 1);
+        assert_eq!(gov_slot.rejected[0].adjudicator, "carol");
+        assert!(matches!(&back.reports[1].state, ReportState::Recorded(r) if r.failure.is_some() && r.attempt == 1));
+        assert_eq!(back.reports[2].state, ReportState::Pending);
+
+        // 压缩后的快照同样带需求集状态
+        wal.compact(&state).unwrap();
+        let compacted = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(compacted.requirements, state.requirements);
+
+        // 被当前校验拒绝的记录不进状态：重复导入、重复确认、重放报告、驳回无在档报告的槽
+        assert!(state.apply(&FactoryWalOp::RequirementImport(record.clone())).is_err());
+        assert!(state.apply(&confirm).is_err());
+        assert!(state.apply(&gov2).is_err(), "重放记录（同键同摘要）不得再落槽");
+        assert!(state.apply(&FactoryWalOp::RequirementReportReject {
+            organization: "alpha".into(),
+            set_id: "req-a".into(),
+            rev: 1,
+            specialist: crate::compliance::ReqSpecialist::Planner,
+            adjudicator: "carol".into(),
+            reason: "无在档报告".into(),
+            at_ms: 1,
+        })
+        .is_err());
+        assert_eq!(state.requirements.get("alpha", "req-a", 1).unwrap().reports[2].state, ReportState::Pending);
+
+        // 幂等判定面（不落 WAL）：同键同摘要回放、异文冲突、换源拒绝
+        let view = &state.requirements;
+        assert_eq!(
+            view.admit_import("alpha", "req-a", "src-1", 1, &digest).unwrap(),
+            ImportAdmission::Replayed
+        );
+        let mut tampered_plans = plans.clone();
+        tampered_plans[0].capacity = 9;
+        let tampered = import_digest(
+            "alpha", "proj-a", "req-a", 1, "src-1", "p3#7",
+            "1. 网关必须记录审计日志\n2. 审计留存 180 天", &tampered_plans,
+        );
+        assert!(matches!(
+            view.admit_import("alpha", "req-a", "src-1", 1, &tampered).unwrap(),
+            ImportAdmission::Conflict { .. }
+        ));
+        assert!(view.admit_import("alpha", "req-a", "src-2", 1, &digest).is_err(), "换源同键拒绝");
+        // 版本回退拒绝：已有 rev 1 时导入 rev 0（更低）不是回放也不是新版本
+        assert!(view.admit_import("alpha", "req-a", "src-1", 0, &digest).is_err(), "版本回退拒绝");
+
+        // 旧快照（没有 requirements）必须可读
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        assert!(v.get("requirements").is_some(), "快照必须序列化 requirements");
+        v.as_object_mut().unwrap().remove("requirements");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
+        assert!(old.requirements.sets.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
