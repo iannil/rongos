@@ -17,6 +17,7 @@ pub mod budget;
 pub mod compliance;
 pub mod countersign;
 pub mod dsl;
+pub mod event_receipt;
 pub mod governance;
 pub mod ids;
 pub mod line_access;
