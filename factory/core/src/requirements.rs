@@ -951,12 +951,46 @@ impl RequirementStore {
         self.get(organization, set_id, rev).map(|r| r.reports[slot_index(specialist)].clone())
     }
 
+    /// 需求集修订谱系的空间绑定：已有任一版本属于其他空间时，返回冲突版本
+    /// （最小 rev）与其空间 ID；同一谱系的所有版本必须落在同一空间（F-1）。
+    pub fn lineage_conflict<'a>(
+        &'a self,
+        organization: &str,
+        set_id: &str,
+        space_id: &str,
+    ) -> Option<(u64, &'a str)> {
+        let conflict = self
+            .sets
+            .values()
+            .filter(|r| r.organization == organization && r.set_id == set_id && r.space_id != space_id)
+            .min_by_key(|r| r.rev)?;
+        Some((conflict.rev, conflict.space_id.as_str()))
+    }
+
+    /// 跨空间修订谱系校验（导入/外部更新/WAL 重放共用）：拒绝把新版本落到
+    /// 与既有修订不同的空间。
+    pub(crate) fn check_lineage_space(
+        &self,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+        space_id: &str,
+    ) -> Result<(), String> {
+        match self.lineage_conflict(organization, set_id, space_id) {
+            Some((conflict_rev, conflict_space)) => Err(format!(
+                "需求集 {organization}@{set_id} 的修订谱系绑定空间 {conflict_space}（版本 {conflict_rev}），拒绝跨空间修订 {rev}（空间 {space_id}）"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// 导入判定（只读，不落状态）：同键同摘要回放、异文冲突、换源拒绝、
-    /// 版本回退拒绝；全新版本 Fresh。
+    /// 跨空间拒绝、版本回退拒绝；全新版本 Fresh。
     pub fn admit_import(
         &self,
         organization: &str,
         set_id: &str,
+        space_id: &str,
         source_id: &str,
         rev: u64,
         digest: &str,
@@ -964,6 +998,7 @@ impl RequirementStore {
         if digest.is_empty() {
             return Err(format!("需求集 {set_id}@{rev} 缺少导入摘要"));
         }
+        self.check_lineage_space(organization, set_id, rev, space_id)?;
         if let Some(existing) = self.get(organization, set_id, rev) {
             if existing.source_id != source_id {
                 return Err(format!(
@@ -994,6 +1029,7 @@ impl RequirementStore {
     /// 全新导入（导入与 WAL 重放共用同一校验；键已存在拒绝——daemon 不写重放记录）。
     pub fn import(&mut self, record: RequirementSetRecord) -> Result<(), String> {
         record.validate()?;
+        self.check_lineage_space(&record.organization, &record.set_id, record.rev, &record.space_id)?;
         let key = Self::key(&record.organization, &record.set_id, record.rev);
         if self.sets.contains_key(&key) {
             return Err(format!("需求集版本已存在，拒绝重复导入: {key}"));
@@ -1486,19 +1522,19 @@ mod tests {
         let same = record("set-a", 1, "1. 甲\n2. 乙", "src-1", 2000, "bob");
         assert_eq!(same.import_digest, first.import_digest, "摘要排除导入时间与导入人");
         assert_eq!(
-            store.admit_import("alpha", "set-a", "src-1", 1, &same.import_digest).unwrap(),
+            store.admit_import("alpha", "set-a", "proj-a", "src-1", 1, &same.import_digest).unwrap(),
             ImportAdmission::Replayed
         );
 
         // 同键异文：冲突
         let tampered = record("set-a", 1, "1. 甲改\n2. 乙", "src-1", 3000, "alice");
         assert_eq!(
-            store.admit_import("alpha", "set-a", "src-1", 1, &tampered.import_digest).unwrap(),
+            store.admit_import("alpha", "set-a", "proj-a", "src-1", 1, &tampered.import_digest).unwrap(),
             ImportAdmission::Conflict { saved_digest: first.import_digest.clone() }
         );
 
         // 换源同键：拒绝（不重建需求）
-        assert!(store.admit_import("alpha", "set-a", "src-2", 1, &first.import_digest).is_err());
+        assert!(store.admit_import("alpha", "set-a", "proj-a", "src-2", 1, &first.import_digest).is_err());
 
         // 重复导入落盘：防御性拒绝
         assert!(store.import(first.clone()).is_err(), "daemon 不写重放记录，重放导入不得再落键");
@@ -1511,7 +1547,7 @@ mod tests {
         )
         .is_err());
         let v2 = record("set-a", 2, "1. 甲改\n2. 乙改", "src-1", 4000, "alice");
-        assert_eq!(store.admit_import("alpha", "set-a", "src-1", 2, &v2.import_digest).unwrap(), ImportAdmission::Fresh);
+        assert_eq!(store.admit_import("alpha", "set-a", "proj-a", "src-1", 2, &v2.import_digest).unwrap(), ImportAdmission::Fresh);
         store.import(v2.clone()).unwrap();
         assert!(store.get("alpha", "set-a", 1).is_some(), "旧版本留存");
         assert_eq!(store.get("alpha", "set-a", 2), Some(&v2));
@@ -1520,7 +1556,47 @@ mod tests {
         // 版本回退：拒绝
         let low = record("set-b", 2, "1. 甲\n2. 乙", "src-9", 5000, "alice");
         store.import(low).unwrap();
-        assert!(store.admit_import("alpha", "set-b", "src-9", 1, &record("set-b", 1, "1. 甲\n2. 乙", "src-9", 5100, "alice").import_digest).is_err());
+        assert!(store.admit_import("alpha", "set-b", "proj-a", "src-9", 1, &record("set-b", 1, "1. 甲\n2. 乙", "src-9", 5100, "alice").import_digest).is_err());
+    }
+
+    #[test]
+    fn revision_lineage_is_bound_to_its_space() {
+        let mut store = RequirementStore::default();
+        let first = record("set-l", 1, "1. 甲\n2. 乙", "src-1", 1000, "alice");
+        store.import(first.clone()).unwrap();
+
+        // 新版本换到另一个空间：修订谱系绑定首次导入的空间（F-1），拒绝且状态不变
+        let cross_v2 = build_requirement_set(
+            "alpha", "proj-b", "set-l", 2, "src-1", "p3#7", "1. 甲改\n2. 乙",
+            &[
+                ItemPlan { acceptance: vec!["验收一改".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 2 },
+                ItemPlan { acceptance: vec!["验收二".into()], owner: "dave".into(), iteration: "iter-1".into(), capacity: 3 },
+            ],
+            "bob", 2000,
+        )
+        .unwrap();
+        assert!(
+            store.admit_import("alpha", "set-l", "proj-b", "src-1", 2, &cross_v2.import_digest).is_err(),
+            "跨空间新版本导入判定拒绝"
+        );
+        assert!(store.import(cross_v2.clone()).is_err(), "跨空间新版本不得落库");
+        assert_eq!(store.list().len(), 1, "拒绝后状态不变");
+        assert!(store.get("alpha", "set-l", 2).is_none());
+        // 同版本跨空间重投也拒绝（谱系唯一空间）
+        assert!(
+            store.admit_import("alpha", "set-l", "proj-b", "src-1", 1, &first.import_digest).is_err(),
+            "同版本跨空间重投拒绝"
+        );
+
+        // 同空间后续版本仍 Fresh 可落库（拒绝不得误伤正常谱系）
+        let v2 = record("set-l", 2, "1. 甲改\n2. 乙", "src-1", 3000, "alice");
+        assert_eq!(
+            store.admit_import("alpha", "set-l", "proj-a", "src-1", 2, &v2.import_digest).unwrap(),
+            ImportAdmission::Fresh
+        );
+        store.import(v2.clone()).unwrap();
+        assert_eq!(store.get("alpha", "set-l", 2), Some(&v2));
+        assert!(store.get("alpha", "set-l", 1).is_some(), "旧版本留存");
     }
 
     #[test]

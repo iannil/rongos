@@ -412,21 +412,26 @@ impl PlanStore {
             if packed.contains_key(&item.item_id) {
                 continue; // 已被先前里程碑装走：同一基线不重复装包
             }
-            if planned + item.capacity <= capacity {
-                item_ids.push(item.item_id.clone());
-                planned += item.capacity;
-            } else {
-                // 超量项回需求池：显式记录回池原因，不静默丢弃
-                returned.push(PoolEntry {
-                    organization: organization.to_string(),
-                    set_id: set_id.to_string(),
-                    rev,
-                    milestone_id: milestone_id.to_string(),
-                    iteration: iteration.to_string(),
-                    item_id: item.item_id.clone(),
-                    reason: POOL_REASON_CAPACITY.to_string(),
-                    at_ms,
-                });
+            match planned.checked_add(item.capacity) {
+                Some(next) if next <= capacity => {
+                    item_ids.push(item.item_id.clone());
+                    planned = next;
+                }
+                // 溢出与超容量同口径：u64 加法溢出必然大于任何容量上限，
+                // 按容量超限项回需求池（不 panic、不回绕装包）
+                _ => {
+                    // 超量项回需求池：显式记录回池原因，不静默丢弃
+                    returned.push(PoolEntry {
+                        organization: organization.to_string(),
+                        set_id: set_id.to_string(),
+                        rev,
+                        milestone_id: milestone_id.to_string(),
+                        iteration: iteration.to_string(),
+                        item_id: item.item_id.clone(),
+                        reason: POOL_REASON_CAPACITY.to_string(),
+                        at_ms,
+                    });
+                }
             }
         }
         let milestone = Milestone {
@@ -828,6 +833,49 @@ mod tests {
         let baseline = store.freeze_baseline("alpha", "set-p", 1, "carol", 2_000).unwrap();
         assert_eq!(baseline.baseline_id, "set-p-b0001");
         store
+    }
+
+    /// F-2 回归：容量累加溢出 ([1, u64::MAX], capacity=1) 不得 panic 或回绕后把
+    /// 超量项装入里程碑；溢出项按容量超限回需求池，已装容量保持首条之和。
+    #[test]
+    fn milestone_capacity_overflow_returns_item_to_pool() {
+        let mut store = RequirementStore::default();
+        let record = build_requirement_set(
+            "alpha", "proj-a", "set-o", 1, "src-1", "p1#1", "1. 甲\n2. 乙",
+            &[
+                ItemPlan { acceptance: vec!["甲可验证".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 1 },
+                ItemPlan { acceptance: vec!["乙可验证".into()], owner: "dave".into(), iteration: "iter-1".into(), capacity: u64::MAX },
+            ],
+            "alice", 1_000,
+        )
+        .unwrap();
+        store.import(record).unwrap();
+        for (idx, sp) in SPECIALIST_ORDER.iter().enumerate() {
+            let d = report_digest(*sp, "alpha", "set-o", 1, 1, &format!("报告-{idx}"), None);
+            store
+                .record_report("alpha", "set-o", 1, *sp, ReportRecord {
+                    attempt: 1,
+                    digest: d,
+                    aid: 10 + idx as u32,
+                    summary: format!("报告-{idx}"),
+                    failure: None,
+                    findings: Vec::new(),
+                })
+                .unwrap();
+        }
+        store.freeze_baseline("alpha", "set-o", 1, "carol", 2_000).unwrap();
+
+        let mut plans = PlanStore::default();
+        let (ms, returned) = plans
+            .schedule_milestone(&store, "alpha", "set-o", 1, "ms-o", "iter-1", "rel-1", 1, "erin", 3_000)
+            .unwrap();
+        assert_eq!(ms.item_ids, vec!["set-o-0001"], "容量 1 只装第一条；u64::MAX 条不得装入");
+        assert_eq!(ms.planned_capacity, 1, "已装容量不得回绕为 0");
+        ms.validate().unwrap();
+        assert_eq!(returned.len(), 1, "{returned:?}");
+        assert_eq!(returned[0].item_id, "set-o-0002");
+        assert_eq!(returned[0].reason, POOL_REASON_CAPACITY);
+        assert_eq!(plans.pool.len(), 1, "超量项显式回池");
     }
 
     /// 06.2 容量装包与超量回池（确定性）：按条目顺序装，装不下的回池（原因=容量

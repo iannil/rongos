@@ -551,6 +551,12 @@ impl ChangeStore {
         let prev = requirements
             .get(organization, set_id, prev_rev)
             .ok_or_else(|| format!("上一版本不存在: {}", RequirementStore::key(organization, set_id, prev_rev)))?;
+        if prev.space_id != next.space_id {
+            return Err(format!(
+                "需求集 {organization}@{set_id} 的修订谱系跨空间：上一版 {prev_rev}（空间 {}）与新版本 {next_rev}（空间 {}）不属于同一空间，拒绝变更分析",
+                prev.space_id, next.space_id
+            ));
+        }
         let changes = diff_items(&prev.items, &next.items);
         let graph = build_set_graph(requirements, plans, organization, set_id, prev_rev, extra)?;
 
@@ -724,6 +730,21 @@ impl ChangeStore {
             return Err(format!("变更 {key} 没有变更条目，无需确认（未变化条目不得进变更集）"));
         }
         let prev_rev = existing.prev_rev;
+        // 修订谱系绑定空间（F-1）：上一版与新版本必须同空间；跨空间确认拒绝，
+        // 不得读取或撤销上一版所在空间的批准态。
+        let next_space = requirements
+            .get(organization, set_id, next_rev)
+            .ok_or_else(|| format!("需求集版本不存在，无法确认变更: {}", Self::key(organization, set_id, next_rev)))?
+            .space_id
+            .clone();
+        if let Some(prev) = requirements.get(organization, set_id, prev_rev) {
+            if prev.space_id != next_space {
+                return Err(format!(
+                    "需求集 {organization}@{set_id} 的修订谱系跨空间：上一版 {prev_rev}（空间 {}）与新版本 {next_rev}（空间 {next_space}）不属于同一空间，拒绝变更确认",
+                    prev.space_id
+                ));
+            }
+        }
         let invalidation = Invalidation {
             by: by.to_string(),
             at_ms,
@@ -817,6 +838,7 @@ impl ChangeStore {
         requirements: &RequirementStore,
         organization: &str,
         set_id: &str,
+        space_id: &str,
         source_id: &str,
         rev: u64,
         digest: &str,
@@ -828,6 +850,8 @@ impl ChangeStore {
         if !is_safe_id(source_id, 64) {
             return Err(format!("非法来源 ID: {source_id:?}（{key}）"));
         }
+        // 修订谱系绑定空间（F-1）：外部更新与内部导入共用空间谱系唯一约束
+        requirements.check_lineage_space(organization, set_id, rev, space_id)?;
         // 1) 外部回执在档：同键同摘要回放，同键异文冲突
         if let Some(record) = self.external.get(&key) {
             return match apply_once(Some(record.digest.as_str()), digest) {
@@ -906,7 +930,7 @@ impl ChangeStore {
             source_text,
             items,
         );
-        match self.admit_external(requirements, organization, set_id, source_id, rev, &digest)? {
+        match self.admit_external(requirements, organization, set_id, space_id, source_id, rev, &digest)? {
             ExternalAdmission::Replayed { record } => Ok(ExternalDelivery {
                 status: ExternalDeliveryStatus::Replayed,
                 record,
@@ -1397,6 +1421,79 @@ mod tests {
             .unwrap()
             .expect("确认后检测到新版已冻结即闭环");
         assert!(matches!(closed.state, ChangeState::Revised { .. }));
+    }
+
+    #[test]
+    fn analysis_and_confirm_reject_cross_space_lineage() {
+        let (mut requirements, mut plans) = frozen_env();
+        plans
+            .schedule_milestone(&requirements, "alpha", "set-c", 1, "ms-1", "iter-1", "rel-1", 9, "erin", 3_000)
+            .unwrap();
+        let draft = plans.generate_draft(&requirements, "alpha", "set-c", 1, 3_200).unwrap();
+        plans.issue_draft(&requirements, "alpha", "set-c", 1, &draft.sections, "carol", 3_300).unwrap();
+
+        // 模拟绕过导入校验落地到另一空间的 rev2：变更分析与确认都必须拒绝
+        let cross = build_requirement_set(
+            "alpha", "proj-b", "set-c", 2, "src-1", "p4#1", V2_TEXT, &v2_items(), "bob", 5_000,
+        )
+        .unwrap();
+        requirements.sets.insert(RequirementStore::key("alpha", "set-c", 2), cross);
+        let mut changes = ChangeStore::default();
+        let err = changes
+            .compute_analysis(&requirements, &plans, "alpha", "set-c", 2, None, DEFAULT_IMPACT_MAX_DEPTH, "bob", 7_000)
+            .unwrap_err();
+        assert!(err.contains("空间"), "跨空间对照须拒绝分析: {err}");
+        assert!(changes.get("alpha", "set-c", 2).is_none());
+
+        // 即便变更记录已落档为 Analyzed，确认仍拒绝且不撤销上一空间的批准
+        changes.changes.insert(
+            ChangeStore::key("alpha", "set-c", 2),
+            ChangeRecord {
+                organization: "alpha".into(),
+                space_id: "proj-b".into(),
+                set_id: "set-c".into(),
+                prev_rev: 1,
+                next_rev: 2,
+                changes: vec![ItemChange {
+                    item_id: "set-c-0002".into(),
+                    kind: ChangeKind::Modified { fields: vec!["text".into()] },
+                }],
+                impact: ImpactReport {
+                    by_group: GROUPS.iter().map(|g| ((*g).to_string(), Vec::new())).collect(),
+                    unknown: Vec::new(),
+                    truncated: false,
+                    omissions: Vec::new(),
+                },
+                max_depth: DEFAULT_IMPACT_MAX_DEPTH,
+                analyzed_by: "bob".into(),
+                analyzed_at_ms: 7_000,
+                state: ChangeState::Analyzed,
+            },
+        );
+        let err = changes
+            .confirm(&mut requirements, &mut plans, "alpha", "set-c", 2, "bob", 8_000)
+            .unwrap_err();
+        assert!(err.contains("空间"), "跨空间确认须拒绝: {err}");
+        let prev = requirements.get("alpha", "set-c", 1).unwrap();
+        assert!(prev.frozen.as_ref().unwrap().invalidated.is_none(), "上一空间基线批准不得被撤销");
+        let prev_draft = plans.drafts.get(&PlanStore::draft_key("alpha", "set-c", 1)).unwrap();
+        assert!(prev_draft.invalidated.is_none(), "上一空间已签发草案不得被撤销");
+        assert!(matches!(changes.get("alpha", "set-c", 2).unwrap().state, ChangeState::Analyzed), "变更状态不变");
+
+        // 外部更新跨空间：拒绝，不导入 rev2、不记外部回执、不动 rev1 批准态
+        let (mut reqs2, plans2) = frozen_env();
+        let mut changes2 = ChangeStore::default();
+        let err = changes2
+            .deliver_external(
+                &mut reqs2, &plans2, "alpha", "proj-b", "set-c", "pm-ext", 2, "p4#1", V2_TEXT,
+                &v2_items(), "hook", 20_000, DEFAULT_IMPACT_MAX_DEPTH,
+            )
+            .unwrap_err();
+        assert!(err.contains("空间"), "跨空间外部更新须拒绝: {err}");
+        assert!(reqs2.get("alpha", "set-c", 2).is_none(), "跨空间外部更新不得落库");
+        assert!(changes2.external.is_empty(), "跨空间外部更新不得记回执");
+        assert!(changes2.changes.is_empty());
+        assert!(reqs2.get("alpha", "set-c", 1).unwrap().frozen.as_ref().unwrap().invalidated.is_none());
     }
 
     #[test]

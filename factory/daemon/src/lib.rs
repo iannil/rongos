@@ -1983,9 +1983,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             | FactoryRequest::RequirementFreeze { organization, set_id, rev }
             | FactoryRequest::MilestoneSchedule { organization, set_id, rev, .. }
             | FactoryRequest::RequirementDraftGenerate { organization, set_id, rev }
-            | FactoryRequest::RequirementDraftIssue { organization, set_id, rev, .. }
-            | FactoryRequest::RequirementChangeAnalyze { organization, set_id, rev, .. }
-            | FactoryRequest::RequirementChangeConfirm { organization, set_id, rev } => {
+            | FactoryRequest::RequirementDraftIssue { organization, set_id, rev, .. } => {
                 let Some(record) = self.requirements.get(organization, set_id, *rev) else {
                     return Some((
                         abi::ESRCH,
@@ -1996,6 +1994,34 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 self.scope_check_space(actor, &record.space_id, now)
                     .err()
                     .map(|(code, message)| (code, message, format!("requirement:{organization}@{set_id}:{rev}")))
+            }
+            // 06.3 变更分析/确认会读取并可能撤销上一版（prev）所在空间的批准态：
+            // 除新版本所在空间外，调用方还须对谱系上一版所在空间可见（F-1）
+            FactoryRequest::RequirementChangeAnalyze { organization, set_id, rev, .. }
+            | FactoryRequest::RequirementChangeConfirm { organization, set_id, rev } => {
+                let Some(record) = self.requirements.get(organization, set_id, *rev) else {
+                    return Some((
+                        abi::ESRCH,
+                        format!("需求集版本不存在: {organization}@{set_id}:{rev}"),
+                        format!("requirement:{organization}@{set_id}:{rev}"),
+                    ));
+                };
+                let prev = self
+                    .requirements
+                    .list()
+                    .into_iter()
+                    .filter(|r| r.organization == *organization && r.set_id == *set_id && r.rev < *rev)
+                    .max_by_key(|r| r.rev);
+                let denial = self
+                    .scope_check_space(actor, &record.space_id, now)
+                    .err()
+                    .or_else(|| match prev {
+                        Some(p) if p.space_id != record.space_id => {
+                            self.scope_check_space(actor, &p.space_id, now).err()
+                        }
+                        _ => None,
+                    });
+                denial.map(|(code, message)| (code, message, format!("requirement:{organization}@{set_id}:{rev}")))
             }
             FactoryRequest::RequirementVersionPlan { milestone_id, plan_id, .. } => {
                 let Some(milestone) = self.plans.milestones.get(milestone_id) else {
@@ -3986,7 +4012,26 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             organization, space_id, set_id, rev, source_id, source_anchor, source_text, items,
         );
         let target = format!("requirement:{organization}@{set_id}:{rev}");
-        match self.requirements.admit_import(organization, set_id, source_id, rev, &digest) {
+        // 修订谱系绑定空间（F-1）：既有版本属于其他空间时拒绝跨空间导入并留审计
+        if let Some((conflict_rev, conflict_space)) =
+            self.requirements.lineage_conflict(organization, set_id, space_id)
+        {
+            let msg = format!(
+                "跨空间修订谱系拒绝: 需求集 {organization}@{set_id} 的谱系绑定空间 {conflict_space}（版本 {conflict_rev}），拒绝空间 {space_id} 的修订 {rev}"
+            );
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.into(),
+                actor_role: Some(role),
+                action: Action::WorkflowCreate,
+                target: target.clone(),
+                allowed: false,
+                reason: msg.clone(),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+            return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+        }
+        match self.requirements.admit_import(organization, set_id, space_id, source_id, rev, &digest) {
             Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             Ok(ImportAdmission::Conflict { saved_digest }) => {
                 if let Err(e) = self.record_audit(GovernanceAudit {
@@ -5295,7 +5340,29 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             import_digest(organization, space_id, set_id, rev, source_id, source_anchor, source_text, items);
         let target = format!("requirement:{organization}@{set_id}:{rev}");
         let at = now_ms();
-        match self.changes.admit_external(&self.requirements, organization, set_id, source_id, rev, &digest) {
+        // 修订谱系绑定空间（F-1）：外部更新同样不得把新版本落到其他空间
+        if let Some((conflict_rev, conflict_space)) =
+            self.requirements.lineage_conflict(organization, set_id, space_id)
+        {
+            let msg = format!(
+                "跨空间修订谱系拒绝: 外部需求更新 {organization}@{set_id}:{source_id}:{rev} 的谱系绑定空间 {conflict_space}（版本 {conflict_rev}），拒绝空间 {space_id} 的修订 {rev}"
+            );
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.into(),
+                actor_role: Some(role),
+                action: Action::WorkflowCreate,
+                target: target.clone(),
+                allowed: false,
+                reason: msg.clone(),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+            return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+        }
+        match self
+            .changes
+            .admit_external(&self.requirements, organization, set_id, space_id, source_id, rev, &digest)
+        {
             Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             Ok(ExternalAdmission::Conflict { saved_digest }) => {
                 if let Err(e) = self.record_audit(GovernanceAudit {
@@ -12973,6 +13040,274 @@ role = "end_user"
             FactoryResponse::RequirementSource(v) => assert_eq!(v.len(), 2),
             other => panic!("预期 RequirementSource，得到 {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// F-1 回归：修订谱系绑定空间。bob 仅为 proj-bob（同组织 alpha）成员——
+    /// 不得把 rev2 导入到 proj-bob、不得经外部更新落地、不得跨空间读取 proj-a 的
+    /// 基线/草案/里程碑/计划，也不得撤销 proj-a 的批准态。拒绝留审计且核心状态不变。
+    #[test]
+    fn requirement_revision_lineage_rejects_cross_space_reads_and_invalidation() {
+        let mut env = governed_env("req-cross-space");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let admin = UdsCaller::root(None);
+        let set = "req-x";
+        let bob_space = "proj-bob";
+        // bob 专属的同组织项目空间（挂在 alpha 的 dept-a 下），bob 仅在此空间有成员关系
+        let mut sp = sample_space(bob_space);
+        sp.kind = SpaceKind::Project;
+        sp.parent_id = Some("dept-a".into());
+        assert!(matches!(env.svc.handle_uds(admin, FactoryRequest::SpaceCreate(sp)), FactoryResponse::Ok));
+        let mut members = standard_members();
+        members.push(("alpha", bob_space, "bob", "qa", 1, None));
+        write_memberships_file(&env.memberships_path, &members);
+
+        // alice 在 proj-a 导入 rev1 → 冻结 → 已批准下游（排期、草案签发、版本计划）
+        assert!(matches!(
+            env.svc.handle_uds(alice, clean_import(set, 1, "src-1", false)),
+            FactoryResponse::Requirement(_)
+        ));
+        submit_reports_rev(&mut env.svc, alice, set, 1);
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementFreeze {
+                organization: "alpha".into(), set_id: set.into(), rev: 1,
+            }),
+            FactoryResponse::Requirement(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::MilestoneSchedule {
+                organization: "alpha".into(), set_id: set.into(), rev: 1,
+                milestone_id: "ms-x".into(), iteration: "iter-1".into(), release: "rel-x".into(), capacity: 9,
+            }),
+            FactoryResponse::MilestoneScheduled { .. }
+        ));
+        let draft = match env.svc.handle_uds(
+            alice,
+            FactoryRequest::RequirementDraftGenerate { organization: "alpha".into(), set_id: set.into(), rev: 1 },
+        ) {
+            FactoryResponse::Draft(d) => d,
+            other => panic!("预期草案，得到 {other:?}"),
+        };
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementDraftIssue {
+                organization: "alpha".into(), set_id: set.into(), rev: 1, sections: draft.sections.clone(),
+            }),
+            FactoryResponse::Draft(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementVersionPlan {
+                organization: "alpha".into(), set_id: set.into(), rev: 1,
+                milestone_id: "ms-x".into(), plan_id: "vp-x".into(), role: "ai-code".into(), group_capacity: [3, 4],
+            }),
+            FactoryResponse::Plan(_)
+        ));
+
+        // 1) bob 把 rev2 导入到自己的空间：谱系绑定 proj-a → 拒绝 + 审计，状态不变
+        let mut bob_import = clean_import(set, 2, "src-1", true);
+        if let FactoryRequest::RequirementImport { space_id, .. } = &mut bob_import {
+            *space_id = bob_space.into();
+        } else {
+            unreachable!("clean_import 构造 RequirementImport");
+        }
+        let denied_import = env.svc.handle_uds(bob, bob_import);
+        assert!(
+            matches!(&denied_import, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("谱系")),
+            "{denied_import:?}"
+        );
+        assert!(env.svc.requirements.get("alpha", set, 2).is_none(), "跨空间 rev2 不得落库");
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.actor == "bob"
+                && a.target == format!("requirement:alpha@{set}:2")
+                && a.reason.contains("跨空间修订谱系拒绝")),
+            "跨空间导入拒绝须入审计"
+        );
+
+        // 2) 同一路径经外部更新（space_id 属 bob 可见空间）：同样拒绝 + 审计
+        let ext_cross = FactoryRequest::RequirementExternalUpdate {
+            organization: "alpha".into(),
+            space_id: bob_space.into(),
+            set_id: set.into(),
+            source_id: "pm-ext".into(),
+            rev: 2,
+            source_anchor: "p2#1".into(),
+            source_text: "1. 支持离线推理\n2. 审计日志留存 365 天\n3. 密钥文件权限 0600".into(),
+            items: v2_plans(),
+            max_depth: 0,
+        };
+        let denied_ext = env.svc.handle_uds(bob, ext_cross);
+        assert!(
+            matches!(&denied_ext, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("谱系")),
+            "{denied_ext:?}"
+        );
+        assert!(env.svc.requirements.get("alpha", set, 2).is_none());
+        assert!(env.svc.changes.external.is_empty(), "跨空间外部更新不得记回执");
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.actor == "bob"
+                && a.target == format!("requirement:alpha@{set}:2")
+                && a.reason.contains("跨空间修订谱系拒绝")
+                && a.reason.contains("外部需求更新")),
+            "跨空间外部更新拒绝须入审计"
+        );
+        assert!(env.svc.requirements.get("alpha", set, 1).unwrap().frozen.as_ref().unwrap().invalidated.is_none());
+
+        // 3) 模拟旧缺陷已绕过导入校验落地到 bob 空间的 rev2：分析与确认都不得跨空间读取/撤销
+        let cross_v2 = build_requirement_set(
+            "alpha", bob_space, set, 2, "src-1", "p2#1",
+            "1. 支持离线推理\n2. 审计日志留存 365 天\n3. 密钥文件权限 0600",
+            &v2_plans(), "bob", 9_000,
+        )
+        .unwrap();
+        env.svc.requirements.sets.insert(RequirementStore::key("alpha", set, 2), cross_v2);
+        let bob_analyze = env.svc.handle_uds(
+            bob,
+            FactoryRequest::RequirementChangeAnalyze {
+                organization: "alpha".into(), set_id: set.into(), rev: 2, max_depth: 0,
+            },
+        );
+        assert!(
+            matches!(&bob_analyze, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "bob 对上一版空间不可见，分析须成员层拦截: {bob_analyze:?}"
+        );
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.actor == "bob"
+                && a.target == format!("requirement:alpha@{set}:2")
+                && a.reason.contains("proj-a")),
+            "跨空间分析须留否认审计"
+        );
+        assert!(env.svc.changes.changes.is_empty());
+
+        // Admin 不受成员层约束，仍被核心跨空间谱系校验拒绝（EINVAL）
+        let admin_analyze = env.svc.handle_uds(
+            admin,
+            FactoryRequest::RequirementChangeAnalyze {
+                organization: "alpha".into(), set_id: set.into(), rev: 2, max_depth: 0,
+            },
+        );
+        assert!(
+            matches!(&admin_analyze, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("空间")),
+            "{admin_analyze:?}"
+        );
+        assert!(env.svc.changes.changes.is_empty());
+
+        // 模拟旧缺陷遗留的跨空间分析记录（Analyzed）：确认亦须拒绝，且不得撤销 proj-a 批准
+        env.svc.changes.changes.insert(
+            ChangeStore::key("alpha", set, 2),
+            ChangeRecord {
+                organization: "alpha".into(),
+                space_id: bob_space.into(),
+                set_id: set.into(),
+                prev_rev: 1,
+                next_rev: 2,
+                changes: vec![factory_core::change::ItemChange {
+                    item_id: format!("{set}-0002"),
+                    kind: ChangeKind::Modified { fields: vec!["text".into()] },
+                }],
+                impact: factory_core::change::ImpactReport {
+                    by_group: factory_core::change::GROUPS
+                        .iter()
+                        .map(|g| ((*g).to_string(), Vec::new()))
+                        .collect(),
+                    unknown: Vec::new(),
+                    truncated: false,
+                    omissions: Vec::new(),
+                },
+                max_depth: DEFAULT_IMPACT_MAX_DEPTH,
+                analyzed_by: "bob".into(),
+                analyzed_at_ms: 1,
+                state: ChangeState::Analyzed,
+            },
+        );
+        let bob_confirm = env.svc.handle_uds(
+            bob,
+            FactoryRequest::RequirementChangeConfirm { organization: "alpha".into(), set_id: set.into(), rev: 2 },
+        );
+        assert!(
+            matches!(&bob_confirm, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_confirm:?}"
+        );
+        let admin_confirm = env.svc.handle_uds(
+            admin,
+            FactoryRequest::RequirementChangeConfirm { organization: "alpha".into(), set_id: set.into(), rev: 2 },
+        );
+        assert!(
+            matches!(&admin_confirm, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("空间")),
+            "{admin_confirm:?}"
+        );
+        assert!(
+            env.svc.requirements.get("alpha", set, 1).unwrap().frozen.as_ref().unwrap().invalidated.is_none(),
+            "跨空间确认不得撤销 proj-a 基线"
+        );
+        assert!(
+            env.svc.plans.drafts.get(&PlanStore::draft_key("alpha", set, 1)).unwrap().invalidated.is_none(),
+            "跨空间确认不得撤销 proj-a 已签发草案"
+        );
+        assert!(matches!(env.svc.changes.get("alpha", set, 2).unwrap().state, ChangeState::Analyzed));
+        assert!(
+            !env.svc.audits.iter().any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_REQ_APPROVAL_INVALIDATED)),
+            "跨空间确认不得产出批准失效审计"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// F-2 回归：里程碑容量累加溢出 ([1, u64::MAX], capacity=1)——不 panic、
+    /// 不回绕装包；超量项按容量超限回池，planned_capacity 为已装项之和。
+    #[test]
+    fn milestone_schedule_capacity_overflow_keeps_capacity_semantics() {
+        let mut env = governed_env("req-capacity-overflow");
+        let alice = scoped_caller(1001);
+        let set = "req-o";
+        let import = FactoryRequest::RequirementImport {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            set_id: set.into(),
+            rev: 1,
+            source_id: "src-1".into(),
+            source_anchor: "p1#1".into(),
+            source_text: "1. 甲\n2. 乙".into(),
+            items: vec![
+                ItemPlan { acceptance: vec!["甲可验证".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 1 },
+                ItemPlan { acceptance: vec!["乙可验证".into()], owner: "dave".into(), iteration: "iter-1".into(), capacity: u64::MAX },
+            ],
+        };
+        assert!(matches!(env.svc.handle_uds(alice, import), FactoryResponse::Requirement(_)));
+        submit_reports_rev(&mut env.svc, alice, set, 1);
+        assert!(matches!(
+            env.svc.handle_uds(alice, FactoryRequest::RequirementFreeze {
+                organization: "alpha".into(), set_id: set.into(), rev: 1,
+            }),
+            FactoryResponse::Requirement(_)
+        ));
+        let resp = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MilestoneSchedule {
+                organization: "alpha".into(),
+                set_id: set.into(),
+                rev: 1,
+                milestone_id: "ms-o".into(),
+                iteration: "iter-1".into(),
+                release: "rel-o".into(),
+                capacity: 1,
+            },
+        );
+        let FactoryResponse::MilestoneScheduled { milestone, returned } = resp else {
+            panic!("预期 MilestoneScheduled，得到 {resp:?}");
+        };
+        assert_eq!(milestone.item_ids, vec![format!("{set}-0001")], "u64::MAX 条目不得装入");
+        assert_eq!(milestone.planned_capacity, 1, "已装容量不得回绕为 0");
+        assert_eq!(returned.len(), 1, "{returned:?}");
+        assert_eq!(returned[0].item_id, format!("{set}-0002"));
+        assert_eq!(returned[0].reason, POOL_REASON_CAPACITY);
+        assert_eq!(env.svc.plans.pool.len(), 1, "超量项显式回池");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

@@ -2206,7 +2206,7 @@ mod tests {
         // 幂等判定面（不落 WAL）：同键同摘要回放、异文冲突、换源拒绝
         let view = &state.requirements;
         assert_eq!(
-            view.admit_import("alpha", "req-a", "src-1", 1, &digest).unwrap(),
+            view.admit_import("alpha", "req-a", "proj-a", "src-1", 1, &digest).unwrap(),
             ImportAdmission::Replayed
         );
         let mut tampered_plans = plans.clone();
@@ -2216,12 +2216,12 @@ mod tests {
             "1. 网关必须记录审计日志\n2. 审计留存 180 天", &tampered_plans,
         );
         assert!(matches!(
-            view.admit_import("alpha", "req-a", "src-1", 1, &tampered).unwrap(),
+            view.admit_import("alpha", "req-a", "proj-a", "src-1", 1, &tampered).unwrap(),
             ImportAdmission::Conflict { .. }
         ));
-        assert!(view.admit_import("alpha", "req-a", "src-2", 1, &digest).is_err(), "换源同键拒绝");
+        assert!(view.admit_import("alpha", "req-a", "proj-a", "src-2", 1, &digest).is_err(), "换源同键拒绝");
         // 版本回退拒绝：已有 rev 1 时导入 rev 0（更低）不是回放也不是新版本
-        assert!(view.admit_import("alpha", "req-a", "src-1", 0, &digest).is_err(), "版本回退拒绝");
+        assert!(view.admit_import("alpha", "req-a", "proj-a", "src-1", 0, &digest).is_err(), "版本回退拒绝");
 
         // 旧快照（没有 requirements）必须可读
         let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
