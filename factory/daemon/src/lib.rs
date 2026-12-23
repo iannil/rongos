@@ -1551,12 +1551,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         Ok(Some(visible))
     }
 
-    /// 05.3 绕过 `begin_as` 的只读聚合路径（`/metrics`）的前置：与 `begin_as` 同一强制点
-    /// `reload_memberships`（每请求重载、撤销水位推进、目录不可用 fail-closed）。
-    /// 认证已完成；这里只补成员层。失败按错误码返回（`EPERM` = 目录不可用拒绝，
-    /// `EIO` = 落盘失败已停机，`EINVAL` = 校验失败）。
-    pub fn reload_membership_scope(&mut self, actor: &str, role: ActorRole) -> Result<(), (u16, String)> {
-        let governed = (Action::MetricsRead, "metrics".to_string());
+    /// 05.3 绕过 `begin_as` 的只读聚合路径（`/metrics`、`/api/v1/sbom`）的前置：与
+    /// `begin_as` 同一强制点 `reload_memberships`（每请求重载、撤销水位推进、目录不可用
+    /// fail-closed）。认证已完成；这里只补成员层。`target` 是审计里的路由标签。
+    /// 失败按错误码返回（`EPERM` = 目录不可用拒绝，`EIO` = 落盘失败已停机，
+    /// `EINVAL` = 校验失败）。
+    pub fn reload_membership_scope(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        target: &str,
+    ) -> Result<(), (u16, String)> {
+        let governed = (Action::MetricsRead, target.to_string());
         match self.reload_memberships(actor, role, Some(&governed)) {
             None => Ok(()),
             Some(FactoryResponse::Err { code, message }) => Err((code, message)),
@@ -1617,6 +1623,20 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             .filter(|(space, _)| visible.contains(space))
             .collect();
         Ok(compute_efficiency(&spaces, &workflows, &assets, &tickets, space_tokens))
+    }
+
+    /// 05.3 `/api/v1/sbom` 只读聚合路径的资产口径：与 `AssetSearch` 同一可见域——
+    /// Admin 全量；非 Admin 只含可见空间内的资产，无空间归属的存量资产不外泄。
+    pub fn scoped_assets(&self, actor: &str, role: ActorRole) -> Result<Vec<AssetRecord>, String> {
+        let Some(visible) = self.list_scope(actor, role)? else {
+            return Ok(self.snapshot_assets());
+        };
+        Ok(self
+            .snapshot_assets()
+            .into_iter()
+            // 无空间归属的存量资产不进非 Admin 的 SBOM（与 AssetSearch 一致）
+            .filter(|a| !a.space_id.is_empty() && visible.contains(&a.space_id))
+            .collect())
     }
 
     /// Tool Proxy 的第一阶段（持锁）：并发上限与七步校验。当场可答的请求在这里落审计。

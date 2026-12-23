@@ -309,7 +309,7 @@ where
                         // 目录不可用 fail-closed）必须在这里补上，不能绕过该强制点。
                         let text: Result<String, (u16, String)> =
                             match g.authenticate_http(authorization.as_deref()) {
-                                Ok((actor, role)) => match g.reload_membership_scope(&actor, role) {
+                                Ok((actor, role)) => match g.reload_membership_scope(&actor, role, "metrics") {
                                     Ok(()) => g
                                         .scoped_efficiency(&actor, role)
                                         .map(|snapshot| snapshot.render_prometheus())
@@ -344,33 +344,48 @@ where
                         return;
                     }
                     ("GET", "/api/v1/sbom") => {
-                        let assets = {
+                        // 05.3 SBOM 与目录读（AssetSearch/效率汇总）同一可见域口径。
+                        // 本路由不经 begin_as，成员关系目录按请求重载（撤销水位推进、
+                        // 目录不可用 fail-closed）必须在这里补上，不能绕过该强制点。
+                        let doc: Result<factory_core::ontology::SbomDocument, (u16, String)> = {
                             let mut g = svc.lock().unwrap();
-                            if let Err(msg) = g.authenticate_http(authorization.as_deref()) {
-                                let halted = g.is_halted();
-                                drop(g);
-                                let err_body = serde_json::json!({ "error": msg }).to_string();
-                                write_http(
-                                    &mut s,
-                                    if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
-                                    "application/json",
-                                    &err_body,
-                                );
-                                exit_if_halted(&svc);
-                                return;
+                            match g.authenticate_http(authorization.as_deref()) {
+                                Ok((actor, role)) => match g.reload_membership_scope(&actor, role, "sbom") {
+                                    Ok(()) => g
+                                        .scoped_assets(&actor, role)
+                                        .map_err(|msg| (abi::EINVAL, msg))
+                                        .and_then(|assets| {
+                                            factory_core::ontology::build_sbom("factory", &assets)
+                                                .map_err(|msg| (abi::EINVAL, msg))
+                                        }),
+                                    Err((code, msg)) => Err((code, msg)),
+                                },
+                                // 0 = 认证失败（未认证调用方）
+                                Err(msg) => Err((0, msg)),
                             }
-                            g.snapshot_assets()
                         };
-                        match factory_core::ontology::build_sbom("factory", &assets) {
+                        match doc {
                             Ok(doc) => {
                                 let payload = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into());
                                 write_http(&mut s, "200 OK", "application/json", &payload);
                             }
-                            Err(msg) => {
-                                let err_body = serde_json::json!({ "Err": { "code": abi::EINVAL, "message": msg } }).to_string();
-                                write_http(&mut s, "400 Bad Request", "application/json", &err_body);
+                            Err((code, msg)) => {
+                                let halted = svc.lock().unwrap().is_halted();
+                                let status = if halted {
+                                    "503 Service Unavailable"
+                                } else {
+                                    match code {
+                                        0 => "401 Unauthorized",
+                                        abi::EPERM => "403 Forbidden",
+                                        abi::EIO => "503 Service Unavailable",
+                                        _ => "400 Bad Request",
+                                    }
+                                };
+                                let body = serde_json::json!({ "error": msg }).to_string();
+                                write_http(&mut s, status, "application/json", &body);
                             }
                         }
+                        exit_if_halted(&svc);
                         return;
                     }
                     ("GET", "/api/v1/req-specialists") => {

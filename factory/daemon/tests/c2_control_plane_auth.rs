@@ -4,6 +4,7 @@
 //! 3. root 可以注册插件；映射表里的 uid 按角色裁决。
 //! 4. HTTP：无令牌与错令牌 401；end_user 令牌建空间 403；admin 令牌 200；/healthz 免令牌。
 
+use factory_core::assets::{AssetKind, AssetRecord};
 use factory_core::governance::ActorRole;
 use factory_core::roles::{RoleKind, Stage};
 use factory_core::runtime::RuntimeClient;
@@ -99,6 +100,20 @@ fn space(id: &str) -> Space {
         quota: abi::Quota { tokens: 100_000, ..abi::Quota::unspecified() },
         shared_assets: vec![],
         allowed_slots: vec![],
+    }
+}
+
+fn sbom_asset(id: &str, space_id: &str) -> AssetRecord {
+    AssetRecord {
+        id: id.into(),
+        kind: AssetKind::Component,
+        name: id.into(),
+        version: "1.0.0".into(),
+        rel_path: format!("components/{id}"),
+        source_line: "component".into(),
+        shared_verified: false,
+        tags: vec![],
+        space_id: space_id.into(),
     }
 }
 
@@ -440,6 +455,122 @@ fn metrics_reloads_memberships_and_fails_closed_when_the_directory_is_broken() {
     // 目录恢复（内容与权限正常）后可继续放行
     std::fs::set_permissions(&memberships_path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (st_ok, _) = http_call(port, "GET", "/metrics", Some("admin-token"), None);
+    assert_eq!(st_ok, 200, "目录恢复后可继续放行");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 05.3 `/api/v1/sbom` 只读聚合路径与目录读同一可见域：SBOM 只含调用方可见空间内
+/// 的资产（跨组织互不可见，无空间归属的存量资产不进非 Admin 结果）；成员关系目录
+/// 按请求重载（撤权后旧可见域资产立即消失），目录损坏/可被组写时拒绝放行（403），
+/// Admin 也不得绕过。
+#[test]
+fn sbom_listing_is_scoped_and_fails_closed_when_the_directory_is_broken() {
+    let dir = std::env::temp_dir().join(format!("rongos-c2-sbom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut store = TokenStore::empty();
+    store.insert("admin-token", "alice".into(), ActorRole::Admin).unwrap();
+    store.insert("bob-token", "bob".into(), ActorRole::EndUser).unwrap();
+    store.insert("mallory-token", "mallory".into(), ActorRole::EndUser).unwrap();
+    let tokens_path = dir.join("tokens.toml");
+    store.save(&tokens_path).unwrap();
+
+    // 两个组织：alpha（bob 挂 proj-a），beta（bob 无任何成员关系）
+    let memberships_path = dir.join("memberships.toml");
+    let org_bindings = "[[organization]]\nid = \"alpha\"\ndepartments = [\"dept-a\"]\n\
+                        [[organization]]\nid = \"beta\"\ndepartments = [\"dept-b\"]\n";
+    let bob_record = "[[membership]]\norganization = \"alpha\"\nspace = \"proj-a\"\nprincipal = \"bob\"\npost = \"qa\"\nnot_before = 0\npolicy_version = 1\n";
+    std::fs::write(&memberships_path, format!("{org_bindings}{bob_record}")).unwrap();
+
+    let mut svc = FactoryService::new(
+        FakeRuntime,
+        dir.join("factory.state.json"),
+        dir.join("tools.d"),
+        dir.join("shared"),
+        dir.join("workspaces"),
+    )
+    .expect("测试目录状态可加载")
+    .with_auth(&dir.join("actors.toml"), Some(&tokens_path))
+    .unwrap()
+    .with_memberships(&memberships_path)
+    .unwrap();
+    // alpha: dept-a → proj-a；beta: dept-b → proj-b
+    let mut proj_a = space("proj-a");
+    proj_a.kind = SpaceKind::Project;
+    proj_a.parent_id = Some("dept-a".into());
+    let mut proj_b = space("proj-b");
+    proj_b.kind = SpaceKind::Project;
+    proj_b.parent_id = Some("dept-b".into());
+    for sp in [space("dept-a"), proj_a, space("dept-b"), proj_b] {
+        match svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sp)) {
+            FactoryResponse::Ok => {}
+            other => panic!("建空间失败: {other:?}"),
+        }
+    }
+    // 资产目录：proj-a（bob 可见）、proj-b（beta 组织）、无空间归属的存量资产
+    for (id, space_id) in [("comp-a", "proj-a"), ("comp-b", "proj-b"), ("comp-legacy", "")] {
+        match svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetRegister(sbom_asset(id, space_id))) {
+            FactoryResponse::Asset(_) => {}
+            other => panic!("资产入库失败: {other:?}"),
+        }
+    }
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    factoryd::http::spawn_portal_server(format!("127.0.0.1:{port}"), Arc::new(Mutex::new(svc)))
+        .expect("HTTP 门户应启动");
+
+    // bob（alpha 的 QA）：只见本组织 proj-a 的资产；跨组织 comp-b 与无空间存量不外泄
+    let (st_bob, bob_body) = http_call(port, "GET", "/api/v1/sbom", Some("bob-token"), None);
+    assert_eq!(st_bob, 200);
+    assert!(bob_body.contains("comp-a"), "{bob_body}");
+    assert!(!bob_body.contains("comp-b"), "跨组织资产不得进 SBOM: {bob_body}");
+    assert!(!bob_body.contains("comp-legacy"), "无空间归属的存量资产不进非 Admin 结果: {bob_body}");
+
+    // 无任何成员关系的 EndUser：不得枚举他人组织的资产目录
+    let (st_none, none_body) = http_call(port, "GET", "/api/v1/sbom", Some("mallory-token"), None);
+    assert_eq!(st_none, 200);
+    assert!(
+        !none_body.contains("comp-a") && !none_body.contains("comp-b") && !none_body.contains("comp-legacy"),
+        "无成员关系的主体不得见任何资产: {none_body}"
+    );
+
+    // Admin：全量（含无空间归属的存量资产）
+    let (st_admin, admin_body) = http_call(port, "GET", "/api/v1/sbom", Some("admin-token"), None);
+    assert_eq!(st_admin, 200);
+    assert!(
+        admin_body.contains("comp-a") && admin_body.contains("comp-b") && admin_body.contains("comp-legacy"),
+        "{admin_body}"
+    );
+
+    // 岗位变化（成员关系删除）：只请求 /api/v1/sbom 也必须在下一次请求前重载目录，
+    // 旧可见域的资产不得再出现
+    std::fs::write(&memberships_path, org_bindings).unwrap();
+    let (st_revoked, revoked_body) = http_call(port, "GET", "/api/v1/sbom", Some("bob-token"), None);
+    assert_eq!(st_revoked, 200);
+    assert!(!revoked_body.contains("comp-a"), "撤权后不得再见旧可见域资产: {revoked_body}");
+
+    // 成员关系目录损坏：/api/v1/sbom 拒绝放行（403），Admin 也不得绕过
+    std::fs::write(&memberships_path, "[[membership]\n").unwrap();
+    let (st_broken, broken_body) = http_call(port, "GET", "/api/v1/sbom", Some("bob-token"), None);
+    assert_eq!(st_broken, 403, "目录损坏必须拒绝放行: {broken_body}");
+    assert!(
+        broken_body.contains("成员关系目录不可用") && broken_body.contains("fail-closed"),
+        "{broken_body}"
+    );
+    let (st_admin_broken, admin_broken_body) = http_call(port, "GET", "/api/v1/sbom", Some("admin-token"), None);
+    assert_eq!(st_admin_broken, 403, "Admin 也不得绕过目录 fail-closed: {admin_broken_body}");
+
+    // 可被组写入同样拒绝；目录恢复（内容与权限正常）后可继续放行
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(&memberships_path, format!("{org_bindings}{bob_record}")).unwrap();
+    std::fs::set_permissions(&memberships_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let (st_perm, _) = http_call(port, "GET", "/api/v1/sbom", Some("admin-token"), None);
+    assert_eq!(st_perm, 403, "组可写的目录同样拒绝放行");
+    std::fs::set_permissions(&memberships_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (st_ok, _) = http_call(port, "GET", "/api/v1/sbom", Some("admin-token"), None);
     assert_eq!(st_ok, 200, "目录恢复后可继续放行");
     let _ = std::fs::remove_dir_all(&dir);
 }
