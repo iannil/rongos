@@ -1,4 +1,5 @@
-//! 06.1 需求工作台核心域：需求集导入（确定性拆分）、条目确认与三专家独立报告槽。
+//! 06.1/06.2 需求工作台核心域：需求集导入（确定性拆分）、条目确认与三专家独立报告槽，
+//! 以及人工裁决与基线冻结。
 //!
 //! - 拆分规则（3.01）：一段含多约束的原文按显式边界拆为独立编号条目——行边界、
 //!   分号（`;`/`；`）与行首编号前缀（`1.`、`1、`、`(3)`、`（4）` 等）都是边界。
@@ -20,7 +21,16 @@
 //!   条目 / 同锚点重叠 → 重复；互斥验收条目（“必须/禁止”对立词、其余文字相同）
 //!   → 冲突；置信度 = 规则命中强度（数值）。置信不足或规则外情形标“待人工判定”，
 //!   不自动裁决。
+//! - 人工裁决（06.2）：治理列出的重复/冲突对由人裁定——结果枚举钉死（保留甲方/
+//!   保留乙方/合并/双方作废重立），裁决记录内嵌双方原文片段与锚点（原文差异不因
+//!   裁决丢失）；裁决后该对从未决计数中扣除，`detect_findings` 输出与裁决台账可
+//!   对账（同一对不重复裁决，非发现对不予裁决）。
+//! - 基线冻结（06.2）：三份同版报告 + 未裁决冲突清零（`baseline::freezable` 纯谓词
+//!   接线，不重复实现）才允许冻结；冻结产生需求基线（基线版本号、冻结人、三份
+//!   报告快照引用），此后该 rev 的条目与报告只读（确认/提交/驳回/裁决一律拒绝，
+//!   变更走新版本——06.3 数据入口）。
 
+use crate::baseline;
 use crate::compliance::{req_specialist_profile, ReqSpecialist};
 use crate::event_receipt::apply_once;
 use crate::ids::is_safe_id;
@@ -31,6 +41,13 @@ use std::collections::BTreeMap;
 /// 06.1 归档标签：专家报告驳回重做（3.06）的检索类别，逐字写在 `GovernanceAudit.reason`
 /// 开头。`replayed` / `digest-conflict` 沿用 07.2 的归档标签（同一审计口径）。
 pub const AUDIT_LABEL_REQ_REPORT_REJECTED: &str = "requirement-report-rejected";
+
+/// 06.2 归档标签：三份同版报告通过后批准冻结（计划册「归档」的 `three-reports`）。
+pub const AUDIT_LABEL_REQ_FROZEN: &str = "three-reports";
+
+/// 06.2 归档标签：未裁决冲突（或报告缺份/异版）拒绝冻结（计划册「归档」的
+/// `open-conflict`）。
+pub const AUDIT_LABEL_REQ_OPEN_CONFLICT: &str = "open-conflict";
 
 /// 三专家固定顺序（Governance、Doc、Planner）——与 `baseline::freezable` 的三报告位对齐。
 pub const SPECIALIST_ORDER: [ReqSpecialist; 3] =
@@ -180,6 +197,66 @@ pub struct RejectedReport {
     pub at_ms: u64,
 }
 
+/// 人工裁决结果（06.2，枚举钉死）：保留甲方 / 保留乙方 / 合并 / 双方作废重立。
+/// 结果本身只入台账不改条目——条目级变更走新版本（06.3 数据入口），原文差异由
+/// `AdjudicationRecord` 内嵌保留。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdjudicationOutcome {
+    /// 保留甲方（left，序号较小一方）
+    KeepLeft,
+    /// 保留乙方（right，序号较大一方）
+    KeepRight,
+    /// 合并（双方合并为一条，合并动作走新版本）
+    Merge,
+    /// 双方作废重立（重立动作走新版本）
+    VoidBoth,
+}
+
+/// 人工裁决记录（06.2）：条目对 + 双方原文片段与锚点（原文差异保留，不因裁决丢失）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AdjudicationRecord {
+    /// 甲方条目 ID（按序号升序的规范序）
+    pub left: String,
+    /// 乙方条目 ID
+    pub right: String,
+    /// 该对在裁决时的治理发现类别（重复/冲突，可各一）
+    pub kinds: Vec<FindingKind>,
+    /// 甲方原文片段（裁决时刻的条目文本，锚点回指原文）
+    pub left_text: String,
+    pub left_span: TextSpan,
+    /// 乙方原文片段
+    pub right_text: String,
+    pub right_span: TextSpan,
+    pub outcome: AdjudicationOutcome,
+    pub adjudicator: String,
+    pub reason: String,
+    pub at_ms: u64,
+}
+
+/// 冻结时的三份报告快照引用（固定顺序 Governance/Doc/Planner）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReportSnapshot {
+    pub specialist: ReqSpecialist,
+    /// 冻结时在档的尝试号
+    pub attempt: u32,
+    /// 冻结时在档的报告摘要
+    pub digest: String,
+    /// 冻结时在档的提交 aid
+    pub aid: Aid,
+}
+
+/// 需求基线（06.2 冻结产物）：基线版本号 + 冻结人 + 三份报告快照引用。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FrozenBaseline {
+    /// 基线版本号：`{需求集 ID}-b{rev:04}`（同一需求集版本只能冻结一次，编号唯一）
+    pub baseline_id: String,
+    pub frozen_by: String,
+    pub at_ms: u64,
+    /// 三份报告快照（固定顺序 Governance/Doc/Planner）
+    pub reports: [ReportSnapshot; 3],
+}
+
 /// 三专家之一的独立报告槽。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ReportSlot {
@@ -215,6 +292,12 @@ pub struct RequirementSetRecord {
     pub import_digest: String,
     pub importer: String,
     pub imported_at_ms: u64,
+    /// 人工裁决台账（06.2；按裁决序）。旧快照没有这个字段。
+    #[serde(default)]
+    pub adjudications: Vec<AdjudicationRecord>,
+    /// 需求基线（06.2 冻结产物；None = 未冻结）。旧快照没有这个字段。
+    #[serde(default)]
+    pub frozen: Option<FrozenBaseline>,
 }
 
 /// 导入判定结果（沿 07.2 `Admission` 口径的导入侧三态）。
@@ -593,6 +676,8 @@ pub fn build_requirement_set(
         ),
         importer: importer.to_string(),
         imported_at_ms: at_ms,
+        adjudications: Vec::new(),
+        frozen: None,
     };
     record.validate()?;
     Ok(record)
@@ -698,7 +783,133 @@ impl RequirementSetRecord {
                 }
             }
         }
+        // 人工裁决台账（06.2）：裁决人/原因在档、对内嵌原文与条目逐字节一致（原文差异保留）
+        for adj in &self.adjudications {
+            let pair = format!("{}/{}", adj.left, adj.right);
+            if adj.adjudicator.trim().is_empty() || adj.reason.trim().is_empty() {
+                return Err(format!("{who} 条目对 {pair} 的裁决缺裁决人或原因"));
+            }
+            if adj.kinds.is_empty() {
+                return Err(format!("{who} 条目对 {pair} 的裁决未记录治理发现类别"));
+            }
+            if adj.left == adj.right {
+                return Err(format!("{who} 条目对 {pair} 不得指向同一条目"));
+            }
+            for (id, text, span) in [
+                (&adj.left, &adj.left_text, adj.left_span),
+                (&adj.right, &adj.right_text, adj.right_span),
+            ] {
+                let item = self
+                    .items
+                    .iter()
+                    .find(|i| &i.item_id == id)
+                    .ok_or_else(|| format!("{who} 条目对 {pair} 引用了不存在的条目 {id}"))?;
+                if item.text != *text || item.span != span {
+                    return Err(format!(
+                        "{who} 条目对 {pair} 的裁决内嵌原文与条目 {id} 不一致（原文差异保留被破坏）"
+                    ));
+                }
+            }
+        }
+        // 需求基线（06.2）：编号、快照与三报告闸门自洽（重放面防篡改）
+        if let Some(b) = &self.frozen {
+            if b.baseline_id != format!("{}-b{:04}", self.set_id, self.rev) {
+                return Err(format!("{who} 的基线版本号须为 {{需求集}}-b{{版本:04}}，实际 {:?}", b.baseline_id));
+            }
+            if b.frozen_by.trim().is_empty() {
+                return Err(format!("{who} 的基线缺冻结人"));
+            }
+            for (idx, (snap, expect)) in b.reports.iter().zip(SPECIALIST_ORDER).enumerate() {
+                let label = snap.specialist.as_label();
+                if snap.specialist != expect {
+                    return Err(format!("{who} 的报告快照顺序须为固定三专家序，{label} 落位错误"));
+                }
+                if snap.attempt == 0 || snap.aid == 0 {
+                    return Err(format!("{who} 专家 {label} 的快照尝试号与 aid 不能为 0"));
+                }
+                if snap.digest.is_empty() || snap.digest.len() > MAX_DIGEST_BYTES {
+                    return Err(format!("{who} 专家 {label} 的快照摘要为空或超长"));
+                }
+                match &self.reports[idx].state {
+                    ReportState::Recorded(rec)
+                        if rec.attempt == snap.attempt && rec.digest == snap.digest && rec.aid == snap.aid => {}
+                    _ => {
+                        return Err(format!("{who} 专家 {label} 的快照与在档报告不一致（冻结后报告被改动）"));
+                    }
+                }
+            }
+            // 冻结态必须仍满足 freezable 闸门：未裁决冲突清零 + 三份同版报告
+            if !self.freezable() {
+                return Err(format!("{who} 的冻结态与三报告闸门不自洽: {}", self.freeze_blockers()));
+            }
+        }
         Ok(())
+    }
+
+    /// 未裁决的治理发现（06.2）：`detect_findings` 输出中减去已裁决对——
+    /// 未裁决对数即 `baseline::freezable` 的 `open` 计数来源。
+    pub fn open_findings(&self) -> Vec<GovernanceFinding> {
+        detect_findings(&self.items)
+            .into_iter()
+            .filter(|f| {
+                !self
+                    .adjudications
+                    .iter()
+                    .any(|a| a.left == f.left && a.right == f.right)
+            })
+            .collect()
+    }
+
+    /// 三份报告的版本位（06.2）：按固定顺序，在档且非失败的报告贡献 `Some(rev)`，
+    /// 其余（待提交/显式失败）贡献 `None`——`baseline::freezable` 的三报告位。
+    pub fn report_versions(&self) -> [Option<u64>; 3] {
+        let mut out = [None; 3];
+        for (idx, slot) in self.reports.iter().enumerate() {
+            if let ReportState::Recorded(rec) = &slot.state {
+                if rec.failure.is_none() {
+                    out[idx] = Some(self.rev);
+                }
+            }
+        }
+        out
+    }
+
+    /// 冻结闸门（06.2）：纯谓词 `baseline::freezable` 的接线，不重复实现判定。
+    pub fn freezable(&self) -> bool {
+        baseline::freezable(
+            self.rev,
+            &self.source_anchor,
+            self.open_findings().len(),
+            self.report_versions(),
+        )
+    }
+
+    /// 冻结阻断项的人读描述（06.2）：未裁决冲突数 + 报告缺份/异版标识。
+    pub fn freeze_blockers(&self) -> String {
+        let open = self.open_findings().len();
+        let missing: Vec<String> = self
+            .reports
+            .iter()
+            .zip(SPECIALIST_ORDER)
+            .filter_map(|(slot, sp)| match &slot.state {
+                ReportState::Recorded(rec) if rec.failure.is_none() => None,
+                ReportState::Recorded(rec) => {
+                    Some(format!("{}（尝试号 {} 显式失败）", sp.as_label(), rec.attempt))
+                }
+                ReportState::Pending => {
+                    Some(format!("{}（未提交，期望尝试号 {}）", sp.as_label(), slot.next_attempt))
+                }
+            })
+            .collect();
+        format!(
+            "未裁决冲突 {open} 对；报告缺份/异版: {}",
+            if missing.is_empty() { "无".to_string() } else { missing.join("、") }
+        )
+    }
+
+    /// 该版本是否已冻结（条目与报告只读）。
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
     }
 }
 
@@ -778,6 +989,7 @@ impl RequirementStore {
     }
 
     /// 条目确认（draft → confirmed，记录确认人；已确认拒绝重复确认）。
+    /// 06.2：已冻结的版本条目只读——确认拒绝，变更走新版本。
     pub fn confirm_item(
         &mut self,
         organization: &str,
@@ -795,6 +1007,12 @@ impl RequirementStore {
             .sets
             .get_mut(&key)
             .ok_or_else(|| format!("需求集版本不存在: {key}"))?;
+        if let Some(b) = &record.frozen {
+            return Err(format!(
+                "需求集 {key} 已冻结为基线 {}，条目只读；变更走新版本",
+                b.baseline_id
+            ));
+        }
         let item = record
             .items
             .iter_mut()
@@ -814,6 +1032,7 @@ impl RequirementStore {
 
     /// 报告提交判定（只读，不落状态）：按（专家 × 尝试号）单槽过 `apply_once`——
     /// 在档同尝试号同摘要回放、异文冲突；Pending 或失败在档时期望下一次尝试号。
+    /// 06.2：已冻结的版本报告只读——提交一律拒绝（含回放），变更走新版本。
     pub fn admit_report(
         &self,
         organization: &str,
@@ -828,6 +1047,12 @@ impl RequirementStore {
         }
         let key = Self::key(organization, set_id, rev);
         let record = self.sets.get(&key).ok_or_else(|| format!("需求集版本不存在: {key}"))?;
+        if let Some(b) = &record.frozen {
+            return Err(format!(
+                "需求集 {key} 已冻结为基线 {}，报告只读；变更走新版本",
+                b.baseline_id
+            ));
+        }
         let slot = &record.reports[slot_index(specialist)];
         let label = specialist.as_label();
         match &slot.state {
@@ -893,6 +1118,7 @@ impl RequirementStore {
     }
 
     /// 驳回报告（3.06）：在档成功报告进历史、槽回 Pending、仅该槽尝试号递增。
+    /// 06.2：已冻结的版本报告只读——驳回拒绝，变更走新版本。
     pub fn reject_report(
         &mut self,
         organization: &str,
@@ -914,6 +1140,12 @@ impl RequirementStore {
             .sets
             .get_mut(&key)
             .ok_or_else(|| format!("需求集版本不存在: {key}"))?;
+        if let Some(b) = &set.frozen {
+            return Err(format!(
+                "需求集 {key} 已冻结为基线 {}，报告只读；变更走新版本",
+                b.baseline_id
+            ));
+        }
         let slot = &mut set.reports[slot_index(specialist)];
         let label = specialist.as_label();
         let ReportState::Recorded(rec) = &slot.state else {
@@ -937,6 +1169,160 @@ impl RequirementStore {
         slot.state = ReportState::Pending;
         set.validate()?;
         Ok(rejected)
+    }
+
+    /// 人工裁决（06.2）：治理列出的重复/冲突对由人裁定。只入台账不改条目——
+    /// 条目级变更走新版本（06.3 数据入口）；原文差异由记录内嵌的双方原文片段与
+    /// 锚点保留。对账规则：只受理 `detect_findings` 当前输出的对（同一对不重复
+    /// 裁决，非发现对不予裁决）；已冻结的版本只读。
+    #[allow(clippy::too_many_arguments)]
+    pub fn adjudicate(
+        &mut self,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+        left: &str,
+        right: &str,
+        outcome: AdjudicationOutcome,
+        adjudicator: &str,
+        reason: &str,
+        at_ms: u64,
+    ) -> Result<AdjudicationRecord, String> {
+        if adjudicator.trim().is_empty() {
+            return Err(format!("条目对 {left}/{right} 的裁决缺裁决人"));
+        }
+        if reason.trim().is_empty() {
+            return Err(format!("条目对 {left}/{right} 的裁决缺原因"));
+        }
+        let key = Self::key(organization, set_id, rev);
+        let record = self
+            .sets
+            .get_mut(&key)
+            .ok_or_else(|| format!("需求集版本不存在: {key}"))?;
+        if let Some(b) = &record.frozen {
+            return Err(format!(
+                "需求集 {key} 已冻结为基线 {}，裁决在冻结前完成；变更走新版本",
+                b.baseline_id
+            ));
+        }
+        let li = record
+            .items
+            .iter()
+            .position(|i| i.item_id == left)
+            .ok_or_else(|| format!("需求集 {key} 没有条目 {left}"))?;
+        let ri = record
+            .items
+            .iter()
+            .position(|i| i.item_id == right)
+            .ok_or_else(|| format!("需求集 {key} 没有条目 {right}"))?;
+        if li == ri {
+            return Err(format!("条目 {left} 不能与自身组成裁决对"));
+        }
+        // 规范序：left/right 按条目序号升序（与 detect_findings 的输出对齐）
+        let (a, b) = if li < ri {
+            (&record.items[li], &record.items[ri])
+        } else {
+            (&record.items[ri], &record.items[li])
+        };
+        let kinds: Vec<FindingKind> = detect_findings(&record.items)
+            .iter()
+            .filter(|f| f.left == a.item_id && f.right == b.item_id)
+            .map(|f| f.kind)
+            .collect();
+        if kinds.is_empty() {
+            return Err(format!(
+                "条目对 {}/{} 不在治理发现（detect_findings）内，无需裁决",
+                a.item_id, b.item_id
+            ));
+        }
+        if record
+            .adjudications
+            .iter()
+            .any(|r| r.left == a.item_id && r.right == b.item_id)
+        {
+            return Err(format!(
+                "条目对 {}/{} 已裁决（同一对不重复裁决）；复核走新版本",
+                a.item_id, b.item_id
+            ));
+        }
+        let decided = AdjudicationRecord {
+            left: a.item_id.clone(),
+            right: b.item_id.clone(),
+            kinds,
+            left_text: a.text.clone(),
+            left_span: a.span,
+            right_text: b.text.clone(),
+            right_span: b.span,
+            outcome,
+            adjudicator: adjudicator.to_string(),
+            reason: reason.to_string(),
+            at_ms,
+        };
+        record.adjudications.push(decided.clone());
+        record.validate()?;
+        Ok(decided)
+    }
+
+    /// 基线冻结（06.2）：`baseline::freezable` 纯谓词接线——当前 rev、来源锚点、
+    /// 未裁决冲突数与三份报告版本位为真才允许冻结；冻结产生需求基线（基线版本号、
+    /// 冻结人、三份报告快照引用）。同一版本只能冻结一次；阻断时错误含未决数与
+    /// 缺失项标识（daemon 侧落 `open-conflict` 审计）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn freeze_baseline(
+        &mut self,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+        frozen_by: &str,
+        at_ms: u64,
+    ) -> Result<FrozenBaseline, String> {
+        if frozen_by.trim().is_empty() {
+            return Err(format!("需求集 {set_id}@{rev} 的冻结人不能为空"));
+        }
+        let key = Self::key(organization, set_id, rev);
+        let record = self
+            .sets
+            .get_mut(&key)
+            .ok_or_else(|| format!("需求集版本不存在: {key}"))?;
+        if let Some(b) = &record.frozen {
+            return Err(format!(
+                "需求集 {key} 已冻结为基线 {}（冻结人 {}），不得重复冻结",
+                b.baseline_id, b.frozen_by
+            ));
+        }
+        if !record.freezable() {
+            return Err(format!(
+                "{AUDIT_LABEL_REQ_OPEN_CONFLICT}: 未裁决冲突禁止冻结（{key}）: {}",
+                record.freeze_blockers()
+            ));
+        }
+        let reports = record
+            .reports
+            .iter()
+            .zip(SPECIALIST_ORDER)
+            .map(|(slot, sp)| {
+                let ReportState::Recorded(rec) = &slot.state else {
+                    unreachable!("freezable 为真时三份报告都在档且非失败");
+                };
+                ReportSnapshot {
+                    specialist: sp,
+                    attempt: rec.attempt,
+                    digest: rec.digest.clone(),
+                    aid: rec.aid,
+                }
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("三槽定长");
+        let baseline = FrozenBaseline {
+            baseline_id: format!("{}-b{:04}", record.set_id, record.rev),
+            frozen_by: frozen_by.to_string(),
+            at_ms,
+            reports,
+        };
+        record.frozen = Some(baseline.clone());
+        record.validate()?;
+        Ok(baseline)
     }
 }
 
@@ -1350,5 +1736,214 @@ mod tests {
             .expect("重复密集集的治理报告必须可提交（含显式失败记录的路径）");
         assert!(matches!(&store.get("alpha", "set-dup", 1).unwrap().reports[0].state,
             ReportState::Recorded(r) if r.findings.len() >= 66));
+    }
+
+    /// 06.2 裁决测试环境：两条互斥验收条目（必须/禁止对立 → 冲突对，置信 100）。
+    fn conflicted_set() -> RequirementSetRecord {
+        build_requirement_set(
+            "alpha",
+            "proj-a",
+            "set-c",
+            1,
+            "src-1",
+            "p3#7",
+            "1. 网关审计策略甲\n2. 网关审计策略乙",
+            &[
+                ItemPlan {
+                    acceptance: vec!["网关必须记录审计日志".into()],
+                    owner: "erin".into(),
+                    iteration: "iter-1".into(),
+                    capacity: 2,
+                },
+                ItemPlan {
+                    acceptance: vec!["网关禁止记录审计日志".into()],
+                    owner: "dave".into(),
+                    iteration: "iter-2".into(),
+                    capacity: 3,
+                },
+            ],
+            "alice",
+            1_000,
+        )
+        .unwrap()
+    }
+
+    fn record_reports(store: &mut RequirementStore, org: &str, set: &str, rev: u64) {
+        for (idx, sp) in SPECIALIST_ORDER.iter().enumerate() {
+            let d = report_digest(*sp, org, set, rev, 1, &format!("报告-{idx}"), None);
+            store
+                .record_report(org, set, rev, *sp, ReportRecord {
+                    attempt: 1,
+                    digest: d,
+                    aid: 10 + idx as Aid,
+                    summary: format!("报告-{idx}"),
+                    failure: None,
+                    findings: Vec::new(),
+                })
+                .unwrap();
+        }
+    }
+
+    /// 06.2 人工裁决：裁决扣减未决计数、内嵌双方原文差异（片段 + 锚点回指原文）、
+    /// 同一对不重复裁决、非发现对不予裁决（detect_findings 输出与台账可对账）。
+    #[test]
+    fn adjudication_deducts_open_count_and_preserves_source_differences() {
+        let mut store = RequirementStore::default();
+        let record = conflicted_set();
+        store.import(record.clone()).unwrap();
+        // 一对互斥冲突（置信 100）
+        assert_eq!(store.get("alpha", "set-c", 1).unwrap().open_findings().len(), 1);
+
+        // 传反序也能规范化（按序号升序对齐 detect_findings 的输出对）
+        let decided =
+            store.adjudicate("alpha", "set-c", 1, "set-c-0002", "set-c-0001", AdjudicationOutcome::KeepLeft, "carol", "保留第一条", 2_000).unwrap();
+        assert_eq!((decided.left.as_str(), decided.right.as_str()), ("set-c-0001", "set-c-0002"));
+        assert_eq!(decided.kinds, vec![FindingKind::Conflict]);
+        // 原文差异保留：裁决记录内嵌双方原文片段与锚点，且锚点逐字节回指导入原文
+        assert_ne!(decided.left_text, decided.right_text, "双方原文差异不得丢失");
+        for (text, span) in [(&decided.left_text, decided.left_span), (&decided.right_text, decided.right_span)] {
+            assert_eq!(&record.source_text[span.start..span.end], text, "锚点逐字节回指原文");
+        }
+        assert_eq!((decided.adjudicator.as_str(), decided.reason.as_str(), decided.outcome), ("carol", "保留第一条", AdjudicationOutcome::KeepLeft));
+
+        // 裁决后从未决计数中扣除
+        let after = store.get("alpha", "set-c", 1).unwrap();
+        assert_eq!(after.open_findings().len(), 0, "裁决扣减未决冲突计数");
+        assert_eq!(after.adjudications.len(), 1);
+        after.validate().unwrap();
+
+        // 同一对不重复裁决（无论传参次序）
+        assert!(store
+            .adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-0002", AdjudicationOutcome::Merge, "carol", "再裁", 3_000)
+            .is_err());
+        // 非发现对（两条不同且无对立的条目不存在；用不存在的条目/自身对验证对账）
+        assert!(store
+            .adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-0001", AdjudicationOutcome::Merge, "carol", "自身", 3_000)
+            .is_err());
+        assert!(store
+            .adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-9999", AdjudicationOutcome::Merge, "carol", "不存在", 3_000)
+            .is_err());
+        assert!(store
+            .adjudicate("alpha", "nope", 1, "a", "b", AdjudicationOutcome::Merge, "carol", "r", 3_000)
+            .is_err());
+        // 裁决人/原因为空：拒绝
+        assert!(store
+            .adjudicate("alpha", "set-c", 1, "x", "y", AdjudicationOutcome::Merge, " ", "r", 3_000)
+            .is_err());
+    }
+
+    /// 06.2 冻结闸门三态：真冻结（freezable 接线）→ 产生基线与三报告快照；
+    /// 未裁决 / 报告缺份 → 拒绝且错误含未决数与缺失项标识；冻结后只读。
+    #[test]
+    fn freeze_gate_wires_freezable_and_freeze_makes_the_rev_read_only() {
+        let mut store = RequirementStore::default();
+        store.import(conflicted_set()).unwrap();
+        record_reports(&mut store, "alpha", "set-c", 1);
+
+        // 三报告同版但未裁决冲突 1 对 → 拒绝（open-conflict），错误含未决数
+        let err = store.freeze_baseline("alpha", "set-c", 1, "carol", 5_000).unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_REQ_OPEN_CONFLICT), "{err}");
+        assert!(err.contains("未裁决冲突 1 对"), "{err}");
+        assert!(store.get("alpha", "set-c", 1).unwrap().frozen.is_none(), "拒绝不得落冻结态");
+
+        // 裁决后冻结成功：基线版本号、冻结人、三份报告快照引用
+        store
+            .adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-0002", AdjudicationOutcome::KeepLeft, "carol", "保留第一条", 5_100)
+            .unwrap();
+        let baseline = store.freeze_baseline("alpha", "set-c", 1, "carol", 5_200).unwrap();
+        assert_eq!(baseline.baseline_id, "set-c-b0001");
+        assert_eq!(baseline.frozen_by, "carol");
+        for (idx, (snap, sp)) in baseline.reports.iter().zip(SPECIALIST_ORDER).enumerate() {
+            assert_eq!(snap.specialist, sp);
+            assert_eq!(snap.attempt, 1);
+            assert_eq!(snap.aid, 10 + idx as Aid);
+            assert!(!snap.digest.is_empty());
+        }
+        let frozen = store.get("alpha", "set-c", 1).unwrap();
+        assert_eq!(frozen.frozen.as_ref().unwrap(), &baseline);
+        frozen.validate().unwrap();
+
+        // 重复冻结：拒绝
+        assert!(store.freeze_baseline("alpha", "set-c", 1, "carol", 5_300).is_err());
+
+        // 冻结后只读：确认 / 报告提交（含回放）/ 驳回 / 裁决对该 rev 一律拒绝
+        assert!(store.confirm_item("alpha", "set-c", 1, "set-c-0001", "alice", 5_400).is_err());
+        let d1 = report_digest(ReqSpecialist::Doc, "alpha", "set-c", 1, 1, "报告-1", None);
+        assert!(store.admit_report("alpha", "set-c", 1, ReqSpecialist::Doc, 1, &d1).is_err());
+        assert!(store.record_report("alpha", "set-c", 1, ReqSpecialist::Doc, ReportRecord {
+            attempt: 2,
+            digest: report_digest(ReqSpecialist::Doc, "alpha", "set-c", 1, 2, "重做", None),
+            aid: 99,
+            summary: "重做".into(),
+            failure: None,
+            findings: Vec::new(),
+        })
+        .is_err());
+        assert!(store.reject_report("alpha", "set-c", 1, ReqSpecialist::Doc, "carol", "冻结后驳回", 5_500).is_err());
+        assert!(store
+            .adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-0002", AdjudicationOutcome::Merge, "carol", "冻结后裁决", 5_600)
+            .is_err());
+        // 状态未被只读拒绝路径改动
+        assert!(store.get("alpha", "set-c", 1).unwrap().items.iter().all(|i| i.confirmed.is_none()));
+    }
+
+    /// 06.2 报告缺份/异版同样拒绝冻结：未提交与显式失败的槽都算缺份，错误列出标识。
+    #[test]
+    fn freeze_is_blocked_when_reports_are_missing_or_failed() {
+        let mut store = RequirementStore::default();
+        store.import(conflicted_set()).unwrap();
+        store
+            .adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-0002", AdjudicationOutcome::KeepLeft, "carol", "保留第一条", 1)
+            .unwrap();
+
+        // 一份都没交：拒绝，错误列出三份缺项
+        let err = store.freeze_baseline("alpha", "set-c", 1, "carol", 2).unwrap_err();
+        assert!(err.contains("未裁决冲突 0 对"), "{err}");
+        assert!(err.contains("req-governance（未提交"), "{err}");
+        assert!(store.get("alpha", "set-c", 1).unwrap().frozen.is_none());
+
+        // 交两份、第三份显式失败：仍拒绝（失败占位不算同版报告）
+        for (idx, sp) in [ReqSpecialist::Governance, ReqSpecialist::Doc].into_iter().enumerate() {
+            let d = report_digest(sp, "alpha", "set-c", 1, 1, &format!("报告-{idx}"), None);
+            store
+                .record_report("alpha", "set-c", 1, sp, ReportRecord {
+                    attempt: 1,
+                    digest: d,
+                    aid: 10 + idx as Aid,
+                    summary: format!("报告-{idx}"),
+                    failure: None,
+                    findings: Vec::new(),
+                })
+                .unwrap();
+        }
+        let df = report_digest(ReqSpecialist::Planner, "alpha", "set-c", 1, 1, "上游超时", Some("模型供给超时"));
+        store
+            .record_report("alpha", "set-c", 1, ReqSpecialist::Planner, ReportRecord {
+                attempt: 1,
+                digest: df,
+                aid: 13,
+                summary: "上游超时".into(),
+                failure: Some("模型供给超时".into()),
+                findings: Vec::new(),
+            })
+            .unwrap();
+        let err = store.freeze_baseline("alpha", "set-c", 1, "carol", 3).unwrap_err();
+        assert!(err.contains("req-planner（尝试号 1 显式失败）"), "{err}");
+
+        // 规划专家以更高尝试号重做成功后：冻结通过（三份同版）
+        let d2 = report_digest(ReqSpecialist::Planner, "alpha", "set-c", 1, 2, "规划完成", None);
+        store
+            .record_report("alpha", "set-c", 1, ReqSpecialist::Planner, ReportRecord {
+                attempt: 2,
+                digest: d2,
+                aid: 14,
+                summary: "规划完成".into(),
+                failure: None,
+                findings: Vec::new(),
+            })
+            .unwrap();
+        let baseline = store.freeze_baseline("alpha", "set-c", 1, "carol", 4).unwrap();
+        assert_eq!(baseline.reports[2].attempt, 2, "快照引用冻结时在档的尝试号");
+        assert_eq!(baseline.reports[2].aid, 14);
     }
 }

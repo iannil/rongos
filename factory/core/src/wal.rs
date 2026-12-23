@@ -7,7 +7,10 @@ use crate::budget::BudgetStore;
 use crate::countersign::{CountersignLedger, CountersignRecord};
 use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::compliance::ReqSpecialist;
-use crate::requirements::{ReportRecord, RequirementSetRecord, RequirementStore};
+use crate::planning::{DispatchAction, DraftSection, PlanStore};
+use crate::requirements::{
+    AdjudicationOutcome, ReportRecord, RequirementSetRecord, RequirementStore,
+};
 use crate::space::{Space, SpaceKind, SpaceStore};
 use crate::tickets::{Ticket, TicketStore};
 use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
@@ -90,6 +93,9 @@ pub struct FactoryStateSnapshot {
     /// 06.1 需求集（按 组织@需求集:版本 键保存）；旧快照没有这个字段。
     #[serde(default)]
     pub requirements: RequirementStore,
+    /// 06.2 规划域：里程碑、需求池回池记录、文档草案与版本计划；旧快照没有这个字段。
+    #[serde(default)]
+    pub plans: PlanStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -194,6 +200,83 @@ pub enum FactoryWalOp {
         specialist: ReqSpecialist,
         adjudicator: String,
         reason: String,
+        at_ms: u64,
+    },
+    /// 06.2 人工裁决：治理重复/冲突对的裁定入台账（内嵌双方原文差异；重放走
+    /// `RequirementStore::adjudicate` 同一校验：对必须在发现内、未裁决过、未冻结）
+    RequirementAdjudicate {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        left: String,
+        right: String,
+        outcome: AdjudicationOutcome,
+        adjudicator: String,
+        reason: String,
+        at_ms: u64,
+    },
+    /// 06.2 基线冻结：`baseline::freezable` 闸门为真才落基线（重放走
+    /// `RequirementStore::freeze_baseline` 同一校验；同一版本只能冻结一次）
+    RequirementFreeze {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        frozen_by: String,
+        at_ms: u64,
+    },
+    /// 06.2 里程碑排期：已冻结基线条目按容量确定性装包，超量项回需求池
+    /// （重放走 `PlanStore::schedule_milestone` 同一校验；里程碑 ID 已存在拒绝）
+    MilestoneSchedule {
+        milestone_id: String,
+        organization: String,
+        set_id: String,
+        rev: u64,
+        iteration: String,
+        release: String,
+        capacity: u64,
+        planner: String,
+        at_ms: u64,
+    },
+    /// 06.2 文档草案生成：服务端从冻结基线确定性重建（重放同校验：基线冻结、
+    /// 未签发；草案内容由基线确定，不随 op 携带）
+    RequirementDraftGenerate {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        at_ms: u64,
+    },
+    /// 06.2 文档草案签发：缺项阻止（覆盖核对在 `PlanStore::issue_draft`——每段回链
+    /// 可核且基线条目全有对应段；重放同校验，已签发拒绝重复签发）
+    RequirementDraftIssue {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        sections: Vec<DraftSection>,
+        by: String,
+        at_ms: u64,
+    },
+    /// 06.2 版本计划生成：里程碑条目按角色两组并行分派（重放走
+    /// `PlanStore::build_version_plan` 同一校验；计划 ID 已存在拒绝）
+    RequirementVersionPlan {
+        plan_id: String,
+        organization: String,
+        set_id: String,
+        rev: u64,
+        milestone_id: String,
+        role: String,
+        group_capacity: [u64; 2],
+        planner: String,
+        at_ms: u64,
+    },
+    /// 06.2 派发项状态更新：锁定（重排保留）/故障（记录历史并重排）/阻塞（回计划表），
+    /// 重放走 `PlanStore::dispatch_update` 同一校验
+    RequirementDispatchUpdate {
+        organization: String,
+        set_id: String,
+        rev: u64,
+        plan_id: String,
+        item_id: String,
+        action: DispatchAction,
         at_ms: u64,
     },
 }
@@ -351,6 +434,91 @@ impl FactoryStateSnapshot {
             } => {
                 self.requirements
                     .reject_report(organization, set_id, *rev, *specialist, adjudicator, reason, *at_ms)?;
+            }
+            FactoryWalOp::RequirementAdjudicate {
+                organization,
+                set_id,
+                rev,
+                left,
+                right,
+                outcome,
+                adjudicator,
+                reason,
+                at_ms,
+            } => {
+                self.requirements
+                    .adjudicate(organization, set_id, *rev, left, right, *outcome, adjudicator, reason, *at_ms)?;
+            }
+            FactoryWalOp::RequirementFreeze { organization, set_id, rev, frozen_by, at_ms } => {
+                self.requirements
+                    .freeze_baseline(organization, set_id, *rev, frozen_by, *at_ms)?;
+            }
+            FactoryWalOp::MilestoneSchedule {
+                milestone_id,
+                organization,
+                set_id,
+                rev,
+                iteration,
+                release,
+                capacity,
+                planner,
+                at_ms,
+            } => {
+                self.plans.schedule_milestone(
+                    &self.requirements,
+                    organization,
+                    set_id,
+                    *rev,
+                    milestone_id,
+                    iteration,
+                    release,
+                    *capacity,
+                    planner,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::RequirementDraftGenerate { organization, set_id, rev, at_ms } => {
+                self.plans.generate_draft(&self.requirements, organization, set_id, *rev, *at_ms)?;
+            }
+            FactoryWalOp::RequirementDraftIssue { organization, set_id, rev, sections, by, at_ms } => {
+                self.plans
+                    .issue_draft(&self.requirements, organization, set_id, *rev, sections, by, *at_ms)?;
+            }
+            FactoryWalOp::RequirementVersionPlan {
+                plan_id,
+                organization,
+                set_id,
+                rev,
+                milestone_id,
+                role,
+                group_capacity,
+                planner,
+                at_ms,
+            } => {
+                self.plans.build_version_plan(
+                    &self.requirements,
+                    organization,
+                    set_id,
+                    *rev,
+                    milestone_id,
+                    plan_id,
+                    role,
+                    *group_capacity,
+                    planner,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::RequirementDispatchUpdate {
+                organization,
+                set_id,
+                rev,
+                plan_id,
+                item_id,
+                action,
+                at_ms,
+            } => {
+                self.plans
+                    .dispatch_update(organization, set_id, *rev, plan_id, item_id, action.clone(), *at_ms)?;
             }
         }
         Ok(())
@@ -1950,6 +2118,267 @@ mod tests {
         std::fs::write(&old_path, v.to_string()).unwrap();
         let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
         assert!(old.requirements.sets.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 06.2 需求工作台：WAL 落盘与重放走同一套校验——裁决、冻结、里程碑装包/
+    /// 回池、草案生成/签发、版本计划与派发更新重启后一致；被当前校验拒绝的记录
+    /// （重复冻结、重复排期、缺项签发、未知派发项）不进状态；旧快照（没有 plans）
+    /// 必须可读。
+    #[test]
+    fn requirement_planning_records_replay_and_are_validated_on_the_wal_path() {
+        use crate::planning::{DispatchAction, DraftSection, PlanStore};
+        use crate::requirements::{
+            build_requirement_set, report_digest, AdjudicationOutcome, ItemPlan, ReportRecord,
+            SPECIALIST_ORDER,
+        };
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-reqplan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        // 三条目（容量 2/3/1，验收互不冲突）+ 一对必须/禁止冲突（第 4 条与第 1 条）
+        let plans_meta = [
+            ItemPlan { acceptance: vec!["离线推理可验证".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 2 },
+            ItemPlan { acceptance: vec!["审计留存可验证".into()], owner: "dave".into(), iteration: "iter-1".into(), capacity: 3 },
+            ItemPlan { acceptance: vec!["网关必须记录审计日志".into()], owner: "erin".into(), iteration: "iter-2".into(), capacity: 1 },
+            ItemPlan { acceptance: vec!["网关禁止记录审计日志".into()], owner: "dave".into(), iteration: "iter-2".into(), capacity: 1 },
+        ];
+        let record = build_requirement_set(
+            "alpha",
+            "proj-a",
+            "req-p",
+            1,
+            "src-1",
+            "p3#7",
+            "1. 支持离线推理\n2. 审计日志留存 180 天\n3. 网关审计策略甲\n4. 网关审计策略乙",
+            &plans_meta,
+            "alice",
+            1_000,
+        )
+        .unwrap();
+        let import = FactoryWalOp::RequirementImport(record.clone());
+        state.apply(&import).unwrap();
+        wal.append(&state, &import).unwrap();
+
+        // 三份报告（治理含服务端推导的发现——一对冲突）
+        let findings = crate::requirements::detect_findings(&record.items);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        for (idx, sp) in SPECIALIST_ORDER.iter().enumerate() {
+            let op = FactoryWalOp::RequirementReportSubmit {
+                organization: "alpha".into(),
+                set_id: "req-p".into(),
+                rev: 1,
+                specialist: *sp,
+                record: ReportRecord {
+                    attempt: 1,
+                    digest: report_digest(*sp, "alpha", "req-p", 1, 1, &format!("报告-{idx}"), None),
+                    aid: 10 + idx as Aid,
+                    summary: format!("报告-{idx}"),
+                    failure: None,
+                    findings: if *sp == ReqSpecialist::Governance { findings.clone() } else { Vec::new() },
+                },
+            };
+            state.apply(&op).unwrap();
+            wal.append(&state, &op).unwrap();
+        }
+
+        // 未裁决先冻结：被闸门拒绝，不进状态
+        let premature = FactoryWalOp::RequirementFreeze {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            frozen_by: "carol".into(),
+            at_ms: 1_500,
+        };
+        assert!(state.apply(&premature).is_err(), "未裁决冲突禁止冻结");
+
+        // 人工裁决（保留甲方）→ 冻结
+        let adjudicate = FactoryWalOp::RequirementAdjudicate {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            left: "req-p-0003".into(),
+            right: "req-p-0004".into(),
+            outcome: AdjudicationOutcome::KeepLeft,
+            adjudicator: "carol".into(),
+            reason: "保留甲方案".into(),
+            at_ms: 1_600,
+        };
+        state.apply(&adjudicate).unwrap();
+        wal.append(&state, &adjudicate).unwrap();
+        let freeze = FactoryWalOp::RequirementFreeze {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            frozen_by: "carol".into(),
+            at_ms: 1_700,
+        };
+        state.apply(&freeze).unwrap();
+        wal.append(&state, &freeze).unwrap();
+
+        // 里程碑排期：容量 6 → 装 0001（2）、0002（3）、0003（1，合计 6）；0004（1）回池
+        let milestone = FactoryWalOp::MilestoneSchedule {
+            milestone_id: "ms-1".into(),
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            iteration: "iter-1".into(),
+            release: "rel-2026q1".into(),
+            capacity: 6,
+            planner: "erin".into(),
+            at_ms: 1_800,
+        };
+        state.apply(&milestone).unwrap();
+        wal.append(&state, &milestone).unwrap();
+
+        // 草案生成 + 签发（全段）
+        let generate = FactoryWalOp::RequirementDraftGenerate {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            at_ms: 1_900,
+        };
+        state.apply(&generate).unwrap();
+        wal.append(&state, &generate).unwrap();
+        let sections: Vec<DraftSection> = state
+            .plans
+            .drafts
+            .get(&PlanStore::draft_key("alpha", "req-p", 1))
+            .unwrap()
+            .sections
+            .clone();
+        assert_eq!(sections.len(), 4);
+        let issue = FactoryWalOp::RequirementDraftIssue {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            sections: sections.clone(),
+            by: "carol".into(),
+            at_ms: 2_000,
+        };
+        state.apply(&issue).unwrap();
+        wal.append(&state, &issue).unwrap();
+
+        // 版本计划（两组）+ 锁定 + 故障重排 + 阻塞
+        let version_plan = FactoryWalOp::RequirementVersionPlan {
+            plan_id: "vp-1".into(),
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            milestone_id: "ms-1".into(),
+            role: "dev".into(),
+            group_capacity: [3, 4],
+            planner: "erin".into(),
+            at_ms: 2_100,
+        };
+        state.apply(&version_plan).unwrap();
+        wal.append(&state, &version_plan).unwrap();
+        let lock = FactoryWalOp::RequirementDispatchUpdate {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            plan_id: "vp-1".into(),
+            item_id: "req-p-0003".into(),
+            action: DispatchAction::Lock(true),
+            at_ms: 2_200,
+        };
+        state.apply(&lock).unwrap();
+        wal.append(&state, &lock).unwrap();
+        let fail = FactoryWalOp::RequirementDispatchUpdate {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            plan_id: "vp-1".into(),
+            item_id: "req-p-0001".into(),
+            action: DispatchAction::Fail { reason: "构建环境失联".into() },
+            at_ms: 2_300,
+        };
+        state.apply(&fail).unwrap();
+        wal.append(&state, &fail).unwrap();
+        let block = FactoryWalOp::RequirementDispatchUpdate {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            plan_id: "vp-1".into(),
+            item_id: "req-p-0002".into(),
+            action: DispatchAction::Block { reason: "上游接口未定".into() },
+            at_ms: 2_400,
+        };
+        state.apply(&block).unwrap();
+        wal.append(&state, &block).unwrap();
+
+        // 重放（重启）：需求域与规划域一致（冻结、裁决、里程碑/回池、草案签发、派发）
+        let recovered = FactoryWal::new(snap_path.clone(), 100).load().expect("加载应成功");
+        assert_eq!(recovered.requirements, state.requirements, "WAL 重放后需求域一致");
+        assert_eq!(recovered.plans, state.plans, "WAL 重放后规划域一致");
+        let frozen = recovered.requirements.get("alpha", "req-p", 1).unwrap();
+        assert_eq!(frozen.frozen.as_ref().unwrap().baseline_id, "req-p-b0001");
+        assert_eq!(frozen.adjudications.len(), 1);
+        assert_eq!(recovered.plans.milestones.get("ms-1").unwrap().item_ids, vec!["req-p-0001", "req-p-0002", "req-p-0003"]);
+        assert_eq!(recovered.plans.pool.len(), 1, "超量项回池随 WAL 恢复");
+        assert_eq!(recovered.plans.pool[0].item_id, "req-p-0004");
+        assert_eq!(recovered.plans.pool[0].reason, crate::planning::POOL_REASON_CAPACITY);
+        let draft = recovered.plans.drafts.get(&PlanStore::draft_key("alpha", "req-p", 1)).unwrap();
+        assert_eq!(draft.issued.as_ref().map(|i| i.by.as_str()), Some("carol"));
+        let plan = recovered.plans.plans.get("vp-1").unwrap();
+        assert!(plan.entries.iter().find(|e| e.item_id == "req-p-0003").unwrap().locked);
+        assert_eq!(plan.entries.iter().find(|e| e.item_id == "req-p-0001").unwrap().failures.len(), 1);
+        assert!(plan.entries.iter().find(|e| e.item_id == "req-p-0002").unwrap().blocked.is_some());
+
+        // 压缩后的快照同样带两个域
+        wal.compact(&state).unwrap();
+        let compacted = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(compacted.requirements, state.requirements);
+        assert_eq!(compacted.plans, state.plans);
+
+        // 被当前校验拒绝的记录不进状态：重复冻结、重复排期、冻结后裁决、缺项签发、
+        // 已签发重复签发、未知派发项
+        assert!(state.apply(&freeze).is_err(), "重复冻结拒绝");
+        assert!(state.apply(&milestone).is_err(), "重复里程碑拒绝");
+        assert!(state.apply(&FactoryWalOp::RequirementAdjudicate {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            left: "req-p-0003".into(),
+            right: "req-p-0004".into(),
+            outcome: AdjudicationOutcome::Merge,
+            adjudicator: "carol".into(),
+            reason: "冻结后裁决".into(),
+            at_ms: 3_000,
+        })
+        .is_err());
+        assert!(state.apply(&FactoryWalOp::RequirementDraftIssue {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            sections: sections[..3].to_vec(),
+            by: "carol".into(),
+            at_ms: 3_100,
+        })
+        .is_err(), "缺项阻止签发");
+        assert!(state.apply(&issue).is_err(), "重复签发拒绝");
+        assert!(state.apply(&FactoryWalOp::RequirementDispatchUpdate {
+            organization: "alpha".into(),
+            set_id: "req-p".into(),
+            rev: 1,
+            plan_id: "vp-1".into(),
+            item_id: "req-p-9999".into(),
+            action: DispatchAction::Lock(true),
+            at_ms: 3_200,
+        })
+        .is_err());
+        assert_eq!(state.plans.pool.len(), 1, "被拒记录不得改状态");
+
+        // 旧快照（没有 plans）必须可读
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        assert!(v.get("plans").is_some(), "快照必须序列化 plans");
+        v.as_object_mut().unwrap().remove("plans");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
+        assert_eq!(old.plans, PlanStore::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
