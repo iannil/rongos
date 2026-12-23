@@ -3,8 +3,8 @@ use factory_core::runtime::LocalLibrongosClient;
 use factoryd::limits::{ConnSlots, DeadlineReader, MAX_UDS_CONNECTIONS, REQUEST_READ_BUDGET, RESPONSE_WRITE_TIMEOUT};
 use factoryd::{
     cred::peer_caller, factory_sock_path, FactoryRequest, FactoryResponse, FactoryService,
-    DEFAULT_ACTORS_PATH, DEFAULT_SHARED_ROOT, DEFAULT_STATE_PATH, DEFAULT_TOKENS_PATH,
-    DEFAULT_TOOLS_DIR, DEFAULT_WORKSPACES_ROOT,
+    DEFAULT_ACTORS_PATH, DEFAULT_MEMBERSHIPS_PATH, DEFAULT_SHARED_ROOT, DEFAULT_STATE_PATH,
+    DEFAULT_TOKENS_PATH, DEFAULT_TOOLS_DIR, DEFAULT_WORKSPACES_ROOT,
 };
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -64,6 +64,7 @@ fn main() {
     // 先加载状态与身份表：加载失败时不得留下套接字，也不得改动任何状态文件。
     let actors_path = env_path("RONGOS_FACTORY_ACTORS", DEFAULT_ACTORS_PATH);
     let tokens_path = env_path("RONGOS_FACTORY_TOKENS", DEFAULT_TOKENS_PATH);
+    let memberships_path = env_path("RONGOS_FACTORY_MEMBERSHIPS", DEFAULT_MEMBERSHIPS_PATH);
     let svc = FactoryService::new(
         LocalLibrongosClient,
         env_path("RONGOS_FACTORY_STATE", DEFAULT_STATE_PATH),
@@ -75,8 +76,13 @@ fn main() {
         eprintln!("factoryd: 加载状态失败: {e}");
         std::process::exit(1);
     });
-    let mut svc = svc.with_auth(&actors_path, Some(&tokens_path)).unwrap_or_else(|e| {
+    let svc = svc.with_auth(&actors_path, Some(&tokens_path)).unwrap_or_else(|e| {
         eprintln!("factoryd: 加载身份表失败: {e}");
+        std::process::exit(1);
+    });
+    // 05.1 成员关系表：文件不存在视为空表；解析失败或权限不对则拒绝启动
+    let mut svc = svc.with_memberships(&memberships_path).unwrap_or_else(|e| {
+        eprintln!("factoryd: 加载成员关系表失败: {e}");
         std::process::exit(1);
     });
     svc.arm_fail_stop();

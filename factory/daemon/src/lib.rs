@@ -20,6 +20,7 @@ use factory_core::metrics::{
 use factory_core::roles::{profile_for, RoleKind, RoleProfile, Stage};
 use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
 use factory_core::budget::{self, BudgetStatus, BudgetStore};
+use factory_core::membership::MembershipStore;
 use factory_core::space::{cap_quota, Space, SpaceKind, SpaceStore};
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
 use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp, ToolGrantRecord};
@@ -61,6 +62,7 @@ pub const DEFAULT_SHARED_ROOT: &str = "/var/lib/rongos/shared";
 pub const DEFAULT_WORKSPACES_ROOT: &str = "/var/lib/rongos/workspaces";
 pub const DEFAULT_ACTORS_PATH: &str = "/etc/rongos/factory/actors.toml";
 pub const DEFAULT_TOKENS_PATH: &str = "/etc/rongos/factory/tokens.toml";
+pub const DEFAULT_MEMBERSHIPS_PATH: &str = "/etc/rongos/factory/memberships.toml";
 pub const DEFAULT_APP_REGISTRY_PATH: &str = "/var/lib/rongos/apps/registry.json";
 
 /// 启动时从审计日志尾部读回的最大行数。
@@ -408,6 +410,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub actors: ActorDirectory,
     pub tokens: TokenStore,
     pub tokens_path: Option<PathBuf>,
+    /// 组织与成员关系表（05.1 读侧管线）：组织绑定、成员可见域与任期过滤
+    pub memberships: MembershipStore,
     pub tools: ToolRegistry,
     pub proxy: ToolProxyEngine<E>,
     pub runtime: Arc<R>,
@@ -636,6 +640,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             actors: ActorDirectory::empty(),
             tokens: TokenStore::empty(),
             tokens_path: None,
+            memberships: MembershipStore::empty(),
             tools,
             app_registry_path,
             app_resources: Vec::new(),
@@ -669,6 +674,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             self.tokens = TokenStore::load(p)?;
             self.tokens_path = Some(p.to_path_buf());
         }
+        Ok(self)
+    }
+
+    /// 加载组织与成员关系表（05.1 读侧管线）。文件不存在视为空表；
+    /// 解析失败或权限不对则启动失败，不降级。
+    pub fn with_memberships(mut self, memberships_path: &Path) -> Result<Self, String> {
+        self.memberships = MembershipStore::load(memberships_path)?;
         Ok(self)
     }
 
@@ -2535,6 +2547,7 @@ mod tests {
     use factory_core::space::SpaceKind;
     use factory_toolbus::sha256::sha256_hex;
     use factory_toolbus::{MethodKind, ToolMethod, ToolPolicy, ToolRoot, ToolTransport};
+    use std::os::unix::fs::PermissionsExt;
 
     struct MockExec;
     impl ToolExecutor for MockExec {
@@ -4056,6 +4069,57 @@ mod tests {
         assert_eq!(last.actor_role, Some(ActorRole::Admin));
         assert!(last.allowed);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 05.1 读侧管线：启动时加载成员关系表，解析出的主体按组织回答可见域
+    #[test]
+    fn with_memberships_loads_the_read_side_pipeline() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-memberships-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let actors_path = dir.join("actors.toml");
+        std::fs::write(&actors_path, "[[actor]]\nuid = 1001\nname = \"alice\"\nrole = \"developer\"\n").unwrap();
+        std::fs::set_permissions(&actors_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let memberships_path = dir.join("memberships.toml");
+        std::fs::write(
+            &memberships_path,
+            "[[organization]]\nid = \"alpha\"\ndepartments = [\"dept-a\"]\n\
+             [[membership]]\norganization = \"alpha\"\nspace = \"proj-a\"\nprincipal = \"alice\"\n\
+             post = \"qa\"\nnot_before = 0\npolicy_version = 1\n",
+        )
+        .unwrap();
+
+        let mut svc = mk_svc(&dir);
+        for (id, kind, parent) in [
+            ("dept-a", SpaceKind::Department, None),
+            ("proj-a", SpaceKind::Project, Some("dept-a")),
+        ] {
+            let mut sp = sample_space(id);
+            sp.kind = kind;
+            sp.parent_id = parent.map(String::from);
+            svc.spaces.create(sp).unwrap();
+        }
+        let svc = svc
+            .with_auth(&actors_path, None)
+            .unwrap()
+            .with_memberships(&memberships_path)
+            .unwrap();
+
+        assert_eq!(
+            crate::auth::uid_visible_spaces(&svc.actors, &svc.memberships, &svc.spaces, 1001, "alpha", 1_000)
+                .unwrap(),
+            BTreeSet::from(["proj-a".to_string()])
+        );
+        assert!(
+            crate::auth::uid_visible_spaces(&svc.actors, &svc.memberships, &svc.spaces, 1001, "beta", 1_000)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 可被组写入的成员关系表让启动失败，不降级
+        std::fs::set_permissions(&memberships_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(svc.with_memberships(&memberships_path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

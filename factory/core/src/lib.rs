@@ -4,6 +4,7 @@
 //! - 五态工作流引擎（含 DEEP 挂起人工审批门禁）
 //! - 共享资源库目录（五类公共资产与分厂资产回流晋升）
 //! - 体制规制底座（RBAC 权限裁决与合规审计）
+//! - 组织与成员关系（组织绑定部门根、多组织隔离、任期过滤、自定义空间受控视图）
 //! - 需求定价评估与研发效能度量引擎（含 Prometheus 导出）
 //! - 运行侧三方协同工单闭环（用户 ↔ 运维保障中心 ↔ 研制单位）
 //! - 面向底座 `librongos` 的 `RuntimeClient` 抽象边界
@@ -18,6 +19,7 @@ pub mod governance;
 pub mod ids;
 pub mod line_access;
 pub mod lines;
+pub mod membership;
 pub mod metrics;
 pub mod ontology;
 pub mod roles;

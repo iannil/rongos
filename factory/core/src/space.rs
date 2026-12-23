@@ -1,4 +1,5 @@
-//! 多级空间模型：部门空间 (Department) → 项目空间 (Project) → 版本空间 (Release)
+//! 多级空间模型：部门空间 (Department) → 项目空间 (Project) → 版本空间 (Release)，
+//! 外加挂在三级任一层之下的自定义空间 (Custom，受控视图)。
 //! 遵循 0 感知 min 封顶语义（与 agentd inherit=true 一致）与原子落盘纪律。
 
 use abi::Quota;
@@ -14,6 +15,9 @@ pub enum SpaceKind {
     Department,
     Project,
     Release,
+    /// 自定义空间（受控视图）：只能挂部门、项目或版本空间之下，
+    /// 预算归属沿树回溯到部门根，不得绕开三级预算上限。
+    Custom,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -98,6 +102,18 @@ impl SpaceStore {
                     return Err(format!("版本空间的父空间必须是项目空间，当前为 {:?}", p.kind));
                 }
             }
+            (SpaceKind::Custom, Some(pid)) => {
+                let p = self
+                    .spaces
+                    .get(pid)
+                    .ok_or_else(|| format!("父空间不存在: {pid}"))?;
+                match p.kind {
+                    SpaceKind::Department | SpaceKind::Project | SpaceKind::Release => {}
+                    SpaceKind::Custom => {
+                        return Err("自定义空间不能再挂自定义空间，只能挂部门、项目或版本空间".into());
+                    }
+                }
+            }
             (kind, None) => {
                 return Err(format!("{kind:?} 空间必须指定父空间"));
             }
@@ -114,8 +130,8 @@ impl SpaceStore {
         self.spaces.values().collect()
     }
 
-    /// 返回从根（部门）到当前空间的祖先链
-    fn lineage(&self, id: &str) -> Result<Vec<&Space>, String> {
+    /// 返回从根（部门）到当前空间的祖先链（含自身）
+    pub fn lineage(&self, id: &str) -> Result<Vec<&Space>, String> {
         let mut chain = Vec::new();
         let mut cur = Some(id);
         let mut seen = BTreeSet::new();
@@ -287,5 +303,65 @@ mod tests {
         }
         let mut store = SpaceStore::default();
         assert!(store.create(mk_space("dept-ok", None, SpaceKind::Department, 1000)).is_ok());
+    }
+
+    /// 场景 1.01 回归钉住：三级层级 + 子级提高预算被限制 + 越权选工具被裁剪
+    #[test]
+    fn scenario_1_01_child_cannot_raise_budget_or_widen_tools() {
+        let mut store = SpaceStore::default();
+        let mut dept = mk_space("dept", None, SpaceKind::Department, 100);
+        dept.allowed_slots = vec!["scm.git".into(), "kb.docs".into()];
+        store.create(dept).unwrap();
+
+        let mut proj = mk_space("proj", Some("dept"), SpaceKind::Project, 500); // 抬高预算
+        proj.allowed_slots = vec!["scm.git".into(), "ops.deploy".into()];
+        store.create(proj).unwrap();
+
+        let mut rel = mk_space("rel", Some("proj"), SpaceKind::Release, 900); // 再抬高
+        rel.allowed_slots = vec!["scm.git".into(), "ci.build".into()];
+        store.create(rel).unwrap();
+
+        assert_eq!(store.effective_quota("rel").unwrap().tokens, 100, "子级抬高预算被压回部门上限");
+        assert_eq!(
+            store.effective_allowed_slots("rel").unwrap().unwrap(),
+            BTreeSet::from(["scm.git".to_string()]),
+            "越权工具槽位被裁剪"
+        );
+        // 跨级挂靠（版本直接挂部门）必须被拒绝
+        assert!(store.create(mk_space("bad", Some("dept"), SpaceKind::Release, 1)).is_err());
+    }
+
+    #[test]
+    fn custom_spaces_attach_under_any_tier_only() {
+        let mut store = SpaceStore::default();
+        let mut dept = mk_space("dept", None, SpaceKind::Department, 100_000);
+        dept.allowed_slots = vec!["scm.git".into()];
+        store.create(dept).unwrap();
+        let mut proj = mk_space("proj", Some("dept"), SpaceKind::Project, 50_000);
+        proj.allowed_slots = vec!["scm.git".into(), "ci.build".into()];
+        store.create(proj).unwrap();
+        let mut rel = mk_space("rel", Some("proj"), SpaceKind::Release, 30_000);
+        rel.allowed_slots = vec!["scm.git".into(), "ci.build".into(), "ops.deploy".into()];
+        store.create(rel).unwrap();
+
+        let mut view = mk_space("view-rel", Some("rel"), SpaceKind::Custom, 999_999);
+        view.allowed_slots = vec!["scm.git".into(), "ops.deploy".into(), "kb.docs".into()];
+        store.create(view).unwrap();
+        store.create(mk_space("view-proj", Some("proj"), SpaceKind::Custom, 1)).unwrap();
+        store.create(mk_space("view-dept", Some("dept"), SpaceKind::Custom, 1)).unwrap();
+
+        // 自定义空间只能挂三级之下；不能自成父级，也不能没有父级
+        assert!(store.create(mk_space("view-nested", Some("view-rel"), SpaceKind::Custom, 1)).is_err());
+        assert!(store.create(mk_space("view-orphan", None, SpaceKind::Custom, 1)).is_err());
+
+        // 视图不能抬高预算，也不能放宽祖先的槽位白名单
+        assert_eq!(store.effective_quota("view-rel").unwrap().tokens, 30_000);
+        assert_eq!(
+            store.effective_allowed_slots("view-rel").unwrap().unwrap(),
+            BTreeSet::from(["scm.git".to_string()])
+        );
+        // 预算归属沿树回溯到部门根
+        assert_eq!(store.department_of("view-rel").unwrap(), "dept");
+        assert_eq!(store.department_of("view-dept").unwrap(), "dept");
     }
 }

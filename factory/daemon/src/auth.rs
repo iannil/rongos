@@ -1,11 +1,14 @@
 //! 控制面身份目录（C2）。
 //! - UDS：内核给出的对端 uid → 角色映射表（uid 0 恒为 root/Admin）。
 //! - HTTP：Bearer 令牌 →（actor，角色）；只存令牌的 SHA-256。
+//! - 05.1 成员关系读侧管线：解析出的主体可查询其组织可见域（不做请求路径强制）。
 
 use factory_core::governance::ActorRole;
+use factory_core::membership::MembershipStore;
+use factory_core::space::SpaceStore;
 use factory_toolbus::sha256::sha256_hex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -72,6 +75,26 @@ impl ActorDirectory {
 
     pub fn is_empty(&self) -> bool {
         self.by_uid.is_empty()
+    }
+}
+
+/// 05.1 成员关系读侧管线：UDS 解析出的主体在指定组织内当前可见的空间集合。
+/// 只做读侧查询，不做请求路径的过滤强制（05.2 接入）：
+/// - 未登记的 uid、没有成员关系的主体、任期已失效都得到空集；
+/// - 成员关系与空间目录之间的数据漂移显式返回 `Err`。
+/// root（uid 0）是系统管理员而不是成员关系主体，同样只按成员关系表回答；
+/// 服务身份（01 册 scoped 服务）不进成员关系表。
+pub fn uid_visible_spaces(
+    directory: &ActorDirectory,
+    memberships: &MembershipStore,
+    spaces: &SpaceStore,
+    uid: u32,
+    organization: &str,
+    now: u64,
+) -> Result<BTreeSet<String>, String> {
+    match directory.resolve(uid) {
+        Some((actor, _)) => memberships.visible_spaces(spaces, &actor, organization, now),
+        None => Ok(BTreeSet::new()),
     }
 }
 
@@ -242,7 +265,10 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_core::membership::MembershipRecord;
+    use factory_core::space::{Space, SpaceKind};
     use std::os::unix::fs::PermissionsExt;
+    use abi::Quota;
 
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("rongos-factoryd-auth-{tag}-{}", std::process::id()));
@@ -334,5 +360,56 @@ mod tests {
         let b = generate_token().unwrap();
         assert!(is_sha256_hex(&a) && is_sha256_hex(&b));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn uid_visible_spaces_answers_the_membership_view() {
+        let mut spaces = SpaceStore::default();
+        for (id, parent, kind) in [
+            ("dept-a", None, SpaceKind::Department),
+            ("proj-a", Some("dept-a"), SpaceKind::Project),
+            ("dept-b", None, SpaceKind::Department),
+        ] {
+            spaces
+                .create(Space {
+                    id: id.into(),
+                    name: id.into(),
+                    parent_id: parent.map(String::from),
+                    kind,
+                    quota: Quota::unspecified(),
+                    shared_assets: vec![],
+                    allowed_slots: vec![],
+                })
+                .unwrap();
+        }
+        let mut memberships = MembershipStore::empty();
+        memberships.bind_department(&spaces, "alpha", "dept-a").unwrap();
+        memberships.bind_department(&spaces, "beta", "dept-b").unwrap();
+        memberships
+            .add_membership(
+                &spaces,
+                MembershipRecord {
+                    organization: "alpha".into(),
+                    space: "proj-a".into(),
+                    principal: "alice".into(),
+                    post: "qa".into(),
+                    term: factory_core::membership::Term { not_before: 0, not_after: Some(500) },
+                    policy_version: 1,
+                },
+            )
+            .unwrap();
+
+        let directory =
+            ActorDirectory::from_entries(vec![(1001, "alice".into(), ActorRole::Developer)]).unwrap();
+        // 解析出的主体按成员关系与任期回答，组织之间互不可见
+        assert_eq!(
+            uid_visible_spaces(&directory, &memberships, &spaces, 1001, "alpha", 100).unwrap(),
+            BTreeSet::from(["proj-a".to_string()])
+        );
+        assert!(uid_visible_spaces(&directory, &memberships, &spaces, 1001, "alpha", 500).unwrap().is_empty());
+        assert!(uid_visible_spaces(&directory, &memberships, &spaces, 1001, "beta", 100).unwrap().is_empty());
+        // 未登记的 uid 与 root 都不产生成员关系可见域
+        assert!(uid_visible_spaces(&directory, &memberships, &spaces, 4242, "alpha", 100).unwrap().is_empty());
+        assert!(uid_visible_spaces(&directory, &memberships, &spaces, 0, "alpha", 100).unwrap().is_empty());
     }
 }
