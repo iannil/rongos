@@ -43,6 +43,10 @@ pub(super) struct Call<'a> {
     pub on_lookup: Option<&'a (dyn Fn() + Sync)>,
     #[cfg(test)]
     pub observe: Option<&'a (dyn Fn(&resources::Preflight) + Sync)>,
+    /// The offline launcher leaves before the reap grace; the daemon's
+    /// restore derives ownership from durable state and kernel evidence.
+    #[cfg(test)]
+    pub handoff: bool,
 }
 
 type ResultRef = Arc<Mutex<Saved>>;
@@ -133,12 +137,13 @@ impl<'a> Manager<'a> {
                 _ => abi::EIO,
             })?;
         let a = probe.approval();
-        let files =
-            files::prepare(cfg, pin, self.work, &ctx, a, call.request).map_err(|e| match e {
+        let files = files::prepare(cfg, pin, self.work, &ctx, a, call.request).map_err(|e| {
+            match e {
                 template::Error::Denied => abi::EPERM,
                 template::Error::InvalidRequest => abi::EINVAL,
                 _ => abi::EIO,
-            })?;
+            }
+        })?;
         resources::preflight(
             files,
             (a.worker_uid, a.worker_gid),
@@ -238,6 +243,8 @@ impl<'a> Manager<'a> {
                 stop: call.stop,
                 #[cfg(test)]
                 revoke: call.revoke,
+                #[cfg(test)]
+                handoff: call.handoff,
             };
             run(input, |saved| {
                 self.book

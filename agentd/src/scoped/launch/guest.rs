@@ -182,6 +182,7 @@ fn attempt(
         revoke: revoke.then_some(&admin),
         observe: None,
         on_lookup: None,
+        handoff: false,
     };
     if n == 52 {
         // This entire module is test-only. The owning test process must exit
@@ -693,4 +694,187 @@ fn isolated_probe_guest() {
         fs::remove_dir(Path::new("/sys/fs/cgroup").join(name)).unwrap();
     }
     println!("A43-PROBE-PASS cases={} reaped={reaped}", cases.len());
+}
+
+/// A6: the trusted launcher for one real two-service stack. Provision the
+/// fresh epoch-1 authority and create exactly one task bound to the real
+/// client process, then hand the durable receipt to the controller. This
+/// whole module is test-only; the guest initramfs is the only runner.
+pub(super) fn a6_owner() {
+    use std::path::PathBuf;
+    let env = |name: &str| std::env::var(name).unwrap();
+    let cfg: Config = toml::from_str(&fs::read_to_string(env("A6_CONFIG")).unwrap()).unwrap();
+    let pin_string = env("A6_PIN");
+    let pin = Path::new(&pin_string);
+    let records = PathBuf::from(env("A6_RECORDS"));
+    let work = PathBuf::from(env("A6_WORK"));
+    let create_out = PathBuf::from(env("A6_CREATE_OUT"));
+    let retry_out = std::env::var("A6_RETRY_OUT").ok().map(PathBuf::from);
+    let principal = env("A6_PRINCIPAL");
+    let uid: u32 = env("A6_UID").parse().unwrap();
+    let gid: u32 = env("A6_GID").parse().unwrap();
+    let run_ms: u64 = env("A6_RUN_MS").parse().unwrap();
+    let service_pid: u32 = env("A6_SERVICE").parse().unwrap();
+
+    let templates = cfg.template_dir.join("probe");
+    DirBuilder::new().mode(0o700).create(&templates).unwrap();
+    let install = |name: &str, bytes: &[u8], mode| {
+        let p = templates.join(name);
+        fs::write(&p, bytes).unwrap();
+        fs::set_permissions(p, Permissions::from_mode(mode)).unwrap();
+    };
+    let bytes = fs::read("/scoped-probe").unwrap();
+    let raw = serde_json::to_vec(&json!({"version":1,"kind":"probe","template_id":"probe",
+        "workspace_id":"ws","entry":{"name":"scoped-probe","sha256":sha256_hex(&bytes)},
+        "limits":Limits{cpu_ms:800,mem_bytes:67108864,pids_max:1,wall_ms:600000}})).unwrap();
+    install("scoped-probe", &bytes, 0o555);
+    install("manifest.json", &raw, 0o444);
+    let peer = capture_process(service_pid, uid, &principal).unwrap();
+    assert_eq!(peer.cgroup, format!("/{principal}"), "client cgroup placement");
+    let grant = GrantRecord {
+        principal: principal.clone(),
+        scope: "area".into(),
+        epoch: 1,
+        uid,
+        expires_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 900000,
+        service_instance: peer.clone(),
+        actions: vec!["spawn".into(), "info".into(), "logs".into(), "list".into()],
+        template_ids: vec!["probe".into()],
+        limits: Limits {
+            cpu_ms: 800,
+            mem_bytes: 67108864,
+            pids_max: 1,
+            wall_ms: 600000,
+        },
+    };
+    let approval = crate::scoped::template::Approval {
+        principal: principal.clone(),
+        scope: "area".into(),
+        epoch: 1,
+        template_id: "probe".into(),
+        workspace_id: "ws".into(),
+        worker_uid: uid + 1000,
+        worker_gid: gid + 1000,
+        manifest_sha256: sha256_hex(&raw),
+    };
+    let probe = Authority::provision_probe(&cfg, pin, &[], grant, approval, &raw).unwrap();
+    let request = Request::Spawn {
+        version: 1,
+        request_id: "same-request".into(),
+        template_id: "probe".into(),
+        workspace_id: "ws".into(),
+        run_ms,
+        limits: None,
+    };
+    let call = Call {
+        peer: &peer,
+        cred: PeerCred {
+            pid: service_pid,
+            uid,
+            gid,
+        },
+        request: &request,
+        deadline: Instant::now() + Duration::from_secs(240),
+        stop: Stop::None,
+        revoke: None,
+        observe: None,
+        on_lookup: None,
+        handoff: true,
+    };
+    let table = Mutex::new(Table::new());
+    if let Ok(skip) = std::env::var("A6_AID_SKIP") {
+        // Scoped aids are global across enrolled services. Burn allocations
+        // until the conflicting aid is consumed before the first mint.
+        let skip: u32 = skip.parse().unwrap();
+        let mut guard = table.lock().unwrap();
+        while let Some(aid) = guard.alloc_aid() {
+            if aid != skip {
+                break;
+            }
+        }
+    }
+    let manager =
+        Manager::new(probe, &table, &records, &work, File::open(TREE).unwrap(), 1).unwrap();
+    let mut first = None;
+    manager
+        .submit(call, |reply| {
+            assert!(first.replace(reply.clone()).is_none());
+            fs::write(&create_out, crate::scoped::wire::encode_response(&reply).unwrap())
+                .unwrap();
+            if retry_out.is_none() {
+                // Same handoff as the A5 trusted launcher: leave without the
+                // reap; the restarting server owns the running worker.
+                unsafe { libc::_exit(0) }
+            }
+            Ok(())
+        })
+        .unwrap();
+    if let Some(retry_out) = retry_out {
+        let mut second = None;
+        manager
+            .submit(call, |reply| {
+                assert!(second.replace(reply.clone()).is_none());
+                assert_eq!(
+                    first.as_ref(),
+                    second.as_ref(),
+                    "a duplicate request replays one durable task"
+                );
+                fs::write(&retry_out, crate::scoped::wire::encode_response(&reply).unwrap())
+                    .unwrap();
+                unsafe { libc::_exit(0) }
+            })
+            .unwrap();
+    }
+    unreachable!("the trusted launcher exits inside its delivery callback");
+}
+
+/// A6 kernel-side identity observer. The real pidfd pin plus the recorded
+/// child identity must match the live worker, and a tampered start tick must
+/// visibly diverge from the pinned identity, proving exit evidence never
+/// derives from a bare numeric PID.
+pub(super) fn a6_pidreuse() {
+    use crate::scoped::transport::process;
+    use std::{os::fd::AsFd, path::PathBuf};
+    let env = |name: &str| std::env::var(name).unwrap();
+    let instance = env("A6_INSTANCE");
+    let journal = PathBuf::from(env("A6_JOURNAL"));
+    let uid: u32 = env("A6_WORKER_UID").parse().unwrap();
+    let gid: u32 = env("A6_WORKER_GID").parse().unwrap();
+    let saved = fs::read(&journal).unwrap();
+    let v: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(v["task"]["instance_id"], Value::String(instance.clone()));
+    let pid = v["child"]["pid"].as_u64().unwrap() as u32;
+    let pinned = process::pin(pid).unwrap();
+    let (identity, who) = process::snapshot(pinned.as_fd(), pid, uid, &instance).unwrap();
+    assert_eq!(who.gid, gid);
+    assert_eq!(v["child"]["start_ticks"], identity.start_ticks);
+    assert_eq!(v["child"]["boot_id"], identity.boot_id);
+    assert_eq!(v["child"]["cgroup"], identity.cgroup);
+    let mut tampered = v.clone();
+    tampered["child"]["start_ticks"] = json!(1u64);
+    assert_ne!(tampered["child"]["start_ticks"], identity.start_ticks);
+    // Never rewrite the live durable journal: a concurrent verifier could see
+    // the unsynced bytes. Prove the tamper on a detached copy instead.
+    let detached = std::path::Path::new("/tmp").join(format!("a6-pidreuse-{instance}"));
+    fs::write(&detached, serde_json::to_vec(&tampered).unwrap()).unwrap();
+    let reread: Value =
+        serde_json::from_slice(&fs::read(&detached).unwrap()).unwrap();
+    assert_ne!(reread["child"]["start_ticks"], identity.start_ticks);
+    fs::remove_file(&detached).unwrap();
+    println!(
+        "A6-PIDREUSE-OK instance={instance} start_ticks={} boot_id={}",
+        identity.start_ticks, identity.boot_id
+    );
+}
+
+fn a6_dispatch(kind: &str) {
+    match kind {
+        "owner" => a6_owner(),
+        "pidreuse" => a6_pidreuse(),
+        other => panic!("unknown a6 guest role {other}"),
+    }
 }

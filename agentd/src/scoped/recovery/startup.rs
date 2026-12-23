@@ -116,10 +116,17 @@ impl Record {
 pub(in crate::scoped) struct Evidence {
     live: Live,
     invalidated: Arc<AtomicBool>,
+    /// Shared with the owning row: the pinned descriptor's exit report. A
+    /// dead worker is then the verified terminal fact, not a projection
+    /// failure, so identity checks stop re-proving its liveness.
+    exited: Arc<AtomicBool>,
     service: Instance,
     journal: Writer,
     path: PathBuf,
-    digest: String,
+    // Interior-mutable: settling a watched exit re-digests the record, and
+    // every later query re-verifies against the current bytes. The same
+    // mutex orders the commit against concurrent digest comparisons.
+    digest: Mutex<String>,
     log_id: (u64, u64),
     grant: String,
     floor: Mutex<[u64; 2]>,
@@ -136,11 +143,12 @@ impl Evidence {
     // A fresh duration is never assigned. The pidfd was opened before the
     // start-tick, boot, executable, log and membership checks, and cannot be
     // retargeted by PID reuse. Never fall back to a numerical PID.
-    fn arm(&self) -> io::Result<()> {
+    fn arm(self: &Arc<Self>) -> io::Result<()> {
         let fd = self.live.pidfd().try_clone_to_owned()?;
         let end = self.task_end;
         let mut floor = *self.floor.lock().map_err(|_| invalid())?;
         let invalidated = Arc::clone(&self.invalidated);
+        let evidence = Arc::clone(self);
         let start = Instant::now();
         let now = clocks()?;
         require(now[0] >= floor[0] && now[1] >= floor[1])?;
@@ -198,6 +206,36 @@ impl Evidence {
                     let result =
                         unsafe { libc::poll(&mut poll, 1, left.as_millis().clamp(1, 100) as i32) };
                     if result > 0 && poll.revents & libc::POLLIN != 0 {
+                        // Natural exit on the pinned descriptor: the worker
+                        // cannot have been reused or retargeted. The daemon
+                        // is not the parent, so its wait status stays unknown.
+                        // The owned view flips to Exited only once the honest
+                        // Observed cleanup is durable; until then queries
+                        // reclassify the dead worker via the pinned descriptor
+                        // and still verify against the persisted Started
+                        // record. A transient catalog lock is retried here so
+                        // a busy peer never defers settlement indefinitely.
+                        let mut delay = Duration::from_millis(10);
+                        for attempt in 0..200u32 {
+                            match evidence.settle_exit() {
+                                Ok(()) => return,
+                                Err(e)
+                                    if e.kind() == io::ErrorKind::WouldBlock
+                                        && attempt + 1 < 200 =>
+                                {
+                                    std::thread::sleep(delay);
+                                    delay = (delay * 2).min(Duration::from_millis(200));
+                                }
+                                Err(e) => {
+                                    use std::io::Write;
+                                    let _ = writeln!(
+                                        io::stderr(),
+                                        "agentd: scoped: exit settlement failed: {e}"
+                                    );
+                                    return;
+                                }
+                            }
+                        }
                         return;
                     }
                     if result != 0
@@ -213,12 +251,28 @@ impl Evidence {
     }
     fn verify_identity(&self, grant: &Grant) -> io::Result<()> {
         require(self.grant == grant.digest()?)?;
-        self.live.verify()?;
+        // Liveness broke while a query was in flight — most plausibly the
+        // natural exit the watcher is about to settle. Only the pinned
+        // descriptor may reclassify that: POLLIN on it proves this exact
+        // process exited (a terminal fact, never a projection failure),
+        // while a live or unreadable state stays an error.
+        if !self.exited.load(Ordering::Acquire) && self.live.verify().is_err() {
+            let mut poll = libc::pollfd {
+                fd: self.live.pidfd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            require(unsafe { libc::poll(&mut poll, 1, 0) } == 1
+                && poll.revents & libc::POLLIN != 0)?;
+        }
         let current = private(&self.path.join("journal"))?;
         let held = self.journal.lock_id()?;
         let m = fs::symlink_metadata(self.path.join("journal/writer.lock"))?;
         require(m.is_file() && held == (m.dev(), m.ino()) && current.metadata()?.nlink() > 0)?;
-        require(abi::sha256::sha256_hex(&self.journal.read()?) == self.digest)?;
+        {
+            let digest = self.digest.lock().map_err(|_| invalid())?;
+            require(abi::sha256::sha256_hex(&self.journal.read()?) == *digest)?;
+        }
         open_log(&self.path, self.log_id)?;
         self.service.verify()
     }
@@ -226,6 +280,89 @@ impl Evidence {
         self.remaining()?;
         self.verify_identity(grant)?;
         self.remaining().map(|_| ())
+    }
+
+    /// Durable settlement of a watched exit. The caller observed POLLIN on
+    /// the pinned descriptor; this repeats the independent resource proof a
+    /// restart would apply (group parent, empty leaf, instance name), commits
+    /// the honest Observed cleanup under the settled record lock and advances
+    /// the inventory seal, in exactly the order the reconcile path uses.
+    fn settle_exit(&self) -> io::Result<()> {
+        // The digest mutex is the commit lock: a concurrent identity check
+        // either completes before the swap (old bytes against the old
+        // digest) or waits for it (new bytes against the new digest).
+        // Nothing in between is observable.
+        let mut settled = self.digest.lock().map_err(|_| invalid())?;
+        let (index, mut inventory) = catalog::load()?.ok_or_else(invalid)?;
+        let root_path = self.path.parent().ok_or_else(invalid)?;
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(invalid)?
+            .to_owned();
+        let key = inventory
+            .roots
+            .iter()
+            .find(|(_, root)| &root.path == root_path)
+            .map(|(key, _)| key.clone())
+            .ok_or_else(invalid)?;
+        let bytes = self.journal.read()?;
+        let mut r: Record = serde_json::from_slice(&bytes)?;
+        {
+            let root = inventory.roots.get(&key).ok_or_else(invalid)?;
+            root.check()?;
+            let seal = root.tasks.get(&name).ok_or_else(invalid)?;
+            require(abi::sha256::sha256_hex(&bytes) == *settled)?;
+            require(seal.digest == *settled)?;
+            // The same canonical-record and seal parity reconcile::read
+            // enforces: settlement must accept no record a restart rejects.
+            require(
+                serde_json::to_vec(&r)? == bytes
+                    && r.phase == Phase::Started
+                    && r.task == seal.task
+                    && r.log_id == seal.log
+                    && r.task.aid != 0
+                    && probe_instance(&r.task.instance_id)
+                    && r.key.1 != 0
+                    && wire::valid_id(&r.key.0)
+                    && wire::valid_id(&r.key.2)
+                    && r.service.valid()
+                    && r.child
+                        .as_ref()
+                        .filter(|_| r.cleanup.is_none())
+                        .map(|c| c.pid)
+                        == seal.pid,
+            )?;
+            open_log(&root.path.join(&name), r.log_id)?;
+        }
+        let (group, parent) = r.group.as_ref().ok_or_else(invalid)?;
+        let leaf = r.child.as_ref().map(|c| c.cgroup_id);
+        crate::scoped::template::resources::reconcile_empty(group, *parent, leaf, &name)?;
+        r.finish_observed()?;
+        super::reconcile::validate(&r)?;
+        let bytes = serde_json::to_vec(&r)?;
+        inventory.verify(&index)?;
+        let seal = inventory
+            .roots
+            .get_mut(&key)
+            .and_then(|root| root.tasks.get_mut(&name))
+            .ok_or_else(invalid)?;
+        seal.observed = Some(super::reconcile::Finding::Terminal);
+        self.journal.begin_handoff()?;
+        seal.digest = abi::sha256::sha256_hex(&bytes);
+        seal.pid = None;
+        let new_digest = seal.digest.clone();
+        inventory.save(&index)?;
+        self.journal.commit(&bytes)?;
+        self.journal.finish_handoff()?;
+        require(self.journal.read()? == bytes)?;
+        // The view flips only after the terminal record is durable, and while
+        // the digest lock is held: a concurrent identity check then pairs the
+        // old digest with Running or the new digest with Exited, never a mix.
+        self.exited.store(true, Ordering::Release);
+        *settled = new_digest;
+        Ok(())
     }
 }
 
@@ -259,13 +396,17 @@ fn candidate(root: &Root, seal: &Seal, auth: &Authority) -> io::Result<OwnedTask
     let service = Instance::open(&grant)?;
     let log = open_log(&path, r.log_id)?;
     let live = Live::open(&r, &root.cfg, &grant)?;
+    // One flag shared by the row and its evidence: the watcher flips it on
+    // the pinned descriptor's exit report, and both views agree immediately.
+    let exited = Arc::new(AtomicBool::new(false));
     let evidence = Arc::new(Evidence {
         live,
         invalidated: Arc::new(AtomicBool::new(false)),
+        exited: Arc::clone(&exited),
         service,
         journal,
         path,
-        digest: seal.digest.clone(),
+        digest: Mutex::new(seal.digest.clone()),
         log_id: r.log_id,
         grant: r.grant_sha256.clone(),
         floor: Mutex::new([r.wall_floor()?, r.boot_ms]),
@@ -276,8 +417,6 @@ fn candidate(root: &Root, seal: &Seal, auth: &Authority) -> io::Result<OwnedTask
         ),
     });
     evidence.verify_identity(&grant)?;
-    evidence.arm()?;
-    evidence.remaining()?;
     let mut row = OwnedTask::new(
         &grant,
         r.task,
@@ -288,6 +427,9 @@ fn candidate(root: &Root, seal: &Seal, auth: &Authority) -> io::Result<OwnedTask
         clocks()?[0],
     )
     .map_err(|_| invalid())?;
+    row.adopt_exit_flag(exited);
+    evidence.arm()?;
+    evidence.remaining()?;
     row.evidence = Some(evidence);
     Ok(row)
 }
@@ -432,12 +574,15 @@ pub(crate) fn restore(
             .values()
             .filter(|s| s.observed == Some(super::reconcile::Finding::Started))
         {
-            if let Ok(row) = candidate(updated, seal, &auth) {
-                if table.publish_restored(row).is_err() {
-                    return outcome;
-                }
-                outcome.reconciliation.pending -= 1;
-                outcome.reconciliation.active += 1;
+            match candidate(updated, seal, &auth) {
+                Ok(row) => match table.publish_restored(row) {
+                    Ok(()) => {
+                        outcome.reconciliation.pending -= 1;
+                        outcome.reconciliation.active += 1;
+                    }
+                    Err(_) => return outcome,
+                },
+                Err(_) => (),
             }
         }
         outcome.authority = Some(auth);

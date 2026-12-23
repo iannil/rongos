@@ -43,6 +43,10 @@ pub(super) struct Run<'a> {
     pub(super) stop: Stop,
     #[cfg(test)]
     pub(super) revoke: Option<&'a crate::scoped::authority::Authority>,
+    /// Trusted offline launcher: stop after Started is durable and published.
+    /// The leaf and the reap stay with the restarting daemon's restore.
+    #[cfg(test)]
+    pub(super) handoff: bool,
 }
 
 #[cfg(test)]
@@ -180,6 +184,8 @@ pub(super) fn run(
         stop,
         #[cfg(test)]
         revoke,
+        #[cfg(test)]
+        handoff,
     } = input;
     let grant = probe.grant().clone();
     let service = Instance::open(&grant)?;
@@ -268,7 +274,7 @@ pub(super) fn run(
         }
         let fd = pinned?;
         let pid = pending.pid();
-        let outcome = supervise(fd.as_fd(), clocks, || {
+        let launch = || {
             let prepared = pending.wait_prepared();
             #[cfg(test)]
             if stop == Stop::Join {
@@ -366,7 +372,17 @@ pub(super) fn run(
                 Ok(lock()?.publish_probe(row, pid))
             })?;
             publish.take().ok_or(io::ErrorKind::InvalidData)?(saved)
-        });
+        };
+        // The trusted offline launcher never watches the worker: the leaf,
+        // the reap and the deadline watch stay with the restarting daemon.
+        #[cfg(test)]
+        let outcome = if handoff { launch() } else { supervise(fd.as_fd(), clocks, launch) };
+        #[cfg(not(test))]
+        let outcome = supervise(fd.as_fd(), clocks, launch);
+        #[cfg(test)]
+        if handoff {
+            return outcome;
+        }
         let status = receipt(table, &task, pid)?;
         safe_to_remove = true;
         #[cfg(test)]
@@ -379,6 +395,10 @@ pub(super) fn run(
         reaped = Some((pid, status));
         outcome
     })();
+    #[cfg(test)]
+    if handoff {
+        return result;
+    }
     #[cfg(test)]
     assert_eq!(reached.get(), stop);
     if !safe_to_remove {

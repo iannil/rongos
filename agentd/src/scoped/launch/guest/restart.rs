@@ -408,6 +408,9 @@ pub(super) fn role(role: &str) {
     if let Some(point) = role.strip_prefix("crash-") {
         return crash::owner(point);
     }
+    if let Some(kind) = role.strip_prefix("a6-") {
+        return super::a6_dispatch(kind);
+    }
     match role {
         "restart" => run(false),
         "late" => run(true),

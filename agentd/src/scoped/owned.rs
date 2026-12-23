@@ -55,6 +55,15 @@ impl OwnedTask {
         }
     }
 
+    /// The exit observation is shared with the deadline watcher: the moment
+    /// the pinned descriptor reports POLLIN, every reader of this row sees
+    /// the terminal state without taking the table lock. Only valid before
+    /// the row is published, while no reader can hold the built-in flag.
+    #[cfg(target_os = "linux")]
+    pub(super) fn adopt_exit_flag(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.exited = flag;
+    }
+
     pub(crate) fn log_id(&self) -> Option<(u64, u64)> {
         self.log_id
     }

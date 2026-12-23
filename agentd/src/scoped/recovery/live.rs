@@ -103,13 +103,12 @@ impl Live {
     pub(super) fn verify(&self) -> io::Result<()> {
         let c = &self.child;
         let a = &self.approval;
-        let (actual, cred) = process::snapshot(self.pidfd(), c.pid, a.worker_uid, &self.marker)?;
+        let (actual, cred) =
+            process::snapshot(self.pidfd(), c.pid, a.worker_uid, &self.marker)?;
         require(matches_child(&actual, c) && cred.gid == a.worker_gid)?;
         let proc = PathBuf::from(format!("/proc/{}", c.pid));
         require(restricted(&fs::read_to_string(proc.join("status"))?))?;
-        require(
-            id(&templates(&self.template_dir)?.metadata()?) == id(&self.templates.metadata()?),
-        )?;
+        require(id(&templates(&self.template_dir)?.metadata()?) == id(&self.templates.metadata()?))?;
         files::verify_installed(
             &self.templates,
             a,

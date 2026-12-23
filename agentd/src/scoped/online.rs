@@ -196,8 +196,10 @@ pub(crate) fn start(Pending(cfg, _): Pending, authority: Option<Authority>, tabl
     };
     let worker = std::thread::Builder::new()
         .name("scoped".into())
-        .spawn(move || {
-            if run(cfg, authority, table).is_err() {
+        .spawn(move || match run(cfg, authority, table) {
+            Ok(()) => (),
+            Err(e) => {
+                eprintln!("agentd: scoped: listener run failed: {e}");
                 unavailable();
             }
         });

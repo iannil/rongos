@@ -5,6 +5,7 @@ use super::{
     authority::Probe,
     config::private_directory,
     identity::{Grant, ProcessIdentity},
+    launch::require,
     store::{probe_instance, Writer},
     template::{Approval, Plan},
     wire::{self, Limits, Request, Response, TaskRef},
@@ -99,6 +100,10 @@ pub(super) enum Cleanup {
     NoFork,
     Unreleased,
     Reaped { status: i32 },
+    /// The adopting daemon observed the exit on the pinned descriptor and
+    /// reclaimed the empty leaf. It is not the parent, so no waitpid status
+    /// exists and none may be fabricated.
+    Observed,
 }
 
 type CreateKey = (String, u64, String);
@@ -245,6 +250,18 @@ impl CreateRecord {
             .ok_or_else(invalid)?;
         self.advance(Phase::Exited)?;
         self.cleanup = Some(Cleanup::Reaped { status });
+        Ok(())
+    }
+
+    /// The same proof standard as `finish_reaped`, minus the waitpid value:
+    /// the adopting daemon watched the pinned child exit and proved the leaf
+    /// empty. Being unrelated to the child, it records the exit without a
+    /// status instead of inventing one.
+    pub(in crate::scoped) fn finish_observed(&mut self) -> io::Result<()> {
+        self.check_started()?;
+        require(self.wait_status.is_none())?;
+        self.advance(Phase::Exited)?;
+        self.cleanup = Some(Cleanup::Observed);
         Ok(())
     }
 

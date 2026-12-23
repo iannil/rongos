@@ -65,7 +65,7 @@ fn read(root: &Root, seal: &Seal) -> io::Result<(Writer, Record)> {
     Ok((writer, r))
 }
 
-fn validate(r: &Record) -> io::Result<()> {
+pub(super) fn validate(r: &Record) -> io::Result<()> {
     use Phase::*;
     require(
         matches!(r.format, 3 | 4)
@@ -134,7 +134,13 @@ fn validate(r: &Record) -> io::Result<()> {
         Exited => require(
             r.child.is_some()
                 && r.response == success
-                && matches!(r.cleanup,Some(Cleanup::Reaped{status}) if valid_wait_status(status) && (r.format==3 || Some(status)==r.wait_status)),
+                && match r.cleanup {
+                    Some(Cleanup::Reaped{status}) => valid_wait_status(status) && (r.format==3 || Some(status)==r.wait_status),
+                    // The adopting daemon settles exits it watched on the
+                    // pinned descriptor: honest absence, never a status.
+                    Some(Cleanup::Observed) => r.format == 4 && r.wait_status.is_none(),
+                    _ => false,
+                },
         ),
         Failed => require(
             r.wait_status.is_none()
@@ -148,6 +154,7 @@ fn validate(r: &Record) -> io::Result<()> {
                     Some(Cleanup::NoFork) => r.child.is_none(),
                     Some(Cleanup::Reaped { status }) => status == 125 << 8,
                     Some(Cleanup::Unreleased) => r.format == 4,
+                    Some(Cleanup::Observed) => false,
                     None => false,
                 },
         ),
@@ -176,7 +183,28 @@ fn classify(root: &Root, seal: &Seal) -> io::Result<(Finding, Option<(Writer, Re
     let (writer, mut r) = read(root, seal)?;
     match r.phase {
         Phase::Launching => return Ok((Finding::Pending, None)),
-        Phase::Started if r.wait_status.is_none() => return Ok((Finding::Started, None)),
+        // A live child stays a pending candidate: adoption is the daemon's
+        // view, not a terminal fact. Only a provably dead child on the same
+        // boot falls through to the independent resource proof below, where
+        // an exit without a waitpid value settles as observed instead of
+        // staying pending forever.
+        Phase::Started if r.wait_status.is_none() => {
+            let Some(c) = &r.child else {
+                return Ok((Finding::Started, None));
+            };
+            // A format-3 record has no durable cgroup proof to reconcile
+            // against; it stays an adoption candidate, never Pending.
+            if r.group.is_none() {
+                return Ok((Finding::Started, None));
+            }
+            let boot = match fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+                Ok(boot) => boot,
+                Err(_) => return Ok((Finding::Started, None)),
+            };
+            if boot.trim_end() != c.boot_id || gone(c.pid).is_err() {
+                return Ok((Finding::Started, None));
+            }
+        }
         Phase::Exited | Phase::Failed => {
             // Reuse of a retired name must never authorize removal of a new leaf.
             let (path, parent) = r.group.as_ref().ok_or_else(invalid)?;
@@ -197,6 +225,7 @@ fn classify(root: &Root, seal: &Seal) -> io::Result<(Finding, Option<(Writer, Re
     resources::reconcile_empty(path, *parent, leaf, &r.task.instance_id)?;
     match r.phase {
         Phase::Prepared | Phase::Bound => r.finish_unreleased()?,
+        Phase::Started if r.wait_status.is_none() => r.finish_observed()?,
         Phase::Started => r.finish_reaped()?,
         _ => return Err(invalid()),
     }
