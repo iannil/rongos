@@ -5,7 +5,7 @@
 use crate::assets::{AssetCatalog, AssetRecord};
 use crate::market::{
     AcceptanceRecord, ComponentVersion, ConsumptionInput, EncapsulationInput, GrantRecord,
-    LegacySupplement, LicenseRef, MarketStore, QualityRef, SourceRef,
+    LegacySupplement, LicenseRef, MarketStore, QualityRef, SourceRef, UsageRecord,
 };
 use crate::build::{
     BuildContext, BuildStore, CaseInput, CodeChange, ContextSource, IsolatedBuildInput, LowCodePreview,
@@ -830,6 +830,11 @@ pub enum FactoryWalOp {
     },
     /// 10.1 构件市场：旧资产补录（重放走 `MarketStore::supplement_legacy`：质量证据须真实）
     MarketLegacySupplement(LegacySupplement),
+    /// 10.1 构件市场：组装式复用的使用记录落账（重放只调 `MarketStore::append_usages`：
+    /// 按使用 ID 幂等、不重跑闸门——重放不得因事后撤回 / 过期而失败）
+    MarketAssemblyConsume {
+        usages: Vec<UsageRecord>,
+    },
     /// 10.1 构件市场：一键封装（重放走 `MarketStore::encapsulate`）
     MarketEncapsulate(EncapsulationInput),
     /// 10.1 构件市场：授权登记（重放走 `MarketStore::register_grant`）
@@ -1703,7 +1708,11 @@ impl FactoryStateSnapshot {
                 )?;
             }
             FactoryWalOp::MarketLegacySupplement(record) => {
-                self.market.supplement_legacy(&self.builds, record.clone())?;
+                self.market
+                    .supplement_legacy(&self.builds, &self.assets, record.clone())?;
+            }
+            FactoryWalOp::MarketAssemblyConsume { usages } => {
+                self.market.append_usages(usages.clone())?;
             }
             FactoryWalOp::MarketEncapsulate(input) => {
                 self.market.encapsulate(input.clone())?;

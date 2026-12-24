@@ -143,9 +143,13 @@ impl AssemblyPlan {
         })
     }
 
-    /// 10.1 构件市场感知的组装校验（加性扩展）：在既有 `build_deployment` 之上，
-    /// 按市场版本记录拒绝不可执行类别（数据集 / 解决方案）、已撤回版本，以及跨空间
-    /// 组装时没有有效授权的构件（逐项点名）。
+    /// 10.1 构件市场感知的组装校验（加性扩展）：在既有 `build_deployment` 之上，按市场记录
+    /// fail-closed 地判定每个构件——非可执行类别（数据集 / 解决方案）、已撤回版本、正式产线的
+    /// 受控（已验证）要求、跨空间有效授权；资产版本串在市场里没有对应版本记录时**拒绝并点名**
+    /// （不得静默跳过）；纯遗留资产须有补录，跨空间须有覆盖补录摘要的未过期授权。
+    ///
+    /// 判定只有一处实现：`MarketStore::resolve_component`（组装使用记录 `assembly_consumption`
+    /// 也只调它）。
     pub fn build_deployment_in_market(
         &self,
         catalog: &AssetCatalog,
@@ -153,70 +157,11 @@ impl AssemblyPlan {
         require_verified: bool,
         now_ms: u64,
     ) -> Result<DeploymentManifest, AssemblyError> {
-        use crate::market::{
-            VersionStatus, AUDIT_LABEL_MARKET_GRANT, AUDIT_LABEL_MARKET_GRANT_EXPIRED,
-            AUDIT_LABEL_MARKET_NON_EXECUTABLE, AUDIT_LABEL_MARKET_REVOKED,
-            AUDIT_LABEL_MARKET_UNVERIFIED,
-        };
         let manifest = self.build_deployment(catalog, require_verified)?;
         for id in &self.component_asset_ids {
-            let Some(asset) = catalog.assets.get(id) else {
-                // build_deployment 已确认存在；防御式跳过（不静默：下面照常无版本可查）
-                continue;
-            };
-            let versions = market.versions_of(id);
-            // 按资产自身版本匹配市场版本记录（同 ID 可多版本并存：数据集版本不得拖累业务版本组装）
-            let Some(version) = versions.iter().find(|v| v.version == asset.version) else {
-                continue;
-            };
-            if !version.category.executable() {
-                return Err(AssemblyError::Invalid(format!(
-                    "{AUDIT_LABEL_MARKET_NON_EXECUTABLE}: 构件 {id}@{} 类别为{}，不得作为可执行构件进入组装（仅可作为数据依赖被引用）",
-                    version.version,
-                    version.category.name()
-                )));
-            }
-            if version.status == VersionStatus::Revoked {
-                return Err(AssemblyError::Invalid(format!(
-                    "{AUDIT_LABEL_MARKET_REVOKED}: 构件 {id}@{} 已撤回，阻止新组装",
-                    version.version
-                )));
-            }
-            // 正式产线只接受已验证（受控）版本；草稿版本不得进入正式组装
-            if require_verified && version.status != VersionStatus::Controlled {
-                return Err(AssemblyError::Invalid(format!(
-                    "{AUDIT_LABEL_MARKET_UNVERIFIED}: 构件 {id}@{} 尚未受控（未验证），正式产线组装只接受已验证版本",
-                    version.version
-                )));
-            }
-            if self.space_id != version.space_id {
-                let matching: Vec<&crate::market::GrantRecord> = market
-                    .grants
-                    .values()
-                    .filter(|g| {
-                        g.organization == version.organization
-                            && g.grantee_spaces.iter().any(|s| *s == self.space_id)
-                            && g.covers(id, &version.version, &version.artifact_digest)
-                    })
-                    .collect();
-                if matching.iter().any(|g| g.valid_until_ms >= now_ms) {
-                    continue;
-                }
-                if let Some(expired) = matching
-                    .iter()
-                    .filter(|g| g.valid_until_ms < now_ms)
-                    .max_by_key(|g| g.valid_until_ms)
-                {
-                    return Err(AssemblyError::Invalid(format!(
-                        "{AUDIT_LABEL_MARKET_GRANT_EXPIRED}: 授权 {} 已于 {} 过期（当前 {now_ms}），空间 {} 不得新组装构件 {id}@{}",
-                        expired.grant_id, expired.valid_until_ms, self.space_id, version.version
-                    )));
-                }
-                return Err(AssemblyError::Invalid(format!(
-                    "{AUDIT_LABEL_MARKET_GRANT}: 空间 {} 组装构件 {id}@{} 须有有效授权（属主空间 {}，组织 {}）",
-                    self.space_id, version.version, version.space_id, version.organization
-                )));
-            }
+            market
+                .resolve_component(catalog, id, &self.space_id, require_verified, now_ms)
+                .map_err(AssemblyError::Invalid)?;
         }
         Ok(manifest)
     }

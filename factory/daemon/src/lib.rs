@@ -1649,14 +1649,6 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// 组装错误到控制面错误码的映射：构件资产不存在是 ESRCH，其余是 EINVAL
-fn assembly_err(err: AssemblyError) -> FactoryResponse {
-    match err {
-        AssemblyError::NotFound(msg) => FactoryResponse::Err { code: abi::ESRCH, message: msg },
-        AssemblyError::Invalid(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
-    }
-}
-
 /// 06.3 变更类型的审计/展示标签
 fn change_kind_label(kind: &ChangeKind) -> &'static str {
     match kind {
@@ -5417,6 +5409,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 (record.organization == organization && !record.space_id.is_empty())
                     .then(|| record.space_id.clone())
             }
+            "market-assembly-consume" => {
+                // 形如 market-assembly-consume:<消费空间>:<app_id>：空间须真实存在（fail-closed）
+                let (space_id, app_id) = id.split_once(':')?;
+                if space_id.is_empty() || app_id.is_empty() || self.spaces.get(space_id).is_none() {
+                    return None;
+                }
+                Some(space_id.to_string())
+            }
             // 查询面（摘要 / 类别 / 清单 / 使用记录 / 受影响清单）在处理器里按 list_scope 过滤：
             // 解析不出空间的审计目标一律 fail-closed
             "market-digest" | "market-category" | "market-listing" | "market-usage"
@@ -6788,25 +6788,82 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
             }
             FactoryRequest::AssemblyBuildDeployment { plan, require_verified } => {
-                // 10.1：市场感知校验（非可执行类别 / 已撤回版本 / 跨空间无有效授权逐项点名）
+                // 10.1：市场感知校验（非可执行类别 / 已撤回版本 / 版本串错配 / 跨空间无有效授权
+                // 逐项点名；fail-closed）。只产清单，不落使用记录。
+                let target = format!("deploy:{}", plan.app_id);
                 match plan.build_deployment_in_market(&self.assets, &self.market, require_verified, now_ms())
                 {
                     Ok(manifest) => FactoryResponse::Deployment(manifest),
-                    Err(err) => assembly_err(err),
+                    Err(err) => self.assembly_reject_with_audit(actor, role, target, err),
                 }
             }
             FactoryRequest::AssemblyExecute { plan } => {
-                // 先校验蓝图（不碰磁盘）：非法或未晋升是 EINVAL，构件资产不存在是 ESRCH
-                if let Err(err) =
-                    plan.build_deployment_in_market(&self.assets, &self.market, true, now_ms())
-                {
-                    return assembly_err(err);
+                // 10.1：组装面 fail-closed（市场闸门只有 `MarketStore::resolve_component` 一处实现），
+                // 拒绝路径落 allowed:false 审计；成功路径先落使用记录（WAL-first）再落盘——
+                // 宁可多记一次「已按有效授权锁定该版本+摘要」，也不漏记（撤回 / 过期后的受影响清单）。
+                let target = format!("deploy:{}", plan.app_id);
+                let at_ms = now_ms();
+                // 先校验蓝图本身（不碰磁盘）：非法或未晋升是 EINVAL，构件资产不存在是 ESRCH；
+                // 空间不存在沿用既有顺序（ESRCH）——市场闸门在空间存在之后判定。
+                if let Err(err) = plan.build_deployment(&self.assets, true) {
+                    return self.assembly_reject_with_audit(actor, role, target, err);
                 }
                 if self.spaces.get(&plan.space_id).is_none() {
-                    return FactoryResponse::Err {
-                        code: abi::ESRCH,
-                        message: format!("空间不存在: {}", plan.space_id),
-                    };
+                    return self.assembly_reject_with_audit(
+                        actor,
+                        role,
+                        target,
+                        AssemblyError::NotFound(format!("空间不存在: {}", plan.space_id)),
+                    );
+                }
+                if let Err(err) =
+                    plan.build_deployment_in_market(&self.assets, &self.market, true, at_ms)
+                {
+                    return self.assembly_reject_with_audit(actor, role, target, err);
+                }
+                let usages = match self.market.assembly_consumption(
+                    &self.assets,
+                    &plan.space_id,
+                    &plan.app_id,
+                    &plan.component_asset_ids,
+                    actor,
+                    at_ms,
+                ) {
+                    Ok(usages) => usages,
+                    Err(msg) => {
+                        return self.assembly_reject_with_audit(actor, role, target, AssemblyError::Invalid(msg))
+                    }
+                };
+                let usage_target = format!("market-assembly-consume:{}:{}", plan.space_id, plan.app_id);
+                if let Err(resp) = self.market_commit(
+                    &FactoryWalOp::MarketAssemblyConsume { usages: usages.clone() },
+                    Action::ApproveOpsGate,
+                    usage_target.clone(),
+                    AUDIT_LABEL_MARKET_CONSUMPTION,
+                    "组装使用记录",
+                    actor,
+                    role,
+                ) {
+                    return resp;
+                }
+                if let Err(msg) = self.market.append_usages(usages.clone()) {
+                    return self.market_in_memory_failed(msg);
+                }
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: Action::ApproveOpsGate,
+                    target: usage_target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_MARKET_CONSUMPTION}: 组装使用记录（10.1 / 1.20）：{actor} 为空间 {} 的组装 {} 锁定 {} 个构件的版本与摘要（使用记录 {:?}）",
+                        plan.space_id,
+                        plan.app_id,
+                        usages.len(),
+                        usages.iter().map(|u| u.usage_id.as_str()).collect::<Vec<_>>()
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
                 }
                 let dist_root = match self.ensure_space_dir(&plan.space_id) {
                     Ok(dir) => dir.join("dist"),
@@ -6820,9 +6877,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         };
                     }
                 }
-                match assemble_in_market(&plan, &self.assets, &self.market, now_ms(), &self.shared_root, &dist_root) {
+                match assemble_in_market(&plan, &self.assets, &self.market, at_ms, &self.shared_root, &dist_root) {
                     Ok(res) => FactoryResponse::Assembled(res),
-                    Err(err) => assembly_err(err),
+                    Err(err) => self.assembly_reject_with_audit(actor, role, target, err),
                 }
             }
             // —— 08.1 设计工作台 ——
@@ -13887,6 +13944,32 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         FactoryResponse::Err { code: abi::EINVAL, message: reason }
     }
 
+    /// 10.1 组装面拒绝：落 `allowed:false` 审计后按既有错误码返回（构件资产 / 空间不存在是
+    /// ESRCH，其余是 EINVAL）；审计写失败沿用 if-let-Err 停机语义。
+    fn assembly_reject_with_audit(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        target: String,
+        err: AssemblyError,
+    ) -> FactoryResponse {
+        let (code, message) = match err {
+            AssemblyError::NotFound(msg) => (abi::ESRCH, msg),
+            AssemblyError::Invalid(msg) => (abi::EINVAL, msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveOpsGate,
+            target,
+            allowed: false,
+            reason: message.clone(),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Err { code, message }
+    }
+
     /// 09.2 带空间的 provenance 变体的组织↔空间一致性校验（数据一致性，不是权限
     /// 问题，Admin 也不放过；与 06.x 先例同口径）：请求组织必须等于空间所属组织，
     /// 否则改写组织标签即可把证据落到别的组织名下或绕过按组织记的签发者撤销。
@@ -15362,7 +15445,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         ) {
             return resp;
         }
-        match self.market.supplement_legacy(&self.builds, record) {
+        match self.market.supplement_legacy(&self.builds, &self.assets, record) {
             Ok(stored) => {
                 if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: actor.into(),
@@ -15515,6 +15598,42 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
         };
         let at_ms = now_ms();
+        // M-2 兜底：被授权空间必须真实存在，且属于授权组织（core 判定不出被授权空间的组织，
+        // 属主把外组织空间列为被授权方会让同一次复用「组装放行 / 消费锁定被拒」）。
+        for grantee in &grantee_spaces {
+            if self.spaces.get(grantee).is_none() {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("授权 {grant_id} 的被授权空间 {grantee} 不存在——被授权空间须为真实空间"),
+                );
+            }
+            match self.memberships.organization_of(&self.spaces, grantee) {
+                Err(e) => {
+                    return self.reject_with_audit(
+                        actor,
+                        role,
+                        ACTION,
+                        target,
+                        format!("成员关系表与空间目录漂移: {e}"),
+                    )
+                }
+                Ok(Some(space_org)) if space_org != organization => {
+                    return self.reject_with_audit(
+                        actor,
+                        role,
+                        ACTION,
+                        target,
+                        format!(
+                            "授权 {grant_id} 的被授权空间 {grantee} 属于组织 {space_org}，与授权组织 {organization} 不一致——跨组织复用一律拒绝"
+                        ),
+                    )
+                }
+                Ok(_) => {}
+            }
+        }
         let record = GrantRecord {
             grant_id: grant_id.into(),
             organization: organization.into(),
@@ -15863,6 +15982,37 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 format!("资产不存在: {id}"),
             );
         }
+        // M-9：补录绑定了属主空间，晋升路径必须按同一范围校验它——非 Admin 成员层
+        // + 全员（Admin 不豁免）组织↔空间一致性；拒绝路径落 allowed:false 审计。
+        if let Some(supplement) = self.market.legacy_supplements.get(id).cloned() {
+            if role != ActorRole::Admin {
+                if let Err((code, message)) =
+                    self.scope_check_space(actor, &supplement.space_id, now_secs())
+                {
+                    if let Err(e) = self.record_audit(GovernanceAudit {
+                        actor: actor.into(),
+                        actor_role: Some(role),
+                        action: ACTION,
+                        target: target.clone(),
+                        allowed: false,
+                        reason: message.clone(),
+                    }) {
+                        return FactoryResponse::Err { code: abi::EIO, message: e };
+                    }
+                    return FactoryResponse::Err { code, message };
+                }
+            }
+            if let Some(denied) = self.provenance_scope_denial(
+                &supplement.organization,
+                &supplement.space_id,
+                ACTION,
+                target.clone(),
+                actor,
+                role,
+            ) {
+                return denied;
+            }
+        }
         let at_ms = now_ms();
         let op = FactoryWalOp::AssetPromote { id: id.into(), by: actor.into(), at_ms };
         if let Err(resp) = self.market_commit(
@@ -15955,7 +16105,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     ),
                 );
             }
-            usages.retain(|u| visible.contains(&u.consumer_space_id));
+            // M-5：与授权查询 / 受影响清单同口径——属主空间成员可见即给全量使用记录，
+            // 仅在非属主可见时按可见域裁剪（1.20 追溯使用者在三条入口上口径一致）。
+            if !owner_visible {
+                usages.retain(|u| visible.contains(&u.consumer_space_id));
+            }
         }
         let acceptances: Vec<AcceptanceRecord> = self
             .market
@@ -37096,9 +37250,11 @@ role = "end_user"
             && a.reason.contains(AUDIT_LABEL_MARKET_UNSUPPLEMENTED)));
 
         // 补录质量证据的摘要与资产不符：拒绝并点名两个摘要
+        // （夹具：这条资产要有自己的共享目录——与另一条资产记录同目录的是影子资产，补录即拒）
         let bad_asset = AssetRecord {
             id: "comp-legacy-bad".into(),
             name: "旧构件二".into(),
+            rel_path: "components/comp-legacy-bad".into(),
             ..asset.clone()
         };
         let reg = env.svc.handle_uds(root, FactoryRequest::AssetRegister(bad_asset));
@@ -37461,6 +37617,245 @@ role = "end_user"
             market_consume_req("u-digest", "alpha", "proj-a2", "app-a2", "bp-a2", "rel-a2", "comp-a", "1.0.0", digest, Some("g-digest"), true),
         );
         assert!(matches!(used, FactoryResponse::MarketUsage(_)), "{used:?}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 修复轮 1（I-1 / M-6 / M-2）：组装面 fail-closed 端到端——影子资产补录被拒、版本串
+    /// 错配组装被拒（均落 allowed:false 审计）；成功路径 WAL-first 落使用记录并可追溯；
+    /// 授权登记拒绝不存在 / 外组织的被授权空间。
+    #[test]
+    fn market_assembly_is_fail_closed_and_records_usages_end_to_end() {
+        use factory_core::lines::{AssemblyPlan, DeployTarget, LineKind};
+
+        let mut env = governed_env("market-assembly");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        let digest = "art-asm-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "a1");
+        let reports = market_reports("a1");
+
+        // 遗留资产（无空间归属）→ 补录 → 晋升（走同一报告闸门）
+        let asset = AssetRecord {
+            id: "comp-x".into(),
+            kind: AssetKind::Component,
+            name: "旧构件".into(),
+            version: "1.0.0".into(),
+            rel_path: "components/comp-x".into(),
+            source_line: "component".into(),
+            space_id: String::new(),
+            shared_verified: true,
+            tags: vec![],
+        };
+        assert!(matches!(
+            env.svc.handle_uds(root, FactoryRequest::AssetRegister(asset.clone())),
+            FactoryResponse::Asset(_)
+        ));
+        let sup = env.svc.handle_uds(
+            alice,
+            market_legacy_supplement_req("alpha", "proj-a", "comp-x", digest, "bld-a1", &reports),
+        );
+        assert!(matches!(sup, FactoryResponse::MarketLegacySupplement(_)), "{sup:?}");
+        let promoted = env.svc.handle_uds(alice, FactoryRequest::AssetPromote { id: "comp-x".into() });
+        assert!(matches!(&promoted, FactoryResponse::Asset(r) if r.shared_verified), "{promoted:?}");
+
+        // 影子资产（共享目录与 comp-x 相同）：补录被拒并落 allowed:false 审计
+        let shadow = AssetRecord { id: "comp-x-shadow".into(), name: "影子构件".into(), ..asset.clone() };
+        assert!(matches!(
+            env.svc.handle_uds(root, FactoryRequest::AssetRegister(shadow)),
+            FactoryResponse::Asset(_)
+        ));
+        let shadow_sup = env.svc.handle_uds(
+            alice,
+            market_legacy_supplement_req("alpha", "proj-a", "comp-x-shadow", digest, "bld-a1", &reports),
+        );
+        assert!(
+            matches!(&shadow_sup, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("comp-x-shadow")
+                    && message.contains("components/comp-x")),
+            "{shadow_sup:?}"
+        );
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "market-asset-supplement:alpha:comp-x-shadow"));
+        assert!(!env.svc.market.legacy_supplements.contains_key("comp-x-shadow"));
+
+        // 组装成功路径（属主空间自用）：先落使用记录再落盘，可追溯
+        let comp_dir = env.dir.join("shared").join("components").join("comp-x");
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        std::fs::write(comp_dir.join("hook.sh"), "#!/bin/sh\n").unwrap();
+        let plan = AssemblyPlan {
+            app_id: "app-asm".into(),
+            space_id: "proj-a".into(),
+            line: LineKind::Component,
+            component_asset_ids: vec!["comp-x".into()],
+            target: DeployTarget::EdgeArm64,
+        };
+        let assembled = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan: plan.clone() });
+        assert!(matches!(assembled, FactoryResponse::Assembled(_)), "{assembled:?}");
+        let usages: Vec<UsageRecord> = env.svc.market.all_usages().into_iter().cloned().collect();
+        assert_eq!(usages.len(), 1, "组装式复用必须落使用记录");
+        assert_eq!(usages[0].component_id, "comp-x");
+        assert_eq!(usages[0].consumer_space_id, "proj-a");
+        assert_eq!(usages[0].consumer_project_id, "app-asm");
+        assert_eq!(usages[0].artifact_digest, digest);
+        assert_eq!(usages[0].grant_id, None);
+        assert!(usages[0].usage_id.starts_with("asm-"));
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| a.allowed && a.target == "market-assembly-consume:proj-a:app-asm"));
+
+        // 版本串错配（探针 P1）：市场登记 comp-x@2.0.0 后，资产版本串 1.0.0 无匹配 → 组装被拒并点名
+        let reg = env.svc.handle_uds(
+            alice,
+            market_register_req("alpha", "proj-a", "comp-x", "2.0.0", ComponentCategory::Business, digest),
+        );
+        assert!(matches!(reg, FactoryResponse::MarketVersion(_)), "{reg:?}");
+        let refused = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan });
+        assert!(
+            matches!(&refused, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("comp-x")
+                    && message.contains("1.0.0") && message.contains("2.0.0")),
+            "{refused:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.target == "deploy:app-asm"));
+        assert_eq!(env.svc.market.all_usages().len(), 1, "被拒的组装不得新增使用记录");
+
+        // 重启后使用记录仍在（WAL 重放只调 append_usages，不重跑闸门）
+        let recovered = restart_governed(&env);
+        assert_eq!(recovered.market.all_usages().len(), 1);
+
+        // M-2 兜底：被授权空间不存在 / 属于外组织 → 授权登记被拒并点名
+        let ghost = env.svc.handle_uds(
+            alice,
+            market_grant_req("g-ghost-space", "alpha", "proj-a", &["no-such-space"], Some(("comp-x", "2.0.0")), None, now_ms() + 3_600_000),
+        );
+        assert!(
+            matches!(&ghost, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("no-such-space")),
+            "{ghost:?}"
+        );
+        let foreign = env.svc.handle_uds(
+            alice,
+            market_grant_req("g-foreign", "alpha", "proj-a", &["proj-b"], Some(("comp-x", "2.0.0")), None, now_ms() + 3_600_000),
+        );
+        assert!(
+            matches!(&foreign, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("proj-b") && message.contains("beta")),
+            "{foreign:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.target == "market-grant:alpha:g-foreign"));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 修复轮 1（M-5 / M-9）：属主空间成员查询版本拿到全量使用记录（与授权查询 / 受影响
+    /// 清单同口径）；无归属旧资产的晋升按补录属主空间做范围校验（非 Admin 成员层 + 全员组织
+    /// 一致性，Admin 不豁免）。
+    #[test]
+    fn market_version_query_gives_owner_members_full_usages_and_promotion_checks_supplement_space() {
+        let mut env = governed_env("market-owner");
+        add_second_alpha_project(&mut env);
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let carol = scoped_caller(1003);
+        let dave = scoped_caller(1004);
+        let root = UdsCaller::root(None);
+        let digest = "art-own-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "o1");
+        let reports = market_reports("o1");
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                market_register_req("alpha", "proj-a", "comp-o", "1.0.0", ComponentCategory::Business, digest),
+            ),
+            FactoryResponse::MarketVersion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, market_supplement_req("comp-o", "1.0.0", "bld-o1", &reports)),
+            FactoryResponse::MarketVersion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::MarketVersionPromote { component_id: "comp-o".into(), version: "1.0.0".into() },
+            ),
+            FactoryResponse::MarketPromotion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                market_grant_req("g-o", "alpha", "proj-a", &["proj-a2"], Some(("comp-o", "1.0.0")), None, now_ms() + 3_600_000),
+            ),
+            FactoryResponse::MarketGrantStatus(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                carol,
+                market_consume_req("u-o", "alpha", "proj-a2", "app-o", "bp-o", "rel-o", "comp-o", "1.0.0", digest, Some("g-o"), true),
+            ),
+            FactoryResponse::MarketUsage(_)
+        ));
+
+        // M-5：属主空间成员（dave：proj-a 成员，不在消费方 proj-a2）查询版本 → 全量使用记录
+        let trace = env.svc.handle_uds(
+            dave,
+            FactoryRequest::MarketVersionQuery { component_id: "comp-o".into(), version: "1.0.0".into() },
+        );
+        let FactoryResponse::MarketVersionTrace(t) = trace else { panic!("{trace:?}") };
+        assert_eq!(t.usages.len(), 1, "属主空间成员应拿到全量使用记录（1.20 追溯使用者）");
+        // 既非属主也非消费方：仍被成员拦截
+        let crossed = env.svc.handle_uds(
+            bob,
+            FactoryRequest::MarketVersionQuery { component_id: "comp-o".into(), version: "1.0.0".into() },
+        );
+        assert!(matches!(&crossed, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{crossed:?}");
+
+        // M-9：无归属旧资产的晋升按补录属主空间做范围校验
+        let asset = AssetRecord {
+            id: "comp-leg".into(),
+            kind: AssetKind::Component,
+            name: "旧构件".into(),
+            version: "1.0.0".into(),
+            rel_path: "components/comp-leg".into(),
+            source_line: "component".into(),
+            space_id: String::new(),
+            shared_verified: false,
+            tags: vec![],
+        };
+        assert!(matches!(
+            env.svc.handle_uds(root, FactoryRequest::AssetRegister(asset)),
+            FactoryResponse::Asset(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                market_legacy_supplement_req("alpha", "proj-a", "comp-leg", digest, "bld-o1", &reports),
+            ),
+            FactoryResponse::MarketLegacySupplement(_)
+        ));
+        // beta 的 bob 与补录空间无关：晋升被成员层拦截并落 allowed:false 审计
+        let denied = env.svc.handle_uds(bob, FactoryRequest::AssetPromote { id: "comp-leg".into() });
+        assert!(
+            matches!(&denied, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{denied:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.target == "asset:comp-leg"));
+        assert!(!env.svc.assets.assets["comp-leg"].shared_verified);
+
+        // Admin 不豁免组织一致性：补录（组织, 空间）不自洽时 root 晋升也被拒
+        env.svc.market.legacy_supplements.get_mut("comp-leg").unwrap().organization = "beta".into();
+        let admin_denied = env.svc.handle_uds(root, FactoryRequest::AssetPromote { id: "comp-leg".into() });
+        assert!(
+            matches!(&admin_denied, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不一致")),
+            "{admin_denied:?}"
+        );
+        assert!(!env.svc.assets.assets["comp-leg"].shared_verified);
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }
