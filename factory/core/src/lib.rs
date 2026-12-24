@@ -16,6 +16,7 @@ pub mod audit;
 pub mod baseline;
 pub mod budget;
 pub mod change;
+pub mod clause_check;
 pub mod compliance;
 pub mod countersign;
 pub mod dsl;
