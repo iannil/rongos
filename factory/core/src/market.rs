@@ -20,7 +20,7 @@
 //! 边界：不做真实市场 UI / 存储 / 许可证全文 / 外部授权系统对接——均为记录面与闸门口径；
 //! 不改既有 05–09 语义（`assets.rs` / `dsl.rs` / `lines.rs` / `assembler.rs` 只做加性扩展）。
 
-use crate::assets::{AssetCatalog, AssetKind};
+use crate::assets::{AssetCatalog, AssetKind, AssetRecord};
 use crate::build::BuildStore;
 use crate::design::DesignStore;
 use crate::dsl::{is_valid_interface, ComponentDsl, DslInterfaces};
@@ -376,23 +376,41 @@ pub(crate) struct GrantSubject<'a> {
     pub digest_only: bool,
 }
 
-/// 组装使用记录的确定性 ID：`asm-` + SHA-256(app_id \0 component_id \0 version \0
-/// artifact_digest \0 at_ms) 的前 32 位小写 hex（≤48 字节上限）。
+/// 组装使用记录的确定性 ID：`asm-` + SHA-256(app_id \0 consumer_space_id \0 component_id \0
+/// version \0 artifact_digest \0 at_ms) 的前 32 位小写 hex（≤48 字节上限）。
+///
+/// m-4：幂等键含消费方空间——同毫秒、同 app / 构件 / 版本 / 摘要的两个空间各落一条使用记录。
 pub fn assembly_usage_id(
     app_id: &str,
+    consumer_space_id: &str,
     component_id: &str,
     version: &str,
     artifact_digest: &str,
     at_ms: u64,
 ) -> String {
     let mut hasher = Sha256::new();
-    for field in [app_id, component_id, version, artifact_digest] {
+    for field in [app_id, consumer_space_id, component_id, version, artifact_digest] {
         hasher.update(field.as_bytes());
         hasher.update([0u8]);
     }
     hasher.update(at_ms.to_string().as_bytes());
     let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     format!("asm-{}", &hex[..32])
+}
+
+/// 影子资产守卫（补录时点与判定面共用的唯一实现）：该资产的共享目录 `rel_path` 与**另一条**
+/// 资产记录相同（规范化后逐段比较、大小写敏感）时返回冲突记录——否则任一空间都能给别人的
+/// 目录挂上自己的补录摘要。
+fn shadow_conflict<'a>(
+    assets: &'a AssetCatalog,
+    asset_id: &str,
+    asset: &AssetRecord,
+) -> Option<&'a AssetRecord> {
+    let target_path = normalize_rel_path(&asset.rel_path);
+    assets
+        .assets
+        .values()
+        .find(|a| a.id != asset_id && normalize_rel_path(&a.rel_path) == target_path)
 }
 
 /// 共享目录相对路径的规范化（逐段比较、大小写敏感：去掉空段与 `.` 段）。
@@ -760,23 +778,51 @@ pub fn version_key(component_id: &str, version: &str) -> String {
 
 impl MarketStore {
     /// 版本登记：同（构件 ID, 版本）只登记一次；登记态一律草稿，历史追加一条 `registered`。
-    /// 同一构件 ID 的既有版本属于另一组织时拒绝（版本键按组织隔离，不得跨组织抢注）；
-    /// 同一组织内跨空间同 ID 仍允许。
-    pub fn register_version(&mut self, record: ComponentVersion) -> Result<(), String> {
+    ///
+    /// I-1′：同一 `component_id` 的所有记录——市场版本、旧资产补录、资产目录里 `space_id` 非空的
+    /// 资产记录——必须同属一个（组织, 空间）；谁先登记谁定属主，后来的记录必须与之一致，否则拒绝
+    /// 并点名冲突记录的（组织, 空间, 摘要）。因此同一组织内跨空间同 ID 同样拒绝（M-8 的收紧）。
+    pub fn register_version(
+        &mut self,
+        assets: &AssetCatalog,
+        record: ComponentVersion,
+    ) -> Result<(), String> {
         record.validate()?;
-        if let Some(existing) = self
-            .versions
-            .values()
-            .find(|v| v.component_id == record.component_id && v.organization != record.organization)
-        {
+        let who = format!("构件 ID {}", record.component_id);
+        if let Some(existing) = self.versions.values().find(|v| {
+            v.component_id == record.component_id
+                && (v.organization != record.organization || v.space_id != record.space_id)
+        }) {
             return Err(format!(
-                "构件 ID {} 已被组织 {} 的版本 {}@{} 占用，组织 {} 不得跨组织登记（同一构件 ID 不得跨组织抢注）",
-                record.component_id,
-                existing.organization,
+                "{who} 的属主已被既有版本 {}@{}（组织 {}，空间 {}，摘要 {}）占用——同一构件 ID 的全部记录必须同属一个（组织, 空间），组织 {} 空间 {} 不得登记",
                 existing.component_id,
                 existing.version,
-                record.organization
+                existing.organization,
+                existing.space_id,
+                existing.artifact_digest,
+                record.organization,
+                record.space_id
             ));
+        }
+        if let Some(supplement) = self.legacy_supplements.get(&record.component_id) {
+            if supplement.organization != record.organization || supplement.space_id != record.space_id {
+                return Err(format!(
+                    "{who} 已有旧资产补录（组织 {}，空间 {}，摘要 {}）——同一构件 ID 的全部记录必须同属一个（组织, 空间），组织 {} 空间 {} 不得登记市场版本",
+                    supplement.organization,
+                    supplement.space_id,
+                    supplement.artifact_digest,
+                    record.organization,
+                    record.space_id
+                ));
+            }
+        }
+        if let Some(asset) = assets.assets.get(&record.component_id) {
+            if !asset.space_id.is_empty() && asset.space_id != record.space_id {
+                return Err(format!(
+                    "{who} 的资产记录归属空间 {}，与新版本的属主空间 {} 不一致——同一构件 ID 的全部记录必须同属一个（组织, 空间）",
+                    asset.space_id, record.space_id
+                ));
+            }
         }
         let key = version_key(&record.component_id, &record.version);
         if self.versions.contains_key(&key) {
@@ -853,6 +899,8 @@ impl MarketStore {
     /// 大小写敏感）时拒绝补录——否则任一空间都能给别人的目录挂上自己的补录摘要。
     /// 覆盖守卫：已存在补录时拒绝再次补录（点名既有组织 / 空间 / 摘要）；三项内容逐字段相同的
     /// 重放视为幂等，返回既有记录（已晋升资产所依据的补录不得被改写）。
+    /// I-1′：属主绑定——该 ID 已有市场版本时补录的（组织, 空间）须与之一致；资产记录 `space_id`
+    /// 非空时须等于补录属主空间（提前到补录时点，不等到晋升）。
     pub fn supplement_legacy(
         &mut self,
         builds: &BuildStore,
@@ -870,15 +918,31 @@ impl MarketStore {
         let Some(asset) = assets.assets.get(&record.asset_id) else {
             return Err(format!("旧资产不存在: {}", record.asset_id));
         };
-        let target_path = normalize_rel_path(&asset.rel_path);
-        if let Some(other) = assets
-            .assets
-            .values()
-            .find(|a| a.id != record.asset_id && normalize_rel_path(&a.rel_path) == target_path)
-        {
+        if let Some(other) = shadow_conflict(assets, &record.asset_id, asset) {
             return Err(format!(
                 "{who} 的共享目录 {} 与另一条资产记录 {} 相同——影子资产不得补录（补录摘要须与资产内容绑定，属专项规格）",
                 asset.rel_path, other.id
+            ));
+        }
+        if !asset.space_id.is_empty() && asset.space_id != record.space_id {
+            return Err(format!(
+                "{who} 归属空间 {} 与补录属主空间 {} 不一致——同一构件 ID 的全部记录必须同属一个（组织, 空间）",
+                asset.space_id, record.space_id
+            ));
+        }
+        if let Some(version) = self.versions.values().find(|v| {
+            v.component_id == record.asset_id
+                && (v.organization != record.organization || v.space_id != record.space_id)
+        }) {
+            return Err(format!(
+                "{who} 已有市场版本 {}@{}（组织 {}，空间 {}，摘要 {}）——同一构件 ID 的全部记录必须同属一个（组织, 空间），组织 {} 空间 {} 不得补录",
+                version.component_id,
+                version.version,
+                version.organization,
+                version.space_id,
+                version.artifact_digest,
+                record.organization,
+                record.space_id
             ));
         }
         if let Some(existing) = self.legacy_supplements.get(&record.asset_id) {
@@ -911,7 +975,12 @@ impl MarketStore {
 
     /// 一键封装（4.06）：把既有项目封装为构件版本——来源项目 / 空间、提交、摘要与构件声明
     /// 全部显式输入；可执行类别须带通过校验的构件声明，数据集 / 解决方案不得携带行为声明。
-    pub fn encapsulate(&mut self, input: EncapsulationInput) -> Result<EncapsulationOutcome, String> {
+    /// 登记走 `register_version` 同一路径（含 I-1′ 的属主绑定）。
+    pub fn encapsulate(
+        &mut self,
+        assets: &AssetCatalog,
+        input: EncapsulationInput,
+    ) -> Result<EncapsulationOutcome, String> {
         check_id("封装所属组织", &input.organization, MAX_MARKET_SCOPE_BYTES)?;
         check_id("封装属主空间", &input.space_id, MAX_MARKET_SCOPE_BYTES)?;
         check_id("封装构件 ID", &input.component_id, MAX_MARKET_ID_BYTES)?;
@@ -982,7 +1051,7 @@ impl MarketStore {
             at_ms: input.at_ms,
             history: Vec::new(),
         };
-        self.register_version(record)?;
+        self.register_version(assets, record)?;
         let encapsulation = EncapsulationRecord {
             component_id: input.component_id.clone(),
             version: input.version.clone(),
@@ -1005,7 +1074,8 @@ impl MarketStore {
     }
 
     /// 授权登记：目标（构件 ID+版本 或 摘要）必须存在、属同一组织、未撤回；签发空间必须是
-    /// 目标版本的属主空间；登记时已过期的授权拒绝。
+    /// 目标版本的属主空间；登记时已过期的授权拒绝。摘要目标的匹配集含组织内带该摘要的市场版本
+    /// 与旧资产补录（m-3），属主空间须唯一且等于签发空间。
     pub fn register_grant(&mut self, record: GrantRecord) -> Result<(), String> {
         let who = format!("授权 {}", record.grant_id);
         check_id("授权 ID", &record.grant_id, MAX_MARKET_SCOPE_BYTES)?;
@@ -1058,6 +1128,8 @@ impl MarketStore {
             }
             GrantTarget::Digest { artifact_digest } => {
                 check_digest("授权目标摘要", artifact_digest)?;
+                // m-3：匹配集 = 组织内带该摘要的市场版本 ∪ 组织内带该摘要的旧资产补录——
+                // 纯遗留资产的跨空间复用（4.06）由此可显式授权；属主空间仍须唯一且等于签发空间。
                 let matched: Vec<&ComponentVersion> = self
                     .versions
                     .values()
@@ -1065,9 +1137,16 @@ impl MarketStore {
                         v.organization == record.organization && v.artifact_digest == *artifact_digest
                     })
                     .collect();
-                if matched.is_empty() {
+                let matched_supplements: Vec<&LegacySupplement> = self
+                    .legacy_supplements
+                    .values()
+                    .filter(|s| {
+                        s.organization == record.organization && s.artifact_digest == *artifact_digest
+                    })
+                    .collect();
+                if matched.is_empty() && matched_supplements.is_empty() {
                     return Err(format!(
-                        "{who} 的目标摘要 {artifact_digest} 在组织 {} 内没有已登记的构件版本",
+                        "{who} 的目标摘要 {artifact_digest} 在组织 {} 内没有已登记的构件版本，也没有该摘要的旧资产补录",
                         record.organization
                     ));
                 }
@@ -1077,7 +1156,8 @@ impl MarketStore {
                         revoked.component_id, revoked.version
                     ));
                 }
-                let spaces: BTreeSet<&str> = matched.iter().map(|v| v.space_id.as_str()).collect();
+                let mut spaces: BTreeSet<&str> = matched.iter().map(|v| v.space_id.as_str()).collect();
+                spaces.extend(matched_supplements.iter().map(|s| s.space_id.as_str()));
                 if spaces.len() != 1 || !spaces.contains(record.space_id.as_str()) {
                     return Err(format!(
                         "{who} 的目标摘要 {artifact_digest} 命中的属主空间为 {spaces:?}，签发空间 {} 无法唯一确定",
@@ -1218,6 +1298,34 @@ impl MarketStore {
         };
         let versions = self.versions_of(asset_id);
         if !versions.is_empty() {
+            // I-1′ 纵深防御（覆盖登记闸门上线前写入的不一致数据）：版本分支不得绕过补录与
+            // 资产记录自身的属主绑定——否则为已补录旧资产 ID 登记版本即可整体绕过补录的
+            // 跨空间授权闸门，并把属主空间锁在自己资产之外；m-1 同源。
+            if let Some(supplement) = self.legacy_supplements.get(asset_id) {
+                if let Some(conflict) = versions
+                    .iter()
+                    .find(|v| v.organization != supplement.organization || v.space_id != supplement.space_id)
+                {
+                    return Err(format!(
+                        "构件 {asset_id} 的市场版本 {}@{}（组织 {}，空间 {}）与旧资产补录（组织 {}，空间 {}，摘要 {}）属主不一致——同一构件 ID 的全部记录必须同属一个（组织, 空间）",
+                        conflict.component_id,
+                        conflict.version,
+                        conflict.organization,
+                        conflict.space_id,
+                        supplement.organization,
+                        supplement.space_id,
+                        supplement.artifact_digest
+                    ));
+                }
+            }
+            if !asset.space_id.is_empty() {
+                if let Some(conflict) = versions.iter().find(|v| v.space_id != asset.space_id) {
+                    return Err(format!(
+                        "构件 {asset_id} 的资产记录归属空间 {}，与市场版本 {}@{} 的属主空间 {} 不一致——同一构件 ID 的全部记录必须同属一个（组织, 空间）",
+                        asset.space_id, conflict.component_id, conflict.version, conflict.space_id
+                    ));
+                }
+            }
             let Some(version) = versions.iter().find(|v| v.version == asset.version) else {
                 let registered: Vec<&str> = versions.iter().map(|v| v.version.as_str()).collect();
                 return Err(format!(
@@ -1272,6 +1380,13 @@ impl MarketStore {
                 "{AUDIT_LABEL_MARKET_UNSUPPLEMENTED}: 旧资产 {asset_id} 未补录，缺质量、许可证、来源——须先补质量、许可证和来源后才允许组装"
             ));
         };
+        // m-2：影子资产守卫扩到判定面（补录时点检查之外，事后登记的同目录资产记录同样拦住）。
+        if let Some(other) = shadow_conflict(assets, asset_id, asset) {
+            return Err(format!(
+                "旧资产 {asset_id} 的共享目录 {} 与另一条资产记录 {} 相同——影子资产不得进入组装（补录摘要须与资产内容绑定，属专项规格）",
+                asset.rel_path, other.id
+            ));
+        }
         if !asset.space_id.is_empty() && asset.space_id != supplement.space_id {
             return Err(format!(
                 "旧资产 {asset_id} 归属空间 {} 与补录属主空间 {} 不一致",
@@ -1308,8 +1423,8 @@ impl MarketStore {
 
     /// M-6：组装式复用的使用记录（**纯校验、不写**）。逐构件调 `resolve_component`
     /// （`require_verified = true`），产出使用记录（可执行、蓝图 / 发布为空、授权为判定选中的那条）。
-    /// 与 `build_deployment` 同口径的组装面前置（构件类别 / 已验证 / 重复引用 / 资产存在）也在这里
-    /// fail-closed 地兜一遍，使本方法单独使用时也不漏判。
+    /// 蓝图前置（构件类别 / 已验证 / 重复引用 / 资产存在）与 `AssemblyPlan::build_deployment`
+    /// 共用同一实现（m-7），使本方法单独使用时也不漏判。
     pub fn assembly_consumption(
         &self,
         assets: &AssetCatalog,
@@ -1322,30 +1437,15 @@ impl MarketStore {
         check_id("组装消费方空间", consumer_space_id, MAX_MARKET_SCOPE_BYTES)?;
         check_id("组装消费方项目", consumer_project_id, MAX_MARKET_SCOPE_BYTES)?;
         check_text("组装锁定人", by, MAX_MARKET_TEXT_BYTES)?;
-        if component_asset_ids.is_empty() {
-            return Err("组装蓝图至少需要引用一个构件资产".into());
-        }
-        let mut seen = BTreeSet::new();
+        crate::lines::AssemblyPlan::precheck_components(assets, component_asset_ids, true)
+            .map_err(|e| e.to_string())?;
         let mut usages = Vec::with_capacity(component_asset_ids.len());
         for id in component_asset_ids {
-            if !seen.insert(id.as_str()) {
-                return Err(format!("构件资产重复引用: {id}"));
-            }
-            let Some(asset) = assets.assets.get(id) else {
-                return Err(format!("构件资产不存在: {id}"));
-            };
-            if asset.kind != AssetKind::Component {
-                return Err(format!("资产 {id} 不是构件，不能用于组装"));
-            }
-            if !asset.shared_verified {
-                return Err(format!(
-                    "构件资产 {id} 尚未通过总厂「组件集成及共享」验证，禁止用于正式组装发布"
-                ));
-            }
             let resolved = self.resolve_component(assets, id, consumer_space_id, true, at_ms)?;
             usages.push(UsageRecord {
                 usage_id: assembly_usage_id(
                     consumer_project_id,
+                    consumer_space_id,
                     &resolved.component_id,
                     &resolved.version,
                     &resolved.artifact_digest,
@@ -1578,8 +1678,9 @@ impl MarketStore {
                 missing.join("、")
             ));
         }
-        // M-7：依赖携带的授权 ID 必须解析——存在、与该版本同组织、覆盖该依赖（版本目标须
-        // 构件 ID+版本匹配；摘要目标须依赖版本已登记且摘要匹配）、在晋升时刻未过期。
+        // M-7 / m-6：依赖携带的授权 ID 必须解析——授权须存在；依赖版本须已登记、未撤回、与晋升
+        // 版本同组织；授权须适用（复用 `grant_matches`：组织一致、签发空间 = 依赖版本的属主空间、
+        // 被授权空间含晋升版本所在空间、目标覆盖该依赖）；在晋升时刻未过期。不符即拒并点名依赖与授权 ID。
         for dependency in &record.dependencies {
             let Some(grant_id) = dependency.grant_id.as_deref() else {
                 continue;
@@ -1590,33 +1691,34 @@ impl MarketStore {
                     "构件 {key} 的依赖 {dep_key} 引用的授权 {grant_id} 不存在——依赖授权须可解析"
                 ));
             };
-            if grant.organization != record.organization {
+            let Some(dep_version) = self.versions.get(&dep_key) else {
                 return Err(format!(
-                    "构件 {key} 的依赖 {dep_key} 引用的授权 {grant_id} 不属于组织 {}（实际 {}）",
-                    record.organization, grant.organization
+                    "构件 {key} 的依赖 {dep_key} 引用的授权 {grant_id} 无法解析：依赖版本未登记"
+                ));
+            };
+            if dep_version.status == VersionStatus::Revoked {
+                return Err(format!(
+                    "{AUDIT_LABEL_MARKET_REVOKED}: 构件 {key} 的依赖 {dep_key}（引用的授权 {grant_id}）已撤回，不得作为受控版本的依赖"
                 ));
             }
-            match &grant.target {
-                GrantTarget::Version { component_id, version } => {
-                    if *component_id != dependency.component_id || *version != dependency.version {
-                        return Err(format!(
-                            "构件 {key} 的依赖 {dep_key} 引用的授权 {grant_id} 目标为 {component_id}@{version}，不覆盖该依赖"
-                        ));
-                    }
-                }
-                GrantTarget::Digest { artifact_digest } => {
-                    let Some(dep_version) = self.versions.get(&dep_key) else {
-                        return Err(format!(
-                            "构件 {key} 的依赖 {dep_key} 引用的摘要目标授权 {grant_id} 无法解析：依赖版本未登记"
-                        ));
-                    };
-                    if dep_version.artifact_digest != *artifact_digest {
-                        return Err(format!(
-                            "构件 {key} 的依赖 {dep_key} 引用的摘要目标授权 {grant_id} 目标摘要 {artifact_digest} 与依赖版本登记摘要 {} 不一致",
-                            dep_version.artifact_digest
-                        ));
-                    }
-                }
+            if dep_version.organization != record.organization {
+                return Err(format!(
+                    "构件 {key} 的依赖 {dep_key}（引用的授权 {grant_id}）属于组织 {}，与晋升版本所属组织 {} 不一致",
+                    dep_version.organization, record.organization
+                ));
+            }
+            let subject = GrantSubject {
+                organization: &dep_version.organization,
+                owner_space_id: &dep_version.space_id,
+                component_id: &dep_version.component_id,
+                version: &dep_version.version,
+                artifact_digest: &dep_version.artifact_digest,
+                digest_only: false,
+            };
+            if let Err(reason) = Self::grant_matches(grant, &subject, &record.space_id) {
+                return Err(format!(
+                    "构件 {key} 的依赖 {dep_key} 引用的授权 {grant_id} 不适用: {reason}"
+                ));
             }
             if at_ms > grant.valid_until_ms {
                 return Err(format!(
@@ -1703,6 +1805,13 @@ impl MarketStore {
                 "{AUDIT_LABEL_MARKET_UNSUPPLEMENTED}: 旧资产 {asset_id} 未补录，缺质量、许可证、来源——须先补质量、许可证和来源后才允许晋升"
             ));
         };
+        // m-2：影子资产守卫扩到判定面——补录之后才登记的同目录资产记录同样拦住晋升。
+        if let Some(other) = shadow_conflict(assets, asset_id, &asset) {
+            return Err(format!(
+                "旧资产 {asset_id} 的共享目录 {} 与另一条资产记录 {} 相同——影子资产不得晋升（补录摘要须与资产内容绑定，属专项规格）",
+                asset.rel_path, other.id
+            ));
+        }
         if !asset.space_id.is_empty() && asset.space_id != supplement.space_id {
             return Err(format!(
                 "旧资产 {asset_id} 归属空间 {} 与补录属主空间 {} 不一致",
@@ -2420,7 +2529,7 @@ mod tests {
 
     /// 登记 → 补录 → 晋升为受控的市场版本。
     fn controlled_version(fx: &Fixture, market: &mut MarketStore, id: &str, ver: &str, digest: &str) {
-        market.register_version(version(id, ver, ComponentCategory::Business, digest)).unwrap();
+        market.register_version(&AssetCatalog::default(), version(id, ver, ComponentCategory::Business, digest)).unwrap();
         market
             .supplement_version(&fx.builds, id, ver, license(), source(), quality_of("bld-1"), "alice", 6_000)
             .unwrap();
@@ -2434,9 +2543,9 @@ mod tests {
     #[test]
     fn versions_coexist_and_query_by_id_version_digest_and_category() {
         let mut market = MarketStore::default();
-        market.register_version(version("biz-sensor", "1.0.0", ComponentCategory::Business, D)).unwrap();
-        market.register_version(version("biz-sensor", "2.0.0", ComponentCategory::Business, D2)).unwrap();
-        market.register_version(version("algo-det", "1.0.0", ComponentCategory::Algorithm, D)).unwrap();
+        market.register_version(&AssetCatalog::default(), version("biz-sensor", "1.0.0", ComponentCategory::Business, D)).unwrap();
+        market.register_version(&AssetCatalog::default(), version("biz-sensor", "2.0.0", ComponentCategory::Business, D2)).unwrap();
+        market.register_version(&AssetCatalog::default(), version("algo-det", "1.0.0", ComponentCategory::Algorithm, D)).unwrap();
 
         // 同 ID 多版本并存
         let all = market.versions_of("biz-sensor");
@@ -2453,7 +2562,7 @@ mod tests {
         assert_eq!(market.versions_by_category(ComponentCategory::Business).len(), 2);
 
         // 同（ID, 版本）重复登记被拒；被拒的记录不入库
-        let dup = market.register_version(version("biz-sensor", "1.0.0", ComponentCategory::Business, D));
+        let dup = market.register_version(&AssetCatalog::default(), version("biz-sensor", "1.0.0", ComponentCategory::Business, D));
         assert!(dup.is_err(), "同 ID 同版本必须被拒");
         assert_eq!(market.versions.len(), 3);
 
@@ -2471,7 +2580,7 @@ mod tests {
         let mut bad_interface = |iface: &str| {
             let mut v = version("biz-a", "1.0.0", ComponentCategory::Business, D);
             v.interfaces.provides = vec![iface.into()];
-            market.register_version(v)
+            market.register_version(&AssetCatalog::default(), v)
         };
         assert!(bad_interface("sensor.read").is_err(), "接口须为 name@major");
         assert!(bad_interface("sensor read@1").is_err());
@@ -2480,19 +2589,19 @@ mod tests {
 
         let mut bad_path = version("biz-a", "1.0.0", ComponentCategory::Business, D);
         bad_path.entrypoint = Some("../evil.sh".into());
-        assert!(market.register_version(bad_path).is_err());
+        assert!(market.register_version(&AssetCatalog::default(), bad_path).is_err());
 
         let mut bad_input = version("biz-a", "1.0.0", ComponentCategory::Business, D);
         bad_input.inputs = vec!["raw".into()];
-        assert!(market.register_version(bad_input).is_err());
+        assert!(market.register_version(&AssetCatalog::default(), bad_input).is_err());
 
         let mut bad_digest = version("biz-a", "1.0.0", ComponentCategory::Business, D);
         bad_digest.artifact_digest = String::new();
-        assert!(market.register_version(bad_digest).is_err());
+        assert!(market.register_version(&AssetCatalog::default(), bad_digest).is_err());
 
         let mut self_promoted = version("biz-a", "1.0.0", ComponentCategory::Business, D);
         self_promoted.status = VersionStatus::Controlled;
-        assert!(market.register_version(self_promoted).is_err(), "登记不得自封受控");
+        assert!(market.register_version(&AssetCatalog::default(), self_promoted).is_err(), "登记不得自封受控");
 
         // 数据集依赖须带授权 ID；可执行类别须有行为入口
         let mut dep = version("biz-a", "1.0.0", ComponentCategory::Business, D);
@@ -2502,13 +2611,13 @@ mod tests {
             version: "1.0.0".into(),
             grant_id: None,
         }];
-        assert!(market.register_version(dep.clone()).is_err(), "数据集依赖缺授权 ID 必须被拒");
+        assert!(market.register_version(&AssetCatalog::default(), dep.clone()).is_err(), "数据集依赖缺授权 ID 必须被拒");
         dep.dependencies[0].grant_id = Some("g-ds".into());
-        market.register_version(dep).unwrap();
+        market.register_version(&AssetCatalog::default(), dep).unwrap();
 
         let mut no_entry = version("biz-b", "1.0.0", ComponentCategory::Business, D);
         no_entry.entrypoint = None;
-        assert!(market.register_version(no_entry).is_err(), "可执行类别缺行为入口必须被拒");
+        assert!(market.register_version(&AssetCatalog::default(), no_entry).is_err(), "可执行类别缺行为入口必须被拒");
     }
 
     #[test]
@@ -2522,7 +2631,7 @@ mod tests {
                 version: "1.0.0".into(),
                 grant_id: if category == ComponentCategory::Dataset { Some("g-ds".into()) } else { None },
             }];
-            market.register_version(v).unwrap();
+            market.register_version(&AssetCatalog::default(), v).unwrap();
         }
         // 六类各自可查
         for (idx, category) in ComponentCategory::ALL.into_iter().enumerate() {
@@ -2539,7 +2648,7 @@ mod tests {
         for category in [ComponentCategory::Dataset, ComponentCategory::Solution] {
             let mut with_entry = version("ds-x", "1.0.0", category, D);
             with_entry.entrypoint = Some("hook.sh".into());
-            let err = market.register_version(with_entry).unwrap_err();
+            let err = market.register_version(&AssetCatalog::default(), with_entry).unwrap_err();
             assert!(err.starts_with(AUDIT_LABEL_MARKET_NON_EXECUTABLE), "{err}");
             assert!(err.contains("ds-x"), "{err}");
         }
@@ -2618,7 +2727,7 @@ mod tests {
     fn promotion_gate_requires_reports_and_matching_digest_then_allows_cross_space_reuse() {
         let mut fx = fixture();
         let mut market = MarketStore::default();
-        market.register_version(version("biz-sensor", "1.0.0", ComponentCategory::Business, D)).unwrap();
+        market.register_version(&AssetCatalog::default(), version("biz-sensor", "1.0.0", ComponentCategory::Business, D)).unwrap();
 
         // 未补录：晋升被拒
         let err = market
@@ -2645,7 +2754,7 @@ mod tests {
         // 缺报告：补录证据真实（构建已执行、四类报告在），但报告闸门拒绝（missing-report 前缀）
         executed_build(&mut fx.builds, &mut fx.designs, &fx.reqs, "bld-2", D2, 4_100);
         four_passing_runs(&mut fx.builds, "bld-2", &[("case-1", true)], 4_102);
-        market.register_version(version("biz-sensor", "2.0.0", ComponentCategory::Business, D2)).unwrap();
+        market.register_version(&AssetCatalog::default(), version("biz-sensor", "2.0.0", ComponentCategory::Business, D2)).unwrap();
         market
             .supplement_version(&fx.builds, "biz-sensor", "2.0.0", license(), source(), quality_of("bld-2"), "alice", 6_080)
             .unwrap();
@@ -2696,8 +2805,8 @@ mod tests {
     fn unverified_versions_cannot_be_consumed_and_datasets_only_as_data_dependencies() {
         let fx = fixture();
         let mut market = MarketStore::default();
-        market.register_version(version("biz-sensor", "1.0.0", ComponentCategory::Business, D)).unwrap();
-        market.register_version(version("ds-train", "1.0.0", ComponentCategory::Dataset, D)).unwrap();
+        market.register_version(&AssetCatalog::default(), version("biz-sensor", "1.0.0", ComponentCategory::Business, D)).unwrap();
+        market.register_version(&AssetCatalog::default(), version("ds-train", "1.0.0", ComponentCategory::Dataset, D)).unwrap();
         // 数据集版本同样走补录 + 报告闸门成为受控（三类成果都有摘要/授权/验收/使用记录）
         market
             .supplement_version(&fx.builds, "ds-train", "1.0.0", license(), source(), quality_of("bld-1"), "alice", 6_000)
@@ -2899,7 +3008,7 @@ assets = ["integ-mqtt"]
             by: "alice".into(),
             at_ms: 5_000,
         };
-        let outcome = market.encapsulate(input.clone()).unwrap();
+        let outcome = market.encapsulate(&AssetCatalog::default(), input.clone()).unwrap();
         assert_eq!(outcome.version.component_id, "biz-sensor");
         assert_eq!(outcome.version.version, "1.0.0");
         assert_eq!(outcome.version.entrypoint.as_deref(), Some("hook.sh"));
@@ -2908,7 +3017,7 @@ assets = ["integ-mqtt"]
         assert_eq!(market.encapsulations.len(), 1);
 
         // 同一（ID, 版本）不得重复封装
-        assert!(market.encapsulate(input.clone()).is_err());
+        assert!(market.encapsulate(&AssetCatalog::default(), input.clone()).is_err());
 
         // 数据集封装不得携带行为声明
         let dataset = EncapsulationInput {
@@ -2916,7 +3025,7 @@ assets = ["integ-mqtt"]
             declaration: Some(declaration),
             ..input.clone()
         };
-        let err = market.encapsulate(dataset).unwrap_err();
+        let err = market.encapsulate(&AssetCatalog::default(), dataset).unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_MARKET_NON_EXECUTABLE), "{err}");
 
         // 可执行类别缺构件声明：拒绝
@@ -2925,7 +3034,7 @@ assets = ["integ-mqtt"]
             dependencies: Vec::new(),
             ..input
         };
-        assert!(market.encapsulate(missing).is_err());
+        assert!(market.encapsulate(&AssetCatalog::default(), missing).is_err());
     }
 
     #[test]
@@ -2943,7 +3052,7 @@ assets = ["integ-mqtt"]
         market
             .promote_legacy_asset(&mut catalog, &fx.builds, &fx.designs, &fx.reqs, "legacy-verified", "alice", 9_000)
             .unwrap();
-        market.register_version(version("biz-sensor", "1.0.0", ComponentCategory::Business, D)).unwrap();
+        market.register_version(&catalog, version("biz-sensor", "1.0.0", ComponentCategory::Business, D)).unwrap();
         market
             .supplement_version(&fx.builds, "biz-sensor", "1.0.0", license(), source(), quality_of("bld-1"), "alice", 6_000)
             .unwrap();
@@ -2979,7 +3088,7 @@ assets = ["integ-mqtt"]
         };
 
         // 数据集市场版本：不得作为可执行构件进入组装，点名构件
-        market.register_version(version("ds-train", "1.0.0", ComponentCategory::Dataset, D2)).unwrap();
+        market.register_version(&catalog, version("ds-train", "1.0.0", ComponentCategory::Dataset, D2)).unwrap();
         let err = plan(&["ds-train"], SPACE)
             .build_deployment_in_market(&catalog, &market, false, 8_000)
             .unwrap_err();
@@ -2988,8 +3097,8 @@ assets = ["integ-mqtt"]
 
         // 同 ID 多版本并存：数据集版本不拖累业务版本的组装（按资产自身版本匹配判定）
         catalog.register(legacy_asset("multi-comp", "2.0.0")).unwrap();
-        market.register_version(version("multi-comp", "1.0.0", ComponentCategory::Dataset, D2)).unwrap();
-        market.register_version(version("multi-comp", "2.0.0", ComponentCategory::Business, D)).unwrap();
+        market.register_version(&catalog, version("multi-comp", "1.0.0", ComponentCategory::Dataset, D2)).unwrap();
+        market.register_version(&catalog, version("multi-comp", "2.0.0", ComponentCategory::Business, D)).unwrap();
         assert!(plan(&["multi-comp"], SPACE)
             .build_deployment_in_market(&catalog, &market, false, 8_000)
             .is_ok());
@@ -2997,7 +3106,7 @@ assets = ["integ-mqtt"]
         // 正式产线（require_verified）只接受已验证（受控）版本：草稿版本市场记录即使资产目录已晋升也拒
         catalog.register(legacy_asset("biz-draft", "1.0.0")).unwrap();
         catalog.promote("biz-draft").unwrap();
-        market.register_version(version("biz-draft", "1.0.0", ComponentCategory::Business, D)).unwrap();
+        market.register_version(&catalog, version("biz-draft", "1.0.0", ComponentCategory::Business, D)).unwrap();
         let err = plan(&["biz-draft"], SPACE)
             .build_deployment_in_market(&catalog, &market, true, 8_000)
             .unwrap_err();
@@ -3013,7 +3122,7 @@ assets = ["integ-mqtt"]
         assert!(err.to_string().contains("撤回"), "{err}");
 
         // 另一空间组装：须有有效授权；过期授权点名授权 ID 与过期时刻
-        market.register_version(version("biz-other", "1.0.0", ComponentCategory::Business, D)).unwrap();
+        market.register_version(&catalog, version("biz-other", "1.0.0", ComponentCategory::Business, D)).unwrap();
         catalog.register(legacy_asset("biz-other", "1.0.0")).unwrap();
         let err = plan(&["biz-other"], OTHER)
             .build_deployment_in_market(&catalog, &market, false, 9_000)
@@ -3232,7 +3341,7 @@ assets = ["integ-mqtt"]
         // 同一 ID 的数据集版本也不得因版本串错配而被绕过
         let mut catalog2 = AssetCatalog::default();
         catalog2.register(legacy_asset("ds-x", "1.0.0")).unwrap();
-        market.register_version(version("ds-x", "2.0.0", ComponentCategory::Dataset, D2)).unwrap();
+        market.register_version(&catalog2, version("ds-x", "2.0.0", ComponentCategory::Dataset, D2)).unwrap();
         assert!(assembly_plan(SPACE, &["ds-x"])
             .build_deployment_in_market(&catalog2, &market, false, 9_000)
             .is_err());
@@ -3340,7 +3449,7 @@ assets = ["integ-mqtt"]
             .unwrap();
         // 之后同组织另一空间登记同摘要的新版本
         market
-            .register_version(version_in(ORG, OTHER, "comp-b", "2.0.0", ComponentCategory::Business, D))
+            .register_version(&AssetCatalog::default(), version_in(ORG, OTHER, "comp-b", "2.0.0", ComponentCategory::Business, D))
             .unwrap();
         market.versions.get_mut(&version_key("comp-b", "2.0.0")).unwrap().status =
             VersionStatus::Controlled;
@@ -3479,7 +3588,7 @@ assets = ["integ-mqtt"]
             version: "1.0.0".into(),
             grant_id: Some("g-ghost".into()),
         }];
-        market.register_version(dep_version).unwrap();
+        market.register_version(&AssetCatalog::default(), dep_version).unwrap();
         market
             .supplement_version(&fx.builds, "comp-a", "1.0.0", license(), source(), quality_of("bld-1"), "alice", 6_000)
             .unwrap();
@@ -3492,7 +3601,7 @@ assets = ["integ-mqtt"]
         assert_eq!(market.version("comp-a", "1.0.0").unwrap().status, VersionStatus::Draft);
 
         // 授权存在但覆盖别的构件：拒绝
-        market.register_version(version("ds-2", "1.0.0", ComponentCategory::Dataset, D2)).unwrap();
+        market.register_version(&AssetCatalog::default(), version("ds-2", "1.0.0", ComponentCategory::Dataset, D2)).unwrap();
         market.register_grant(grant("g-ghost", OTHER, "ds-2", "1.0.0", 100_000)).unwrap();
         let err = market
             .promote_version(&fx.builds, &fx.designs, &fx.reqs, "comp-a", "1.0.0", "alice", 6_500)
@@ -3500,9 +3609,21 @@ assets = ["integ-mqtt"]
         assert!(err.contains("g-ghost") && err.contains("ds-1"), "{err}");
 
         // 授权覆盖该依赖版本但在晋升时刻已过期：拒绝
-        market.register_version(version("ds-1", "1.0.0", ComponentCategory::Dataset, D2)).unwrap();
+        // （m-6 夹具：依赖 ds-1 属同组织另一空间 OTHER，授权由其属主空间签发给晋升版本所在空间 SPACE）
         market
-            .register_grant(GrantRecord { at_ms: 5_000, ..grant("g-ds", OTHER, "ds-1", "1.0.0", 6_000) })
+            .register_version(&AssetCatalog::default(), version_in(ORG, OTHER, "ds-1", "1.0.0", ComponentCategory::Dataset, D2))
+            .unwrap();
+        market
+            .register_grant(GrantRecord {
+                grant_id: "g-ds".into(),
+                organization: ORG.into(),
+                space_id: OTHER.into(),
+                grantee_spaces: vec![SPACE.into()],
+                target: GrantTarget::Version { component_id: "ds-1".into(), version: "1.0.0".into() },
+                valid_until_ms: 6_000,
+                granted_by: "alice".into(),
+                at_ms: 5_000,
+            })
             .unwrap();
         let mut expired_dep = market.version("comp-a", "1.0.0").unwrap().clone();
         expired_dep.dependencies[0].grant_id = Some("g-ds".into());
@@ -3528,8 +3649,19 @@ assets = ["integ-mqtt"]
             .unwrap_err();
         assert!(err.contains("g-dig") && err.contains("ds-1"), "{err}");
 
-        // 授权有效且覆盖该依赖：晋升通过
-        market.register_grant(grant("g-ds2", OTHER, "ds-1", "1.0.0", 100_000)).unwrap();
+        // 授权有效、签发空间 = 依赖版本属主空间、被授权空间含晋升版本所在空间：晋升通过
+        market
+            .register_grant(GrantRecord {
+                grant_id: "g-ds2".into(),
+                organization: ORG.into(),
+                space_id: OTHER.into(),
+                grantee_spaces: vec![SPACE.into()],
+                target: GrantTarget::Version { component_id: "ds-1".into(), version: "1.0.0".into() },
+                valid_until_ms: 100_000,
+                granted_by: "alice".into(),
+                at_ms: 7_000,
+            })
+            .unwrap();
         let mut fixed = market.version("comp-a", "1.0.0").unwrap().clone();
         fixed.dependencies[0].grant_id = Some("g-ds2".into());
         market.versions.insert(version_key("comp-a", "1.0.0"), fixed);
@@ -3538,21 +3670,28 @@ assets = ["integ-mqtt"]
             .unwrap();
     }
 
-    /// M-8：同一构件 ID 的版本不得被另一组织抢注；同一组织内跨空间同 ID 仍允许。
+    /// M-8 + I-1′：同一构件 ID 的版本不得被另一组织、也不得被同组织的另一空间抢注——
+    /// 同一 `component_id` 的全部记录必须同属一个（组织, 空间）；同属主的多个版本仍并存。
     #[test]
-    fn version_keys_cannot_be_claimed_across_organizations() {
+    fn version_keys_cannot_be_claimed_across_organizations_or_spaces() {
         let mut market = MarketStore::default();
-        market.register_version(version("comp-a", "1.0.0", ComponentCategory::Business, D)).unwrap();
+        market.register_version(&AssetCatalog::default(), version("comp-a", "1.0.0", ComponentCategory::Business, D)).unwrap();
         let err = market
-            .register_version(version_in("beta", "proj-b", "comp-a", "2.0.0", ComponentCategory::Business, D2))
+            .register_version(&AssetCatalog::default(), version_in("beta", "proj-b", "comp-a", "2.0.0", ComponentCategory::Business, D2))
             .unwrap_err();
         assert!(err.contains("alpha") && err.contains("beta"), "{err}");
         assert_eq!(market.versions_of("comp-a").len(), 1);
 
-        market
-            .register_version(version_in(ORG, OTHER, "comp-a", "2.0.0", ComponentCategory::Business, D2))
-            .unwrap();
-        assert_eq!(market.versions_of("comp-a").len(), 2, "同组织跨空间同 ID 仍允许");
+        // I-1′ 同组织变体（Q1g1）：同组织另一空间同样拒绝，点名两边的空间
+        let err = market
+            .register_version(&AssetCatalog::default(), version_in(ORG, OTHER, "comp-a", "2.0.0", ComponentCategory::Business, D2))
+            .unwrap_err();
+        assert!(err.contains(SPACE) && err.contains(OTHER), "{err}");
+        assert_eq!(market.versions_of("comp-a").len(), 1, "被拒的版本不得入库");
+
+        // 同属主的多个版本仍并存
+        market.register_version(&AssetCatalog::default(), version("comp-a", "2.0.0", ComponentCategory::Business, D2)).unwrap();
+        assert_eq!(market.versions_of("comp-a").len(), 2, "同属主同 ID 多版本并存");
     }
 
     /// I-1 / 探针 P2：影子资产（共享目录与另一条资产记录相同）不得补录，点名冲突的资产 ID 与路径。
@@ -3597,7 +3736,7 @@ assets = ["integ-mqtt"]
         let usages = market.assembly_consumption(&catalog, OTHER, "app-1", &ids, "bob", 9_000).unwrap();
         assert_eq!(usages.len(), 1);
         let usage = &usages[0];
-        assert_eq!(usage.usage_id, assembly_usage_id("app-1", "comp-a", "1.0.0", D, 9_000));
+        assert_eq!(usage.usage_id, assembly_usage_id("app-1", OTHER, "comp-a", "1.0.0", D, 9_000));
         assert!(usage.usage_id.starts_with("asm-") && usage.usage_id.len() == 36, "{}", usage.usage_id);
         assert_eq!(usage.grant_id.as_deref(), Some("g-1"));
         assert!(usage.executable && usage.blueprint_id.is_empty() && usage.release_id.is_empty());
@@ -3669,5 +3808,362 @@ assets = ["integ-mqtt"]
         later.market.revoke_version("comp-a", "1.0.0", "缺陷", "alice", 9_500).unwrap();
         later.apply(&op).expect("重放不得因事后撤回而失败");
         assert_eq!(later.market.usages.len(), 1);
+    }
+
+    // —— 修复轮 2（I-1′ / m-1..m-7）回归 ——
+
+    /// I-1′（探针 Q1 最小形态）：已补录 + 已晋升的旧资产 ID 不得被另一（组织, 空间）登记
+    /// 市场版本——否则版本分支会整体绕过补录的跨空间授权闸门，并把属主空间锁在自己资产之外。
+    /// 同组织跨空间（Q1g1）同样拒绝；旁路空间仍被 `market-grant` 拦住；属主空间仍能组装自己的资产。
+    #[test]
+    fn component_id_ownership_is_bound_across_market_versions_and_legacy_supplements() {
+        let fx = fixture();
+        let mut market = MarketStore::default();
+        let mut catalog = AssetCatalog::default();
+        catalog.register(legacy_asset("comp-x", "1.0.0")).unwrap();
+        market
+            .supplement_legacy(&fx.builds, &catalog, legacy_supplement("comp-x", D, "bld-1"))
+            .unwrap();
+        market
+            .promote_legacy_asset(&mut catalog, &fx.builds, &fx.designs, &fx.reqs, "comp-x", "alice", 6_500)
+            .unwrap();
+        assert!(catalog.assets["comp-x"].shared_verified);
+
+        // 旁路组织 beta / 空间 s-b 登记同 ID 版本：拒绝，点名既有补录的（组织, 空间, 摘要）
+        let err = market
+            .register_version(&catalog, version_in("beta", "s-b", "comp-x", "1.0.0", ComponentCategory::Business, D2))
+            .unwrap_err();
+        assert!(err.contains("comp-x"), "{err}");
+        assert!(
+            err.contains(ORG) && err.contains(SPACE) && err.contains(D),
+            "须点名既有补录的组织 / 空间 / 摘要: {err}"
+        );
+        assert!(market.versions_of("comp-x").is_empty(), "被拒的版本不得入库");
+
+        // 同组织跨空间（Q1g1）：同样拒绝
+        let err = market
+            .register_version(&catalog, version_in(ORG, OTHER, "comp-x", "1.0.0", ComponentCategory::Business, D2))
+            .unwrap_err();
+        assert!(err.contains(ORG) && err.contains(OTHER), "{err}");
+        assert!(market.versions_of("comp-x").is_empty(), "被拒的版本不得入库");
+
+        // s-b 组装仍被 market-grant 拦住（补录授权闸门未被绕过）
+        let err = assembly_plan("s-b", &["comp-x"])
+            .build_deployment_in_market(&catalog, &market, false, 9_000)
+            .unwrap_err();
+        assert!(err.to_string().starts_with(AUDIT_LABEL_MARKET_GRANT), "{err}");
+
+        // 属主空间 s-a 仍能组装自己的资产
+        assert!(assembly_plan(SPACE, &["comp-x"])
+            .build_deployment_in_market(&catalog, &market, true, 9_000)
+            .is_ok());
+    }
+
+    /// I-1′ 判定面纵深防御：版本分支必须回看补录（属主一致）与资产记录自身的 `space_id`（m-1）。
+    #[test]
+    fn version_branch_rechecks_supplement_and_asset_record_ownership() {
+        let mut market = MarketStore::default();
+        let mut catalog = AssetCatalog::default();
+        // m-1 / 探针 Q6：资产记录 comp-w 归属 s-a，市场版本 comp-w@1.0.0 属 s-b（既有不一致数据）
+        let mut asset = legacy_asset("comp-w", "1.0.0");
+        asset.space_id = "s-a".into();
+        catalog.register(asset).unwrap();
+        market.versions.insert(
+            version_key("comp-w", "1.0.0"),
+            version_in(ORG, "s-b", "comp-w", "1.0.0", ComponentCategory::Business, D),
+        );
+        let err = assembly_plan("s-b", &["comp-w"])
+            .build_deployment_in_market(&catalog, &market, false, 9_000)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("s-a") && msg.contains("s-b"), "须点名资产归属空间与版本属主空间: {msg}");
+
+        // I-1′：补录属主与版本属主不一致 → 拒绝并点名两者
+        let mut catalog2 = AssetCatalog::default();
+        catalog2.register(legacy_asset("comp-y", "1.0.0")).unwrap();
+        market.legacy_supplements.insert(
+            "comp-y".into(),
+            LegacySupplement {
+                organization: "beta".into(),
+                space_id: "s-b".into(),
+                ..legacy_supplement("comp-y", D, "bld-1")
+            },
+        );
+        market.versions.insert(
+            version_key("comp-y", "1.0.0"),
+            version_in(ORG, SPACE, "comp-y", "1.0.0", ComponentCategory::Business, D),
+        );
+        let err = assembly_plan(SPACE, &["comp-y"])
+            .build_deployment_in_market(&catalog2, &market, false, 9_000)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("beta") && msg.contains(ORG) && msg.contains("s-b") && msg.contains(SPACE),
+            "须点名补录与版本两者的组织 / 空间: {msg}"
+        );
+    }
+
+    /// m-2：影子资产守卫扩到判定面——补录之后才登记的同目录资产记录（TOCTOU）同样拦住组装与晋升。
+    #[test]
+    fn shadow_asset_guard_also_applies_at_resolution_and_promotion_time() {
+        let fx = fixture();
+        let mut market = MarketStore::default();
+        let mut catalog = AssetCatalog::default();
+        catalog.register(legacy_asset("comp-victim", "1.0.0")).unwrap();
+        market
+            .supplement_legacy(&fx.builds, &catalog, legacy_supplement("comp-victim", D, "bld-1"))
+            .unwrap();
+        // 补录之后才登记的别名资产：共享目录与 comp-victim 相同
+        let mut alias = legacy_asset("comp-evil", "1.0.0");
+        alias.rel_path = "components/comp-victim".into();
+        catalog.register(alias).unwrap();
+
+        let err = assembly_plan(SPACE, &["comp-victim"])
+            .build_deployment_in_market(&catalog, &market, false, 9_000)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("comp-evil") && msg.contains("components/comp-victim"), "{msg}");
+
+        let err = market
+            .promote_legacy_asset(&mut catalog, &fx.builds, &fx.designs, &fx.reqs, "comp-victim", "alice", 9_000)
+            .unwrap_err();
+        assert!(err.contains("comp-evil"), "{err}");
+        assert!(!catalog.assets["comp-victim"].shared_verified, "被拒的晋升不得改状态");
+    }
+
+    /// m-3：遗留补录摘要可显式签发授权（4.06 跨空间复用）；签发空间须等于补录属主空间；
+    /// 过期后新组装被 `grant-expired` 拒。
+    #[test]
+    fn digest_grants_can_cover_legacy_supplement_digests() {
+        let fx = fixture();
+        let mut market = MarketStore::default();
+        let mut catalog = AssetCatalog::default();
+        catalog.register(legacy_asset("legacy-x", "1.0.0")).unwrap();
+        market
+            .supplement_legacy(&fx.builds, &catalog, legacy_supplement("legacy-x", D, "bld-1"))
+            .unwrap();
+        market
+            .promote_legacy_asset(&mut catalog, &fx.builds, &fx.designs, &fx.reqs, "legacy-x", "alice", 6_500)
+            .unwrap();
+
+        // 签发空间不是补录属主空间：拒绝
+        assert!(market
+            .register_grant(GrantRecord {
+                grant_id: "g-foreign".into(),
+                organization: ORG.into(),
+                space_id: OTHER.into(),
+                grantee_spaces: vec!["proj-c".into()],
+                target: GrantTarget::Digest { artifact_digest: D.into() },
+                valid_until_ms: 100_000,
+                granted_by: "alice".into(),
+                at_ms: 7_000,
+            })
+            .is_err());
+
+        // 补录属主空间签发摘要授权给 proj-c：登记成功
+        market
+            .register_grant(GrantRecord {
+                grant_id: "g-legacy".into(),
+                organization: ORG.into(),
+                space_id: SPACE.into(),
+                grantee_spaces: vec!["proj-c".into()],
+                target: GrantTarget::Digest { artifact_digest: D.into() },
+                valid_until_ms: 9_500,
+                granted_by: "alice".into(),
+                at_ms: 7_000,
+            })
+            .unwrap();
+
+        // proj-c 组装成功并落使用记录（带 grant_id）
+        let usages = market
+            .assembly_consumption(&catalog, "proj-c", "app-1", &["legacy-x".to_string()], "bob", 9_000)
+            .unwrap();
+        assert_eq!(usages[0].grant_id.as_deref(), Some("g-legacy"));
+        market.append_usages(usages).unwrap();
+        assert_eq!(market.grant_status("g-legacy", 9_000).unwrap().usages.len(), 1);
+
+        // 授权过期后：新组装被 grant-expired 拒，点名授权 ID
+        let err = market
+            .assembly_consumption(&catalog, "proj-c", "app-2", &["legacy-x".to_string()], "bob", 9_501)
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_MARKET_GRANT_EXPIRED), "{err}");
+        assert!(err.contains("g-legacy"), "{err}");
+    }
+
+    /// m-4：使用记录幂等键含消费方空间——同毫秒、同 app / 构件 / 版本 / 摘要的两个空间各落一条。
+    #[test]
+    fn assembly_usage_ids_separate_consumer_spaces() {
+        let fx = fixture();
+        let mut market = MarketStore::default();
+        let mut catalog = AssetCatalog::default();
+        controlled_version(&fx, &mut market, "comp-a", "1.0.0", D);
+        catalog.register(legacy_asset("comp-a", "1.0.0")).unwrap();
+        catalog.promote("comp-a").unwrap();
+        market.register_grant(grant("g-1", OTHER, "comp-a", "1.0.0", 100_000)).unwrap();
+        market.register_grant(grant("g-2", "proj-c", "comp-a", "1.0.0", 100_000)).unwrap();
+
+        let ids = vec!["comp-a".to_string()];
+        let from_b = market.assembly_consumption(&catalog, OTHER, "app-1", &ids, "bob", 9_000).unwrap();
+        let from_c = market.assembly_consumption(&catalog, "proj-c", "app-1", &ids, "bob", 9_000).unwrap();
+        assert_ne!(from_b[0].usage_id, from_c[0].usage_id, "幂等键须含消费方空间");
+        market.append_usages(from_b).unwrap();
+        market.append_usages(from_c).unwrap();
+        assert_eq!(market.usages.len(), 2, "两个空间各落一条使用记录");
+        assert_eq!(market.affected("comp-a", "1.0.0").usages.len(), 2);
+    }
+
+    /// m-6：晋升解析依赖授权时校验依赖版本（已登记 / 未撤回 / 同组织）与授权的签发 / 被授权空间。
+    #[test]
+    fn promotion_dependency_grants_must_match_owner_and_grantee_spaces() {
+        let fx = fixture();
+        let mut market = MarketStore::default();
+        // 依赖 ds-1 属同组织另一空间 OTHER
+        market
+            .register_version(&AssetCatalog::default(), version_in(ORG, OTHER, "ds-1", "1.0.0", ComponentCategory::Dataset, D2))
+            .unwrap();
+        let mut dep_version = version("comp-a", "1.0.0", ComponentCategory::Business, D);
+        dep_version.dependencies = vec![DependencyRef {
+            category: ComponentCategory::Dataset,
+            component_id: "ds-1".into(),
+            version: "1.0.0".into(),
+            grant_id: Some("g-ds".into()),
+        }];
+        market.register_version(&AssetCatalog::default(), dep_version).unwrap();
+        market
+            .supplement_version(&fx.builds, "comp-a", "1.0.0", license(), source(), quality_of("bld-1"), "alice", 6_000)
+            .unwrap();
+
+        fn set_dep(market: &mut MarketStore, component_id: &str, grant_id: &str) {
+            let mut stored = market.version("comp-a", "1.0.0").unwrap().clone();
+            stored.dependencies = vec![DependencyRef {
+                category: ComponentCategory::Dataset,
+                component_id: component_id.into(),
+                version: "1.0.0".into(),
+                grant_id: Some(grant_id.into()),
+            }];
+            market.versions.insert(version_key("comp-a", "1.0.0"), stored);
+        }
+        let promote = |market: &mut MarketStore| {
+            market.promote_version(&fx.builds, &fx.designs, &fx.reqs, "comp-a", "1.0.0", "alice", 6_500)
+        };
+
+        // 授权不存在：点名依赖与授权 ID
+        let err = promote(&mut market).unwrap_err();
+        assert!(err.contains("g-ds") && err.contains("ds-1"), "{err}");
+
+        // 被授权空间不含晋升版本所在空间（OTHER 签发给 proj-c）
+        market
+            .register_grant(GrantRecord {
+                grant_id: "g-ds".into(),
+                organization: ORG.into(),
+                space_id: OTHER.into(),
+                grantee_spaces: vec!["proj-c".into()],
+                target: GrantTarget::Version { component_id: "ds-1".into(), version: "1.0.0".into() },
+                valid_until_ms: 100_000,
+                granted_by: "alice".into(),
+                at_ms: 7_000,
+            })
+            .unwrap();
+        let err = promote(&mut market).unwrap_err();
+        assert!(err.contains("g-ds") && err.contains("ds-1") && err.contains(SPACE), "{err}");
+
+        // 签发空间不是依赖版本的属主空间（直接入库：登记侧已挡，晋升侧纵深防御）
+        market.grants.insert(
+            "g-wrong-issuer".into(),
+            GrantRecord {
+                grant_id: "g-wrong-issuer".into(),
+                organization: ORG.into(),
+                space_id: SPACE.into(),
+                grantee_spaces: vec![SPACE.into()],
+                target: GrantTarget::Version { component_id: "ds-1".into(), version: "1.0.0".into() },
+                valid_until_ms: 100_000,
+                granted_by: "alice".into(),
+                at_ms: 7_000,
+            },
+        );
+        set_dep(&mut market, "ds-1", "g-wrong-issuer");
+        let err = promote(&mut market).unwrap_err();
+        assert!(err.contains("g-wrong-issuer") && err.contains("ds-1"), "{err}");
+
+        // 依赖版本未登记
+        set_dep(&mut market, "ds-missing", "g-ds");
+        let err = promote(&mut market).unwrap_err();
+        assert!(err.contains("ds-missing") && err.contains("g-ds"), "{err}");
+
+        // 依赖版本属于另一组织
+        market
+            .register_version(&AssetCatalog::default(), version_in("beta", "s-x", "ds-foreign", "1.0.0", ComponentCategory::Dataset, D2))
+            .unwrap();
+        set_dep(&mut market, "ds-foreign", "g-ds");
+        let err = promote(&mut market).unwrap_err();
+        assert!(err.contains("ds-foreign") && err.contains("g-ds") && err.contains("beta"), "{err}");
+
+        // 依赖版本已撤回
+        market
+            .register_version(&AssetCatalog::default(), version_in(ORG, OTHER, "ds-rev", "1.0.0", ComponentCategory::Dataset, D2))
+            .unwrap();
+        market
+            .register_grant(GrantRecord {
+                grant_id: "g-rev".into(),
+                organization: ORG.into(),
+                space_id: OTHER.into(),
+                grantee_spaces: vec![SPACE.into()],
+                target: GrantTarget::Version { component_id: "ds-rev".into(), version: "1.0.0".into() },
+                valid_until_ms: 100_000,
+                granted_by: "alice".into(),
+                at_ms: 7_000,
+            })
+            .unwrap();
+        market.revoke_version("ds-rev", "1.0.0", "缺陷", "alice", 7_100).unwrap();
+        set_dep(&mut market, "ds-rev", "g-rev");
+        let err = promote(&mut market).unwrap_err();
+        assert!(err.contains("ds-rev") && err.contains("g-rev"), "{err}");
+
+        // 签发空间 = 依赖版本属主空间、被授权空间含晋升版本所在空间、未过期：晋升通过
+        market
+            .register_grant(GrantRecord {
+                grant_id: "g-ok".into(),
+                organization: ORG.into(),
+                space_id: OTHER.into(),
+                grantee_spaces: vec![SPACE.into()],
+                target: GrantTarget::Version { component_id: "ds-1".into(), version: "1.0.0".into() },
+                valid_until_ms: 100_000,
+                granted_by: "alice".into(),
+                at_ms: 7_000,
+            })
+            .unwrap();
+        set_dep(&mut market, "ds-1", "g-ok");
+        promote(&mut market).unwrap();
+        assert_eq!(market.version("comp-a", "1.0.0").unwrap().status, VersionStatus::Controlled);
+    }
+
+    /// m-7：蓝图前置检查只有一份实现——`assembly_consumption` 与 `build_deployment` 对同一批
+    /// 前置失败给出同样的拒绝（资产不存在 / 非构件 / 重复引用 / 未验证，含判定顺序）。
+    #[test]
+    fn assembly_consumption_shares_the_blueprint_precheck_with_build_deployment() {
+        let market = MarketStore::default();
+        let mut catalog = AssetCatalog::default();
+        catalog.register(legacy_asset("comp-a", "1.0.0")).unwrap();
+        let mut dataset = legacy_asset("ds-1", "1.0.0");
+        dataset.kind = AssetKind::Dataset;
+        catalog.register(dataset).unwrap();
+
+        for ids in [
+            vec!["nope"],
+            vec!["nope", "nope"],
+            vec!["ds-1"],
+            vec!["comp-a", "comp-a"],
+            vec!["comp-a"],
+        ] {
+            let owned: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+            let from_plan = assembly_plan(SPACE, &ids)
+                .build_deployment(&catalog, true)
+                .unwrap_err()
+                .to_string();
+            let from_market = market
+                .assembly_consumption(&catalog, SPACE, "app-1", &owned, "alice", 9_000)
+                .unwrap_err();
+            assert_eq!(from_market, from_plan, "{ids:?}");
+        }
     }
 }

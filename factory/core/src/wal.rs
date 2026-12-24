@@ -1685,7 +1685,7 @@ impl FactoryStateSnapshot {
                     .hand_off_failure(&mut self.tickets, failure_id, ticket_id, by, *at_ms)?;
             }
             FactoryWalOp::MarketVersionRegister(record) => {
-                self.market.register_version(record.clone())?;
+                self.market.register_version(&self.assets, record.clone())?;
             }
             FactoryWalOp::MarketVersionSupplement {
                 component_id,
@@ -1715,7 +1715,7 @@ impl FactoryStateSnapshot {
                 self.market.append_usages(usages.clone())?;
             }
             FactoryWalOp::MarketEncapsulate(input) => {
-                self.market.encapsulate(input.clone())?;
+                self.market.encapsulate(&self.assets, input.clone())?;
             }
             FactoryWalOp::MarketGrantRegister(record) => {
                 self.market.register_grant(record.clone())?;

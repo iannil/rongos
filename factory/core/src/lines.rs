@@ -96,24 +96,23 @@ pub struct DeploymentManifest {
 }
 
 impl AssemblyPlan {
-    /// 校验组装蓝图引用的全部构件在共享资源库中存在，且按需检查是否已通过总厂质量验证
-    pub fn build_deployment(
-        &self,
+    /// 组装蓝图的前置检查（**唯一实现**）：至少引用一个构件，逐个校验资产存在、不重复引用、
+    /// 是构件、按需已通过总厂质量验证；返回按蓝图顺序的资产描述（`id@version (rel_path)`）。
+    ///
+    /// `build_deployment` 与 `MarketStore::assembly_consumption`（10.1 组装使用记录）共用这一份，
+    /// 避免两份拷贝漂移；市场四道闸门（非可执行 / 已撤回 / 受控 / 跨空间授权）仍只在
+    /// `MarketStore::resolve_component` 一处。
+    pub fn precheck_components(
         catalog: &AssetCatalog,
+        component_asset_ids: &[String],
         require_verified: bool,
-    ) -> Result<DeploymentManifest, AssemblyError> {
-        if !is_safe_id(&self.app_id, 64) {
-            return Err(AssemblyError::Invalid(format!("非法 app_id: {:?}", self.app_id)));
-        }
-        if !is_safe_id(&self.space_id, 48) {
-            return Err(AssemblyError::Invalid(format!("非法 space_id: {:?}", self.space_id)));
-        }
-        if self.component_asset_ids.is_empty() {
+    ) -> Result<Vec<String>, AssemblyError> {
+        if component_asset_ids.is_empty() {
             return Err(AssemblyError::Invalid("组装蓝图至少需要引用一个构件资产".into()));
         }
-        let mut resolved = Vec::with_capacity(self.component_asset_ids.len());
+        let mut resolved = Vec::with_capacity(component_asset_ids.len());
         let mut seen = BTreeSet::new();
-        for id in &self.component_asset_ids {
+        for id in component_asset_ids {
             let rec = catalog
                 .assets
                 .get(id)
@@ -131,6 +130,22 @@ impl AssemblyPlan {
             }
             resolved.push(format!("{}@{} ({})", rec.id, rec.version, rec.rel_path));
         }
+        Ok(resolved)
+    }
+
+    /// 校验组装蓝图引用的全部构件在共享资源库中存在，且按需检查是否已通过总厂质量验证
+    pub fn build_deployment(
+        &self,
+        catalog: &AssetCatalog,
+        require_verified: bool,
+    ) -> Result<DeploymentManifest, AssemblyError> {
+        if !is_safe_id(&self.app_id, 64) {
+            return Err(AssemblyError::Invalid(format!("非法 app_id: {:?}", self.app_id)));
+        }
+        if !is_safe_id(&self.space_id, 48) {
+            return Err(AssemblyError::Invalid(format!("非法 space_id: {:?}", self.space_id)));
+        }
+        let resolved = Self::precheck_components(catalog, &self.component_asset_ids, require_verified)?;
         Ok(DeploymentManifest {
             app_id: self.app_id.clone(),
             space_id: self.space_id.clone(),
