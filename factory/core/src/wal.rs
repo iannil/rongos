@@ -6,6 +6,11 @@ use crate::assets::{AssetCatalog, AssetRecord};
 use crate::budget::BudgetStore;
 use crate::change::ChangeStore;
 use crate::countersign::{CountersignLedger, CountersignRecord};
+use crate::design::{
+    BindingTarget, CandidateContent, DesignCandidate, DesignStore, DependentKind, DependentRecord,
+    ElementLink, InterfaceDirection, InterfaceRecord, InterfaceRef, ModelerReceipt, ReviewConclusion,
+    UiPrototype, ViewElement,
+};
 use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::compliance::ReqSpecialist;
 use crate::planning::{DispatchAction, DraftSection, PlanStore};
@@ -126,6 +131,10 @@ pub struct FactoryStateSnapshot {
     /// 确认与材料、制度版本与工单钉版重放；旧快照没有这个字段。
     #[serde(default)]
     pub promotions: PromotionStore,
+    /// 08.1 设计工作台：候选设计与取舍、4A 视图元素与联动、接口版本与矛盾、
+    /// 构建/用例依赖与失效传播、设计评审与接口冻结、外部建模器回执；旧快照没有这个字段。
+    #[serde(default)]
+    pub designs: DesignStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -495,6 +504,131 @@ pub enum FactoryWalOp {
     /// 09.3 带制品摘要的审批（重放走 `PromotionStore::approve` 同一校验：审批时刻重核在
     /// `at_ms` 重算——判定输入随 op 落盘，重放始终同源）
     QualityApprove(ApprovalRequest),
+    /// 08.1 候选设计登记（重放走 `DesignStore::register_candidate` 同一校验：需求引用
+    /// 逐条在同空间存在、候选 ID 唯一）
+    DesignCandidateRegister(DesignCandidate),
+    /// 08.1 候选设计实质修改（重放同校验：版本 +1、旧版本进历史、绑定旧版本的评审失效）
+    DesignCandidateRevise {
+        organization: String,
+        candidate_id: String,
+        content: CandidateContent,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.1 候选采纳/否决（显式终态动作；重放同校验：已决定拒绝重复决定）
+    DesignCandidateDecide {
+        organization: String,
+        candidate_id: String,
+        adopt: bool,
+        reason: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.1 4A 视图元素登记（重放走 `DesignStore::register_element` 同一校验：元素 ID 唯一）
+    DesignElementRegister(ViewElement),
+    /// 08.1 元素版本变更（重放同校验：版本 +1、旧版本留存、联动元素标记需复核）
+    DesignElementRevise {
+        organization: String,
+        element_id: String,
+        element_type: String,
+        anchor: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.1 联动元素复核（重放同校验：清除待复核标记并留痕；无待复核标记拒绝）
+    DesignElementRecheck {
+        organization: String,
+        element_id: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.1 跨视图联动链接登记（重放同校验：非自环、同空间、不重复）
+    DesignLinkRegister(ElementLink),
+    /// 08.1 接口草稿版本登记（重放走 `DesignStore::register_interface` 同一校验：所属候选
+    /// 与端点元素同空间、键唯一、登记态草稿）
+    DesignInterfaceRegister(InterfaceRecord),
+    /// 08.1 接口草稿版本原地修改（重放同校验：受控版本与冻结后拒绝、与当前内容相同拒绝）
+    DesignInterfaceRevise {
+        organization: String,
+        candidate_id: String,
+        interface_id: String,
+        version: String,
+        direction: InterfaceDirection,
+        protocol: String,
+        endpoint_element_id: String,
+        contract_digest: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.1 接口版本登记为受控（版本变更事件；重放同校验：已受控拒绝；绑定/依赖旧版本的
+    /// 评审、构建、用例与冻结的失效结论由状态确定性推导，不随 op 携带）
+    DesignInterfaceControl {
+        organization: String,
+        candidate_id: String,
+        interface_id: String,
+        version: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.1 UI 原型登记（重放同校验：关联接口版本须本空间受控、原型版本键唯一）
+    DesignPrototypeRegister(UiPrototype),
+    /// 08.1 候选绑定（重放走 `DesignStore::bind` 同一校验：绑定 ID 唯一、冻结后不可增删、
+    /// 同一目标不重复、对方版本由状态确定性解析——不随 op 携带）
+    DesignBindingRegister {
+        organization: String,
+        candidate_id: String,
+        binding_id: String,
+        target: BindingTarget,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.1 候选绑定撤回（显式留痕；重放同校验：已撤回拒绝重复撤回、冻结后拒绝）
+    DesignBindingWithdraw {
+        organization: String,
+        candidate_id: String,
+        binding_id: String,
+        reason: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.1 构建/用例依赖登记（依赖的接口 ID+版本须为现行受控版本；重放同校验：ID 唯一）
+    DesignDependencyRegister(DependentRecord),
+    /// 08.1 失效依赖重建（重放同校验：仅失效对象可重建、新一代接口须现行受控；旧代与
+    /// 失效原因进历史）
+    DesignDependencyRebuild {
+        organization: String,
+        kind: DependentKind,
+        dependency_id: String,
+        interfaces: Vec<InterfaceRef>,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.1 设计评审登记（重放走 `DesignStore::submit_review` 同一校验：设计版本+接口版本
+    /// 集合的组合摘要确定性重建、矛盾与落后绑定阻断通过、外部回执闸门在 `at_ms` 重算）
+    DesignReviewSubmit {
+        organization: String,
+        candidate_id: String,
+        review_id: String,
+        conclusion: ReviewConclusion,
+        comment: String,
+        requires_external_receipt: bool,
+        export_digest: Option<String>,
+        reviewer: String,
+        at_ms: u64,
+    },
+    /// 08.1 接口冻结（重放走 `DesignStore::freeze_interfaces` 同一校验：有效评审报告、
+    /// 可测试原型绑定、无未解决矛盾/落后绑定、外部回执闸门在 `at_ms` 重算）
+    DesignInterfaceFreeze {
+        organization: String,
+        candidate_id: String,
+        requires_external_receipt: bool,
+        export_digest: Option<String>,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.1 外部建模器回执登记（重放走 `DesignStore::register_receipt` 同一校验：回执 ID
+    /// 唯一、登记时已过期拒绝）
+    DesignModelerReceiptRegister(ModelerReceipt),
 }
 
 impl FactoryStateSnapshot {
@@ -992,6 +1126,125 @@ impl FactoryStateSnapshot {
             FactoryWalOp::QualityApprove(request) => {
                 // 重放与写路径同源：审批时刻重核在 op 记录的判定时刻重算（不缓存旧判定）
                 self.promotions.approve(request, &self.standards, &self.provenance)?;
+            }
+            FactoryWalOp::DesignCandidateRegister(record) => {
+                self.designs.register_candidate(&self.requirements, record.clone())?;
+            }
+            FactoryWalOp::DesignCandidateRevise { organization, candidate_id, content, by, at_ms } => {
+                self.designs
+                    .revise_candidate(&self.requirements, organization, candidate_id, content.clone(), by, *at_ms)?;
+            }
+            FactoryWalOp::DesignCandidateDecide { organization, candidate_id, adopt, reason, by, at_ms } => {
+                self.designs
+                    .decide_candidate(organization, candidate_id, *adopt, reason, by, *at_ms)?;
+            }
+            FactoryWalOp::DesignElementRegister(record) => {
+                self.designs.register_element(record.clone())?;
+            }
+            FactoryWalOp::DesignElementRevise { organization, element_id, element_type, anchor, by, at_ms } => {
+                self.designs
+                    .revise_element(organization, element_id, element_type, anchor, by, *at_ms)?;
+            }
+            FactoryWalOp::DesignElementRecheck { organization, element_id, by, at_ms } => {
+                self.designs.recheck_element(organization, element_id, by, *at_ms)?;
+            }
+            FactoryWalOp::DesignLinkRegister(record) => {
+                self.designs.register_link(record.clone())?;
+            }
+            FactoryWalOp::DesignInterfaceRegister(record) => {
+                self.designs.register_interface(record.clone())?;
+            }
+            FactoryWalOp::DesignInterfaceRevise {
+                organization,
+                candidate_id,
+                interface_id,
+                version,
+                direction,
+                protocol,
+                endpoint_element_id,
+                contract_digest,
+                by,
+                at_ms,
+            } => {
+                self.designs.revise_interface(
+                    organization,
+                    candidate_id,
+                    interface_id,
+                    version,
+                    *direction,
+                    protocol,
+                    endpoint_element_id,
+                    contract_digest,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::DesignInterfaceControl { organization, candidate_id, interface_id, version, by, at_ms } => {
+                self.designs
+                    .control_interface(organization, candidate_id, interface_id, version, by, *at_ms)?;
+            }
+            FactoryWalOp::DesignPrototypeRegister(record) => {
+                self.designs.register_prototype(record.clone())?;
+            }
+            FactoryWalOp::DesignBindingRegister { organization, candidate_id, binding_id, target, by, at_ms } => {
+                self.designs.bind(
+                    &self.requirements,
+                    organization,
+                    candidate_id,
+                    binding_id,
+                    target.clone(),
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::DesignBindingWithdraw { organization, candidate_id, binding_id, reason, by, at_ms } => {
+                self.designs
+                    .withdraw_binding(organization, candidate_id, binding_id, reason, by, *at_ms)?;
+            }
+            FactoryWalOp::DesignDependencyRegister(record) => {
+                self.designs.register_dependent(record.clone())?;
+            }
+            FactoryWalOp::DesignDependencyRebuild { organization, kind, dependency_id, interfaces, by, at_ms } => {
+                self.designs
+                    .rebuild_dependent(organization, *kind, dependency_id, interfaces, by, *at_ms)?;
+            }
+            FactoryWalOp::DesignReviewSubmit {
+                organization,
+                candidate_id,
+                review_id,
+                conclusion,
+                comment,
+                requires_external_receipt,
+                export_digest,
+                reviewer,
+                at_ms,
+            } => {
+                self.designs.submit_review(
+                    &self.requirements,
+                    organization,
+                    candidate_id,
+                    review_id,
+                    *conclusion,
+                    comment,
+                    *requires_external_receipt,
+                    export_digest.clone(),
+                    reviewer,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::DesignInterfaceFreeze { organization, candidate_id, requires_external_receipt, export_digest, by, at_ms } => {
+                self.designs.freeze_interfaces(
+                    &self.requirements,
+                    organization,
+                    candidate_id,
+                    *requires_external_receipt,
+                    export_digest.clone(),
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::DesignModelerReceiptRegister(record) => {
+                self.designs.register_receipt(record.clone())?;
             }
         }
         Ok(())

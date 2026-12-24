@@ -11,6 +11,18 @@ use factory_core::assembler::{assemble, AssemblyResult};
 use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
 use factory_core::audit::{RotatingAuditLog, DEFAULT_AUDIT_MAX_BYTES};
 use factory_core::countersign::{CountersignLedger, CountersignRecord};
+use factory_core::design::{
+    BindingTarget, CandidateContent, CandidateStatus, DependencyStatus, DesignBinding,
+    DesignCandidate, DesignReview, DesignStore, DependentKind, DependentRecord, ElementLink,
+    InterfaceContradiction, InterfaceControlOutcome, InterfaceDirection, InterfaceFreeze,
+    InterfaceRecord, InterfaceRef, InterfaceStatus, InvalidatedObject, LinkageView, ModelerReceipt,
+    ReviewConclusion, Tradeoff, TraceReport, UiPrototype, ViewElement, ViewKind, ViewListing,
+    AUDIT_LABEL_DESIGN_BINDING, AUDIT_LABEL_DESIGN_CANDIDATE, AUDIT_LABEL_DESIGN_CONFLICT,
+    AUDIT_LABEL_DESIGN_COVERED, AUDIT_LABEL_DESIGN_DEPENDENCY, AUDIT_LABEL_DESIGN_ELEMENT,
+    AUDIT_LABEL_DESIGN_FREEZE, AUDIT_LABEL_DESIGN_INTERFACE, AUDIT_LABEL_DESIGN_INVALIDATED,
+    AUDIT_LABEL_DESIGN_MISSING_REPORT, AUDIT_LABEL_DESIGN_PROTOTYPE, AUDIT_LABEL_DESIGN_REBUILT,
+    AUDIT_LABEL_DESIGN_RECEIPT, AUDIT_LABEL_DESIGN_REVIEW, AUDIT_LABEL_DESIGN_TRACE,
+};
 use factory_core::governance::{
     authorize, Action, ActorRole, GovernanceAudit, AUDIT_LABEL_INDEPENDENT_QA,
     AUDIT_LABEL_REVOKED, AUDIT_LABEL_SELF_OR_FOREIGN,
@@ -930,6 +942,196 @@ pub enum FactoryRequest {
         plan: AssemblyPlan,
     },
     AppResources,
+    // —— 08.1 设计工作台（候选/元素/接口/原型/绑定/依赖/评审/冻结/回执/追溯） ——
+    /// 候选设计登记（需求引用列表逐条校验在同空间存在；取舍列表每条含选项/代价/理由）
+    DesignCandidateRegister {
+        organization: String,
+        space_id: String,
+        candidate_id: String,
+        requirement_items: Vec<String>,
+        summary: String,
+        tradeoffs: Vec<Tradeoff>,
+    },
+    /// 候选设计实质修改（版本 +1，旧版本留存）
+    DesignCandidateRevise {
+        organization: String,
+        candidate_id: String,
+        requirement_items: Vec<String>,
+        summary: String,
+        tradeoffs: Vec<Tradeoff>,
+    },
+    /// 候选显式采纳
+    DesignCandidateAdopt {
+        organization: String,
+        candidate_id: String,
+        reason: String,
+    },
+    /// 候选显式否决
+    DesignCandidateReject {
+        organization: String,
+        candidate_id: String,
+        reason: String,
+    },
+    /// 4A 视图 SysML/架构元素登记
+    DesignElementRegister {
+        organization: String,
+        space_id: String,
+        element_id: String,
+        view: ViewKind,
+        element_type: String,
+        anchor: String,
+    },
+    /// 元素版本变更（联动元素标记需复核）
+    DesignElementRevise {
+        organization: String,
+        element_id: String,
+        element_type: String,
+        anchor: String,
+    },
+    /// 联动元素复核（清除待复核标记）
+    DesignElementRecheck {
+        organization: String,
+        element_id: String,
+    },
+    /// 跨视图联动链接登记（源元素 → 目标元素）
+    DesignLinkRegister {
+        organization: String,
+        space_id: String,
+        link_id: String,
+        source_element_id: String,
+        target_element_id: String,
+    },
+    /// 四视图元素清单查询
+    DesignViewList {
+        organization: String,
+        space_id: String,
+    },
+    /// 联动与待复核状态查询
+    DesignLinkQuery {
+        organization: String,
+        element_id: String,
+    },
+    /// 接口草稿版本登记
+    DesignInterfaceRegister {
+        organization: String,
+        space_id: String,
+        candidate_id: String,
+        interface_id: String,
+        version: String,
+        direction: InterfaceDirection,
+        protocol: String,
+        endpoint_element_id: String,
+        contract_digest: String,
+    },
+    /// 接口草稿版本原地修改
+    DesignInterfaceRevise {
+        organization: String,
+        candidate_id: String,
+        interface_id: String,
+        version: String,
+        direction: InterfaceDirection,
+        protocol: String,
+        endpoint_element_id: String,
+        contract_digest: String,
+    },
+    /// 接口版本登记为受控（版本变更使绑定/依赖旧版本的评审、构建、用例与冻结失效）
+    DesignInterfaceControl {
+        organization: String,
+        candidate_id: String,
+        interface_id: String,
+        version: String,
+    },
+    /// UI 原型版本登记（是否可测试、关联接口版本）
+    DesignPrototypeRegister {
+        organization: String,
+        space_id: String,
+        prototype_id: String,
+        version: String,
+        testable: bool,
+        interfaces: Vec<InterfaceRef>,
+    },
+    /// 候选绑定登记（需求条目 / 元素 / 接口 / 原型 / 用例）
+    DesignBind {
+        organization: String,
+        candidate_id: String,
+        binding_id: String,
+        target: BindingTarget,
+    },
+    /// 候选绑定撤回
+    DesignUnbind {
+        organization: String,
+        candidate_id: String,
+        binding_id: String,
+        reason: String,
+    },
+    /// 构建/用例依赖登记（08.2/08.3 的登记原语）
+    DesignDependencyRegister {
+        organization: String,
+        space_id: String,
+        kind: DependentKind,
+        dependency_id: String,
+        interfaces: Vec<InterfaceRef>,
+    },
+    /// 失效依赖重建为新一代
+    DesignDependencyRebuild {
+        organization: String,
+        kind: DependentKind,
+        dependency_id: String,
+        interfaces: Vec<InterfaceRef>,
+    },
+    /// 设计评审登记（绑定候选版本 + 接口版本集合）
+    DesignReviewSubmit {
+        organization: String,
+        candidate_id: String,
+        review_id: String,
+        conclusion: ReviewConclusion,
+        comment: String,
+        #[serde(default)]
+        requires_external_receipt: bool,
+        #[serde(default)]
+        export_digest: Option<String>,
+    },
+    /// 接口冻结（须有效通过评审与可测试原型绑定）
+    DesignFreeze {
+        organization: String,
+        candidate_id: String,
+        #[serde(default)]
+        requires_external_receipt: bool,
+        #[serde(default)]
+        export_digest: Option<String>,
+    },
+    /// 外部建模器回执登记
+    DesignModelerReceiptRegister {
+        organization: String,
+        space_id: String,
+        receipt_id: String,
+        candidate_id: String,
+        tool: ToolIdentity,
+        export_digest: String,
+        valid_until_ms: u64,
+    },
+    /// 正向追溯：需求条目 ID → 候选 → 元素 → 接口 → 原型 → 用例
+    DesignTrace {
+        organization: String,
+        requirement_item_id: String,
+    },
+    /// 反向追溯：候选/元素/接口/原型/用例 → 需求条目
+    DesignTraceReverse {
+        organization: String,
+        stage: String,
+        object_id: String,
+    },
+    /// 失效对象清单查询
+    DesignInvalidationList {
+        organization: String,
+        #[serde(default)]
+        candidate_id: Option<String>,
+    },
+    /// 接口矛盾清单查询
+    DesignContradictionList {
+        organization: String,
+        candidate_id: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -1339,6 +1541,112 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         | FactoryRequest::EfficiencyReport
         | FactoryRequest::AuditList => Some((Action::MetricsRead, "metrics".into())),
         FactoryRequest::CountersignList => Some((Action::MetricsRead, "countersign:list".into())),
+        // —— 08.1 设计工作台（穷举，无兜底臂） ——
+        FactoryRequest::DesignCandidateRegister { organization, candidate_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("design-candidate:{organization}:{candidate_id}"),
+        )),
+        FactoryRequest::DesignCandidateRevise { organization, candidate_id, .. } => Some((
+            Action::WorkflowAdvance,
+            format!("design-candidate:{organization}:{candidate_id}"),
+        )),
+        FactoryRequest::DesignCandidateAdopt { organization, candidate_id, .. }
+        | FactoryRequest::DesignCandidateReject { organization, candidate_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("design-candidate:{organization}:{candidate_id}"),
+        )),
+        FactoryRequest::DesignElementRegister { organization, element_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("design-element:{organization}:{element_id}"),
+        )),
+        FactoryRequest::DesignElementRevise { organization, element_id, .. }
+        | FactoryRequest::DesignElementRecheck { organization, element_id, .. } => Some((
+            Action::WorkflowAdvance,
+            format!("design-element:{organization}:{element_id}"),
+        )),
+        FactoryRequest::DesignLinkRegister { organization, link_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("design-link:{organization}:{link_id}"),
+        )),
+        FactoryRequest::DesignViewList { organization, space_id } => Some((
+            Action::MetricsRead,
+            format!("design-views:{organization}:{space_id}"),
+        )),
+        FactoryRequest::DesignLinkQuery { organization, element_id } => Some((
+            Action::MetricsRead,
+            format!("design-element:{organization}:{element_id}"),
+        )),
+        FactoryRequest::DesignInterfaceRegister {
+            organization,
+            candidate_id,
+            interface_id,
+            version,
+            ..
+        } => Some((
+            Action::WorkflowCreate,
+            format!("design-interface:{organization}:{candidate_id}:{interface_id}@{version}"),
+        )),
+        FactoryRequest::DesignInterfaceRevise {
+            organization,
+            candidate_id,
+            interface_id,
+            version,
+            ..
+        } => Some((
+            Action::WorkflowAdvance,
+            format!("design-interface:{organization}:{candidate_id}:{interface_id}@{version}"),
+        )),
+        FactoryRequest::DesignInterfaceControl { organization, candidate_id, interface_id, version } => {
+            Some((
+                Action::ApproveDesignGate,
+                format!("design-interface:{organization}:{candidate_id}:{interface_id}@{version}"),
+            ))
+        }
+        FactoryRequest::DesignPrototypeRegister { organization, prototype_id, version, .. } => Some((
+            Action::WorkflowCreate,
+            format!("design-prototype:{organization}:{prototype_id}@{version}"),
+        )),
+        FactoryRequest::DesignBind { organization, candidate_id, binding_id, .. }
+        | FactoryRequest::DesignUnbind { organization, candidate_id, binding_id, .. } => Some((
+            Action::WorkflowAdvance,
+            format!("design-binding:{organization}:{candidate_id}:{binding_id}"),
+        )),
+        FactoryRequest::DesignDependencyRegister { organization, kind, dependency_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("design-dependency:{organization}:{}:{dependency_id}", kind.as_label()),
+        )),
+        FactoryRequest::DesignDependencyRebuild { organization, kind, dependency_id, .. } => Some((
+            Action::WorkflowAdvance,
+            format!("design-dependency:{organization}:{}:{dependency_id}", kind.as_label()),
+        )),
+        FactoryRequest::DesignReviewSubmit { organization, candidate_id, review_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("design-review:{organization}:{candidate_id}:{review_id}"),
+        )),
+        FactoryRequest::DesignFreeze { organization, candidate_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("design-freeze:{organization}:{candidate_id}"),
+        )),
+        FactoryRequest::DesignModelerReceiptRegister { organization, receipt_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("design-receipt:{organization}:{receipt_id}"),
+        )),
+        FactoryRequest::DesignTrace { organization, requirement_item_id } => Some((
+            Action::MetricsRead,
+            format!("design-trace:{organization}:{requirement_item_id}"),
+        )),
+        FactoryRequest::DesignTraceReverse { organization, stage, object_id } => Some((
+            Action::MetricsRead,
+            format!("design-trace:{organization}:{stage}:{object_id}"),
+        )),
+        FactoryRequest::DesignInvalidationList { organization, .. } => Some((
+            Action::MetricsRead,
+            format!("design-invalidations:{organization}"),
+        )),
+        FactoryRequest::DesignContradictionList { organization, candidate_id } => Some((
+            Action::MetricsRead,
+            format!("design-contradictions:{organization}:{candidate_id}"),
+        )),
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -1532,6 +1840,23 @@ pub enum FactoryResponse {
         message: String,
     },
     AppResources(Vec<apps::AppResource>),
+    // —— 08.1 设计工作台回执 ——
+    DesignCandidate(DesignCandidate),
+    DesignElement(ViewElement),
+    DesignLink(ElementLink),
+    DesignViews(Vec<ViewListing>),
+    DesignLinkage(LinkageView),
+    DesignInterface(InterfaceRecord),
+    DesignInterfaceControl(InterfaceControlOutcome),
+    DesignPrototype(UiPrototype),
+    DesignBinding(DesignBinding),
+    DesignDependency(DependentRecord),
+    DesignReview(DesignReview),
+    DesignFreeze(InterfaceFreeze),
+    DesignReceipt(ModelerReceipt),
+    DesignTrace(TraceReport),
+    DesignInvalidations(Vec<InvalidatedObject>),
+    DesignContradictions(Vec<InterfaceContradiction>),
 }
 
 /// 07.1 模板实例节点驱动动作（完成/重试/审批/超时巡检/观测触发/变更重开）
@@ -1613,6 +1938,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     /// 09.3 晋升链路与重核、分级与跨域授权、测评结论、测试结果与评价回写、分保范围确认
     /// 与材料、制度版本与工单钉版重放（WAL/快照侧）
     pub promotions: PromotionStore,
+    /// 08.1 设计工作台：候选、4A 元素与联动、接口版本与矛盾、依赖与失效、评审/冻结、建模器回执
+    pub designs: DesignStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -1861,6 +2188,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             standards: recovered.standards,
             provenance: recovered.provenance,
             promotions: recovered.promotions,
+            designs: recovered.designs,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -2277,6 +2605,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             standards: self.standards.clone(),
             provenance: self.provenance.clone(),
             promotions: self.promotions.clone(),
+            designs: self.designs.clone(),
         }
     }
 
@@ -3070,6 +3399,213 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 self.scope_check_space(actor, &plan.space_id, now)
                     .err()
                     .map(|(code, message)| (code, message, format!("deploy:{}", plan.app_id)))
+            }
+            // —— 08.1 设计工作台：显式点名空间的读写 ——
+            FactoryRequest::DesignCandidateRegister { organization, space_id, candidate_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (code, message, format!("design-candidate:{organization}:{candidate_id}"))
+                }),
+            FactoryRequest::DesignElementRegister { organization, space_id, element_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (code, message, format!("design-element:{organization}:{element_id}"))
+                }),
+            FactoryRequest::DesignLinkRegister { organization, space_id, link_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("design-link:{organization}:{link_id}"))),
+            FactoryRequest::DesignViewList { organization, space_id } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("design-views:{organization}:{space_id}"))),
+            FactoryRequest::DesignInterfaceRegister {
+                organization,
+                space_id,
+                candidate_id,
+                interface_id,
+                version,
+                ..
+            } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (
+                        code,
+                        message,
+                        format!("design-interface:{organization}:{candidate_id}:{interface_id}@{version}"),
+                    )
+                }),
+            FactoryRequest::DesignPrototypeRegister {
+                organization,
+                space_id,
+                prototype_id,
+                version,
+                ..
+            } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (
+                        code,
+                        message,
+                        format!("design-prototype:{organization}:{prototype_id}@{version}"),
+                    )
+                }),
+            FactoryRequest::DesignDependencyRegister {
+                organization,
+                space_id,
+                kind,
+                dependency_id,
+                ..
+            } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (
+                        code,
+                        message,
+                        format!("design-dependency:{organization}:{}:{dependency_id}", kind.as_label()),
+                    )
+                }),
+            FactoryRequest::DesignModelerReceiptRegister { organization, space_id, receipt_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (code, message, format!("design-receipt:{organization}:{receipt_id}"))
+                }),
+            // 08.1 候选引用的读写：先反查候选，再按候选所在空间校验成员可见性
+            FactoryRequest::DesignCandidateRevise { organization, candidate_id, .. }
+            | FactoryRequest::DesignCandidateAdopt { organization, candidate_id, .. }
+            | FactoryRequest::DesignCandidateReject { organization, candidate_id, .. }
+            | FactoryRequest::DesignBind { organization, candidate_id, .. }
+            | FactoryRequest::DesignUnbind { organization, candidate_id, .. }
+            | FactoryRequest::DesignReviewSubmit { organization, candidate_id, .. }
+            | FactoryRequest::DesignFreeze { organization, candidate_id, .. }
+            | FactoryRequest::DesignContradictionList { organization, candidate_id } => {
+                let target = format!("design-candidate:{organization}:{candidate_id}");
+                let Some(candidate) = self.designs.candidates.get(candidate_id.as_str()) else {
+                    return Some((abi::ESRCH, format!("候选不存在: {candidate_id}"), target));
+                };
+                self.scope_check_space(actor, &candidate.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, target))
+            }
+            // 08.1 元素引用的读写：先反查元素，再按元素所在空间校验
+            FactoryRequest::DesignElementRevise { organization, element_id, .. }
+            | FactoryRequest::DesignElementRecheck { organization, element_id, .. }
+            | FactoryRequest::DesignLinkQuery { organization, element_id } => {
+                let target = format!("design-element:{organization}:{element_id}");
+                let Some(element) = self.designs.elements.get(element_id.as_str()) else {
+                    return Some((abi::ESRCH, format!("元素不存在: {element_id}"), target));
+                };
+                self.scope_check_space(actor, &element.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, target))
+            }
+            // 08.1 接口引用的读写：先反查接口版本记录，再按记录所在空间校验
+            FactoryRequest::DesignInterfaceRevise {
+                organization,
+                candidate_id,
+                interface_id,
+                version,
+                ..
+            }
+            | FactoryRequest::DesignInterfaceControl { organization, candidate_id, interface_id, version } => {
+                let target = format!("design-interface:{organization}:{candidate_id}:{interface_id}@{version}");
+                let key = DesignStore::interface_key(candidate_id, interface_id, version);
+                let Some(record) = self.designs.interfaces.get(&key) else {
+                    return Some((abi::ESRCH, format!("接口版本不存在: {key}"), target));
+                };
+                self.scope_check_space(actor, &record.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, target))
+            }
+            // 08.1 失效依赖重建：先反查依赖对象，再按所在空间校验
+            FactoryRequest::DesignDependencyRebuild { organization, kind, dependency_id, .. } => {
+                let target = format!("design-dependency:{organization}:{}:{dependency_id}", kind.as_label());
+                let Some(record) = self.designs.dependent(*kind, dependency_id.as_str()) else {
+                    return Some((
+                        abi::ESRCH,
+                        format!("{} {dependency_id} 不存在", kind.as_label()),
+                        target,
+                    ));
+                };
+                self.scope_check_space(actor, &record.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, target))
+            }
+            // 08.1 组织级追溯/失效查询：非管理员须在组织内至少可见一个空间（结果面另按
+            // list_scope 过滤）；按候选过滤的失效查询走候选所在空间
+            FactoryRequest::DesignTrace { organization, .. }
+            | FactoryRequest::DesignInvalidationList { organization, candidate_id: None } => {
+                self.scope_check_organization_spaces(actor, organization, now)
+            }
+            FactoryRequest::DesignInvalidationList { organization, candidate_id: Some(id) } => {
+                let target = format!("design-invalidations:{organization}:{id}");
+                let Some(candidate) = self.designs.candidates.get(id.as_str()) else {
+                    return Some((abi::ESRCH, format!("候选不存在: {id}"), target));
+                };
+                self.scope_check_space(actor, &candidate.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, target))
+            }
+            FactoryRequest::DesignTraceReverse { organization, stage, object_id } => {
+                let target = format!("design-trace:{organization}:{stage}:{object_id}");
+                let space = match stage.as_str() {
+                    "candidate" => self
+                        .designs
+                        .candidates
+                        .get(object_id.as_str())
+                        .filter(|c| c.organization.as_str() == organization.as_str())
+                        .map(|c| c.space_id.clone()),
+                    "element" => self
+                        .designs
+                        .elements
+                        .get(object_id.as_str())
+                        .filter(|e| e.organization.as_str() == organization.as_str())
+                        .map(|e| e.space_id.clone()),
+                    "interface" => self
+                        .designs
+                        .interfaces
+                        .values()
+                        .filter(|r| {
+                            r.organization.as_str() == organization.as_str()
+                                && r.interface_id.as_str() == object_id.as_str()
+                                && r.status.controlled()
+                        })
+                        .max_by(|a, b| {
+                            (a.status.control_at_ms(), a.version.as_str())
+                                .cmp(&(b.status.control_at_ms(), b.version.as_str()))
+                        })
+                        .map(|r| r.space_id.clone()),
+                    "prototype" => self
+                        .designs
+                        .prototypes
+                        .values()
+                        .filter(|p| {
+                            p.organization.as_str() == organization.as_str()
+                                && p.prototype_id.as_str() == object_id.as_str()
+                        })
+                        .max_by(|a, b| (a.at_ms, a.version.as_str()).cmp(&(b.at_ms, b.version.as_str())))
+                        .map(|p| p.space_id.clone()),
+                    "case" => self
+                        .designs
+                        .cases
+                        .get(object_id.as_str())
+                        .filter(|c| c.organization.as_str() == organization.as_str())
+                        .map(|c| c.space_id.clone()),
+                    _ => None,
+                };
+                match space {
+                    Some(space) => self
+                        .scope_check_space(actor, &space, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => self.scope_check_organization_spaces(actor, organization, now),
+                }
             }
             _ => None,
         }
@@ -4807,6 +5343,1772 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     Err(err) => assembly_err(err),
                 }
             }
+            // —— 08.1 设计工作台 ——
+            FactoryRequest::DesignCandidateRegister {
+                organization,
+                space_id,
+                candidate_id,
+                requirement_items,
+                summary,
+                tradeoffs,
+            } => self.design_candidate_register(
+                &organization,
+                &space_id,
+                &candidate_id,
+                requirement_items,
+                &summary,
+                tradeoffs,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignCandidateRevise {
+                organization,
+                candidate_id,
+                requirement_items,
+                summary,
+                tradeoffs,
+            } => self.design_candidate_revise(
+                &organization,
+                &candidate_id,
+                requirement_items,
+                &summary,
+                tradeoffs,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignCandidateAdopt { organization, candidate_id, reason } => {
+                self.design_candidate_decide(&organization, &candidate_id, true, &reason, actor, role)
+            }
+            FactoryRequest::DesignCandidateReject { organization, candidate_id, reason } => {
+                self.design_candidate_decide(&organization, &candidate_id, false, &reason, actor, role)
+            }
+            FactoryRequest::DesignElementRegister {
+                organization,
+                space_id,
+                element_id,
+                view,
+                element_type,
+                anchor,
+            } => self.design_element_register(
+                &organization,
+                &space_id,
+                &element_id,
+                view,
+                &element_type,
+                &anchor,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignElementRevise { organization, element_id, element_type, anchor } => {
+                self.design_element_revise(&organization, &element_id, &element_type, &anchor, actor, role)
+            }
+            FactoryRequest::DesignElementRecheck { organization, element_id } => {
+                self.design_element_recheck(&organization, &element_id, actor, role)
+            }
+            FactoryRequest::DesignLinkRegister {
+                organization,
+                space_id,
+                link_id,
+                source_element_id,
+                target_element_id,
+            } => self.design_link_register(
+                &organization,
+                &space_id,
+                &link_id,
+                &source_element_id,
+                &target_element_id,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignViewList { organization, space_id } => {
+                self.design_view_list(&organization, &space_id, actor, role)
+            }
+            FactoryRequest::DesignLinkQuery { organization, element_id } => {
+                self.design_link_query(&organization, &element_id, actor, role)
+            }
+            FactoryRequest::DesignInterfaceRegister {
+                organization,
+                space_id,
+                candidate_id,
+                interface_id,
+                version,
+                direction,
+                protocol,
+                endpoint_element_id,
+                contract_digest,
+            } => self.design_interface_register(
+                &organization,
+                &space_id,
+                &candidate_id,
+                &interface_id,
+                &version,
+                direction,
+                &protocol,
+                &endpoint_element_id,
+                &contract_digest,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignInterfaceRevise {
+                organization,
+                candidate_id,
+                interface_id,
+                version,
+                direction,
+                protocol,
+                endpoint_element_id,
+                contract_digest,
+            } => self.design_interface_revise(
+                &organization,
+                &candidate_id,
+                &interface_id,
+                &version,
+                direction,
+                &protocol,
+                &endpoint_element_id,
+                &contract_digest,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignInterfaceControl { organization, candidate_id, interface_id, version } => {
+                self.design_interface_control(&organization, &candidate_id, &interface_id, &version, actor, role)
+            }
+            FactoryRequest::DesignPrototypeRegister {
+                organization,
+                space_id,
+                prototype_id,
+                version,
+                testable,
+                interfaces,
+            } => self.design_prototype_register(
+                &organization,
+                &space_id,
+                &prototype_id,
+                &version,
+                testable,
+                interfaces,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignBind { organization, candidate_id, binding_id, target } => {
+                self.design_bind(&organization, &candidate_id, &binding_id, target, actor, role)
+            }
+            FactoryRequest::DesignUnbind { organization, candidate_id, binding_id, reason } => {
+                self.design_unbind(&organization, &candidate_id, &binding_id, &reason, actor, role)
+            }
+            FactoryRequest::DesignDependencyRegister {
+                organization,
+                space_id,
+                kind,
+                dependency_id,
+                interfaces,
+            } => self.design_dependency_register(
+                &organization,
+                &space_id,
+                kind,
+                &dependency_id,
+                interfaces,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignDependencyRebuild { organization, kind, dependency_id, interfaces } => {
+                self.design_dependency_rebuild(&organization, kind, &dependency_id, interfaces, actor, role)
+            }
+            FactoryRequest::DesignReviewSubmit {
+                organization,
+                candidate_id,
+                review_id,
+                conclusion,
+                comment,
+                requires_external_receipt,
+                export_digest,
+            } => self.design_review_submit(
+                &organization,
+                &candidate_id,
+                &review_id,
+                conclusion,
+                &comment,
+                requires_external_receipt,
+                export_digest,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignFreeze {
+                organization,
+                candidate_id,
+                requires_external_receipt,
+                export_digest,
+            } => self.design_freeze(
+                &organization,
+                &candidate_id,
+                requires_external_receipt,
+                export_digest,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignModelerReceiptRegister {
+                organization,
+                space_id,
+                receipt_id,
+                candidate_id,
+                tool,
+                export_digest,
+                valid_until_ms,
+            } => self.design_receipt_register(
+                &organization,
+                &space_id,
+                &receipt_id,
+                &candidate_id,
+                tool,
+                &export_digest,
+                valid_until_ms,
+                actor,
+                role,
+            ),
+            FactoryRequest::DesignTrace { organization, requirement_item_id } => {
+                self.design_trace(&organization, &requirement_item_id, actor, role)
+            }
+            FactoryRequest::DesignTraceReverse { organization, stage, object_id } => {
+                self.design_trace_reverse(&organization, &stage, &object_id, actor, role)
+            }
+            FactoryRequest::DesignInvalidationList { organization, candidate_id } => {
+                self.design_invalidation_list(&organization, candidate_id.as_deref(), actor, role)
+            }
+            FactoryRequest::DesignContradictionList { organization, candidate_id } => {
+                self.design_contradiction_list(&organization, &candidate_id, actor, role)
+            }
+        }
+    }
+
+    // —— 08.1 设计工作台：WAL-first 写路径处理器（候选/元素/接口/原型/绑定/依赖/评审/冻结/回执）
+    // 与追溯/失效/矛盾查询 ——
+
+    /// 08.1 设计工作台写路径统一提交：先在快照副本上 `apply`（落盘前校验，失败只拒本次请求
+    /// 并落否认审计、不落盘）→ `wal_append`（失败停机，EIO）→ 返回 `Ok(())`，由调用方写内存
+    /// 与成功审计。core 以归档标签前缀给出的拒绝原因（`missing-report:` / `interface-conflict:`）
+    /// 原样保留；其余原因加写路径标签与对象标识。
+    #[allow(clippy::too_many_arguments)]
+    fn design_commit(
+        &mut self,
+        op: &FactoryWalOp,
+        action: Action,
+        target: String,
+        label: &str,
+        marker: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> Result<(), FactoryResponse> {
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(op) {
+            let reason = if msg.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT)
+                || msg.starts_with(AUDIT_LABEL_DESIGN_CONFLICT)
+            {
+                format!("{msg}（{marker}：未落盘）")
+            } else {
+                format!("{label}: {marker} 未通过校验，未落盘: {msg}")
+            };
+            return Err(self.reject_with_audit(actor, role, action, target, reason));
+        }
+        if let Err(msg) = self.wal_append(snap, op) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: msg });
+        }
+        Ok(())
+    }
+
+    /// 08.1 落盘后内存写入失败：显式 EINVAL 点名内部不一致（状态已持久化，不回滚）
+    fn design_in_memory_failed(&self, msg: String) -> FactoryResponse {
+        FactoryResponse::Err {
+            code: abi::EINVAL,
+            message: format!("设计工作台落盘后内存写入失败（内部不一致）: {msg}"),
+        }
+    }
+
+    /// 08.1 候选设计登记：需求引用逐条校验在同空间存在；同需求可登记多个候选。
+    #[allow(clippy::too_many_arguments)]
+    fn design_candidate_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        candidate_id: &str,
+        requirement_items: Vec<String>,
+        summary: &str,
+        tradeoffs: Vec<Tradeoff>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("design-candidate:{organization}:{candidate_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record = DesignCandidate {
+            candidate_id: candidate_id.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            requirement_items,
+            summary: summary.to_string(),
+            tradeoffs,
+            status: CandidateStatus::Draft,
+            author: actor.to_string(),
+            version: 1,
+            at_ms: at,
+            history: Vec::new(),
+            decision: None,
+        };
+        let op = FactoryWalOp::DesignCandidateRegister(record.clone());
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_CANDIDATE,
+            "候选登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.designs.register_candidate(&self.requirements, record.clone()) {
+            return self.design_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_CANDIDATE}: 候选 {candidate_id} 登记（组织 {organization} 空间 {space_id}，需求引用 {} 条，取舍 {} 条，作者 {actor}，版本 1）",
+                record.requirement_items.len(),
+                record.tradeoffs.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignCandidate(record)
+    }
+
+    /// 08.1 候选设计实质修改：版本 +1，旧版本进历史，绑定旧版本的评审失效。
+    #[allow(clippy::too_many_arguments)]
+    fn design_candidate_revise(
+        &mut self,
+        organization: &str,
+        candidate_id: &str,
+        requirement_items: Vec<String>,
+        summary: &str,
+        tradeoffs: Vec<Tradeoff>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("design-candidate:{organization}:{candidate_id}");
+        let Some(space_id) = self.designs.candidates.get(candidate_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_DESIGN_CANDIDATE}: 候选不存在: {candidate_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let content = CandidateContent {
+            requirement_items,
+            summary: summary.to_string(),
+            tradeoffs,
+        };
+        let op = FactoryWalOp::DesignCandidateRevise {
+            organization: organization.to_string(),
+            candidate_id: candidate_id.to_string(),
+            content: content.clone(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_CANDIDATE,
+            "候选修改",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.designs.revise_candidate(
+            &self.requirements,
+            organization,
+            candidate_id,
+            content,
+            actor,
+            at,
+        ) {
+            Ok(c) => c,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_CANDIDATE}: 候选 {candidate_id} 修订为版本 {}（修改人 {actor}，需求引用 {} 条，取舍 {} 条；旧版本留存）",
+                updated.version,
+                updated.requirement_items.len(),
+                updated.tradeoffs.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignCandidate(updated)
+    }
+
+    /// 08.1 候选采纳/否决（显式终态动作；不自动否决同需求的其他候选）。
+    fn design_candidate_decide(
+        &mut self,
+        organization: &str,
+        candidate_id: &str,
+        adopt: bool,
+        reason: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("design-candidate:{organization}:{candidate_id}");
+        let Some(space_id) = self.designs.candidates.get(candidate_id).map(|c| c.space_id.clone()) else {
+            let msg = format!("{AUDIT_LABEL_DESIGN_CANDIDATE}: 候选不存在: {candidate_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, msg);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::DesignCandidateDecide {
+            organization: organization.to_string(),
+            candidate_id: candidate_id.to_string(),
+            adopt,
+            reason: reason.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_CANDIDATE,
+            if adopt { "候选采纳" } else { "候选否决" },
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.designs.decide_candidate(organization, candidate_id, adopt, reason, actor, at) {
+            Ok(c) => c,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_CANDIDATE}: 候选 {candidate_id} {}（决定人 {actor}，理由 {reason}，状态 {}）",
+                if adopt { "已采纳" } else { "已否决" },
+                updated.status.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignCandidate(updated)
+    }
+
+    /// 08.1 4A 视图元素登记（SysML 元素：元素 ID、视图、类型、opaque 文本锚点、版本 1）。
+    #[allow(clippy::too_many_arguments)]
+    fn design_element_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        element_id: &str,
+        view: ViewKind,
+        element_type: &str,
+        anchor: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("design-element:{organization}:{element_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record = ViewElement {
+            element_id: element_id.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            view,
+            element_type: element_type.to_string(),
+            anchor: anchor.to_string(),
+            version: 1,
+            registered_by: actor.to_string(),
+            at_ms: at,
+            history: Vec::new(),
+            review_marks: Vec::new(),
+        };
+        let op = FactoryWalOp::DesignElementRegister(record.clone());
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_ELEMENT,
+            "元素登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.designs.register_element(record.clone()) {
+            return self.design_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_ELEMENT}: 元素 {element_id} 登记（组织 {organization} 空间 {space_id}，视图 {}，类型 {element_type}，锚点 {anchor}，版本 1，登记人 {actor}）",
+                view.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignElement(record)
+    }
+
+    /// 08.1 元素版本变更：版本 +1，旧版本留存，联动元素标记为需复核（显式状态）。
+    #[allow(clippy::too_many_arguments)]
+    fn design_element_revise(
+        &mut self,
+        organization: &str,
+        element_id: &str,
+        element_type: &str,
+        anchor: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("design-element:{organization}:{element_id}");
+        let Some(space_id) = self.designs.elements.get(element_id).map(|e| e.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_DESIGN_ELEMENT}: 元素不存在: {element_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::DesignElementRevise {
+            organization: organization.to_string(),
+            element_id: element_id.to_string(),
+            element_type: element_type.to_string(),
+            anchor: anchor.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_ELEMENT,
+            "元素版本变更",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.designs.revise_element(organization, element_id, element_type, anchor, actor, at) {
+            Ok(e) => e,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_ELEMENT}: 元素 {element_id} 变更到版本 {}（类型 {element_type}，锚点 {anchor}，修改人 {actor}；联动元素标记需复核）",
+                updated.version
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignElement(updated)
+    }
+
+    /// 08.1 联动元素复核：清除待复核标记并留痕（无待复核标记拒绝）。
+    fn design_element_recheck(
+        &mut self,
+        organization: &str,
+        element_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("design-element:{organization}:{element_id}");
+        let Some(space_id) = self.designs.elements.get(element_id).map(|e| e.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_DESIGN_ELEMENT}: 元素不存在: {element_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::DesignElementRecheck {
+            organization: organization.to_string(),
+            element_id: element_id.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_ELEMENT,
+            "元素联动复核",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.designs.recheck_element(organization, element_id, actor, at) {
+            Ok(e) => e,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        let remaining = self.designs.pending_reviews(element_id).len();
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_ELEMENT}: 元素 {element_id} 联动复核完成（版本 {}，复核人 {actor}，剩余待复核 {remaining} 条）",
+                updated.version
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignElement(updated)
+    }
+
+    /// 08.1 跨视图联动链接登记（源元素 → 目标元素，非自环、同空间、不重复）。
+    #[allow(clippy::too_many_arguments)]
+    fn design_link_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        link_id: &str,
+        source_element_id: &str,
+        target_element_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("design-link:{organization}:{link_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record = ElementLink {
+            link_id: link_id.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            source_element_id: source_element_id.to_string(),
+            target_element_id: target_element_id.to_string(),
+            registered_by: actor.to_string(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::DesignLinkRegister(record.clone());
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_ELEMENT,
+            "跨视图联动链接登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.designs.register_link(record.clone()) {
+            return self.design_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_ELEMENT}: 联动链接 {link_id} 登记（{source_element_id} → {target_element_id}，组织 {organization} 空间 {space_id}，登记人 {actor}）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignLink(record)
+    }
+
+    /// 08.1 四视图元素清单查询（按视图分组；查询走通用 MetricsRead 审计）。
+    fn design_view_list(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("design-views:{organization}:{space_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, action, target, actor, role)
+        {
+            return denied;
+        }
+        FactoryResponse::DesignViews(self.designs.view_listings(organization, space_id))
+    }
+
+    /// 08.1 联动/需复核状态查询。
+    fn design_link_query(
+        &mut self,
+        organization: &str,
+        element_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("design-element:{organization}:{element_id}");
+        let Some(space_id) = self.designs.elements.get(element_id).map(|e| e.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_DESIGN_ELEMENT}: 元素不存在: {element_id}");
+            return self.reject_with_audit(actor, role, action, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, action, target, actor, role)
+        {
+            return denied;
+        }
+        match self.designs.linkage(organization, element_id) {
+            Ok(view) => FactoryResponse::DesignLinkage(view),
+            Err(msg) => FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("{AUDIT_LABEL_DESIGN_ELEMENT}: {msg}"),
+            },
+        }
+    }
+
+    /// 08.1 接口草稿版本登记（所属候选与端点元素须同空间；受控须走版本变更登记）。
+    #[allow(clippy::too_many_arguments)]
+    fn design_interface_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        candidate_id: &str,
+        interface_id: &str,
+        version: &str,
+        direction: InterfaceDirection,
+        protocol: &str,
+        endpoint_element_id: &str,
+        contract_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("design-interface:{organization}:{candidate_id}:{interface_id}@{version}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record = InterfaceRecord {
+            interface_id: interface_id.to_string(),
+            version: version.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            candidate_id: candidate_id.to_string(),
+            direction,
+            protocol: protocol.to_string(),
+            endpoint_element_id: endpoint_element_id.to_string(),
+            contract_digest: contract_digest.to_string(),
+            status: InterfaceStatus::Draft,
+            registered_by: actor.to_string(),
+            at_ms: at,
+            revisions: Vec::new(),
+        };
+        let op = FactoryWalOp::DesignInterfaceRegister(record.clone());
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_INTERFACE,
+            "接口草稿登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.designs.register_interface(record.clone()) {
+            return self.design_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_INTERFACE}: 接口 {interface_id}@{version} 草稿登记（组织 {organization} 空间 {space_id}，候选 {candidate_id}，方向 {}，协议 {protocol}，端点 {endpoint_element_id}，契约摘要 {contract_digest}，登记人 {actor}）",
+                direction.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignInterface(record)
+    }
+
+    /// 08.1 接口草稿版本原地修改（受控版本与冻结后拒绝；旧内容留存于修订历史）。
+    #[allow(clippy::too_many_arguments)]
+    fn design_interface_revise(
+        &mut self,
+        organization: &str,
+        candidate_id: &str,
+        interface_id: &str,
+        version: &str,
+        direction: InterfaceDirection,
+        protocol: &str,
+        endpoint_element_id: &str,
+        contract_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("design-interface:{organization}:{candidate_id}:{interface_id}@{version}");
+        let key = DesignStore::interface_key(candidate_id, interface_id, version);
+        let Some(space_id) = self.designs.interfaces.get(&key).map(|r| r.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_DESIGN_INTERFACE}: 接口版本不存在: {key}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::DesignInterfaceRevise {
+            organization: organization.to_string(),
+            candidate_id: candidate_id.to_string(),
+            interface_id: interface_id.to_string(),
+            version: version.to_string(),
+            direction,
+            protocol: protocol.to_string(),
+            endpoint_element_id: endpoint_element_id.to_string(),
+            contract_digest: contract_digest.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_INTERFACE,
+            "接口草稿版本修改",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.designs.revise_interface(
+            organization,
+            candidate_id,
+            interface_id,
+            version,
+            direction,
+            protocol,
+            endpoint_element_id,
+            contract_digest,
+            actor,
+            at,
+        ) {
+            Ok(r) => r,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_INTERFACE}: 接口 {interface_id}@{version} 草稿修改（候选 {candidate_id}，方向 {}，协议 {protocol}，端点 {endpoint_element_id}，契约摘要 {contract_digest}，修改人 {actor}；旧内容留存）",
+                direction.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignInterface(updated)
+    }
+
+    /// 08.1 接口版本登记为受控：若已有现行受控版本，则使绑定/依赖旧版本的评审、构建、
+    /// 用例与冻结失效（归档标签 `interface-invalidated` 写入审计）。
+    fn design_interface_control(
+        &mut self,
+        organization: &str,
+        candidate_id: &str,
+        interface_id: &str,
+        version: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("design-interface:{organization}:{candidate_id}:{interface_id}@{version}");
+        let key = DesignStore::interface_key(candidate_id, interface_id, version);
+        let Some(space_id) = self.designs.interfaces.get(&key).map(|r| r.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_DESIGN_INTERFACE}: 接口版本不存在: {key}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::DesignInterfaceControl {
+            organization: organization.to_string(),
+            candidate_id: candidate_id.to_string(),
+            interface_id: interface_id.to_string(),
+            version: version.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_INTERFACE,
+            "接口版本登记为受控",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let outcome = match self
+            .designs
+            .control_interface(organization, candidate_id, interface_id, version, actor, at)
+        {
+            Ok(o) => o,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        let label = if outcome.previous_version.is_some() {
+            AUDIT_LABEL_DESIGN_INVALIDATED
+        } else {
+            AUDIT_LABEL_DESIGN_INTERFACE
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{label}: 接口 {interface_id}@{version} 登记为受控（候选 {candidate_id}，批准人 {actor}，前一受控版本 {}，失效评审 {}，失效构建/用例 {}，冻结失效 {}）",
+                outcome.previous_version.as_deref().unwrap_or("无"),
+                outcome.invalidated_reviews.len(),
+                outcome.invalidated_dependents.len(),
+                if outcome.invalidated_freeze { "是" } else { "否" }
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignInterfaceControl(outcome)
+    }
+
+    /// 08.1 UI 原型版本登记（是否可测试、关联接口版本须为本空间受控接口）。
+    #[allow(clippy::too_many_arguments)]
+    fn design_prototype_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        prototype_id: &str,
+        version: &str,
+        testable: bool,
+        interfaces: Vec<InterfaceRef>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("design-prototype:{organization}:{prototype_id}@{version}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record = UiPrototype {
+            prototype_id: prototype_id.to_string(),
+            version: version.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            testable,
+            interfaces,
+            registered_by: actor.to_string(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::DesignPrototypeRegister(record.clone());
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_PROTOTYPE,
+            "UI 原型登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.designs.register_prototype(record.clone()) {
+            return self.design_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_PROTOTYPE}: 原型 {prototype_id}@{version} 登记（组织 {organization} 空间 {space_id}，可测试 {}，关联接口 {} 个，登记人 {actor}）",
+                if testable { "是" } else { "否" },
+                record.interfaces.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignPrototype(record)
+    }
+
+    /// 08.1 候选绑定登记（需求条目 / 视图元素 / 接口 / UI 原型 / 用例；记录绑定时刻对方版本）。
+    fn design_bind(
+        &mut self,
+        organization: &str,
+        candidate_id: &str,
+        binding_id: &str,
+        target: BindingTarget,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let audit_target = format!("design-binding:{organization}:{candidate_id}:{binding_id}");
+        let Some(space_id) = self.designs.candidates.get(candidate_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_DESIGN_BINDING}: 候选不存在: {candidate_id}");
+            return self.reject_with_audit(actor, role, ACTION, audit_target, reason);
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            &space_id,
+            ACTION,
+            audit_target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::DesignBindingRegister {
+            organization: organization.to_string(),
+            candidate_id: candidate_id.to_string(),
+            binding_id: binding_id.to_string(),
+            target: target.clone(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            audit_target.clone(),
+            AUDIT_LABEL_DESIGN_BINDING,
+            "候选绑定登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let binding = match self.designs.bind(
+            &self.requirements,
+            organization,
+            candidate_id,
+            binding_id,
+            target,
+            actor,
+            at,
+        ) {
+            Ok(b) => b,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target: audit_target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_BINDING}: 候选 {candidate_id} 绑定 {binding_id} → {}（绑定版本 {}，绑定人 {actor}）",
+                binding.target.key(),
+                binding.bound_version
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignBinding(binding)
+    }
+
+    /// 08.1 候选绑定撤回（显式留痕；冻结后不可增删）。
+    fn design_unbind(
+        &mut self,
+        organization: &str,
+        candidate_id: &str,
+        binding_id: &str,
+        reason: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let audit_target = format!("design-binding:{organization}:{candidate_id}:{binding_id}");
+        let Some(space_id) = self.designs.candidates.get(candidate_id).map(|c| c.space_id.clone()) else {
+            let msg = format!("{AUDIT_LABEL_DESIGN_BINDING}: 候选不存在: {candidate_id}");
+            return self.reject_with_audit(actor, role, ACTION, audit_target, msg);
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            &space_id,
+            ACTION,
+            audit_target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::DesignBindingWithdraw {
+            organization: organization.to_string(),
+            candidate_id: candidate_id.to_string(),
+            binding_id: binding_id.to_string(),
+            reason: reason.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            audit_target.clone(),
+            AUDIT_LABEL_DESIGN_BINDING,
+            "候选绑定撤回",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let binding = match self
+            .designs
+            .withdraw_binding(organization, candidate_id, binding_id, reason, actor, at)
+        {
+            Ok(b) => b,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target: audit_target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_BINDING}: 候选 {candidate_id} 撤回绑定 {binding_id}（目标 {}，理由 {reason}，撤回人 {actor}）",
+                binding.target.key()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignBinding(binding)
+    }
+
+    /// 08.1 构建/用例依赖登记原语（依赖接口须为现行受控版本；后续 08.2/08.3 在此之上登记）。
+    #[allow(clippy::too_many_arguments)]
+    fn design_dependency_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        kind: DependentKind,
+        dependency_id: &str,
+        interfaces: Vec<InterfaceRef>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("design-dependency:{organization}:{}:{dependency_id}", kind.as_label());
+        let subject = format!("{} {dependency_id}", kind.as_label());
+        let count = interfaces.len();
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record = DependentRecord {
+            dependency_id: dependency_id.to_string(),
+            kind,
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            generation: 1,
+            interfaces,
+            status: DependencyStatus::Valid,
+            invalidations: Vec::new(),
+            history: Vec::new(),
+            registered_by: actor.to_string(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::DesignDependencyRegister(record.clone());
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_DEPENDENCY,
+            "构建/用例依赖登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.designs.register_dependent(record.clone()) {
+            return self.design_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_DEPENDENCY}: {subject} 登记（组织 {organization} 空间 {space_id}，第 1 代，依赖接口 {count} 项，登记人 {actor}）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignDependency(record)
+    }
+
+    /// 08.1 失效依赖重建为新一代（归档标签 `rebuilt`；旧代与失效原因留存不覆盖）。
+    fn design_dependency_rebuild(
+        &mut self,
+        organization: &str,
+        kind: DependentKind,
+        dependency_id: &str,
+        interfaces: Vec<InterfaceRef>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("design-dependency:{organization}:{}:{dependency_id}", kind.as_label());
+        let Some(space_id) = self.designs.dependent(kind, dependency_id).map(|r| r.space_id.clone()) else {
+            let reason = format!(
+                "{AUDIT_LABEL_DESIGN_DEPENDENCY}: {} {dependency_id} 不存在",
+                kind.as_label()
+            );
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::DesignDependencyRebuild {
+            organization: organization.to_string(),
+            kind,
+            dependency_id: dependency_id.to_string(),
+            interfaces: interfaces.clone(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_DEPENDENCY,
+            "失效依赖重建",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let record = match self.designs.rebuild_dependent(
+            organization,
+            kind,
+            dependency_id,
+            &interfaces,
+            actor,
+            at,
+        ) {
+            Ok(r) => r,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_REBUILT}: {} {dependency_id} 重建为第 {} 代（组织 {organization} 空间 {space_id}，接口 {} 项，重建人 {actor}；旧代与失效原因留存）",
+                kind.as_label(),
+                record.generation,
+                record.interfaces.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignDependency(record)
+    }
+
+    /// 08.1 设计评审登记：结论绑定候选版本 + 所绑接口版本集合的组合摘要；通过路径须无
+    /// 接口矛盾、无落后绑定，声明需外部实证时须有有效回执（缺回执/过期/摘要不匹配拒绝
+    /// `missing-report`）；正常通过落 `covered`，失效后重新评审通过落 `rebuilt`。
+    #[allow(clippy::too_many_arguments)]
+    fn design_review_submit(
+        &mut self,
+        organization: &str,
+        candidate_id: &str,
+        review_id: &str,
+        conclusion: ReviewConclusion,
+        comment: &str,
+        requires_external_receipt: bool,
+        export_digest: Option<String>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("design-review:{organization}:{candidate_id}:{review_id}");
+        let Some(space_id) = self.designs.candidates.get(candidate_id).map(|c| c.space_id.clone()) else {
+            let msg = format!("{AUDIT_LABEL_DESIGN_REVIEW}: 候选不存在: {candidate_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, msg);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::DesignReviewSubmit {
+            organization: organization.to_string(),
+            candidate_id: candidate_id.to_string(),
+            review_id: review_id.to_string(),
+            conclusion,
+            comment: comment.to_string(),
+            requires_external_receipt,
+            export_digest: export_digest.clone(),
+            reviewer: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_REVIEW,
+            "设计评审登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let review = match self.designs.submit_review(
+            &self.requirements,
+            organization,
+            candidate_id,
+            review_id,
+            conclusion,
+            comment,
+            requires_external_receipt,
+            export_digest,
+            actor,
+            at,
+        ) {
+            Ok(r) => r,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        let label = if conclusion == ReviewConclusion::Approved {
+            if self.designs.recovered(candidate_id) {
+                AUDIT_LABEL_DESIGN_REBUILT
+            } else {
+                AUDIT_LABEL_DESIGN_COVERED
+            }
+        } else {
+            AUDIT_LABEL_DESIGN_REVIEW
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{label}: 评审 {review_id} 对候选 {candidate_id} 设计版本 {} 结论 {}（绑定接口 {} 项，设计摘要 {}，评审人 {actor}，外部实证 {}）",
+                review.candidate_version,
+                if conclusion == ReviewConclusion::Approved { "通过" } else { "驳回" },
+                review.interfaces.len(),
+                review.design_digest,
+                if requires_external_receipt { "声明需建模器回执" } else { "不声明" }
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignReview(review)
+    }
+
+    /// 08.1 接口冻结：须对当前设计版本与接口集合的有效通过评审、至少一个可测试原型绑定、
+    /// 无未解决矛盾/落后绑定；声明需外部实证时须有有效回执（缺失/过期/摘要不匹配拒绝
+    /// `missing-report`）。正常通过落 `covered`，失效后重新冻结落 `rebuilt`。
+    fn design_freeze(
+        &mut self,
+        organization: &str,
+        candidate_id: &str,
+        requires_external_receipt: bool,
+        export_digest: Option<String>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("design-freeze:{organization}:{candidate_id}");
+        let Some(space_id) = self.designs.candidates.get(candidate_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_DESIGN_FREEZE}: 候选不存在: {candidate_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::DesignInterfaceFreeze {
+            organization: organization.to_string(),
+            candidate_id: candidate_id.to_string(),
+            requires_external_receipt,
+            export_digest: export_digest.clone(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_FREEZE,
+            "接口冻结",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let freeze = match self.designs.freeze_interfaces(
+            &self.requirements,
+            organization,
+            candidate_id,
+            requires_external_receipt,
+            export_digest,
+            actor,
+            at,
+        ) {
+            Ok(f) => f,
+            Err(msg) => return self.design_in_memory_failed(msg),
+        };
+        let label = if self.designs.recovered(candidate_id) {
+            AUDIT_LABEL_DESIGN_REBUILT
+        } else {
+            AUDIT_LABEL_DESIGN_COVERED
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{label}: 候选 {candidate_id} 接口冻结（设计版本 {}，接口 {} 项，可测试原型 {} 个，评审 {}，冻结人 {actor}，外部实证 {}）",
+                freeze.candidate_version,
+                freeze.interfaces.len(),
+                freeze.prototypes.len(),
+                freeze.review_id,
+                if requires_external_receipt { "已附有效回执" } else { "未声明" }
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignFreeze(freeze)
+    }
+
+    /// 08.1 外部建模器回执登记（工具身份沿用 09.2 `ToolIdentity` 风格；登记时已过期拒绝
+    /// `missing-report`）。
+    #[allow(clippy::too_many_arguments)]
+    fn design_receipt_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        receipt_id: &str,
+        candidate_id: &str,
+        tool: ToolIdentity,
+        export_digest: &str,
+        valid_until_ms: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("design-receipt:{organization}:{receipt_id}");
+        let tool_label = tool.label();
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record = ModelerReceipt {
+            receipt_id: receipt_id.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            candidate_id: candidate_id.to_string(),
+            tool,
+            export_digest: export_digest.to_string(),
+            at_ms: at,
+            valid_until_ms,
+            registered_by: actor.to_string(),
+        };
+        let op = FactoryWalOp::DesignModelerReceiptRegister(record.clone());
+        if let Err(resp) = self.design_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_DESIGN_RECEIPT,
+            "外部建模器回执登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.designs.register_receipt(record.clone()) {
+            return self.design_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_DESIGN_RECEIPT}: 建模器回执 {receipt_id} 登记（组织 {organization} 空间 {space_id}，候选 {candidate_id}，{tool_label}，导出物摘要 {export_digest}，有效期截止 {valid_until_ms}，登记人 {actor}）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DesignReceipt(record)
+    }
+
+    /// 08.1 正向追溯：需求条目 ID → 候选 → 视图元素 → 接口 → 原型 → 用例；缺口逐项列出。
+    /// 非管理员结果面按 `list_scope` 可见空间过滤（跳点与缺口同口径）。
+    fn design_trace(
+        &mut self,
+        organization: &str,
+        requirement_item_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let report = self
+            .designs
+            .trace_from_requirement(&self.requirements, organization, requirement_item_id);
+        match self.list_scope(actor, role) {
+            Ok(None) => FactoryResponse::DesignTrace(report),
+            Ok(Some(visible)) => FactoryResponse::DesignTrace(Self::filter_trace(report, &visible)),
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
+    }
+
+    /// 08.1 反向追溯：候选/元素/接口/原型/用例 → 需求条目；缺口逐项列出。
+    fn design_trace_reverse(
+        &mut self,
+        organization: &str,
+        stage: &str,
+        object_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let report = match self.designs.trace_to_requirement(organization, stage, object_id) {
+            Ok(r) => r,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("{AUDIT_LABEL_DESIGN_TRACE}: {msg}"),
+                };
+            }
+        };
+        match self.list_scope(actor, role) {
+            Ok(None) => FactoryResponse::DesignTrace(report),
+            Ok(Some(visible)) => {
+                let Some(root_space) = report.hops.first().map(|h| h.space_id.clone()) else {
+                    return FactoryResponse::DesignTrace(report);
+                };
+                if !visible.contains(&root_space) {
+                    return FactoryResponse::Err {
+                        code: abi::EPERM,
+                        message: format!(
+                            "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {root_space}（追溯起点不在可见域内）"
+                        ),
+                    };
+                }
+                FactoryResponse::DesignTrace(Self::filter_trace(report, &visible))
+            }
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
+    }
+
+    /// 08.1 追溯报告按成员可见空间过滤（跳点与缺口同口径；空空间标注的缺口也滤除）
+    fn filter_trace(mut report: TraceReport, visible: &BTreeSet<String>) -> TraceReport {
+        report.hops.retain(|h| visible.contains(&h.space_id));
+        report.gaps.retain(|g| visible.contains(&g.space_id));
+        report
+    }
+
+    /// 08.1 失效对象清单查询（评审/冻结/构建/用例；可按候选过滤，结果面按 `list_scope`
+    /// 可见空间过滤）。
+    fn design_invalidation_list(
+        &mut self,
+        organization: &str,
+        candidate_id: Option<&str>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        if let Some(id) = candidate_id {
+            let target = format!("design-invalidations:{organization}:{id}");
+            let Some((space_id, candidate_org)) = self
+                .designs
+                .candidates
+                .get(id)
+                .map(|c| (c.space_id.clone(), c.organization.clone()))
+            else {
+                let reason = format!("{AUDIT_LABEL_DESIGN_CANDIDATE}: 候选不存在: {id}");
+                return self.reject_with_audit(actor, role, Action::MetricsRead, target, reason);
+            };
+            if let Some(denied) = self.provenance_scope_denial(
+                organization,
+                &space_id,
+                Action::MetricsRead,
+                target.clone(),
+                actor,
+                role,
+            ) {
+                return denied;
+            }
+            if candidate_org != organization {
+                let reason = format!(
+                    "{AUDIT_LABEL_DESIGN_CANDIDATE}: 候选 {id} 不属于组织 {organization}（实际 {candidate_org}）"
+                );
+                return self.reject_with_audit(actor, role, Action::MetricsRead, target, reason);
+            }
+        }
+        let objects = self.designs.invalidated_objects(organization, candidate_id);
+        match self.list_scope(actor, role) {
+            Ok(None) => FactoryResponse::DesignInvalidations(objects),
+            Ok(Some(visible)) => FactoryResponse::DesignInvalidations(
+                objects.into_iter().filter(|o| visible.contains(&o.space_id)).collect(),
+            ),
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
+    }
+
+    /// 08.1 接口矛盾清单查询（确定性规则：同名多版本同时绑定 / 契约摘要不一致 /
+    /// 同方向同端点声明冲突；矛盾对含接口与端点引用，可定位）。
+    fn design_contradiction_list(
+        &mut self,
+        organization: &str,
+        candidate_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("design-contradictions:{organization}:{candidate_id}");
+        let Some((space_id, candidate_org)) = self
+            .designs
+            .candidates
+            .get(candidate_id)
+            .map(|c| (c.space_id.clone(), c.organization.clone()))
+        else {
+            let reason = format!("{AUDIT_LABEL_DESIGN_CANDIDATE}: 候选不存在: {candidate_id}");
+            return self.reject_with_audit(actor, role, action, target, reason);
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            &space_id,
+            action,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        if candidate_org != organization {
+            let reason = format!(
+                "{AUDIT_LABEL_DESIGN_CANDIDATE}: 候选 {candidate_id} 不属于组织 {organization}（实际 {candidate_org}）"
+            );
+            return self.reject_with_audit(actor, role, action, target, reason);
+        }
+        FactoryResponse::DesignContradictions(self.designs.contradictions(candidate_id))
+    }
+
+    /// 08.1 组织级查询的成员校验：非管理员须在组织内至少可见一个空间；组织无空间时放行
+    /// （查询必然为空）。全部组织空间都不可见才拒绝，目标带首个组织空间。
+    fn scope_check_organization_spaces(
+        &self,
+        actor: &str,
+        organization: &str,
+        now: u64,
+    ) -> Option<(u16, String, String)> {
+        let mut first_space: Option<String> = None;
+        let mut denial: Option<(u16, String)> = None;
+        for space in self.spaces.list() {
+            let belongs = matches!(
+                self.memberships.organization_of(&self.spaces, &space.id),
+                Ok(Some(org)) if org.as_str() == organization
+            );
+            if !belongs {
+                continue;
+            }
+            if first_space.is_none() {
+                first_space = Some(space.id.clone());
+            }
+            match self.scope_check_space(actor, &space.id, now) {
+                Ok(()) => return None,
+                Err((code, message)) => denial = Some((code, message)),
+            }
+        }
+        match (first_space, denial) {
+            (Some(space), Some((code, message))) => {
+                Some((code, message, format!("design-query:{organization}:{space}")))
+            }
+            _ => None,
         }
     }
 
@@ -23238,6 +25540,1402 @@ role = "end_user"
         assert_eq!(restarted.promotions.approval_bindings.len(), 2);
         let after_restart = restarted.handle_uds(carol, approve_req("ap-after", digest, "重启后审批"));
         assert!(matches!(after_restart, FactoryResponse::Approval { .. }), "{after_restart:?}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 08.1 设计工作台：daemon 接入端到端与治理测试 ——
+
+    fn ifref(interface_id: &str, version: &str) -> InterfaceRef {
+        InterfaceRef { interface_id: interface_id.into(), version: version.into() }
+    }
+
+    fn design_tool() -> ToolIdentity {
+        ToolIdentity { vendor: "vendor-x".into(), tool_id: "sysml-modeler".into(), version: "1.0".into() }
+    }
+
+    fn design_candidate_req(org: &str, space: &str, candidate_id: &str, item_id: &str) -> FactoryRequest {
+        FactoryRequest::DesignCandidateRegister {
+            organization: org.into(),
+            space_id: space.into(),
+            candidate_id: candidate_id.into(),
+            requirement_items: vec![item_id.into()],
+            summary: format!("候选 {candidate_id} 方案摘要"),
+            tradeoffs: vec![Tradeoff {
+                option: "本地推理".into(),
+                cost: "内存占用".into(),
+                rationale: "断网可用".into(),
+            }],
+        }
+    }
+
+    /// 08.1 端到端（1.12/2.05/6.06）：需求 → 候选/取舍 → 4A 元素与联动 → 接口受控 →
+    /// 原型/构建/用例/绑定 → 评审 → 冻结（`covered`）。接口版本变更使旧评审/冻结/构建/用例
+    /// 失效并逐项可查（`interface-invalidated`）；旧评审不得放行冻结（`missing-report`）；
+    /// 重建/改绑/重新评审通过（`rebuilt`）后冻结，附有效建模器回执；重启 WAL 重放一致。
+    #[test]
+    fn design_workbench_end_to_end_covered_invalidated_and_rebuilt() {
+        let mut env = governed_env("design-e2e");
+        let alice = scoped_caller(1001);
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+
+        // 同一需求可登记多个候选方案（显式动作才否决/采纳）
+        let cand = env.svc.handle_uds(alice, design_candidate_req("alpha", "proj-a", "cand-a", "set-a-0001"));
+        let FactoryResponse::DesignCandidate(candidate) = cand else { panic!("{cand:?}"); };
+        assert_eq!(candidate.version, 1);
+        assert_eq!(candidate.author, "alice");
+        assert_eq!(candidate.status, CandidateStatus::Draft);
+        assert_eq!(candidate.tradeoffs.len(), 1);
+        let cand_b = env.svc.handle_uds(alice, design_candidate_req("alpha", "proj-a", "cand-b", "set-a-0001"));
+        assert!(matches!(cand_b, FactoryResponse::DesignCandidate(_)), "{cand_b:?}");
+
+        // 4A 四视图元素登记
+        let elem = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignElementRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                element_id: "elem-api".into(),
+                view: ViewKind::Application,
+                element_type: "ApplicationComponent".into(),
+                anchor: "arch#api".into(),
+            },
+        );
+        let FactoryResponse::DesignElement(elem_api) = elem else { panic!("{elem:?}"); };
+        assert_eq!(elem_api.version, 1);
+        for (id, view, kind) in [
+            ("elem-biz", ViewKind::Business, "BusinessProcess"),
+            ("elem-data", ViewKind::Data, "DataEntity"),
+            ("elem-tech", ViewKind::Technology, "Node"),
+        ] {
+            let r = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignElementRegister {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    element_id: id.into(),
+                    view,
+                    element_type: kind.into(),
+                    anchor: format!("arch#{id}"),
+                },
+            );
+            assert!(matches!(r, FactoryResponse::DesignElement(_)), "{id}: {r:?}");
+        }
+        let link = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignLinkRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                link_id: "lnk-api-data".into(),
+                source_element_id: "elem-api".into(),
+                target_element_id: "elem-data".into(),
+            },
+        );
+        assert!(matches!(link, FactoryResponse::DesignLink(_)), "{link:?}");
+        let views = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignViewList { organization: "alpha".into(), space_id: "proj-a".into() },
+        );
+        let FactoryResponse::DesignViews(listings) = views else { panic!("{views:?}"); };
+        assert_eq!(listings.len(), 4, "四类视图各有一份清单");
+        assert!(
+            listings.iter().any(|l| l.view == ViewKind::Application
+                && l.elements.iter().any(|e| e.element_id == "elem-api")),
+            "应用视图清单包含 elem-api"
+        );
+
+        // 元素版本变更：版本 +1、旧版留存、联动元素显式标记需复核，复核后清除
+        let rev = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignElementRevise {
+                organization: "alpha".into(),
+                element_id: "elem-data".into(),
+                element_type: "DataEntity".into(),
+                anchor: "arch#data-v2".into(),
+            },
+        );
+        let FactoryResponse::DesignElement(elem_v2) = rev else { panic!("{rev:?}"); };
+        assert_eq!(elem_v2.version, 2);
+        assert_eq!(elem_v2.history.len(), 1, "旧版本留存");
+        let lq = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignLinkQuery { organization: "alpha".into(), element_id: "elem-api".into() },
+        );
+        let FactoryResponse::DesignLinkage(linkage) = lq else { panic!("{lq:?}"); };
+        assert_eq!(linkage.links.len(), 1);
+        assert_eq!(linkage.links[0].peer_element_id, "elem-data");
+        assert_eq!(linkage.links[0].peer_version, 2);
+        assert_eq!(linkage.pending_reviews.len(), 1, "联动元素标记需复核（显式状态）");
+        assert_eq!(linkage.pending_reviews[0].because_element_id, "elem-data");
+        assert_eq!(linkage.pending_reviews[0].link_id, "lnk-api-data");
+        let recheck = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignElementRecheck { organization: "alpha".into(), element_id: "elem-api".into() },
+        );
+        assert!(matches!(recheck, FactoryResponse::DesignElement(_)), "{recheck:?}");
+        let lq3 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignLinkQuery { organization: "alpha".into(), element_id: "elem-api".into() },
+        );
+        let FactoryResponse::DesignLinkage(linkage3) = lq3 else { panic!("{lq3:?}"); };
+        assert!(linkage3.pending_reviews.is_empty(), "复核后待复核标记清除");
+
+        // 接口草稿登记并登记为受控
+        let ifr = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                candidate_id: "cand-a".into(),
+                interface_id: "ifc-api".into(),
+                version: "v1".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "http".into(),
+                endpoint_element_id: "elem-api".into(),
+                contract_digest: "sha256:aaa".into(),
+            },
+        );
+        let FactoryResponse::DesignInterface(iface) = ifr else { panic!("{ifr:?}"); };
+        assert!(!iface.status.controlled(), "登记态为草稿");
+        let ctrl = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceControl {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                interface_id: "ifc-api".into(),
+                version: "v1".into(),
+            },
+        );
+        let FactoryResponse::DesignInterfaceControl(outcome) = ctrl else { panic!("{ctrl:?}"); };
+        assert!(outcome.record.status.controlled());
+        assert_eq!(outcome.previous_version, None);
+        assert!(outcome.invalidated_reviews.is_empty());
+
+        // 可测试 UI 原型与构建/用例依赖登记原语
+        let proto = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignPrototypeRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                prototype_id: "proto-ui".into(),
+                version: "p1".into(),
+                testable: true,
+                interfaces: vec![ifref("ifc-api", "v1")],
+            },
+        );
+        assert!(matches!(proto, FactoryResponse::DesignPrototype(_)), "{proto:?}");
+        for (kind, id) in [(DependentKind::Build, "build-a"), (DependentKind::Case, "case-a")] {
+            let r = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignDependencyRegister {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    kind,
+                    dependency_id: id.into(),
+                    interfaces: vec![ifref("ifc-api", "v1")],
+                },
+            );
+            let FactoryResponse::DesignDependency(rec) = r else { panic!("{id}: {r:?}"); };
+            assert_eq!(rec.generation, 1);
+            assert_eq!(rec.status, DependencyStatus::Valid);
+        }
+
+        // 候选绑定需求条目、元素、接口、原型、用例（记录绑定时刻对方版本）
+        for (binding_id, target, expected) in [
+            ("bind-req", BindingTarget::Requirement { item_id: "set-a-0001".into() }, "1"),
+            ("bind-elem", BindingTarget::Element { element_id: "elem-api".into() }, "1"),
+            (
+                "bind-ifc",
+                BindingTarget::Interface { interface_id: "ifc-api".into(), version: "v1".into() },
+                "v1",
+            ),
+            (
+                "bind-proto",
+                BindingTarget::Prototype { prototype_id: "proto-ui".into(), version: "p1".into() },
+                "p1",
+            ),
+            ("bind-case", BindingTarget::Case { case_id: "case-a".into() }, "1"),
+        ] {
+            let r = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignBind {
+                    organization: "alpha".into(),
+                    candidate_id: "cand-a".into(),
+                    binding_id: binding_id.into(),
+                    target,
+                },
+            );
+            let FactoryResponse::DesignBinding(b) = r else { panic!("{binding_id}: {r:?}"); };
+            assert_eq!(b.bound_version, expected, "{binding_id}");
+            assert_eq!(b.bound_by, "alice");
+        }
+
+        // 评审通过绑定设计版本 + 接口集合；冻结成功（正常通过归档 `covered`）
+        let rev = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignReviewSubmit {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                review_id: "rev-1".into(),
+                conclusion: ReviewConclusion::Approved,
+                comment: "评审通过".into(),
+                requires_external_receipt: false,
+                export_digest: None,
+            },
+        );
+        let FactoryResponse::DesignReview(review) = rev else { panic!("{rev:?}"); };
+        assert_eq!(review.candidate_version, 1);
+        assert_eq!(review.status, factory_core::design::ReviewStatus::Valid);
+        assert_eq!(review.interfaces, vec![ifref("ifc-api", "v1")]);
+        assert!(review.design_digest.len() == 64, "组合摘要为 SHA-256 十六进制");
+        let freeze = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignFreeze {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                requires_external_receipt: false,
+                export_digest: None,
+            },
+        );
+        let FactoryResponse::DesignFreeze(frozen) = freeze else { panic!("{freeze:?}"); };
+        assert_eq!(frozen.status, factory_core::design::FreezeStatus::Active);
+        assert_eq!(frozen.review_id, "rev-1");
+        assert_eq!(frozen.interfaces, vec![ifref("ifc-api", "v1")]);
+        assert_eq!(frozen.prototypes.len(), 1, "冻结记录含可测试原型");
+        let audits = audits_of(&mut env.svc, UdsCaller::root(None));
+        assert!(
+            audits.iter().any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_DESIGN_COVERED)),
+            "正常通过落 covered 标签: {:?}",
+            audits.iter().map(|a| a.reason.as_str()).collect::<Vec<_>>()
+        );
+
+        // 接口版本变更：v2 登记为受控 → 旧评审、冻结、构建、用例全部失效（历史留存）
+        let draft_v2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                candidate_id: "cand-a".into(),
+                interface_id: "ifc-api".into(),
+                version: "v2".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "http".into(),
+                endpoint_element_id: "elem-api".into(),
+                contract_digest: "sha256:bbb".into(),
+            },
+        );
+        assert!(matches!(draft_v2, FactoryResponse::DesignInterface(_)), "{draft_v2:?}");
+        let ctrl2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceControl {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                interface_id: "ifc-api".into(),
+                version: "v2".into(),
+            },
+        );
+        let FactoryResponse::DesignInterfaceControl(outcome2) = ctrl2 else { panic!("{ctrl2:?}"); };
+        assert_eq!(outcome2.previous_version.as_deref(), Some("v1"));
+        assert_eq!(outcome2.invalidated_reviews, vec!["rev-1".to_string()]);
+        assert_eq!(
+            outcome2.invalidated_dependents,
+            vec!["build-a".to_string(), "case-a".to_string()]
+        );
+        assert!(outcome2.invalidated_freeze, "接口版本变更使旧冻结失效");
+        let audits = audits_of(&mut env.svc, UdsCaller::root(None));
+        assert!(
+            audits.iter().any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_DESIGN_INVALIDATED)),
+            "接口版本变更落 interface-invalidated 标签"
+        );
+        let inv = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInvalidationList {
+                organization: "alpha".into(),
+                candidate_id: Some("cand-a".into()),
+            },
+        );
+        let FactoryResponse::DesignInvalidations(objects) = inv else { panic!("{inv:?}"); };
+        let kinds: Vec<(&str, &str)> = objects.iter().map(|o| (o.kind.as_str(), o.id.as_str())).collect();
+        assert!(kinds.contains(&("review", "rev-1")), "{kinds:?}");
+        assert!(kinds.contains(&("freeze", "cand-a")), "{kinds:?}");
+        assert!(kinds.contains(&("build", "build-a")), "{kinds:?}");
+        assert!(kinds.contains(&("case", "case-a")), "{kinds:?}");
+        for o in &objects {
+            assert!(!o.reason.is_empty(), "失效原因逐项给出: {o:?}");
+        }
+
+        // 旧评审已失效：不得冻结（拒绝标签 missing-report，点名失效评审）
+        let blocked = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignFreeze {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                requires_external_receipt: false,
+                export_digest: None,
+            },
+        );
+        let FactoryResponse::Err { code, message } = blocked else { panic!("{blocked:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(
+            message.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT),
+            "失效评审不得放行冻结: {message}"
+        );
+        assert!(message.contains("rev-1"), "错误点名失效评审: {message}");
+
+        // 恢复路径：撤回旧绑定并改绑现行版本，重建失效构建/用例，重新评审与冻结（`rebuilt`）
+        let unbind_ifc = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignUnbind {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                binding_id: "bind-ifc".into(),
+                reason: "接口 v1→v2".into(),
+            },
+        );
+        let FactoryResponse::DesignBinding(withdrawn) = unbind_ifc else { panic!("{unbind_ifc:?}"); };
+        assert!(withdrawn.withdrawn.is_some(), "撤回留痕不删除");
+        let rebind_ifc = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignBind {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                binding_id: "bind-ifc-v2".into(),
+                target: BindingTarget::Interface { interface_id: "ifc-api".into(), version: "v2".into() },
+            },
+        );
+        assert!(matches!(rebind_ifc, FactoryResponse::DesignBinding(_)), "{rebind_ifc:?}");
+        for (kind, id) in [(DependentKind::Build, "build-a"), (DependentKind::Case, "case-a")] {
+            let r = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignDependencyRebuild {
+                    organization: "alpha".into(),
+                    kind,
+                    dependency_id: id.into(),
+                    interfaces: vec![ifref("ifc-api", "v2")],
+                },
+            );
+            let FactoryResponse::DesignDependency(rec) = r else { panic!("{id}: {r:?}"); };
+            assert_eq!(rec.generation, 2, "{id} 重建为第 2 代");
+            assert_eq!(rec.status, DependencyStatus::Valid);
+            assert_eq!(rec.history.len(), 1, "{id} 旧代与失效原因留存");
+        }
+        // 可测试原型随接口 v2 出新版本并改绑（原 p1 关联旧接口版本）
+        let proto_v2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignPrototypeRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                prototype_id: "proto-ui".into(),
+                version: "p2".into(),
+                testable: true,
+                interfaces: vec![ifref("ifc-api", "v2")],
+            },
+        );
+        assert!(matches!(proto_v2, FactoryResponse::DesignPrototype(_)), "{proto_v2:?}");
+        let unbind_proto = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignUnbind {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                binding_id: "bind-proto".into(),
+                reason: "原型 p1→p2".into(),
+            },
+        );
+        assert!(matches!(unbind_proto, FactoryResponse::DesignBinding(_)), "{unbind_proto:?}");
+        let rebind_proto = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignBind {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                binding_id: "bind-proto-v2".into(),
+                target: BindingTarget::Prototype { prototype_id: "proto-ui".into(), version: "p2".into() },
+            },
+        );
+        let FactoryResponse::DesignBinding(proto_binding) = rebind_proto else { panic!("{rebind_proto:?}"); };
+        assert_eq!(proto_binding.bound_version, "p2");
+        let unbind_case = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignUnbind {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                binding_id: "bind-case".into(),
+                reason: "用例换代 1→2".into(),
+            },
+        );
+        assert!(matches!(unbind_case, FactoryResponse::DesignBinding(_)), "{unbind_case:?}");
+        let rebind_case = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignBind {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                binding_id: "bind-case-v2".into(),
+                target: BindingTarget::Case { case_id: "case-a".into() },
+            },
+        );
+        let FactoryResponse::DesignBinding(case_binding) = rebind_case else { panic!("{rebind_case:?}"); };
+        assert_eq!(case_binding.bound_version, "2");
+
+        let rev2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignReviewSubmit {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                review_id: "rev-2".into(),
+                conclusion: ReviewConclusion::Approved,
+                comment: "接口 v2 复审通过".into(),
+                requires_external_receipt: false,
+                export_digest: None,
+            },
+        );
+        let FactoryResponse::DesignReview(review2) = rev2 else { panic!("{rev2:?}"); };
+        assert_eq!(review2.interfaces, vec![ifref("ifc-api", "v2")]);
+        let audits = audits_of(&mut env.svc, UdsCaller::root(None));
+        assert!(
+            audits
+                .iter()
+                .any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_DESIGN_REBUILT)),
+            "失效后重新评审通过落 rebuilt 标签"
+        );
+
+        // 外部建模器回执：缺失/摘要不匹配/登记时已过期一律 missing-report，拒绝冻结
+        for (digest, label) in [
+            (None, "未给出导出物摘要"),
+            (Some("export-1"), "缺少导出物摘要 export-1 的外部建模器回执"),
+        ] {
+            let denied = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignFreeze {
+                    organization: "alpha".into(),
+                    candidate_id: "cand-a".into(),
+                    requires_external_receipt: true,
+                    export_digest: digest.map(String::from),
+                },
+            );
+            let FactoryResponse::Err { code, message } = denied else { panic!("{denied:?}"); };
+            assert_eq!(code, abi::EINVAL);
+            assert!(message.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT), "{message}");
+            assert!(message.contains(label), "拒绝须点名缺哪份回执: {message}");
+        }
+        let expired = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignModelerReceiptRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                receipt_id: "rcpt-old".into(),
+                candidate_id: "cand-a".into(),
+                tool: design_tool(),
+                export_digest: "export-1".into(),
+                valid_until_ms: 1,
+            },
+        );
+        let FactoryResponse::Err { code, message } = expired else { panic!("{expired:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT), "{message}");
+        let receipt = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignModelerReceiptRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                receipt_id: "rcpt-1".into(),
+                candidate_id: "cand-a".into(),
+                tool: design_tool(),
+                export_digest: "export-1".into(),
+                valid_until_ms: now_ms() + 60_000,
+            },
+        );
+        let FactoryResponse::DesignReceipt(receipt) = receipt else { panic!("{receipt:?}"); };
+        assert_eq!(receipt.export_digest, "export-1");
+        let mismatch = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignFreeze {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                requires_external_receipt: true,
+                export_digest: Some("export-2".into()),
+            },
+        );
+        let FactoryResponse::Err { code, message } = mismatch else { panic!("{mismatch:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT), "{message}");
+        assert!(message.contains("export-2"), "摘要不匹配拒绝点名导出物摘要: {message}");
+        let freeze2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignFreeze {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                requires_external_receipt: true,
+                export_digest: Some("export-1".into()),
+            },
+        );
+        let FactoryResponse::DesignFreeze(frozen2) = freeze2 else { panic!("{freeze2:?}"); };
+        assert_eq!(frozen2.review_id, "rev-2");
+        assert_eq!(frozen2.status, factory_core::design::FreezeStatus::Active);
+        assert!(frozen2.requires_external_receipt);
+        assert_eq!(frozen2.export_digest.as_deref(), Some("export-1"));
+        assert_eq!(frozen2.interfaces, vec![ifref("ifc-api", "v2")]);
+        assert_eq!(frozen2.prototypes.len(), 1);
+        assert_eq!(frozen2.prototypes[0].version, "p2");
+        let audits = audits_of(&mut env.svc, UdsCaller::root(None));
+        assert!(
+            audits
+                .iter()
+                .any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_DESIGN_REBUILT)),
+            "失效后重新冻结落 rebuilt 标签"
+        );
+        assert!(
+            audits
+                .iter()
+                .any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_DESIGN_RECEIPT)),
+            "回执登记落 design-modeler-receipt 审计"
+        );
+
+        // 正向追溯：需求 ID → 候选 → 元素 → 接口 → 原型 → 用例；反向可查
+        let trace = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignTrace { organization: "alpha".into(), requirement_item_id: "set-a-0001".into() },
+        );
+        let FactoryResponse::DesignTrace(report) = trace else { panic!("{trace:?}"); };
+        assert_eq!(report.direction, "forward");
+        for stage in ["requirement", "candidate", "element", "interface", "prototype", "case"] {
+            assert!(
+                report.hops.iter().any(|h| h.stage == stage),
+                "正向追溯须含 {stage} 跳点: {:?}",
+                report.hops.iter().map(|h| (&h.stage, &h.id)).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            !report.gaps.is_empty() && report.gaps.iter().all(|g| g.subject == "cand-b"),
+            "主候选恢复后无缺口；备选候选 cand-b 未绑定元素/接口/原型/用例的缺口逐项列出: {:?}",
+            report.gaps
+        );
+        let reverse = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignTraceReverse {
+                organization: "alpha".into(),
+                stage: "case".into(),
+                object_id: "case-a".into(),
+            },
+        );
+        let FactoryResponse::DesignTrace(back) = reverse else { panic!("{reverse:?}"); };
+        assert_eq!(back.direction, "reverse");
+        assert_eq!(back.hops.first().map(|h| (h.stage.as_str(), h.id.as_str())), Some(("case", "case-a")));
+        assert!(
+            back.hops.iter().any(|h| h.stage == "requirement" && h.id == "set-a-0001"),
+            "反向追溯到需求条目: {:?}",
+            back.hops.iter().map(|h| (&h.stage, &h.id)).collect::<Vec<_>>()
+        );
+        let contradictions = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignContradictionList { organization: "alpha".into(), candidate_id: "cand-a".into() },
+        );
+        let FactoryResponse::DesignContradictions(found) = contradictions else { panic!("{contradictions:?}"); };
+        assert!(found.is_empty(), "改绑后仅绑定 v2，无剩余矛盾: {found:?}");
+
+        // 重启（WAL 重放）一致：设计工作台全部状态与重启前逐项相等
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.designs, env.svc.designs, "重启后设计工作台状态一致（WAL 重放）");
+        let trace_after = restarted.handle_uds(
+            scoped_caller(1001),
+            FactoryRequest::DesignTrace { organization: "alpha".into(), requirement_item_id: "set-a-0001".into() },
+        );
+        assert!(matches!(trace_after, FactoryResponse::DesignTrace(_)), "{trace_after:?}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 08.1 候选多方案、实质修订、显式采纳/否决与需求引用校验。
+    #[test]
+    fn design_candidates_keep_options_revise_and_decide_explicitly() {
+        let mut env = governed_env("design-cand");
+        let alice = scoped_caller(1001);
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+
+        // 需求引用须在同空间存在
+        let missing = env.svc.handle_uds(alice, design_candidate_req("alpha", "proj-a", "cand-x", "set-a-9999"));
+        let FactoryResponse::Err { code, message } = missing else { panic!("{missing:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("set-a-9999"), "错误点名缺失需求条目: {message}");
+
+        let c1 = env.svc.handle_uds(alice, design_candidate_req("alpha", "proj-a", "cand-1", "set-a-0001"));
+        assert!(matches!(c1, FactoryResponse::DesignCandidate(_)), "{c1:?}");
+        let c2 = env.svc.handle_uds(alice, design_candidate_req("alpha", "proj-a", "cand-2", "set-a-0001"));
+        assert!(matches!(c2, FactoryResponse::DesignCandidate(_)), "{c2:?}");
+
+        // 实质修改：版本 +1、旧版本留存、内容相同拒绝
+        let revise = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignCandidateRevise {
+                organization: "alpha".into(),
+                candidate_id: "cand-2".into(),
+                requirement_items: vec!["set-a-0001".into(), "set-a-0002".into()],
+                summary: "候选 cand-2 方案修订".into(),
+                tradeoffs: vec![Tradeoff {
+                    option: "纯本地".into(),
+                    cost: "功能受限".into(),
+                    rationale: "隔离最强".into(),
+                }],
+            },
+        );
+        let FactoryResponse::DesignCandidate(revised) = revise else { panic!("{revise:?}"); };
+        assert_eq!(revised.version, 2);
+        assert_eq!(revised.history.len(), 1);
+        assert_eq!(revised.history[0].version, 1);
+        assert_eq!(revised.status, CandidateStatus::Draft);
+        let same = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignCandidateRevise {
+                organization: "alpha".into(),
+                candidate_id: "cand-2".into(),
+                requirement_items: vec!["set-a-0001".into(), "set-a-0002".into()],
+                summary: "候选 cand-2 方案修订".into(),
+                tradeoffs: vec![Tradeoff {
+                    option: "纯本地".into(),
+                    cost: "功能受限".into(),
+                    rationale: "隔离最强".into(),
+                }],
+            },
+        );
+        let FactoryResponse::Err { code, message } = same else { panic!("{same:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("无实质差异"), "{message}");
+
+        // 采纳 cand-1 不自动否决 cand-2（否决是显式动作）
+        let adopt = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignCandidateAdopt {
+                organization: "alpha".into(),
+                candidate_id: "cand-1".into(),
+                reason: "方案 A 胜出".into(),
+            },
+        );
+        let FactoryResponse::DesignCandidate(adopted) = adopt else { panic!("{adopt:?}"); };
+        assert_eq!(adopted.status, CandidateStatus::Adopted);
+        assert_eq!(adopted.decision.as_ref().map(|d| d.adopted), Some(true));
+        let revise_terminal = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignCandidateRevise {
+                organization: "alpha".into(),
+                candidate_id: "cand-1".into(),
+                requirement_items: vec!["set-a-0001".into()],
+                summary: "终态再改".into(),
+                tradeoffs: vec![],
+            },
+        );
+        let FactoryResponse::Err { code, .. } = revise_terminal else { panic!("{revise_terminal:?}"); };
+        assert_eq!(code, abi::EINVAL, "已采纳为终态，不得再修改");
+        let reject = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignCandidateReject {
+                organization: "alpha".into(),
+                candidate_id: "cand-2".into(),
+                reason: "方案 B 落选".into(),
+            },
+        );
+        let FactoryResponse::DesignCandidate(rejected) = reject else { panic!("{reject:?}"); };
+        assert_eq!(rejected.status, CandidateStatus::Rejected);
+        let again = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignCandidateAdopt {
+                organization: "alpha".into(),
+                candidate_id: "cand-2".into(),
+                reason: "重复决定".into(),
+            },
+        );
+        let FactoryResponse::Err { code, message } = again else { panic!("{again:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("不得重复决定"), "{message}");
+        let audits = audits_of(&mut env.svc, UdsCaller::root(None));
+        assert!(
+            audits.iter().any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_DESIGN_CANDIDATE)),
+            "候选写路径落 design-candidate 审计"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 08.1 接口草稿可原地修改（受控后禁止）、接口矛盾可定位且阻断评审通过/冻结、
+    /// 建模器回执缺失/摘要不匹配/登记时已过期一律 `missing-report`。
+    #[test]
+    fn design_interface_contradictions_and_receipt_gates_block_passage() {
+        let mut env = governed_env("design-ifc");
+        let alice = scoped_caller(1001);
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+        let c = env.svc.handle_uds(alice, design_candidate_req("alpha", "proj-a", "cand-c", "set-a-0001"));
+        assert!(matches!(c, FactoryResponse::DesignCandidate(_)), "{c:?}");
+        for (id, view) in [("elem-api", ViewKind::Application), ("elem-other", ViewKind::Application)] {
+            let r = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignElementRegister {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    element_id: id.into(),
+                    view,
+                    element_type: "ApplicationComponent".into(),
+                    anchor: format!("arch#{id}"),
+                },
+            );
+            assert!(matches!(r, FactoryResponse::DesignElement(_)), "{id}: {r:?}");
+        }
+
+        // 草稿可原地修改（旧内容留存于修订历史）
+        let draft = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                candidate_id: "cand-c".into(),
+                interface_id: "ifc-a".into(),
+                version: "v1".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "http".into(),
+                endpoint_element_id: "elem-api".into(),
+                contract_digest: "sha256:a1".into(),
+            },
+        );
+        assert!(matches!(draft, FactoryResponse::DesignInterface(_)), "{draft:?}");
+        let revise = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceRevise {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                interface_id: "ifc-a".into(),
+                version: "v1".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "grpc".into(),
+                endpoint_element_id: "elem-api".into(),
+                contract_digest: "sha256:a2".into(),
+            },
+        );
+        let FactoryResponse::DesignInterface(revised) = revise else { panic!("{revise:?}"); };
+        assert_eq!(revised.protocol, "grpc");
+        assert_eq!(revised.revisions.len(), 1);
+        let ctrl = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceControl {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                interface_id: "ifc-a".into(),
+                version: "v1".into(),
+            },
+        );
+        assert!(matches!(ctrl, FactoryResponse::DesignInterfaceControl(_)), "{ctrl:?}");
+        let revise_ctrl = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceRevise {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                interface_id: "ifc-a".into(),
+                version: "v1".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "http".into(),
+                endpoint_element_id: "elem-api".into(),
+                contract_digest: "sha256:a3".into(),
+            },
+        );
+        let FactoryResponse::Err { code, message } = revise_ctrl else { panic!("{revise_ctrl:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("已受控"), "受控版本不可原地修改: {message}");
+
+        // 接口矛盾（同方向同端点契约冲突）：可定位到接口与端点元素，阻断评审通过
+        let other = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                candidate_id: "cand-c".into(),
+                interface_id: "ifc-b".into(),
+                version: "v1".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "http".into(),
+                endpoint_element_id: "elem-api".into(),
+                contract_digest: "sha256:b1".into(),
+            },
+        );
+        assert!(matches!(other, FactoryResponse::DesignInterface(_)), "{other:?}");
+        let ctrl_other = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceControl {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                interface_id: "ifc-b".into(),
+                version: "v1".into(),
+            },
+        );
+        assert!(matches!(ctrl_other, FactoryResponse::DesignInterfaceControl(_)), "{ctrl_other:?}");
+        for (binding_id, target) in [
+            ("bind-a", BindingTarget::Interface { interface_id: "ifc-a".into(), version: "v1".into() }),
+            ("bind-b", BindingTarget::Interface { interface_id: "ifc-b".into(), version: "v1".into() }),
+            (
+                "bind-proto",
+                BindingTarget::Prototype { prototype_id: "proto-c".into(), version: "p1".into() },
+            ),
+        ] {
+            if binding_id == "bind-proto" {
+                let p = env.svc.handle_uds(
+                    alice,
+                    FactoryRequest::DesignPrototypeRegister {
+                        organization: "alpha".into(),
+                        space_id: "proj-a".into(),
+                        prototype_id: "proto-c".into(),
+                        version: "p1".into(),
+                        testable: true,
+                        interfaces: vec![ifref("ifc-a", "v1"), ifref("ifc-b", "v1")],
+                    },
+                );
+                assert!(matches!(p, FactoryResponse::DesignPrototype(_)), "{p:?}");
+            }
+            let b = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignBind {
+                    organization: "alpha".into(),
+                    candidate_id: "cand-c".into(),
+                    binding_id: binding_id.into(),
+                    target,
+                },
+            );
+            assert!(matches!(b, FactoryResponse::DesignBinding(_)), "{binding_id}: {b:?}");
+        }
+        let contrad = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignContradictionList { organization: "alpha".into(), candidate_id: "cand-c".into() },
+        );
+        let FactoryResponse::DesignContradictions(found) = contrad else { panic!("{contrad:?}"); };
+        assert_eq!(found.len(), 1, "一个矛盾对: {found:?}");
+        assert_eq!(found[0].rule, factory_core::design::ContradictionRule::EndpointConflict);
+        assert_eq!(found[0].left.interface_id, "ifc-a");
+        assert_eq!(found[0].right.interface_id, "ifc-b");
+        assert_eq!(found[0].endpoint_element_id.as_deref(), Some("elem-api"));
+        let blocked_review = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignReviewSubmit {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                review_id: "rev-c".into(),
+                conclusion: ReviewConclusion::Approved,
+                comment: "矛盾未解".into(),
+                requires_external_receipt: false,
+                export_digest: None,
+            },
+        );
+        let FactoryResponse::Err { code, message } = blocked_review else { panic!("{blocked_review:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.starts_with(AUDIT_LABEL_DESIGN_CONFLICT), "{message}");
+        assert!(message.contains("elem-api"), "矛盾错误可定位到端点元素: {message}");
+        let blocked_freeze = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignFreeze {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                requires_external_receipt: false,
+                export_digest: None,
+            },
+        );
+        let FactoryResponse::Err { code, message } = blocked_freeze else { panic!("{blocked_freeze:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.starts_with(AUDIT_LABEL_DESIGN_CONFLICT), "{message}");
+
+        // 矛盾解除：撤回 ifc-b 绑定；评审通过后，外部回执闸门逐项拒绝
+        let unbind_b = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignUnbind {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                binding_id: "bind-b".into(),
+                reason: "解除端点冲突".into(),
+            },
+        );
+        assert!(matches!(unbind_b, FactoryResponse::DesignBinding(_)), "{unbind_b:?}");
+        let rev_c = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignReviewSubmit {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                review_id: "rev-c".into(),
+                conclusion: ReviewConclusion::Approved,
+                comment: "矛盾解除后通过".into(),
+                requires_external_receipt: false,
+                export_digest: None,
+            },
+        );
+        let FactoryResponse::DesignReview(review_c) = rev_c else { panic!("{rev_c:?}"); };
+        assert_eq!(review_c.interfaces, vec![ifref("ifc-a", "v1")]);
+
+        // 未给导出物摘要 / 无回执 / 摘要不匹配：均 missing-report 且点名缺哪份回执
+        for (digest, expect) in [
+            (None, "未给出导出物摘要"),
+            (Some("export-1"), "缺少导出物摘要 export-1 的外部建模器回执"),
+        ] {
+            let denied = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignFreeze {
+                    organization: "alpha".into(),
+                    candidate_id: "cand-c".into(),
+                    requires_external_receipt: true,
+                    export_digest: digest.map(String::from),
+                },
+            );
+            let FactoryResponse::Err { code, message } = denied else { panic!("{denied:?}"); };
+            assert_eq!(code, abi::EINVAL);
+            assert!(message.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT), "{message}");
+            assert!(message.contains(expect), "{message}");
+        }
+        let expired = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignModelerReceiptRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                receipt_id: "rcpt-old".into(),
+                candidate_id: "cand-c".into(),
+                tool: design_tool(),
+                export_digest: "export-1".into(),
+                valid_until_ms: 1,
+            },
+        );
+        let FactoryResponse::Err { code, message } = expired else { panic!("{expired:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT), "{message}");
+        let receipt = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignModelerReceiptRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                receipt_id: "rcpt-c".into(),
+                candidate_id: "cand-c".into(),
+                tool: design_tool(),
+                export_digest: "export-1".into(),
+                valid_until_ms: now_ms() + 60_000,
+            },
+        );
+        assert!(matches!(receipt, FactoryResponse::DesignReceipt(_)), "{receipt:?}");
+        let mismatch = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignFreeze {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                requires_external_receipt: true,
+                export_digest: Some("export-2".into()),
+            },
+        );
+        let FactoryResponse::Err { code, message } = mismatch else { panic!("{mismatch:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT), "{message}");
+        assert!(message.contains("export-2"), "{message}");
+        let frozen = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignFreeze {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                requires_external_receipt: true,
+                export_digest: Some("export-1".into()),
+            },
+        );
+        let FactoryResponse::DesignFreeze(fz) = frozen else { panic!("{frozen:?}"); };
+        assert!(fz.requires_external_receipt);
+        assert_eq!(fz.export_digest.as_deref(), Some("export-1"));
+        // 冻结后接口不可原地修改，也不得增删绑定；改动须登记新版本并重新评审
+        let frozen_bind = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignBind {
+                organization: "alpha".into(),
+                candidate_id: "cand-c".into(),
+                binding_id: "bind-after-freeze".into(),
+                target: BindingTarget::Requirement { item_id: "set-a-0001".into() },
+            },
+        );
+        let FactoryResponse::Err { code, message } = frozen_bind else { panic!("{frozen_bind:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("已冻结"), "{message}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 08.1 新变体的角色闸门（EndUser/Developer）、同组织跨空间与跨组织拒绝、
+    /// Admin 也不放过组织↔空间一致性。
+    #[test]
+    fn design_variants_enforce_roles_and_organization_space_consistency() {
+        let mut env = governed_env("design-roles");
+        let alice = scoped_caller(1001);
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+        // 同组织另一空间（proj-a2），erin 不在其成员可见域内
+        let mut extra = sample_space("proj-a2");
+        extra.kind = SpaceKind::Project;
+        extra.parent_id = Some("dept-a".into());
+        assert!(matches!(
+            env.svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(extra)),
+            FactoryResponse::Ok
+        ));
+
+        // EndUser（gina）：写动作 EPERM，拒绝入审计
+        let gina = scoped_caller(1007);
+        let denied = env.svc.handle_uds(gina, design_candidate_req("alpha", "proj-a", "cand-g", "set-a-0001"));
+        let FactoryResponse::Err { code, .. } = denied else { panic!("{denied:?}"); };
+        assert_eq!(code, abi::EPERM, "EndUser 无 WorkflowCreate");
+        let denied_bind = env.svc.handle_uds(
+            gina,
+            FactoryRequest::DesignBind {
+                organization: "alpha".into(),
+                candidate_id: "cand-d".into(),
+                binding_id: "bind-g".into(),
+                target: BindingTarget::Requirement { item_id: "set-a-0001".into() },
+            },
+        );
+        let FactoryResponse::Err { code, .. } = denied_bind else { panic!("{denied_bind:?}"); };
+        assert_eq!(code, abi::EPERM);
+        let audits = audits_of(&mut env.svc, UdsCaller::root(None));
+        assert!(
+            audits.iter().any(|a| !a.allowed && a.actor == "gina"),
+            "EndUser 越权拒绝落否认审计"
+        );
+
+        // Developer（erin，proj-a 成员）：创建/推进可用，审批类动作 EPERM
+        let erin = scoped_caller(1005);
+        let created = env.svc.handle_uds(erin, design_candidate_req("alpha", "proj-a", "cand-d", "set-a-0001"));
+        assert!(matches!(created, FactoryResponse::DesignCandidate(_)), "{created:?}");
+        let elem = env.svc.handle_uds(
+            erin,
+            FactoryRequest::DesignElementRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                element_id: "elem-d".into(),
+                view: ViewKind::Application,
+                element_type: "Service".into(),
+                anchor: "arch#d".into(),
+            },
+        );
+        assert!(matches!(elem, FactoryResponse::DesignElement(_)), "{elem:?}");
+        let iface = env.svc.handle_uds(
+            erin,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                candidate_id: "cand-d".into(),
+                interface_id: "ifc-d".into(),
+                version: "v1".into(),
+                direction: InterfaceDirection::Outbound,
+                protocol: "http".into(),
+                endpoint_element_id: "elem-d".into(),
+                contract_digest: "sha256:d1".into(),
+            },
+        );
+        assert!(matches!(iface, FactoryResponse::DesignInterface(_)), "{iface:?}");
+        let bound = env.svc.handle_uds(
+            erin,
+            FactoryRequest::DesignBind {
+                organization: "alpha".into(),
+                candidate_id: "cand-d".into(),
+                binding_id: "bind-d".into(),
+                target: BindingTarget::Requirement { item_id: "set-a-0001".into() },
+            },
+        );
+        assert!(matches!(bound, FactoryResponse::DesignBinding(_)), "{bound:?}");
+        for (label, req) in [
+            (
+                "control",
+                FactoryRequest::DesignInterfaceControl {
+                    organization: "alpha".into(),
+                    candidate_id: "cand-d".into(),
+                    interface_id: "ifc-d".into(),
+                    version: "v1".into(),
+                },
+            ),
+            (
+                "review",
+                FactoryRequest::DesignReviewSubmit {
+                    organization: "alpha".into(),
+                    candidate_id: "cand-d".into(),
+                    review_id: "rev-d".into(),
+                    conclusion: ReviewConclusion::Approved,
+                    comment: "越权评审".into(),
+                    requires_external_receipt: false,
+                    export_digest: None,
+                },
+            ),
+            (
+                "freeze",
+                FactoryRequest::DesignFreeze {
+                    organization: "alpha".into(),
+                    candidate_id: "cand-d".into(),
+                    requires_external_receipt: false,
+                    export_digest: None,
+                },
+            ),
+            (
+                "adopt",
+                FactoryRequest::DesignCandidateAdopt {
+                    organization: "alpha".into(),
+                    candidate_id: "cand-d".into(),
+                    reason: "越权采纳".into(),
+                },
+            ),
+        ] {
+            let r = env.svc.handle_uds(erin, req);
+            let FactoryResponse::Err { code, .. } = r else { panic!("{label}: {r:?}"); };
+            assert_eq!(code, abi::EPERM, "Developer 不得执行审批类动作 {label}");
+        }
+        // 同组织跨空间：erin 不在 proj-a2 可见域内
+        let cross_space = env.svc.handle_uds(erin, design_candidate_req("alpha", "proj-a2", "cand-e2", "set-a-0001"));
+        let FactoryResponse::Err { code, .. } = cross_space else { panic!("{cross_space:?}"); };
+        assert_eq!(code, abi::EPERM, "同组织跨空间写入被拒");
+
+        // 跨组织（bob 属 beta/proj-b）读 alpha 对象被拒
+        let bob = scoped_caller(1002);
+        for (label, req) in [
+            ("register", design_candidate_req("alpha", "proj-a", "cand-b", "set-a-0001")),
+            (
+                "view",
+                FactoryRequest::DesignViewList { organization: "alpha".into(), space_id: "proj-a".into() },
+            ),
+            (
+                "revise",
+                FactoryRequest::DesignCandidateRevise {
+                    organization: "alpha".into(),
+                    candidate_id: "cand-d".into(),
+                    requirement_items: vec!["set-a-0001".into()],
+                    summary: "越权".into(),
+                    tradeoffs: vec![],
+                },
+            ),
+            (
+                "contradictions",
+                FactoryRequest::DesignContradictionList { organization: "alpha".into(), candidate_id: "cand-d".into() },
+            ),
+        ] {
+            let r = env.svc.handle_uds(bob, req);
+            let FactoryResponse::Err { code, .. } = r else { panic!("{label}: {r:?}"); };
+            assert_eq!(code, abi::EPERM, "跨组织访问被拒 {label}");
+        }
+        // EndUser 查询：MetricsRead 可达，但成员可见域外被拒
+        let gina_query = env.svc.handle_uds(
+            gina,
+            FactoryRequest::DesignContradictionList { organization: "alpha".into(), candidate_id: "cand-d".into() },
+        );
+        let FactoryResponse::Err { code, .. } = gina_query else { panic!("{gina_query:?}"); };
+        assert_eq!(code, abi::EPERM, "非成员查询被成员层拒绝");
+
+        // Admin 也不放过组织↔空间一致性：请求组织 ≠ 空间所属组织 → EINVAL + 否认审计
+        let root = UdsCaller::root(None);
+        let mismatch = env.svc.handle_uds(root, design_candidate_req("beta", "proj-a", "cand-admin", "set-a-0001"));
+        let FactoryResponse::Err { code, message } = mismatch else { panic!("{mismatch:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("不一致"), "Admin 组织错配显式拒绝: {message}");
+        let freeze_mismatch = env.svc.handle_uds(
+            root,
+            FactoryRequest::DesignFreeze {
+                organization: "beta".into(),
+                candidate_id: "cand-d".into(),
+                requires_external_receipt: false,
+                export_digest: None,
+            },
+        );
+        let FactoryResponse::Err { code, message } = freeze_mismatch else { panic!("{freeze_mismatch:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("不一致"), "{message}");
+        let audits = audits_of(&mut env.svc, root);
+        assert!(
+            audits
+                .iter()
+                .any(|a| !a.allowed && a.reason.contains("不一致")),
+            "组织↔空间错配落否认审计"
+        );
+
+        // erin 在可见空间内的查询可用
+        let ok_query = env.svc.handle_uds(
+            erin,
+            FactoryRequest::DesignContradictionList { organization: "alpha".into(), candidate_id: "cand-d".into() },
+        );
+        assert!(matches!(ok_query, FactoryResponse::DesignContradictions(_)), "{ok_query:?}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 08.1 查询走 list_scope：失效清单与追溯按成员可见空间过滤，不可见空间的对象显式拒绝。
+    #[test]
+    fn design_queries_filter_by_list_scope() {
+        let mut env = governed_env("design-list-scope");
+        // 新增 alpha/proj-a2（同一棵 dept-a 下），仅 alice 加入其成员关系
+        let mut sp = sample_space("proj-a2");
+        sp.kind = SpaceKind::Project;
+        sp.parent_id = Some("dept-a".into());
+        assert!(matches!(
+            env.svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sp)),
+            FactoryResponse::Ok
+        ));
+        let mut members = standard_members();
+        members.push(("alpha", "proj-a2", "alice", "qa", 1, None));
+        write_memberships_file(&env.memberships_path, &members);
+
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        for (set, space) in [("set-a", "proj-a"), ("set-a2", "proj-a2")] {
+            let r = env.svc.handle_uds(alice, req_import(set, 1, "alpha", space));
+            assert!(matches!(r, FactoryResponse::Requirement(_)), "{set}: {r:?}");
+        }
+        // 两个空间各造一次接口版本变更导致的构建失效（proj-a / proj-a2）
+        for (suffix, space, set) in [("pa", "proj-a", "set-a"), ("pa2", "proj-a2", "set-a2")] {
+            let cand = format!("cand-{suffix}");
+            let elem = format!("elem-{suffix}");
+            let ifc = format!("ifc-{suffix}");
+            let build = format!("build-{suffix}");
+            let c = env.svc.handle_uds(alice, design_candidate_req("alpha", space, &cand, &format!("{set}-0001")));
+            assert!(matches!(c, FactoryResponse::DesignCandidate(_)), "{c:?}");
+            let e = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignElementRegister {
+                    organization: "alpha".into(),
+                    space_id: space.into(),
+                    element_id: elem.clone(),
+                    view: ViewKind::Application,
+                    element_type: "Service".into(),
+                    anchor: format!("arch#{elem}"),
+                },
+            );
+            assert!(matches!(e, FactoryResponse::DesignElement(_)), "{e:?}");
+            for version in ["v1", "v2"] {
+                let i = env.svc.handle_uds(
+                    alice,
+                    FactoryRequest::DesignInterfaceRegister {
+                        organization: "alpha".into(),
+                        space_id: space.into(),
+                        candidate_id: cand.clone(),
+                        interface_id: ifc.clone(),
+                        version: version.into(),
+                        direction: InterfaceDirection::Inbound,
+                        protocol: "http".into(),
+                        endpoint_element_id: elem.clone(),
+                        contract_digest: format!("sha256:{suffix}-{version}"),
+                    },
+                );
+                assert!(matches!(i, FactoryResponse::DesignInterface(_)), "{i:?}");
+            }
+            let ctrl1 = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignInterfaceControl {
+                    organization: "alpha".into(),
+                    candidate_id: cand.clone(),
+                    interface_id: ifc.clone(),
+                    version: "v1".into(),
+                },
+            );
+            assert!(matches!(ctrl1, FactoryResponse::DesignInterfaceControl(_)), "{ctrl1:?}");
+            let b = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignDependencyRegister {
+                    organization: "alpha".into(),
+                    space_id: space.into(),
+                    kind: DependentKind::Build,
+                    dependency_id: build.clone(),
+                    interfaces: vec![ifref(&ifc, "v1")],
+                },
+            );
+            assert!(matches!(b, FactoryResponse::DesignDependency(_)), "{b:?}");
+            let ctrl2 = env.svc.handle_uds(
+                alice,
+                FactoryRequest::DesignInterfaceControl {
+                    organization: "alpha".into(),
+                    candidate_id: cand.clone(),
+                    interface_id: ifc.clone(),
+                    version: "v2".into(),
+                },
+            );
+            let FactoryResponse::DesignInterfaceControl(outcome) = ctrl2 else { panic!("{ctrl2:?}"); };
+            assert_eq!(outcome.invalidated_dependents, vec![build], "{suffix}");
+        }
+
+        // 管理员看到两个空间的失效对象
+        let all = env.svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::DesignInvalidationList { organization: "alpha".into(), candidate_id: None },
+        );
+        let FactoryResponse::DesignInvalidations(all_objs) = all else { panic!("{all:?}"); };
+        let all_ids: Vec<&str> = all_objs.iter().map(|o| o.id.as_str()).collect();
+        assert!(all_ids.contains(&"build-pa") && all_ids.contains(&"build-pa2"), "{all_ids:?}");
+        // carol 可见域仅 proj-a：失效清单只见 build-pa
+        let carol_list = env.svc.handle_uds(
+            carol,
+            FactoryRequest::DesignInvalidationList { organization: "alpha".into(), candidate_id: None },
+        );
+        let FactoryResponse::DesignInvalidations(carol_objs) = carol_list else { panic!("{carol_list:?}"); };
+        let carol_ids: Vec<&str> = carol_objs.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(carol_ids, vec!["build-pa"], "list_scope 过滤不可见空间对象");
+        // alice 可见 proj-a 与 proj-a2：两份都见
+        let alice_list = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInvalidationList { organization: "alpha".into(), candidate_id: None },
+        );
+        let FactoryResponse::DesignInvalidations(alice_objs) = alice_list else { panic!("{alice_list:?}"); };
+        let alice_ids: Vec<&str> = alice_objs.iter().map(|o| o.id.as_str()).collect();
+        assert!(alice_ids.contains(&"build-pa") && alice_ids.contains(&"build-pa2"), "{alice_ids:?}");
+        // 指定候选过滤：carol 对 proj-a2 候选 → 成员层显式拒绝
+        let carol_cand = env.svc.handle_uds(
+            carol,
+            FactoryRequest::DesignInvalidationList { organization: "alpha".into(), candidate_id: Some("cand-pa2".into()) },
+        );
+        let FactoryResponse::Err { code, .. } = carol_cand else { panic!("{carol_cand:?}"); };
+        assert_eq!(code, abi::EPERM);
+        // 跨组织查询（bob 属 beta）→ 成员层拒绝
+        let bob_query = env.svc.handle_uds(
+            scoped_caller(1002),
+            FactoryRequest::DesignTrace { organization: "alpha".into(), requirement_item_id: "set-a-0001".into() },
+        );
+        let FactoryResponse::Err { code, .. } = bob_query else { panic!("{bob_query:?}"); };
+        assert_eq!(code, abi::EPERM);
+
+        // 正向追溯按可见空间过滤：管理员见 proj-a2 跳点，carol 的清单为空（不静默泄露）
+        let admin_trace = env.svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::DesignTrace { organization: "alpha".into(), requirement_item_id: "set-a2-0001".into() },
+        );
+        let FactoryResponse::DesignTrace(admin_report) = admin_trace else { panic!("{admin_trace:?}"); };
+        assert!(
+            admin_report.hops.iter().any(|h| h.stage == "requirement" && h.id == "set-a2-0001"),
+            "{:?}",
+            admin_report.hops.iter().map(|h| (&h.stage, &h.id, &h.space_id)).collect::<Vec<_>>()
+        );
+        let carol_trace = env.svc.handle_uds(
+            carol,
+            FactoryRequest::DesignTrace { organization: "alpha".into(), requirement_item_id: "set-a2-0001".into() },
+        );
+        let FactoryResponse::DesignTrace(carol_report) = carol_trace else { panic!("{carol_trace:?}"); };
+        assert!(carol_report.hops.is_empty(), "不可见空间的追溯跳点被 list_scope 过滤");
+        assert!(carol_report.gaps.is_empty(), "不可见空间的缺口同样过滤");
+        // 反向追溯：指向不可见空间对象 → EPERM；指向可见空间对象 → 可查
+        let carol_rev = env.svc.handle_uds(
+            carol,
+            FactoryRequest::DesignTraceReverse {
+                organization: "alpha".into(),
+                stage: "candidate".into(),
+                object_id: "cand-pa2".into(),
+            },
+        );
+        let FactoryResponse::Err { code, .. } = carol_rev else { panic!("{carol_rev:?}"); };
+        assert_eq!(code, abi::EPERM);
+        let carol_rev_ok = env.svc.handle_uds(
+            carol,
+            FactoryRequest::DesignTraceReverse {
+                organization: "alpha".into(),
+                stage: "candidate".into(),
+                object_id: "cand-pa".into(),
+            },
+        );
+        let FactoryResponse::DesignTrace(ok_report) = carol_rev_ok else { panic!("{carol_rev_ok:?}"); };
+        assert!(
+            ok_report.hops.iter().any(|h| h.stage == "requirement" && h.id == "set-a-0001"),
+            "{:?}",
+            ok_report.hops.iter().map(|h| (&h.stage, &h.id)).collect::<Vec<_>>()
+        );
+        // 视图清单同样按空间成员校验：carol 不可见 proj-a2，alice 可见
+        let carol_view = env.svc.handle_uds(
+            carol,
+            FactoryRequest::DesignViewList { organization: "alpha".into(), space_id: "proj-a2".into() },
+        );
+        let FactoryResponse::Err { code, .. } = carol_view else { panic!("{carol_view:?}"); };
+        assert_eq!(code, abi::EPERM);
+        let alice_view = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignViewList { organization: "alpha".into(), space_id: "proj-a2".into() },
+        );
+        let FactoryResponse::DesignViews(listings) = alice_view else { panic!("{alice_view:?}"); };
+        assert!(listings.iter().any(|l| l.view == ViewKind::Application
+            && l.elements.iter().any(|e| e.element_id == "elem-pa2")));
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

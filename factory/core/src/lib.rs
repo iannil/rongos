@@ -20,6 +20,7 @@ pub mod change;
 pub mod clause_check;
 pub mod compliance;
 pub mod countersign;
+pub mod design;
 pub mod dsl;
 pub mod event_receipt;
 pub mod event_subscriber;
