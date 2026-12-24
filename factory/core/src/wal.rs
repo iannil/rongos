@@ -9,6 +9,11 @@ use crate::countersign::{CountersignLedger, CountersignRecord};
 use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::compliance::ReqSpecialist;
 use crate::planning::{DispatchAction, DraftSection, PlanStore};
+use crate::promotion::{
+    AssessmentRecord, AssuranceMaterials, AssuranceScopeConfirmation, ClassificationMark,
+    CrossDomainApproval, PolicyVersionRecord, PromotionRequest, PromotionStore, ReplayAuthorization,
+    StageEntry, TestResultRecord,
+};
 use crate::provenance::{
     ProvenanceBinding, ProvenanceException, ProvenanceStore, RulePack, SignaturePolicyRecord,
     SignatureSubmission, SignerRevocationRecord, ToolIdentity,
@@ -117,6 +122,10 @@ pub struct FactoryStateSnapshot {
     /// 旧快照没有这个字段。
     #[serde(default)]
     pub provenance: ProvenanceStore,
+    /// 09.3 晋升链路与重核、分级与跨域授权、测评结论、测试结果与评价回写、分保范围
+    /// 确认与材料、制度版本与工单钉版重放；旧快照没有这个字段。
+    #[serde(default)]
+    pub promotions: PromotionStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -424,6 +433,63 @@ pub enum FactoryWalOp {
     ProvenanceRulePackSet(RulePack),
     /// 09.2 例外审批登记（带期限；重放同校验：例外 ID 唯一、登记时已过期拒绝）
     ProvenanceExceptionRegister(ProvenanceException),
+    /// 09.3 制品入库登记（开发库；重放走 `PromotionStore::register_stage` 同一校验：
+    /// 键已存在拒绝）
+    PromotionStageRegister(StageEntry),
+    /// 09.3 逐级晋升（重放走 `PromotionStore::promote` 同一校验：制品必须在当前阶段、
+    /// 不得越级/回退/重复、产品库须有达标评价；五项重核在 `at_ms` 时刻重算——判定输入
+    /// 随 op 落盘，重放始终同源）
+    PromotionCreate(PromotionRequest),
+    /// 09.3 分级标记（重放同校验：与当前标记完全相同拒绝，变更时旧标记进历史）
+    ClassificationMarkSet(ClassificationMark),
+    /// 09.3 跨域授权登记（重放同校验：授权 ID 唯一、登记时已过期拒绝 `expired`）
+    CrossDomainApprovalRegister(CrossDomainApproval),
+    /// 09.3 主管方测评结论登记（重放同校验：记录 ID 唯一、登记时已过期拒绝）
+    AssessmentRegister(AssessmentRecord),
+    /// 09.3 测试结果记录登记（重放同校验：记录 ID 唯一、测试项非空且 ID 唯一）
+    TestResultRegister(TestResultRecord),
+    /// 09.3 发布前质量门禁（达标从测试结果记录推导、进程退出码不作判据；重放由已落地
+    /// 数据确定性重建并回写同一条评价——评价内容不随 op 携带）
+    ReleaseQualityGate {
+        evaluation_id: String,
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+        subject: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 09.3 分保适用制度与范围确认（重放同校验：所列制度版本须存在、受控且适用该范围）
+    AssuranceScopeConfirm(AssuranceScopeConfirmation),
+    /// 09.3 分保材料登记（重放同校验：材料 ID 唯一、审计与测评材料引用非空）
+    AssuranceMaterialsRegister(AssuranceMaterials),
+    /// 09.3 制度版本登记（草稿态；重放同校验：键已存在拒绝、登记态必须是草稿）
+    PolicyVersionRegister(PolicyVersionRecord),
+    /// 09.3 制度版本受控（重放同校验：已受控拒绝重复批准）
+    PolicyVersionControl {
+        policy_id: String,
+        version: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 09.3 工单钉版（重放由已落地数据确定性重建：钉该制度当时最新受控版本）
+    WorkOrderPin {
+        work_order_id: String,
+        organization: String,
+        space_id: String,
+        policy_id: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 09.3 重放授权登记（重放同校验：须指向该工单钉死的版本、登记时已过期拒绝）
+    ReplayAuthorizationRegister(ReplayAuthorization),
+    /// 09.3 授权重放（重放同校验：未授权/授权过期拒绝 `replay-denied`；执行钉死的原版）
+    PolicyReplay {
+        replay_id: String,
+        work_order_id: String,
+        by: String,
+        at_ms: u64,
+    },
 }
 
 impl FactoryStateSnapshot {
@@ -843,6 +909,77 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::ProvenanceExceptionRegister(exception) => {
                 self.provenance.register_exception(exception.clone())?;
+            }
+            FactoryWalOp::PromotionStageRegister(entry) => {
+                self.promotions.register_stage(entry.clone())?;
+            }
+            FactoryWalOp::PromotionCreate(request) => {
+                // 重放与写路径同源：五项重核在 op 记录的判定时刻重算（不缓存旧判定）
+                self.promotions.promote(request, &self.standards, &self.provenance)?;
+            }
+            FactoryWalOp::ClassificationMarkSet(mark) => {
+                self.promotions.set_classification(mark.clone())?;
+            }
+            FactoryWalOp::CrossDomainApprovalRegister(approval) => {
+                self.promotions.register_cross_domain_approval(approval.clone())?;
+            }
+            FactoryWalOp::AssessmentRegister(record) => {
+                self.promotions.register_assessment(record.clone())?;
+            }
+            FactoryWalOp::TestResultRegister(record) => {
+                self.promotions.register_test_result(record.clone())?;
+            }
+            FactoryWalOp::ReleaseQualityGate {
+                evaluation_id,
+                organization,
+                space_id,
+                artifact_digest,
+                subject,
+                by,
+                at_ms,
+            } => {
+                // 评价内容由已落地的测试结果记录确定性重建（不随 op 携带）
+                self.promotions.release_quality_gate(
+                    evaluation_id,
+                    organization,
+                    space_id,
+                    artifact_digest,
+                    subject,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::AssuranceScopeConfirm(confirmation) => {
+                self.promotions
+                    .confirm_assurance_scope(confirmation.clone(), &self.standards)?;
+            }
+            FactoryWalOp::AssuranceMaterialsRegister(materials) => {
+                self.promotions.register_assurance_materials(materials.clone())?;
+            }
+            FactoryWalOp::PolicyVersionRegister(record) => {
+                self.promotions.register_policy_version(record.clone())?;
+            }
+            FactoryWalOp::PolicyVersionControl { policy_id, version, by, at_ms } => {
+                self.promotions
+                    .control_policy_version(policy_id, version, by, *at_ms)?;
+            }
+            FactoryWalOp::WorkOrderPin {
+                work_order_id,
+                organization,
+                space_id,
+                policy_id,
+                by,
+                at_ms,
+            } => {
+                self.promotions
+                    .pin_work_order(work_order_id, organization, space_id, policy_id, by, *at_ms)?;
+            }
+            FactoryWalOp::ReplayAuthorizationRegister(authorization) => {
+                self.promotions.register_replay_authorization(authorization.clone())?;
+            }
+            FactoryWalOp::PolicyReplay { replay_id, work_order_id, by, at_ms } => {
+                self.promotions
+                    .replay_work_order(replay_id, work_order_id, by, *at_ms)?;
             }
         }
         Ok(())
@@ -3116,6 +3253,381 @@ mod tests {
         std::fs::write(&old_path, v.to_string()).unwrap();
         let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
         assert_eq!(old.provenance, ProvenanceStore::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 09.3 晋升链路与重核、分级与跨域授权、测评结论、测试结果与评价回写、分保范围确认
+    /// 与材料、制度版本与工单钉版重放：WAL 落盘与重放走同一套校验；评价与钉版内容由已
+    /// 落地数据确定性重建；被当前校验拒绝的记录（越级晋升、未授权重放、登记时已过期的
+    /// 授权、重复晋升）不进状态；旧快照（没有 promotions）必须可读。
+    #[test]
+    fn promotion_records_replay_and_are_validated_on_the_wal_path() {
+        use crate::promotion::{
+            AssessmentConclusion, AssessmentRecord, AssuranceMaterials, AssuranceScopeConfirmation,
+            ClassificationLevel, ClassificationMark, CrossDomainApproval, LibraryStage,
+            PolicyVersionRecord, PolicyVersionStatus, PromotionRequest, PromotionStore,
+            ReplayAuthorization, StageEntry, TestCase, TestResultRecord,
+        };
+        use crate::standards::{
+            Clause, ClauseSignoff, StandardCategory, StandardRecord, StandardScope, StandardStatus,
+        };
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-promo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+        let digest = "sha256:artifact-a";
+
+        // 前置：受控标准 + 条款 + 签署（重核的适用范围面）
+        let standard = FactoryWalOp::StandardsRegister(StandardRecord {
+            standard_id: "gjb-1".into(),
+            category: StandardCategory::Gjb,
+            version: "2024".into(),
+            status: StandardStatus::Draft,
+            scope: StandardScope {
+                organizations: vec!["alpha".into()],
+                spaces: vec!["proj-a".into()],
+                object_types: vec![],
+            },
+            source: "src-formal".into(),
+            registered_by: "alice".into(),
+            at_ms: 1_000,
+        });
+        state.apply(&standard).unwrap();
+        wal.append(&state, &standard).unwrap();
+        let control = FactoryWalOp::StandardsControl {
+            standard_id: "gjb-1".into(),
+            version: "2024".into(),
+            by: "carol".into(),
+            at_ms: 1_100,
+        };
+        state.apply(&control).unwrap();
+        wal.append(&state, &control).unwrap();
+        let clause = FactoryWalOp::StandardsClauseRegister(Clause {
+            clause_id: "c-sec".into(),
+            standard_id: "gjb-1".into(),
+            standard_version: "2024".into(),
+            topic: "secret".into(),
+            anchor: "p1#1".into(),
+            rule_version: "r1".into(),
+        });
+        state.apply(&clause).unwrap();
+        wal.append(&state, &clause).unwrap();
+        let signoff = FactoryWalOp::StandardsClauseSignoff(ClauseSignoff {
+            clause_id: "c-sec".into(),
+            digest: digest.into(),
+            valid_until_ms: 9_000,
+            signed_by: "carol".into(),
+            at_ms: 1_200,
+        });
+        state.apply(&signoff).unwrap();
+        wal.append(&state, &signoff).unwrap();
+
+        let mut push = |state: &mut FactoryStateSnapshot, wal: &mut FactoryWal, op: FactoryWalOp| {
+            state.apply(&op).expect("记录应通过校验");
+            wal.append(state, &op).expect("记录应落盘");
+        };
+
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::PromotionStageRegister(StageEntry {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                stage: LibraryStage::Dev,
+                author: "erin".into(),
+                registered_by: "alice".into(),
+                at_ms: 1_300,
+            }),
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::ClassificationMarkSet(ClassificationMark {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                level: ClassificationLevel::Internal,
+                marked_by: "carol".into(),
+                at_ms: 1_400,
+            }),
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::AssessmentRegister(AssessmentRecord {
+                assessment_id: "as-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                authority: "authority-1".into(),
+                conclusion: AssessmentConclusion::Passed,
+                materials_ref: "mat-1".into(),
+                valid_until_ms: 9_000,
+                at_ms: 1_500,
+            }),
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::CrossDomainApprovalRegister(CrossDomainApproval {
+                approval_id: "cd-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                from_space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                approved_by: "carol".into(),
+                reason: "分保跨域".into(),
+                valid_until_ms: 9_000,
+                at_ms: 1_600,
+            }),
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::TestResultRegister(TestResultRecord {
+                result_id: "tr-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                tool_identity: "tool-ci".into(),
+                build_id: "build-7".into(),
+                process_exit_code: 0,
+                cases: vec![
+                    TestCase { case_id: "t1".into(), passed: true },
+                    TestCase { case_id: "t2".into(), passed: true },
+                ],
+                source_ref: "wf-a".into(),
+                at_ms: 1_700,
+            }),
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::ReleaseQualityGate {
+                evaluation_id: "ev-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                subject: "release".into(),
+                by: "carol".into(),
+                at_ms: 1_800,
+            },
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::AssuranceScopeConfirm(AssuranceScopeConfirmation {
+                confirmation_id: "cf-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                object_type: "release".into(),
+                artifact_digest: digest.into(),
+                standards: vec!["gjb-1@2024".into()],
+                confirmed_by: "carol".into(),
+                at_ms: 1_900,
+            }),
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::AssuranceMaterialsRegister(AssuranceMaterials {
+                materials_id: "mt-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                audit_ref: "audit-1".into(),
+                assessment_ref: "mat-1".into(),
+                registered_by: "carol".into(),
+                at_ms: 2_000,
+            }),
+        );
+        let promotion = FactoryWalOp::PromotionCreate(PromotionRequest {
+            promotion_id: "pr-1".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            target_space_id: "proj-a".into(),
+            artifact_digest: digest.into(),
+            to_stage: LibraryStage::Controlled,
+            object_type: "release".into(),
+            signer: "carol".into(),
+            qa: vec![("carol".into(), "proj-a".into())],
+            at_ms: 2_100,
+        });
+        push(&mut state, &mut wal, promotion.clone());
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::PromotionCreate(PromotionRequest {
+                promotion_id: "pr-2".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                target_space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                to_stage: LibraryStage::Product,
+                object_type: "release".into(),
+                signer: "carol".into(),
+                qa: vec![("carol".into(), "proj-a".into())],
+                at_ms: 2_200,
+            }),
+        );
+
+        // 制度版本与工单钉版重放：wo-a 钉 v1（当时最新受控），随后 v2 受控（新工单执行新版）
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::PolicyVersionRegister(PolicyVersionRecord {
+                policy_id: "proc-1".into(),
+                version: "1".into(),
+                status: PolicyVersionStatus::Draft,
+                source: "src-formal".into(),
+                registered_by: "alice".into(),
+                at_ms: 2_300,
+            }),
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::PolicyVersionControl {
+                policy_id: "proc-1".into(),
+                version: "1".into(),
+                by: "carol".into(),
+                at_ms: 2_400,
+            },
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::WorkOrderPin {
+                work_order_id: "wo-a".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                policy_id: "proc-1".into(),
+                by: "alice".into(),
+                at_ms: 2_500,
+            },
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::PolicyVersionRegister(PolicyVersionRecord {
+                policy_id: "proc-1".into(),
+                version: "2".into(),
+                status: PolicyVersionStatus::Draft,
+                source: "src-formal".into(),
+                registered_by: "alice".into(),
+                at_ms: 2_550,
+            }),
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::PolicyVersionControl {
+                policy_id: "proc-1".into(),
+                version: "2".into(),
+                by: "carol".into(),
+                at_ms: 2_600,
+            },
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::ReplayAuthorizationRegister(ReplayAuthorization {
+                authorization_id: "ra-1".into(),
+                work_order_id: "wo-a".into(),
+                policy_id: "proc-1".into(),
+                version: "1".into(),
+                authorized_by: "carol".into(),
+                valid_until_ms: 9_000,
+                at_ms: 2_600,
+            }),
+        );
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::PolicyReplay {
+                replay_id: "rp-1".into(),
+                work_order_id: "wo-a".into(),
+                by: "alice".into(),
+                at_ms: 2_700,
+            },
+        );
+
+        // 重放（重启）：09.3 整域一致（评价与钉版内容由已落地数据确定性重建）
+        let recovered = FactoryWal::new(snap_path.clone(), 100).load().expect("加载应成功");
+        assert_eq!(recovered.promotions, state.promotions, "WAL 重放后 09.3 状态一致");
+        assert_eq!(recovered.promotions.evaluations.len(), 1);
+        assert!(recovered.promotions.evaluations[0].met);
+        assert_eq!(recovered.promotions.work_order_pins["wo-a"].pinned_version, "1");
+        assert_eq!(recovered.promotions.replays[0].version, "1");
+        assert_eq!(recovered.promotions.replays[0].latest_version.as_deref(), Some("2"));
+
+        // 压缩后的快照同样带 09.3 状态
+        wal.compact(&state).unwrap();
+        let compacted = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(compacted.promotions, state.promotions);
+
+        // 被当前校验拒绝的记录不进状态
+        assert!(state.apply(&promotion).is_err(), "重复晋升 ID 拒绝");
+        let skip = FactoryWalOp::PromotionCreate(PromotionRequest {
+            promotion_id: "pr-skip".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            target_space_id: "proj-a".into(),
+            artifact_digest: digest.into(),
+            to_stage: LibraryStage::Product,
+            object_type: "release".into(),
+            signer: "carol".into(),
+            qa: vec![("carol".into(), "proj-a".into())],
+            at_ms: 2_800,
+        });
+        assert!(state.apply(&skip).is_err(), "越级晋升拒绝");
+        let unauthorized = FactoryWalOp::PolicyReplay {
+            replay_id: "rp-2".into(),
+            work_order_id: "wo-b".into(),
+            by: "alice".into(),
+            at_ms: 2_900,
+        };
+        assert!(state.apply(&unauthorized).is_err(), "未钉版工单重放拒绝");
+        let dead_approval = FactoryWalOp::CrossDomainApprovalRegister(CrossDomainApproval {
+            approval_id: "cd-dead".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            from_space_id: "proj-a".into(),
+            artifact_digest: digest.into(),
+            approved_by: "carol".into(),
+            reason: "死授权".into(),
+            valid_until_ms: 3_000,
+            at_ms: 3_000,
+        });
+        assert!(state.apply(&dead_approval).is_err(), "登记时已过期的授权拒绝");
+        // 无测试结果记录的发布核查：未达标评价照样回写（无记录视为未达标）
+        let gate = FactoryWalOp::ReleaseQualityGate {
+            evaluation_id: "ev-2".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            artifact_digest: "sha256:artifact-b".into(),
+            subject: "release".into(),
+            by: "carol".into(),
+            at_ms: 3_100,
+        };
+        state.apply(&gate).unwrap();
+        assert!(
+            !state
+                .promotions
+                .latest_evaluation("alpha", "proj-a", "sha256:artifact-b")
+                .unwrap()
+                .met
+        );
+
+        // 旧快照（没有 promotions）必须可读
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        v.as_object_mut().unwrap().remove("promotions");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
+        assert_eq!(old.promotions, PromotionStore::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

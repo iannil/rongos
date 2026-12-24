@@ -62,6 +62,17 @@ use factory_core::provenance::{
     AUDIT_LABEL_SIGNATURE_REJECTED, AUDIT_LABEL_SIGNATURE_VERIFIED, AUDIT_LABEL_SIGPOLICY_CONTROLLED,
     AUDIT_LABEL_SIGNER_REVOKED,
 };
+use factory_core::promotion::{
+    AssessmentConclusion, AssessmentRecord, AssuranceMaterials, AssuranceReport,
+    AssuranceScopeConfirmation, ClassificationLevel, ClassificationMark, CrossDomainApproval,
+    LibraryStage, PolicyReplayRecord, PolicyVersionRecord, PolicyVersionStatus, PromotionRecord,
+    PromotionRequest, PromotionStore, QualityStatusExport, RecheckContext, RecheckOutcome,
+    RecheckReport, ReleaseGateReport, ReplayAuthorization, StageEntry, TestCase, TestResultRecord,
+    WorkOrderPin, AUDIT_LABEL_ASSURANCE_REJECTED, AUDIT_LABEL_PROMOTION_REJECTED,
+    AUDIT_LABEL_QUALITY_EVIDENCE, AUDIT_LABEL_QUALITY_EXPIRED, AUDIT_LABEL_QUALITY_REVIEWED,
+    AUDIT_LABEL_RECHECK_FAILED, AUDIT_LABEL_REPLAY_DENIED, AUDIT_LABEL_TEST_GATE_BLOCKED,
+    AUDIT_LABEL_UNASSESSED,
+};
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
 use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp, ToolGrantRecord};
 use factory_core::workflow::{
@@ -671,6 +682,160 @@ pub enum FactoryRequest {
         #[serde(default)]
         rule_packs: Vec<String>,
     },
+    // —— 09.3 晋升链路与重核、分级与跨域、未评定显示与制度钉版 ——
+    /// 制品入库登记（开发库）：受控库/产品库只能经逐级晋升进入，不接受直接登记
+    PromotionStageRegister {
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+        /// 制品作者（签署独立性比对的基准）
+        author: String,
+    },
+    /// 逐级晋升（1.14）：dev→controlled→product，同一摘要不得跳级、不得回退或重复；
+    /// 晋升时五项重核（适用范围/分级/跨域授权/签署独立性/例外期限）在决策时刻重算
+    PromotionCreate {
+        promotion_id: String,
+        organization: String,
+        /// 源空间（制品当前所在库）
+        space_id: String,
+        /// 目标空间（缺省 = 源空间，即域内晋升）
+        #[serde(default)]
+        target_space_id: Option<String>,
+        artifact_digest: String,
+        to_stage: LibraryStage,
+        /// 本次晋升核查所按的对象类型
+        object_type: String,
+    },
+    /// 晋升/审批重核查询（09.3）：五项 + 测评结论在**查询时刻**重算，不缓存旧判定；
+    /// 签署人 = 认证调用方，作者取入库登记
+    QualityRecheck {
+        organization: String,
+        space_id: String,
+        #[serde(default)]
+        target_space_id: Option<String>,
+        object_type: String,
+        artifact_digest: String,
+    },
+    /// 未评定显示 + 审计导出：缺制度版本或缺测评结论时显式未评定，导出面仍可用并带
+    /// 未评定标志（含晋升历史与评价记录）
+    QualityStatus {
+        organization: String,
+        space_id: String,
+        object_type: String,
+        artifact_digest: String,
+    },
+    /// 分级标记登记（6.14）：密级越高越需要跨域授权
+    ClassificationMarkSet {
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+        level: ClassificationLevel,
+    },
+    /// 跨域授权登记（带期限；过期不授权）
+    CrossDomainApprove {
+        approval_id: String,
+        organization: String,
+        /// 授权覆盖的目标空间
+        space_id: String,
+        /// 源空间（缺省 = 目标空间）
+        #[serde(default)]
+        from_space_id: Option<String>,
+        artifact_digest: String,
+        reason: String,
+        valid_until_ms: u64,
+    },
+    /// 主管方测评结论登记（结论缺失/过期 → 未评定）
+    AssessmentRegister {
+        assessment_id: String,
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+        /// 主管方
+        authority: String,
+        conclusion: AssessmentConclusion,
+        materials_ref: String,
+        valid_until_ms: u64,
+    },
+    /// 测试结果记录登记（1.06）：达标只从测试项结果推导；进程退出码只入档不作判据
+    TestResultRegister {
+        result_id: String,
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+        tool_identity: String,
+        build_id: String,
+        /// 进程退出码（仅供参考——不作为达标判据）
+        process_exit_code: i32,
+        cases: Vec<TestCase>,
+        source_ref: String,
+    },
+    /// 发布前质量门禁核查 + 评价回写（1.06）：未达标（含无记录）阻断发布
+    ReleaseQualityGate {
+        evaluation_id: String,
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+        /// 评价条目
+        subject: String,
+    },
+    /// 分保适用制度与范围确认（6.14 前置）：未确认不得进入后续核查
+    AssuranceScopeConfirm {
+        confirmation_id: String,
+        organization: String,
+        space_id: String,
+        object_type: String,
+        artifact_digest: String,
+        /// 已确认的受控制度版本（`标准 ID@版本`）
+        standards: Vec<String>,
+    },
+    /// 分保材料登记（审计材料 + 测评材料引用）
+    AssuranceMaterialsRegister {
+        materials_id: String,
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+        audit_ref: String,
+        assessment_ref: String,
+    },
+    /// 分保/分级核查（6.14）：先确认适用制度和范围，再逐项验分级标记、跨域审批、
+    /// 审计材料与测评材料，缺项逐项列出
+    AssuranceCheck {
+        organization: String,
+        space_id: String,
+        object_type: String,
+        artifact_digest: String,
+    },
+    /// 制度版本登记（草稿态；受控走显式批准）
+    PolicyVersionRegister {
+        policy_id: String,
+        version: String,
+        source: String,
+    },
+    /// 制度版本受控（受控版本才参与工单钉版）
+    PolicyVersionControl {
+        policy_id: String,
+        version: String,
+    },
+    /// 工单钉版（9.03）：创建时钉该制度最新受控版本；工单只钉一次
+    WorkOrderPin {
+        work_order_id: String,
+        organization: String,
+        space_id: String,
+        policy_id: String,
+    },
+    /// 重放授权登记（须指向该工单钉死的版本；带期限）
+    ReplayAuthorizationRegister {
+        authorization_id: String,
+        work_order_id: String,
+        policy_id: String,
+        version: String,
+        valid_until_ms: u64,
+    },
+    /// 旧工单在授权下重放原版（9.03）：未授权重放被拒
+    PolicyReplay {
+        replay_id: String,
+        work_order_id: String,
+    },
     // —— 共享资源库 ——
     AssetRegister(AssetRecord),
     AssetPromote { id: String },
@@ -1019,6 +1184,76 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
                 format!("release:{organization}:{space_id}:{artifact_digest}"),
             ))
         }
+        // 09.3 晋升链路与重核、分级与跨域、未评定显示与制度钉版：库登记/测试结果/
+        // 制度版本登记与工单钉版按创建类动作，逐级晋升按资产晋升（发布类）动作，
+        // 分级标记与发布前质量门禁按工作流推进动作，跨域授权/分保范围确认/主管方
+        // 测评结论/制度受控/重放授权按批准类动作（认证调用方 = 批准人），重核查询、
+        // 未评定导出与分保核查按只读动作（带空间请求在派发层做成员层校验；制度版本
+        // 与钉版台账是工厂级对象，沿用既有 RBAC）
+        FactoryRequest::PromotionStageRegister { organization, space_id, artifact_digest, .. } => {
+            Some((
+                Action::WorkflowCreate,
+                format!("stage:{organization}:{space_id}:{artifact_digest}"),
+            ))
+        }
+        FactoryRequest::PromotionCreate { promotion_id, .. } => {
+            Some((Action::AssetPromote, format!("promotion:{promotion_id}")))
+        }
+        FactoryRequest::QualityRecheck { organization, space_id, artifact_digest, .. } => Some((
+            Action::MetricsRead,
+            format!("recheck:{organization}:{space_id}:{artifact_digest}"),
+        )),
+        FactoryRequest::QualityStatus { organization, space_id, artifact_digest, .. } => Some((
+            Action::MetricsRead,
+            format!("quality-status:{organization}:{space_id}:{artifact_digest}"),
+        )),
+        FactoryRequest::ClassificationMarkSet { organization, space_id, artifact_digest, .. } => {
+            Some((
+                Action::WorkflowAdvance,
+                format!("classification:{organization}:{space_id}:{artifact_digest}"),
+            ))
+        }
+        FactoryRequest::CrossDomainApprove { approval_id, .. } => {
+            Some((Action::ApproveDesignGate, format!("cross-domain:{approval_id}")))
+        }
+        FactoryRequest::AssessmentRegister { assessment_id, .. } => {
+            Some((Action::ApproveDesignGate, format!("assessment:{assessment_id}")))
+        }
+        FactoryRequest::TestResultRegister { result_id, .. } => {
+            Some((Action::WorkflowCreate, format!("test-result:{result_id}")))
+        }
+        FactoryRequest::ReleaseQualityGate { evaluation_id, .. } => {
+            Some((Action::WorkflowAdvance, format!("evaluation:{evaluation_id}")))
+        }
+        FactoryRequest::AssuranceScopeConfirm { confirmation_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("assurance-scope:{confirmation_id}"),
+        )),
+        FactoryRequest::AssuranceMaterialsRegister { materials_id, .. } => {
+            Some((Action::WorkflowCreate, format!("assurance-materials:{materials_id}")))
+        }
+        FactoryRequest::AssuranceCheck { organization, space_id, object_type, artifact_digest } => {
+            Some((
+                Action::MetricsRead,
+                format!("assurance:{organization}:{space_id}:{object_type}:{artifact_digest}"),
+            ))
+        }
+        FactoryRequest::PolicyVersionRegister { policy_id, version, .. } => {
+            Some((Action::WorkflowCreate, format!("policy:{policy_id}@{version}")))
+        }
+        FactoryRequest::PolicyVersionControl { policy_id, version } => {
+            Some((Action::ApproveDesignGate, format!("policy:{policy_id}@{version}")))
+        }
+        FactoryRequest::WorkOrderPin { work_order_id, .. } => {
+            Some((Action::WorkflowCreate, format!("work-order-pin:{work_order_id}")))
+        }
+        FactoryRequest::ReplayAuthorizationRegister { authorization_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("replay-auth:{authorization_id}"),
+        )),
+        FactoryRequest::PolicyReplay { replay_id, .. } => {
+            Some((Action::WorkflowAdvance, format!("policy-replay:{replay_id}")))
+        }
         FactoryRequest::AssetRegister(a) => {
             Some((Action::WorkflowAdvance, format!("asset:{}", a.id)))
         }
@@ -1183,6 +1418,41 @@ pub enum FactoryResponse {
     ProvenanceException(ProvenanceException),
     /// 09.2 制品来源准出核查报告（缺项逐项列出；passed 只由核查推导）
     ProvenanceReport(ProvenanceReadinessReport),
+    /// 09.3 制品入库登记回执（开发库；受控库/产品库只能经逐级晋升进入）
+    StageEntry(StageEntry),
+    /// 09.3 逐级晋升结果：晋升台账记录 + 决策时刻重核报告（五项 + 测评结论）
+    Promotion {
+        record: PromotionRecord,
+        report: RecheckReport,
+    },
+    /// 09.3 晋升/审批重核查询报告（查询时刻重算，不缓存旧判定）
+    Recheck(RecheckReport),
+    /// 09.3 未评定显示 + 审计导出（未评定/已过期标志 + 晋升与评价历史）
+    QualityStatus(QualityStatusExport),
+    /// 09.3 分级标记回执
+    Classification(ClassificationMark),
+    /// 09.3 跨域授权回执（带期限）
+    CrossDomainApproval(CrossDomainApproval),
+    /// 09.3 主管方测评结论回执（带期限）
+    Assessment(AssessmentRecord),
+    /// 09.3 测试结果记录回执（达标只从测试项推导）
+    TestResult(TestResultRecord),
+    /// 09.3 发布前质量门禁报告（含回写的评价记录）
+    ReleaseGate(ReleaseGateReport),
+    /// 09.3 分保适用制度与范围确认回执（6.14 前置）
+    AssuranceScope(AssuranceScopeConfirmation),
+    /// 09.3 分保材料登记回执（审计材料 + 测评材料引用）
+    AssuranceMaterials(AssuranceMaterials),
+    /// 09.3 分保/分级核查报告（逐项列出）
+    Assurance(AssuranceReport),
+    /// 09.3 制度版本（登记/受控后的最新记录）
+    PolicyVersion(PolicyVersionRecord),
+    /// 09.3 工单钉版回执（钉最新受控版本）
+    WorkOrderPin(WorkOrderPin),
+    /// 09.3 重放授权回执（须指向工单钉死的原版）
+    ReplayAuthorization(ReplayAuthorization),
+    /// 09.3 旧工单授权重放回执（执行钉死原版；当前最新受控版本并存可见）
+    PolicyReplay(PolicyReplayRecord),
     LineLoaded {
         kind: LineKind,
         loaded_plugins: usize,
@@ -1272,6 +1542,9 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     /// 09.2 制品来源绑定、工具身份、签名策略、验签记录、签发者撤销台账、离线规则库、
     /// 例外审批与变更记录（WAL/快照侧）
     pub provenance: ProvenanceStore,
+    /// 09.3 晋升链路与重核、分级与跨域授权、测评结论、测试结果与评价回写、分保范围确认
+    /// 与材料、制度版本与工单钉版重放（WAL/快照侧）
+    pub promotions: PromotionStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -1519,6 +1792,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             changes: recovered.changes,
             standards: recovered.standards,
             provenance: recovered.provenance,
+            promotions: recovered.promotions,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -1934,6 +2208,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             changes: self.changes.clone(),
             standards: self.standards.clone(),
             provenance: self.provenance.clone(),
+            promotions: self.promotions.clone(),
         }
     }
 
@@ -2476,6 +2751,108 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     )),
                 }
             }
+            // 09.3 质量证据：带空间的请求按空间做成员层校验（晋升/重核带的跨空间目标
+            // 也须在调用方可见域内）；制度版本登记与受控是工厂级对象（同 438C 模板/
+            // 规则库口径，仅 RBAC 约束）；重放授权与旧工单重放按工单钉版反查空间
+            FactoryRequest::PromotionStageRegister { organization, space_id, artifact_digest, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (code, message, format!("stage:{organization}:{space_id}:{artifact_digest}"))
+                }),
+            FactoryRequest::PromotionCreate { promotion_id, space_id, target_space_id, .. } => {
+                let denial = self.scope_check_space(actor, space_id, now).err().or_else(|| match target_space_id.as_deref() {
+                    Some(target) if !target.is_empty() && target != space_id => {
+                        self.scope_check_space(actor, target, now).err()
+                    }
+                    _ => None,
+                });
+                denial.map(|(code, message)| (code, message, format!("promotion:{promotion_id}")))
+            }
+            FactoryRequest::QualityRecheck { organization, space_id, target_space_id, artifact_digest, .. } => {
+                let denial = self.scope_check_space(actor, space_id, now).err().or_else(|| match target_space_id.as_deref() {
+                    Some(target) if !target.is_empty() && target != space_id => {
+                        self.scope_check_space(actor, target, now).err()
+                    }
+                    _ => None,
+                });
+                denial.map(|(code, message)| {
+                    (code, message, format!("recheck:{organization}:{space_id}:{artifact_digest}"))
+                })
+            }
+            FactoryRequest::QualityStatus { organization, space_id, artifact_digest, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (code, message, format!("quality-status:{organization}:{space_id}:{artifact_digest}"))
+                }),
+            FactoryRequest::ClassificationMarkSet { organization, space_id, artifact_digest, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (code, message, format!("classification:{organization}:{space_id}:{artifact_digest}"))
+                }),
+            FactoryRequest::CrossDomainApprove { approval_id, space_id, from_space_id, .. } => {
+                let denial = self.scope_check_space(actor, space_id, now).err().or_else(|| match from_space_id.as_deref() {
+                    Some(from) if !from.is_empty() && from != space_id => self.scope_check_space(actor, from, now).err(),
+                    _ => None,
+                });
+                denial.map(|(code, message)| (code, message, format!("cross-domain:{approval_id}")))
+            }
+            FactoryRequest::AssessmentRegister { assessment_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("assessment:{assessment_id}"))),
+            FactoryRequest::TestResultRegister { result_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("test-result:{result_id}"))),
+            FactoryRequest::ReleaseQualityGate { evaluation_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("evaluation:{evaluation_id}"))),
+            FactoryRequest::AssuranceScopeConfirm { confirmation_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("assurance-scope:{confirmation_id}"))),
+            FactoryRequest::AssuranceMaterialsRegister { materials_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("assurance-materials:{materials_id}"))),
+            FactoryRequest::AssuranceCheck { organization, space_id, object_type, artifact_digest } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (code, message, format!("assurance:{organization}:{space_id}:{object_type}:{artifact_digest}"))
+                }),
+            FactoryRequest::WorkOrderPin { work_order_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("work-order-pin:{work_order_id}"))),
+            FactoryRequest::ReplayAuthorizationRegister { authorization_id, work_order_id, .. } => {
+                let Some(pin) = self.promotions.work_order_pins.get(work_order_id) else {
+                    return Some((
+                        abi::ESRCH,
+                        format!("工单钉版不存在: {work_order_id}"),
+                        format!("replay-auth:{authorization_id}"),
+                    ));
+                };
+                self.scope_check_space(actor, &pin.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("replay-auth:{authorization_id}")))
+            }
+            FactoryRequest::PolicyReplay { replay_id, work_order_id } => {
+                let Some(pin) = self.promotions.work_order_pins.get(work_order_id) else {
+                    return Some((
+                        abi::ESRCH,
+                        format!("工单钉版不存在: {work_order_id}"),
+                        format!("policy-replay:{replay_id}"),
+                    ));
+                };
+                self.scope_check_space(actor, &pin.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("policy-replay:{replay_id}")))
+            }
             FactoryRequest::StandardsRegister { spaces, .. } => {
                 self.scope_check_standard_spaces(actor, spaces, now)
             }
@@ -2851,6 +3228,62 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 // 09.1 标准域成员层拒绝审计形如 standard-scope:<空间>：直接给出空间
                 id.split(',').next().map(str::to_string).filter(|s| !s.is_empty())
             }
+            "stage" => {
+                // 09.3 库登记审计形如 stage:<org>:<space>:<摘要>：直接给出空间
+                id.split(':').nth(1).map(str::to_string).filter(|s| !s.is_empty())
+            }
+            "promotion" => {
+                // 09.3 晋升审计形如 promotion:<晋升 ID>：反查晋升台账记录所属（源）空间
+                self.promotions
+                    .promotions
+                    .iter()
+                    .rev()
+                    .find(|p| p.promotion_id == id)
+                    .map(|p| p.space_id.clone())
+            }
+            "recheck" | "quality-status" | "classification" => {
+                // 09.3 重核/状态导出/分级审计形如 <kind>:<org>:<space>:<摘要>：直接给出空间
+                id.split(':').nth(1).map(str::to_string).filter(|s| !s.is_empty())
+            }
+            "cross-domain" => self.promotions.cross_domain.get(id).map(|a| a.space_id.clone()),
+            "assessment" => self.promotions.assessments.get(id).map(|a| a.space_id.clone()),
+            "test-result" => self.promotions.test_results.get(id).map(|r| r.space_id.clone()),
+            "evaluation" => self
+                .promotions
+                .evaluations
+                .iter()
+                .rev()
+                .find(|e| e.evaluation_id == id)
+                .map(|e| e.space_id.clone()),
+            "assurance-scope" => {
+                self.promotions.assurance_scopes.get(id).map(|c| c.space_id.clone())
+            }
+            "assurance-materials" => self
+                .promotions
+                .assurance_materials
+                .get(id)
+                .map(|m| m.space_id.clone()),
+            "assurance" => {
+                // 09.3 分保核查审计形如 assurance:<org>:<space>:<对象类型>:<摘要>
+                id.split(':').nth(1).map(str::to_string).filter(|s| !s.is_empty())
+            }
+            "work-order-pin" => {
+                self.promotions.work_order_pins.get(id).map(|p| p.space_id.clone())
+            }
+            "replay-auth" => self
+                .promotions
+                .replay_authorizations
+                .get(id)
+                .and_then(|a| self.promotions.work_order_pins.get(&a.work_order_id))
+                .map(|p| p.space_id.clone()),
+            "policy-replay" => self
+                .promotions
+                .replays
+                .iter()
+                .rev()
+                .find(|r| r.replay_id == id)
+                .and_then(|r| self.promotions.work_order_pins.get(&r.work_order_id))
+                .map(|p| p.space_id.clone()),
             _ => None,
         }
     }
@@ -3738,6 +4171,183 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             ),
             FactoryRequest::ProvenanceReleaseGate { organization, space_id, artifact_digest, rule_packs } => {
                 self.provenance_release_gate(&organization, &space_id, &artifact_digest, &rule_packs, actor, role)
+            }
+            FactoryRequest::PromotionStageRegister { organization, space_id, artifact_digest, author } => {
+                self.promotion_stage_register(&organization, &space_id, &artifact_digest, &author, actor, role)
+            }
+            FactoryRequest::PromotionCreate {
+                promotion_id,
+                organization,
+                space_id,
+                target_space_id,
+                artifact_digest,
+                to_stage,
+                object_type,
+            } => self.promotion_create(
+                &promotion_id,
+                &organization,
+                &space_id,
+                target_space_id.as_deref(),
+                &artifact_digest,
+                to_stage,
+                &object_type,
+                actor,
+                role,
+            ),
+            FactoryRequest::QualityRecheck { organization, space_id, target_space_id, object_type, artifact_digest } => {
+                self.quality_recheck(
+                    &organization,
+                    &space_id,
+                    target_space_id.as_deref(),
+                    &object_type,
+                    &artifact_digest,
+                    actor,
+                    role,
+                )
+            }
+            FactoryRequest::QualityStatus { organization, space_id, object_type, artifact_digest } => {
+                self.quality_status(&organization, &space_id, &object_type, &artifact_digest, actor, role)
+            }
+            FactoryRequest::ClassificationMarkSet { organization, space_id, artifact_digest, level } => {
+                self.classification_mark_set(&organization, &space_id, &artifact_digest, level, actor, role)
+            }
+            FactoryRequest::CrossDomainApprove {
+                approval_id,
+                organization,
+                space_id,
+                from_space_id,
+                artifact_digest,
+                reason,
+                valid_until_ms,
+            } => self.cross_domain_approve(
+                &approval_id,
+                &organization,
+                &space_id,
+                from_space_id.as_deref(),
+                &artifact_digest,
+                &reason,
+                valid_until_ms,
+                actor,
+                role,
+            ),
+            FactoryRequest::AssessmentRegister {
+                assessment_id,
+                organization,
+                space_id,
+                artifact_digest,
+                authority,
+                conclusion,
+                materials_ref,
+                valid_until_ms,
+            } => self.assessment_register(
+                &assessment_id,
+                &organization,
+                &space_id,
+                &artifact_digest,
+                &authority,
+                conclusion,
+                &materials_ref,
+                valid_until_ms,
+                actor,
+                role,
+            ),
+            FactoryRequest::TestResultRegister {
+                result_id,
+                organization,
+                space_id,
+                artifact_digest,
+                tool_identity,
+                build_id,
+                process_exit_code,
+                cases,
+                source_ref,
+            } => self.test_result_register(
+                &result_id,
+                &organization,
+                &space_id,
+                &artifact_digest,
+                &tool_identity,
+                &build_id,
+                process_exit_code,
+                cases,
+                &source_ref,
+                actor,
+                role,
+            ),
+            FactoryRequest::ReleaseQualityGate { evaluation_id, organization, space_id, artifact_digest, subject } => {
+                self.release_quality_gate(
+                    &evaluation_id,
+                    &organization,
+                    &space_id,
+                    &artifact_digest,
+                    &subject,
+                    actor,
+                    role,
+                )
+            }
+            FactoryRequest::AssuranceScopeConfirm {
+                confirmation_id,
+                organization,
+                space_id,
+                object_type,
+                artifact_digest,
+                standards,
+            } => self.assurance_scope_confirm(
+                &confirmation_id,
+                &organization,
+                &space_id,
+                &object_type,
+                &artifact_digest,
+                standards,
+                actor,
+                role,
+            ),
+            FactoryRequest::AssuranceMaterialsRegister {
+                materials_id,
+                organization,
+                space_id,
+                artifact_digest,
+                audit_ref,
+                assessment_ref,
+            } => self.assurance_materials_register(
+                &materials_id,
+                &organization,
+                &space_id,
+                &artifact_digest,
+                &audit_ref,
+                &assessment_ref,
+                actor,
+                role,
+            ),
+            FactoryRequest::AssuranceCheck { organization, space_id, object_type, artifact_digest } => {
+                self.assurance_check(&organization, &space_id, &object_type, &artifact_digest, actor, role)
+            }
+            FactoryRequest::PolicyVersionRegister { policy_id, version, source } => {
+                self.policy_version_register(&policy_id, &version, &source, actor, role)
+            }
+            FactoryRequest::PolicyVersionControl { policy_id, version } => {
+                self.policy_version_control(&policy_id, &version, actor, role)
+            }
+            FactoryRequest::WorkOrderPin { work_order_id, organization, space_id, policy_id } => {
+                self.work_order_pin(&work_order_id, &organization, &space_id, &policy_id, actor, role)
+            }
+            FactoryRequest::ReplayAuthorizationRegister {
+                authorization_id,
+                work_order_id,
+                policy_id,
+                version,
+                valid_until_ms,
+            } => self.replay_authorization_register(
+                &authorization_id,
+                &work_order_id,
+                &policy_id,
+                &version,
+                valid_until_ms,
+                actor,
+                role,
+            ),
+            FactoryRequest::PolicyReplay { replay_id, work_order_id } => {
+                self.policy_replay(&replay_id, &work_order_id, actor, role)
             }
             FactoryRequest::RequirementList { set_id } => match self.list_scope(actor, role) {
                 Ok(None) => FactoryResponse::Requirements(
@@ -6490,6 +7100,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         role: ActorRole,
     ) -> FactoryResponse {
         let target = format!("clause:{clause_id}#signoff");
+        // 09.3 归档标签：同一（条款 × 摘要）已有先前签署记录（多为已过期被拒后重新审签）时
+        // 归档为 `reviewed`（恢复路径）；旧签署记录留存可追溯，不覆盖历史。须在本次
+        // 登记入内存前判定，否则新记录会把自己算作“先前签署”。
+        let resigned = self
+            .standards
+            .signoffs
+            .iter()
+            .any(|s| s.clause_id == clause_id && s.digest == digest);
         let signoff = ClauseSignoff {
             clause_id: clause_id.into(),
             digest: digest.into(),
@@ -6514,6 +7132,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 message: format!("签署落盘后内存写入失败（内部不一致）: {msg}"),
             };
         }
+        let label_prefix = if resigned {
+            format!("{AUDIT_LABEL_QUALITY_REVIEWED}: 重新审签恢复（09.3 归档）：")
+        } else {
+            String::new()
+        };
         if let Err(e) = self.record_audit(GovernanceAudit {
             actor: actor.into(),
             actor_role: Some(role),
@@ -6521,7 +7144,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             target,
             allowed: true,
             reason: format!(
-                "条款签署（9.01/6.12）：签署人 {actor} 对条款 {clause_id} 就制品摘要 {digest} 签署，截止 {valid_until_ms}（严格大于语义，过期即失效）"
+                "{label_prefix}条款签署（9.01/6.12）：签署人 {actor} 对条款 {clause_id} 就制品摘要 {digest} 签署，截止 {valid_until_ms}（严格大于语义，过期即失效）；旧签署记录留存可追溯"
             ),
         }) {
             return FactoryResponse::Err { code: abi::EIO, message: e };
@@ -7664,6 +8287,1296 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         FactoryResponse::ProvenanceReport(report)
     }
 
+    // —— 09.3 晋升链路与重核、分级与跨域授权、未评定显示、测试门禁与制度钉版 ——
+
+    /// 09.3 晋升/重核判定用的 QA（主体, 空间）对：从成员关系表派生当前在岗 QA，
+    /// 不采信调用方请求（05.3 成员关系是唯一身份来源；`may_sign` 语义同 05）。
+    fn promotion_qa(&self, space_id: &str) -> Vec<(String, String)> {
+        self.memberships
+            .active_memberships(space_id, now_secs())
+            .iter()
+            .filter(|record| record.post == QA_POST)
+            .map(|record| (record.principal.clone(), space_id.to_string()))
+            .collect()
+    }
+
+    /// 09.3 重核报告的归档标签：过期 → `expired`，未评定 → `unassessed`，通过 → `evidence`，
+    /// 其余失败 → `recheck-failed`（标签优先级与 core `promote` 的拒绝前缀一致）。
+    fn quality_recheck_label(report: &RecheckReport) -> &'static str {
+        if report.expired {
+            AUDIT_LABEL_QUALITY_EXPIRED
+        } else if report.unassessed {
+            AUDIT_LABEL_UNASSESSED
+        } else if report.outcome == RecheckOutcome::Passed {
+            AUDIT_LABEL_QUALITY_EVIDENCE
+        } else {
+            AUDIT_LABEL_RECHECK_FAILED
+        }
+    }
+
+    /// 09.3 制品入库登记（1.14 开发库）：受控库/产品库只能经逐级晋升进入，不接受直接
+    /// 登记。键已存在拒绝（不落盘）。WAL-first。
+    fn promotion_stage_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        artifact_digest: &str,
+        author: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("stage:{organization}:{space_id}:{artifact_digest}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::WorkflowCreate,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let entry = StageEntry {
+            organization: organization.into(),
+            space_id: space_id.into(),
+            artifact_digest: artifact_digest.into(),
+            stage: LibraryStage::Dev,
+            author: author.into(),
+            registered_by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::PromotionStageRegister(entry.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowCreate,
+                target,
+                format!("{AUDIT_LABEL_QUALITY_EVIDENCE}: 制品入库登记未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.promotions.register_stage(entry.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("制品入库登记落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 制品入库登记（1.14）：{actor} 将制品 {artifact_digest} 登记入开发库（dev，组织 {organization}，空间 {space_id}，作者 {author}）——受控库/产品库只能经逐级晋升进入"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::StageEntry(entry)
+    }
+
+    /// 09.3 逐级晋升（1.14 + 09.3）：制品必须在当前阶段、同一摘要逐级晋升（越级/回退/
+    /// 重复显式拒绝），五项重核 + 测评结论维度在**决策时刻**重算（不缓存），产品库发布
+    /// 前须有达标评价（1.06：只看测试结果记录推导，不看进程退出码）。任一失效 → 拒绝并
+    /// 列明失效项，审计 `expired`/`unassessed`/`promotion-rejected`/`test-gate-blocked`。
+    /// 晋升记录追加保留（旧版可追溯）。WAL-first（判定输入随 op 落盘，重放同源）。
+    #[allow(clippy::too_many_arguments)]
+    fn promotion_create(
+        &mut self,
+        promotion_id: &str,
+        organization: &str,
+        space_id: &str,
+        target_space_id: Option<&str>,
+        artifact_digest: &str,
+        to_stage: LibraryStage,
+        object_type: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("promotion:{promotion_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::AssetPromote,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let target_space = target_space_id
+            .filter(|s| !s.is_empty() && *s != space_id)
+            .unwrap_or(space_id)
+            .to_string();
+        if target_space != space_id {
+            if let Some(denied) = self.provenance_scope_denial(
+                organization,
+                &target_space,
+                Action::AssetPromote,
+                target.clone(),
+                actor,
+                role,
+            ) {
+                return denied;
+            }
+        }
+        let request = PromotionRequest {
+            promotion_id: promotion_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            target_space_id: target_space,
+            artifact_digest: artifact_digest.into(),
+            to_stage,
+            object_type: object_type.into(),
+            signer: actor.into(),
+            qa: self.promotion_qa(space_id),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::PromotionCreate(request.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            let audit_reason = if msg.starts_with(AUDIT_LABEL_QUALITY_EXPIRED)
+                || msg.starts_with(AUDIT_LABEL_UNASSESSED)
+                || msg.starts_with(AUDIT_LABEL_RECHECK_FAILED)
+                || msg.starts_with(AUDIT_LABEL_PROMOTION_REJECTED)
+                || msg.starts_with(AUDIT_LABEL_TEST_GATE_BLOCKED)
+            {
+                msg
+            } else {
+                format!("{AUDIT_LABEL_PROMOTION_REJECTED}: 晋升 {promotion_id} 被拒: {msg}")
+            };
+            return self.reject_with_audit(actor, role, Action::AssetPromote, target, audit_reason);
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let (record, report) = match self.promotions.promote(&request, &self.standards, &self.provenance) {
+            Ok(outcome) => outcome,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("晋升落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::AssetPromote,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 逐级晋升（1.14）：{actor} 将制品 {artifact_digest} 从 {} 库晋升到 {} 库（组织 {organization}，空间 {space_id} → {}，晋升 ID {promotion_id}，签署人 {actor}）；晋升时刻重核五项 + 测评结论：{}",
+                record.from_stage.as_label(),
+                record.to_stage.as_label(),
+                record.target_space_id,
+                report.summary()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Promotion { record, report }
+    }
+
+    /// 09.3 晋升/审批重核查询：五项（适用范围/分级/跨域授权/签署独立性/例外期限）+ 测评
+    /// 结论在**查询时刻**重算（不缓存旧判定）；签署人 = 认证调用方，作者取入库登记。
+    /// 只读查询，拒绝也落审计（缺入库登记不再有作者基准 → 显式拒绝）。
+    #[allow(clippy::too_many_arguments)]
+    fn quality_recheck(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        target_space_id: Option<&str>,
+        object_type: &str,
+        artifact_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("recheck:{organization}:{space_id}:{artifact_digest}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::MetricsRead,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        // 查询走 list_scope：成员关系目录漂移显式失败（与目录读同口径）
+        if let Err(msg) = self.list_scope(actor, role) {
+            return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+        }
+        let target_space = target_space_id
+            .filter(|s| !s.is_empty() && *s != space_id)
+            .unwrap_or(space_id)
+            .to_string();
+        let Some(entry) = self.promotions.stage_of(organization, space_id, artifact_digest).cloned() else {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::MetricsRead,
+                target,
+                format!(
+                    "{AUDIT_LABEL_RECHECK_FAILED}: 重核查询被拒：制品 {artifact_digest} 在空间 {space_id} 未登记入库——缺作者基准，无法比对签署独立性"
+                ),
+            );
+        };
+        let ctx = RecheckContext {
+            organization: organization.into(),
+            space_id: space_id.into(),
+            target_space_id: target_space,
+            object_type: object_type.into(),
+            artifact_digest: artifact_digest.into(),
+            author: entry.author,
+            signer: actor.into(),
+            qa: self.promotion_qa(space_id),
+            now: now_ms(),
+        };
+        let report = self.promotions.recheck(&ctx, &self.standards, &self.provenance);
+        let label = Self::quality_recheck_label(&report);
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::MetricsRead,
+            target,
+            allowed: true,
+            reason: format!(
+                "{label}: 晋升/审批重核查询（09.3，查询时刻重算不缓存）：{actor}（签署人）对制品 {artifact_digest} 重核（组织 {organization}，空间 {space_id} → {}，对象类型 {object_type}）——结论 {}；逐项：{}",
+                ctx.target_space_id,
+                report.outcome.as_label(),
+                report.summary()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Recheck(report)
+    }
+
+    /// 09.3 未评定显示 + 审计导出（6.14 显示面）：缺制度版本或缺主管方测评结论时结论为
+    /// 显式 `未评定`（既不是通过也不是失败）；导出面仍可用并带未评定/过期标志，附晋升
+    /// 历史（旧版可追溯）与评价记录（核查回写）。查询走 list_scope：非 Admin 只导出其
+    /// 可见空间内的晋升与评价条目。
+    fn quality_status(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        object_type: &str,
+        artifact_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("quality-status:{organization}:{space_id}:{artifact_digest}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::MetricsRead,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let Some(entry) = self.promotions.stage_of(organization, space_id, artifact_digest).cloned() else {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::MetricsRead,
+                target,
+                format!(
+                    "{AUDIT_LABEL_RECHECK_FAILED}: 状态导出被拒：制品 {artifact_digest} 在空间 {space_id} 未登记入库——缺作者基准无法重算，导出不可用"
+                ),
+            );
+        };
+        let ctx = RecheckContext {
+            organization: organization.into(),
+            space_id: space_id.into(),
+            target_space_id: space_id.into(),
+            object_type: object_type.into(),
+            artifact_digest: artifact_digest.into(),
+            author: entry.author,
+            signer: actor.into(),
+            qa: self.promotion_qa(space_id),
+            now: now_ms(),
+        };
+        let mut export = self.promotions.status_export(&ctx, &self.standards, &self.provenance);
+        if let Some(visible) = visible {
+            export
+                .promotions
+                .retain(|p| visible.contains(&p.space_id) && visible.contains(&p.target_space_id));
+            export.evaluations.retain(|e| visible.contains(&e.space_id));
+        }
+        let label = if export.expired {
+            AUDIT_LABEL_QUALITY_EXPIRED
+        } else if export.unassessed {
+            AUDIT_LABEL_UNASSESSED
+        } else if export.outcome == RecheckOutcome::Passed {
+            AUDIT_LABEL_QUALITY_EVIDENCE
+        } else {
+            AUDIT_LABEL_RECHECK_FAILED
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::MetricsRead,
+            target,
+            allowed: true,
+            reason: format!(
+                "{label}: 质量状态显示 + 审计导出（09.3）：{actor} 导出制品 {artifact_digest}（组织 {organization}，空间 {space_id}，对象类型 {object_type}）——结论 {}（未评定={}，过期={}）；晋升历史 {} 条，评价 {} 条；导出保留：{}",
+                export.outcome.as_label(),
+                export.unassessed,
+                export.expired,
+                export.promotions.len(),
+                export.evaluations.len(),
+                export.note
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::QualityStatus(export)
+    }
+
+    /// 09.3 分级标记（6.14）：制品/证据密级标记，变更追加历史；与当前标记完全相同拒绝。
+    /// WAL-first。
+    fn classification_mark_set(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        artifact_digest: &str,
+        level: ClassificationLevel,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("classification:{organization}:{space_id}:{artifact_digest}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::WorkflowAdvance,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let mark = ClassificationMark {
+            organization: organization.into(),
+            space_id: space_id.into(),
+            artifact_digest: artifact_digest.into(),
+            level,
+            marked_by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::ClassificationMarkSet(mark.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowAdvance,
+                target,
+                format!("{AUDIT_LABEL_QUALITY_EVIDENCE}: 分级标记未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.promotions.set_classification(mark.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("分级标记落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowAdvance,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 分级标记（6.14）：{actor} 将制品 {artifact_digest}（组织 {organization}，空间 {space_id}）标记为 {}（{}）；旧标记进历史保留",
+                level.as_label(),
+                if level.requires_cross_domain() {
+                    "confidential/secret 级要求跨域授权在有效期内"
+                } else {
+                    "public/internal 级不强制跨域授权"
+                }
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Classification(mark)
+    }
+
+    /// 09.3 跨域授权登记（带期限）：授权 ID 唯一；登记时已过期拒绝（`expired`）；过期不授权。
+    /// WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn cross_domain_approve(
+        &mut self,
+        approval_id: &str,
+        organization: &str,
+        space_id: &str,
+        from_space_id: Option<&str>,
+        artifact_digest: &str,
+        reason: &str,
+        valid_until_ms: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("cross-domain:{approval_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::ApproveDesignGate,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let from_space = from_space_id
+            .filter(|s| !s.is_empty() && *s != space_id)
+            .unwrap_or(space_id)
+            .to_string();
+        if from_space != space_id {
+            if let Some(denied) = self.provenance_scope_denial(
+                organization,
+                &from_space,
+                Action::ApproveDesignGate,
+                target.clone(),
+                actor,
+                role,
+            ) {
+                return denied;
+            }
+        }
+        let approval = CrossDomainApproval {
+            approval_id: approval_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            from_space_id: from_space,
+            artifact_digest: artifact_digest.into(),
+            approved_by: actor.into(),
+            reason: reason.into(),
+            valid_until_ms,
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::CrossDomainApprovalRegister(approval.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            let audit_reason = if msg.starts_with(AUDIT_LABEL_QUALITY_EXPIRED) {
+                msg
+            } else {
+                format!("{AUDIT_LABEL_PROMOTION_REJECTED}: 跨域授权 {approval_id} 登记被拒: {msg}")
+            };
+            return self.reject_with_audit(actor, role, Action::ApproveDesignGate, target, audit_reason);
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.promotions.register_cross_domain_approval(approval.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("跨域授权落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveDesignGate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 跨域授权登记（09.3）：{actor} 授权制品 {artifact_digest} 从空间 {} 到空间 {space_id} 的跨域发布（授权 {approval_id}，截止 {valid_until_ms}，理由 {reason}；过期不授权）",
+                approval.from_space_id
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::CrossDomainApproval(approval)
+    }
+
+    /// 09.3 主管方测评结论登记（带期限）：结论为数据面（不做真实机构对接）；记录 ID 唯一；
+    /// 登记时已过期拒绝（`expired`）；缺失或过期 → 重核/导出显示未评定。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn assessment_register(
+        &mut self,
+        assessment_id: &str,
+        organization: &str,
+        space_id: &str,
+        artifact_digest: &str,
+        authority: &str,
+        conclusion: AssessmentConclusion,
+        materials_ref: &str,
+        valid_until_ms: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("assessment:{assessment_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::ApproveDesignGate,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let record = AssessmentRecord {
+            assessment_id: assessment_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            artifact_digest: artifact_digest.into(),
+            authority: authority.into(),
+            conclusion,
+            materials_ref: materials_ref.into(),
+            valid_until_ms,
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::AssessmentRegister(record.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            let audit_reason = if msg.starts_with(AUDIT_LABEL_QUALITY_EXPIRED) {
+                msg
+            } else {
+                format!("{AUDIT_LABEL_QUALITY_EVIDENCE}: 主管方测评结论 {assessment_id} 登记未通过校验，未落盘: {msg}")
+            };
+            return self.reject_with_audit(actor, role, Action::ApproveDesignGate, target, audit_reason);
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.promotions.register_assessment(record.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("测评结论落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveDesignGate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 主管方测评结论登记（09.3）：{actor} 登记测评结论 {assessment_id}（制品 {artifact_digest}，组织 {organization}，空间 {space_id}，主管方 {authority}，结论 {}，材料 {materials_ref}，截止 {valid_until_ms}）——缺失或过期在重核显示未评定",
+                conclusion.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Assessment(record)
+    }
+
+    /// 09.3 测试结果记录登记（1.06）：测试项非空且 ID 唯一；进程退出码仅入档、不作达标
+    /// 判据。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn test_result_register(
+        &mut self,
+        result_id: &str,
+        organization: &str,
+        space_id: &str,
+        artifact_digest: &str,
+        tool_identity: &str,
+        build_id: &str,
+        process_exit_code: i32,
+        cases: Vec<TestCase>,
+        source_ref: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("test-result:{result_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::WorkflowCreate,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let record = TestResultRecord {
+            result_id: result_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            artifact_digest: artifact_digest.into(),
+            tool_identity: tool_identity.into(),
+            build_id: build_id.into(),
+            process_exit_code,
+            cases,
+            source_ref: source_ref.into(),
+            at_ms: now_ms(),
+        };
+        let (total, passed, failed, met) = (record.total(), record.passed(), record.failed(), record.met());
+        let op = FactoryWalOp::TestResultRegister(record.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowCreate,
+                target,
+                format!("{AUDIT_LABEL_QUALITY_EVIDENCE}: 测试结果记录未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.promotions.register_test_result(record.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("测试结果记录落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 测试结果记录登记（1.06）：{actor} 登记测试结果 {result_id}（制品 {artifact_digest}，组织 {organization}，空间 {space_id}，工具 {tool_identity}，构建 {build_id}）——{total} 项中通过 {passed}、失败 {failed}，达标={met}（达标只从测试项推导；进程退出码 {process_exit_code} 仅入档不作判据；来源 {source_ref}）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::TestResult(record)
+    }
+
+    /// 09.3 发布前质量门禁 + 评价回写（1.06 核心 P0）：达标只从最近一条测试结果记录推导
+    /// （无记录视为未达标），进程退出码不作判据（退出码 0 但测试未达标 → 阻断发布）；核查
+    /// 结果写回评价记录（条目/达标/证据引用）。未达标审计 `test-gate-blocked`，达标审计
+    /// `evidence`。WAL-first（评价内容由已落地测试结果确定性重建，不随 op 携带）。
+    fn release_quality_gate(
+        &mut self,
+        evaluation_id: &str,
+        organization: &str,
+        space_id: &str,
+        artifact_digest: &str,
+        subject: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("evaluation:{evaluation_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::WorkflowAdvance,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::ReleaseQualityGate {
+            evaluation_id: evaluation_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            artifact_digest: artifact_digest.into(),
+            subject: subject.into(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            let audit_reason = if msg.starts_with(AUDIT_LABEL_QUALITY_EXPIRED) {
+                msg
+            } else {
+                format!("{AUDIT_LABEL_QUALITY_EVIDENCE}: 质量门禁核查未通过校验，未落盘: {msg}")
+            };
+            return self.reject_with_audit(actor, role, Action::WorkflowAdvance, target, audit_reason);
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let report = match self.promotions.release_quality_gate(
+            evaluation_id,
+            organization,
+            space_id,
+            artifact_digest,
+            subject,
+            actor,
+            at,
+        ) {
+            Ok(report) => report,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("质量门禁核查落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        let (allowed, label) = if report.met {
+            (true, AUDIT_LABEL_QUALITY_EVIDENCE)
+        } else {
+            (false, AUDIT_LABEL_TEST_GATE_BLOCKED)
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowAdvance,
+            target,
+            allowed,
+            reason: format!(
+                "{label}: 发布前质量门禁（1.06）：{actor} 核查评价 {evaluation_id}（制品 {artifact_digest}，组织 {organization}，空间 {space_id}，条目 {subject}）——达标={}（{}）；结果已回写评价 {}（达标={}，证据引用 {}）",
+                report.met,
+                report.reason,
+                report.evaluation.evaluation_id,
+                report.evaluation.met,
+                report.evaluation.evidence_ref
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::ReleaseGate(report)
+    }
+
+    /// 09.3 分保适用制度与范围确认（6.14 前置）：所列受控制度版本须存在、受控且适用范围
+    /// 匹配（组织/空间/对象类型）；未确认不得进入后续核查。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn assurance_scope_confirm(
+        &mut self,
+        confirmation_id: &str,
+        organization: &str,
+        space_id: &str,
+        object_type: &str,
+        artifact_digest: &str,
+        standards: Vec<String>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("assurance-scope:{confirmation_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::ApproveDesignGate,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let confirmation = AssuranceScopeConfirmation {
+            confirmation_id: confirmation_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            object_type: object_type.into(),
+            artifact_digest: artifact_digest.into(),
+            standards,
+            confirmed_by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::AssuranceScopeConfirm(confirmation.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::ApproveDesignGate,
+                target,
+                format!("{AUDIT_LABEL_ASSURANCE_REJECTED}: 分保适用制度和范围确认 {confirmation_id} 被拒，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.promotions.confirm_assurance_scope(confirmation.clone(), &self.standards) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("分保范围确认落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveDesignGate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 分保适用制度和范围确认（6.14 前置）：{actor} 确认制品 {artifact_digest}（组织 {organization}，空间 {space_id}，对象类型 {object_type}）适用受控制度版本 {}——未确认不得进入后续核查",
+                confirmation.standards.join("、")
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::AssuranceScope(confirmation)
+    }
+
+    /// 09.3 分保材料登记（6.14）：审计材料与测评材料引用；材料 ID 唯一。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn assurance_materials_register(
+        &mut self,
+        materials_id: &str,
+        organization: &str,
+        space_id: &str,
+        artifact_digest: &str,
+        audit_ref: &str,
+        assessment_ref: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("assurance-materials:{materials_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::WorkflowCreate,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let materials = AssuranceMaterials {
+            materials_id: materials_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            artifact_digest: artifact_digest.into(),
+            audit_ref: audit_ref.into(),
+            assessment_ref: assessment_ref.into(),
+            registered_by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::AssuranceMaterialsRegister(materials.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowCreate,
+                target,
+                format!("{AUDIT_LABEL_QUALITY_EVIDENCE}: 分保材料未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.promotions.register_assurance_materials(materials.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("分保材料落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 分保材料登记（6.14）：{actor} 登记制品 {artifact_digest}（组织 {organization}，空间 {space_id}）的审计材料 {audit_ref} 与测评材料 {assessment_ref}（材料 {materials_id}）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::AssuranceMaterials(materials)
+    }
+
+    /// 09.3 分保/分级核查（6.14 核心 P0）：**先确认适用制度和范围**（未确认 → 拒绝进入
+    /// 后续核查，审计 `assurance-rejected`）；确认后逐项验分级标记、跨域审批（有效期内）、
+    /// 审计材料、测评材料（缺 → 未评定），逐项列出。只读核查，不落状态。
+    fn assurance_check(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        object_type: &str,
+        artifact_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("assurance:{organization}:{space_id}:{object_type}:{artifact_digest}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::MetricsRead,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        if let Err(msg) = self.list_scope(actor, role) {
+            return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+        }
+        let report = match self.promotions.assurance_check(
+            organization,
+            space_id,
+            object_type,
+            artifact_digest,
+            &self.standards,
+            now_ms(),
+        ) {
+            Ok(report) => report,
+            Err(msg) => {
+                let audit_reason = if msg.starts_with(AUDIT_LABEL_QUALITY_EXPIRED) {
+                    msg
+                } else {
+                    format!("{AUDIT_LABEL_ASSURANCE_REJECTED}: 分保/分级核查被拒（未进入后续核查）: {msg}")
+                };
+                return self.reject_with_audit(actor, role, Action::MetricsRead, target, audit_reason);
+            }
+        };
+        let label = match report.outcome {
+            RecheckOutcome::Passed => AUDIT_LABEL_QUALITY_EVIDENCE,
+            RecheckOutcome::Unassessed => AUDIT_LABEL_UNASSESSED,
+            RecheckOutcome::Failed => AUDIT_LABEL_ASSURANCE_REJECTED,
+        };
+        let entries_summary = report
+            .entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}={}{}",
+                    e.item.as_label(),
+                    e.status.as_label(),
+                    if e.expired { "（过期）" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::MetricsRead,
+            target,
+            allowed: report.outcome == RecheckOutcome::Passed,
+            reason: format!(
+                "{label}: 分保/分级核查（6.14）：{actor} 核查制品 {artifact_digest}（组织 {organization}，空间 {space_id}，对象类型 {object_type}，已确认适用制度 {}）——结论 {}（未评定={}）；逐项：{entries_summary}",
+                report.confirmed_standards.join("、"),
+                report.outcome.as_label(),
+                report.unassessed
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Assurance(report)
+    }
+
+    /// 09.3 制度版本登记（草稿态，9.03）：键已存在拒绝；受控走显式批准动作。WAL-first。
+    fn policy_version_register(
+        &mut self,
+        policy_id: &str,
+        version: &str,
+        source: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("policy:{policy_id}@{version}");
+        let record = PolicyVersionRecord {
+            policy_id: policy_id.into(),
+            version: version.into(),
+            status: PolicyVersionStatus::Draft,
+            source: source.into(),
+            registered_by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::PolicyVersionRegister(record.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowCreate,
+                target,
+                format!("{AUDIT_LABEL_QUALITY_EVIDENCE}: 制度版本登记未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.promotions.register_policy_version(record.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("制度版本落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 制度版本登记（9.03）：{actor} 登记制度 {policy_id}@{version}（草稿态，来源 {source}）——受控须显式批准；受控后新工单钉最新受控版本"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::PolicyVersion(record)
+    }
+
+    /// 09.3 制度版本受控（9.03）：草稿 → 受控；已受控拒绝重复批准。WAL-first。
+    fn policy_version_control(
+        &mut self,
+        policy_id: &str,
+        version: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("policy:{policy_id}@{version}");
+        let at = now_ms();
+        let op = FactoryWalOp::PolicyVersionControl {
+            policy_id: policy_id.into(),
+            version: version.into(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::ApproveDesignGate,
+                target,
+                format!("{AUDIT_LABEL_QUALITY_EVIDENCE}: 制度版本受控未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let record = match self.promotions.control_policy_version(policy_id, version, actor, at) {
+            Ok(record) => record,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("制度版本受控落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveDesignGate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 制度版本受控（9.03）：{actor} 批准制度 {policy_id}@{version} 受控——新工单钉最新受控版本；旧工单沿用钉死原版，只能在授权下重放"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::PolicyVersion(record)
+    }
+
+    /// 09.3 工单钉版（9.03）：创建时钉该制度**最新受控版本**；工单只钉一次；无受控版本
+    /// 无法钉版（草稿不参与）。WAL-first（重放由已落地数据确定性重建）。
+    fn work_order_pin(
+        &mut self,
+        work_order_id: &str,
+        organization: &str,
+        space_id: &str,
+        policy_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("work-order-pin:{work_order_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::WorkflowCreate,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::WorkOrderPin {
+            work_order_id: work_order_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            policy_id: policy_id.into(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowCreate,
+                target,
+                format!("{AUDIT_LABEL_QUALITY_EVIDENCE}: 工单钉版未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let pin = match self.promotions.pin_work_order(work_order_id, organization, space_id, policy_id, actor, at) {
+            Ok(pin) => pin,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("工单钉版落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 工单钉版（9.03）：{actor} 为工单 {work_order_id}（组织 {organization}，空间 {space_id}）钉制度 {policy_id}@{}（创建时最新受控版本）——旧工单重放原版须经授权",
+                pin.pinned_version
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::WorkOrderPin(pin)
+    }
+
+    /// 09.3 重放授权登记（9.03）：须指向该工单钉死的原版；登记时已过期拒绝（`expired`）。
+    /// WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn replay_authorization_register(
+        &mut self,
+        authorization_id: &str,
+        work_order_id: &str,
+        policy_id: &str,
+        version: &str,
+        valid_until_ms: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("replay-auth:{authorization_id}");
+        let Some(pin) = self.promotions.work_order_pins.get(work_order_id).cloned() else {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::ApproveDesignGate,
+                target,
+                format!(
+                    "{AUDIT_LABEL_REPLAY_DENIED}: 重放授权 {authorization_id} 被拒：工单 {work_order_id} 未钉版，无原版可重放"
+                ),
+            );
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &pin.organization,
+            &pin.space_id,
+            Action::ApproveDesignGate,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let authorization = ReplayAuthorization {
+            authorization_id: authorization_id.into(),
+            work_order_id: work_order_id.into(),
+            policy_id: policy_id.into(),
+            version: version.into(),
+            authorized_by: actor.into(),
+            valid_until_ms,
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::ReplayAuthorizationRegister(authorization.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            let audit_reason = if msg.starts_with(AUDIT_LABEL_QUALITY_EXPIRED)
+                || msg.starts_with(AUDIT_LABEL_REPLAY_DENIED)
+            {
+                msg
+            } else {
+                format!("{AUDIT_LABEL_REPLAY_DENIED}: 重放授权 {authorization_id} 登记被拒: {msg}")
+            };
+            return self.reject_with_audit(actor, role, Action::ApproveDesignGate, target, audit_reason);
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.promotions.register_replay_authorization(authorization.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("重放授权落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveDesignGate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 重放授权登记（9.03）：{actor} 授权工单 {work_order_id}（空间 {}）在截止 {valid_until_ms} 前重放其钉死原版 {policy_id}@{version}——只能授权钉死的原版，过期不授权",
+                pin.space_id
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::ReplayAuthorization(authorization)
+    }
+
+    /// 09.3 旧工单在授权下重放原版（9.03）：未授权/授权过期的重放被拒（`replay-denied`）；
+    /// 重放执行的是工单钉死的版本（不随新版改变），当前最新受控版本并存可见。WAL-first。
+    fn policy_replay(
+        &mut self,
+        replay_id: &str,
+        work_order_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("policy-replay:{replay_id}");
+        let at = now_ms();
+        let op = FactoryWalOp::PolicyReplay {
+            replay_id: replay_id.into(),
+            work_order_id: work_order_id.into(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            let audit_reason = if msg.starts_with(AUDIT_LABEL_REPLAY_DENIED)
+                || msg.starts_with(AUDIT_LABEL_QUALITY_EXPIRED)
+            {
+                msg
+            } else {
+                format!("{AUDIT_LABEL_REPLAY_DENIED}: 旧工单重放 {replay_id} 被拒: {msg}")
+            };
+            return self.reject_with_audit(actor, role, Action::WorkflowAdvance, target, audit_reason);
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let record = match self.promotions.replay_work_order(replay_id, work_order_id, actor, at) {
+            Ok(record) => record,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("旧工单重放落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowAdvance,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 旧工单授权重放（9.03）：{actor} 在授权（授权人 {}）下为工单 {work_order_id} 重放原版 {}@{}——当前最新受控版本 {} 并存可见",
+                record.authorized_by,
+                record.policy_id,
+                record.version,
+                record.latest_version.as_deref().unwrap_or("无")
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::PolicyReplay(record)
+    }
+
     /// 07.2 事件投递/重投（6.02 核心）：幂等键 = 组织 + 工单 + 步骤 + 尝试号，
     /// 按 `event_receipt::apply_once` 判定——
     /// - 新键：与业务结果（实例状态变更）一次 WAL 事务落盘（成功路径沿用 07.1
@@ -8382,6 +10295,7 @@ fn keep_last<T>(v: &mut Vec<T>, cap: usize) {
 mod tests {
     use super::*;
     use crate::auth::{ActorDirectory, TokenStore};
+    use factory_core::promotion::{AssuranceItem, RecheckItem, RecheckStatus};
     use factory_core::runtime::MockRuntimeClient;
     use factory_core::space::SpaceKind;
     use factory_core::standards::{ClauseCompliance, StandardStatus};
@@ -18217,6 +20131,1314 @@ role = "end_user"
         };
         assert!(passed.passed, "由绑定签发者验签后准出：{passed:?}");
         assert!(passed.signature_verified);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 09.3 质量证据：晋升重核、分级与跨域、未评定显示、测试门禁与制度钉版 ——
+
+    /// 09.3 测试准备：在 (alpha, proj-a) 登记并受控一份适用任意对象类型的标准
+    fn quality_control_standard(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        standard_id: &str,
+        version: &str,
+    ) {
+        let reg = svc.handle_uds(
+            caller,
+            FactoryRequest::StandardsRegister {
+                standard_id: standard_id.into(),
+                category: StandardCategory::Gjb,
+                version: version.into(),
+                organizations: vec!["alpha".into()],
+                spaces: vec!["proj-a".into()],
+                object_types: vec![],
+                source: "src-formal".into(),
+            },
+        );
+        assert!(matches!(reg, FactoryResponse::Standard(_)), "{reg:?}");
+        let ctl = svc.handle_uds(
+            caller,
+            FactoryRequest::StandardsControl {
+                standard_id: standard_id.into(),
+                version: version.into(),
+            },
+        );
+        assert!(matches!(ctl, FactoryResponse::Standard(_)), "{ctl:?}");
+    }
+
+    fn quality_clause(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        clause_id: &str,
+        standard_id: &str,
+        version: &str,
+    ) {
+        let reg = svc.handle_uds(
+            caller,
+            FactoryRequest::StandardsClauseRegister {
+                clause_id: clause_id.into(),
+                standard_id: standard_id.into(),
+                standard_version: version.into(),
+                topic: "quality-evidence".into(),
+                anchor: "p1#1".into(),
+                rule_version: "r1".into(),
+            },
+        );
+        assert!(matches!(reg, FactoryResponse::Clause(_)), "{reg:?}");
+    }
+
+    fn quality_signoff(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        clause_id: &str,
+        digest: &str,
+        valid_until_ms: u64,
+    ) {
+        let signed = svc.handle_uds(
+            caller,
+            FactoryRequest::StandardsClauseSignoff {
+                clause_id: clause_id.into(),
+                digest: digest.into(),
+                valid_until_ms,
+            },
+        );
+        assert!(matches!(signed, FactoryResponse::StandardsSignoff(_)), "{signed:?}");
+    }
+
+    fn quality_stage(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        digest: &str,
+        author: &str,
+    ) {
+        match svc.handle_uds(
+            caller,
+            FactoryRequest::PromotionStageRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                author: author.into(),
+            },
+        ) {
+            FactoryResponse::StageEntry(entry) => {
+                assert_eq!(entry.stage, LibraryStage::Dev, "制品只从开发库登记入库")
+            }
+            other => panic!("预期 StageEntry，得到 {other:?}"),
+        }
+    }
+
+    fn quality_mark(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        digest: &str,
+        level: ClassificationLevel,
+    ) {
+        match svc.handle_uds(
+            caller,
+            FactoryRequest::ClassificationMarkSet {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                level,
+            },
+        ) {
+            FactoryResponse::Classification(mark) => assert_eq!(mark.level, level),
+            other => panic!("预期 Classification，得到 {other:?}"),
+        }
+    }
+
+    fn quality_assessment(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        id: &str,
+        digest: &str,
+        conclusion: AssessmentConclusion,
+        valid_until_ms: u64,
+    ) {
+        match svc.handle_uds(
+            caller,
+            FactoryRequest::AssessmentRegister {
+                assessment_id: id.into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                authority: "supervisor".into(),
+                conclusion,
+                materials_ref: "assess-report".into(),
+                valid_until_ms,
+            },
+        ) {
+            FactoryResponse::Assessment(record) => assert_eq!(record.conclusion, conclusion),
+            other => panic!("预期 Assessment，得到 {other:?}"),
+        }
+    }
+
+    fn quality_test_result(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        id: &str,
+        digest: &str,
+        process_exit_code: i32,
+        cases: &[(&str, bool)],
+    ) {
+        match svc.handle_uds(
+            caller,
+            FactoryRequest::TestResultRegister {
+                result_id: id.into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                tool_identity: "cargo-test".into(),
+                build_id: "build-1".into(),
+                process_exit_code,
+                cases: cases
+                    .iter()
+                    .map(|(case_id, passed)| TestCase {
+                        case_id: (*case_id).into(),
+                        passed: *passed,
+                    })
+                    .collect(),
+                source_ref: "test-log".into(),
+            },
+        ) {
+            FactoryResponse::TestResult(record) => assert_eq!(record.process_exit_code, process_exit_code),
+            other => panic!("预期 TestResult，得到 {other:?}"),
+        }
+    }
+
+    fn quality_gate(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        evaluation_id: &str,
+        digest: &str,
+    ) -> ReleaseGateReport {
+        match svc.handle_uds(
+            caller,
+            FactoryRequest::ReleaseQualityGate {
+                evaluation_id: evaluation_id.into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                subject: "发布前质量评价".into(),
+            },
+        ) {
+            FactoryResponse::ReleaseGate(report) => report,
+            other => panic!("预期 ReleaseGate，得到 {other:?}"),
+        }
+    }
+
+    fn promotion(promotion_id: &str, digest: &str, to_stage: LibraryStage) -> FactoryRequest {
+        FactoryRequest::PromotionCreate {
+            promotion_id: promotion_id.into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            target_space_id: None,
+            artifact_digest: digest.into(),
+            to_stage,
+            object_type: "software".into(),
+        }
+    }
+
+    fn quality_status_of(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        digest: &str,
+    ) -> QualityStatusExport {
+        match svc.handle_uds(
+            caller,
+            FactoryRequest::QualityStatus {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                object_type: "software".into(),
+                artifact_digest: digest.into(),
+            },
+        ) {
+            FactoryResponse::QualityStatus(export) => export,
+            other => panic!("预期 QualityStatus，得到 {other:?}"),
+        }
+    }
+
+    fn quality_recheck_of(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        digest: &str,
+    ) -> RecheckReport {
+        match svc.handle_uds(
+            caller,
+            FactoryRequest::QualityRecheck {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                target_space_id: None,
+                object_type: "software".into(),
+                artifact_digest: digest.into(),
+            },
+        ) {
+            FactoryResponse::Recheck(report) => report,
+            other => panic!("预期 Recheck，得到 {other:?}"),
+        }
+    }
+
+    /// 09.3 晋升链路（1.14 + 09.3）：同一摘要逐级 dev→controlled→product；越级/未入库/角色
+    /// 闸门被拒；五项重核 + 测评结论在晋升时刻重算；晋升历史保留；重启（WAL 重放）一致，
+    /// 成员可见域（list_scope/空间强制）把关，Admin 可读全量。
+    #[test]
+    fn quality_promotion_is_stepwise_rechecked_and_survives_restart() {
+        let mut env = governed_env("quality-promotion");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let dave = scoped_caller(1004);
+        let erin = scoped_caller(1005);
+        let gina = scoped_caller(1007);
+        let digest = "sha256:artifact-a";
+        let future = now_ms() + 3_600_000;
+
+        // 制度 + 条款 + 该摘要的条款签署；分级 Internal；主管方测评通过；测试项全过
+        quality_control_standard(&mut env.svc, alice, "gjb-q", "2024");
+        quality_clause(&mut env.svc, alice, "c-q", "gjb-q", "2024");
+        quality_signoff(&mut env.svc, alice, "c-q", digest, future);
+
+        // 角色闸门：EndUser 无 WorkflowCreate；Developer 无 AssetPromote（发布类动作）
+        let denied_gina = env.svc.handle_uds(
+            gina,
+            FactoryRequest::PromotionStageRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                author: "erin".into(),
+            },
+        );
+        assert!(
+            matches!(&denied_gina, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{denied_gina:?}"
+        );
+        assert!(env.svc.promotions.stage_entries.is_empty(), "角色拒绝不得落库");
+
+        quality_stage(&mut env.svc, alice, digest, "erin");
+        quality_mark(&mut env.svc, alice, digest, ClassificationLevel::Internal);
+        quality_assessment(&mut env.svc, alice, "as-1", digest, AssessmentConclusion::Passed, future);
+        quality_test_result(&mut env.svc, alice, "tr-1", digest, 0, &[("t-1", true), ("t-2", true)]);
+        let gate = quality_gate(&mut env.svc, alice, "ev-1", digest);
+        assert!(gate.met, "测试项全通过 → 达标：{gate:?}");
+
+        // 越级发布被拒：dev 直接到 product（同一摘要须逐级晋升）
+        let skip = env.svc.handle_uds(alice, promotion("p-skip", digest, LibraryStage::Product));
+        assert!(
+            matches!(&skip, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("越级") && message.contains("逐级")),
+            "{skip:?}"
+        );
+        // 未入库摘要被拒：制品摘要必须在当前阶段
+        let missing = env
+            .svc
+            .handle_uds(alice, promotion("p-none", "sha256:never-staged", LibraryStage::Controlled));
+        assert!(
+            matches!(&missing, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("未登记入库")),
+            "{missing:?}"
+        );
+        // Developer（无 AssetPromote）与 beta 的 QA bob（成员层不可见）均被拒
+        let dev_denied = env.svc.handle_uds(erin, promotion("p-erin", digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&dev_denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{dev_denied:?}"
+        );
+        let foreign = env.svc.handle_uds(bob, promotion("p-bob", digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&foreign, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{foreign:?}"
+        );
+        // 拒绝不改变当前阶段
+        assert_eq!(
+            env.svc.promotions.stage_of("alpha", "proj-a", digest).map(|e| e.stage),
+            Some(LibraryStage::Dev)
+        );
+
+        // dev → controlled：逐级晋升成功，晋升时刻重核五项 + 测评结论全通过
+        let first = env.svc.handle_uds(alice, promotion("p-1", digest, LibraryStage::Controlled));
+        let report1 = match &first {
+            FactoryResponse::Promotion { record, report } => {
+                assert_eq!(
+                    (record.from_stage, record.to_stage),
+                    (LibraryStage::Dev, LibraryStage::Controlled)
+                );
+                assert_eq!(record.author.as_str(), "erin", "作者取入库登记，不采信调用方");
+                assert_eq!(record.signer.as_str(), "alice");
+                report.clone()
+            }
+            other => panic!("预期 Promotion，得到 {other:?}"),
+        };
+        assert_eq!(report1.outcome, RecheckOutcome::Passed, "{}", report1.summary());
+        assert!(report1.entries.iter().all(|e| e.status == RecheckStatus::Passed), "{}", report1.summary());
+
+        // controlled → product：产品库发布前须有达标评价（ev-1 达标）
+        let second = env.svc.handle_uds(alice, promotion("p-2", digest, LibraryStage::Product));
+        let report2 = match &second {
+            FactoryResponse::Promotion { record, report } => {
+                assert_eq!(
+                    (record.from_stage, record.to_stage),
+                    (LibraryStage::Controlled, LibraryStage::Product)
+                );
+                report.clone()
+            }
+            other => panic!("预期 Promotion，得到 {other:?}"),
+        };
+        assert_eq!(report2.outcome, RecheckOutcome::Passed, "{}", report2.summary());
+
+        // 历史保留 / 旧版可追溯：两次晋升与评价回写都在审计导出面
+        let export = quality_status_of(&mut env.svc, alice, digest);
+        assert_eq!(export.outcome, RecheckOutcome::Passed, "{}", export.note);
+        assert!(!export.unassessed);
+        assert_eq!(export.promotions.len(), 2, "两次晋升历史保留：{:?}", export.promotions);
+        assert_eq!(
+            (export.promotions[0].promotion_id.as_str(), export.promotions[1].promotion_id.as_str()),
+            ("p-1", "p-2")
+        );
+        assert_eq!(export.evaluations.len(), 1);
+        assert!(export.evaluations[0].met);
+
+        // 晋升/审批重核查询：查询时刻重算（签署人 = 认证调用方 alice；作者取入库登记 erin）
+        let recheck = quality_recheck_of(&mut env.svc, alice, digest);
+        assert_eq!(recheck.outcome, RecheckOutcome::Passed, "{}", recheck.summary());
+        assert!(recheck.entries.iter().any(|e| e.item == RecheckItem::SignerIndependence
+            && e.status == RecheckStatus::Passed
+            && e.detail.contains("独立于作者 erin")));
+        // 非 QA（dave 是 PM）重核 → 签署独立性失败（复用 may_sign 语义）
+        let by_dave = quality_recheck_of(&mut env.svc, dave, digest);
+        assert!(
+            by_dave.entries.iter().any(|e| e.item == RecheckItem::SignerIndependence
+                && e.status == RecheckStatus::Failed
+                && e.detail.contains("不是空间 proj-a 的在岗 QA")),
+            "{}",
+            by_dave.summary()
+        );
+
+        // 成员可见域（enforce_request_scope + list_scope）：beta 的 bob 与无成员关系的 gina 不可见
+        for caller in [bob, gina] {
+            let denied_status = env.svc.handle_uds(
+                caller,
+                FactoryRequest::QualityStatus {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    object_type: "software".into(),
+                    artifact_digest: digest.into(),
+                },
+            );
+            assert!(
+                matches!(&denied_status, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+                "{denied_status:?}"
+            );
+        }
+        // Admin 可读全量并看到同一晋升历史
+        let admin_export = quality_status_of(&mut env.svc, UdsCaller::root(None), digest);
+        assert_eq!(admin_export.promotions, export.promotions);
+        assert_eq!(admin_export.evaluations, export.evaluations);
+
+        // 审计读过滤（audit_target_space 已扩展 09.3 目标）：alice 可见 proj-a 晋升审计，
+        // beta 的 bob 不得看到 alpha 空间的质量审计
+        let alice_audits = match env.svc.handle_uds(alice, FactoryRequest::AuditList) {
+            FactoryResponse::Audits(v) => v,
+            other => panic!("预期 Audits，得到 {other:?}"),
+        };
+        assert!(
+            alice_audits.iter().any(|a| a.target == "promotion:p-1"),
+            "alice 应能看到 proj-a 的晋升审计"
+        );
+        let bob_audits = match env.svc.handle_uds(bob, FactoryRequest::AuditList) {
+            FactoryResponse::Audits(v) => v,
+            other => panic!("预期 Audits，得到 {other:?}"),
+        };
+        assert!(
+            !bob_audits.iter().any(|a| a.target == "promotion:p-1"),
+            "bob 不得看到 alpha/proj-a 的晋升审计"
+        );
+
+        // 重启（WAL 重放）一致：晋升/分级/测评/测试结果/评价台账一致，审计从 jsonl 重载一致
+        let audited_before = env.svc.audits.len();
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.promotions, env.svc.promotions, "重启后晋升等台账须一致");
+        assert_eq!(restarted.audits.len(), audited_before, "审计从 jsonl 重载一致");
+        let after_restart = quality_status_of(&mut restarted, alice, digest);
+        assert_eq!(after_restart.outcome, RecheckOutcome::Passed);
+        assert_eq!(after_restart.promotions, export.promotions, "重启后晋升历史一致");
+        assert_eq!(after_restart.evaluations, export.evaluations);
+        // 重启后仍不可重复/回退晋升
+        let again = restarted.handle_uds(alice, promotion("p-3", digest, LibraryStage::Product));
+        assert!(
+            matches!(&again, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不得回退或重复晋升")),
+            "{again:?}"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.3 重核失败各路径（缺分级、签署独立性、缺测评结论未评定、跨域授权）+ 1.06 测试门禁：
+    /// 进程退出码 0 但有失败项 → 不达标并阻断产品库晋升；退出码 1 但测试项全过 → 达标
+    /// （退出码不作判据）；核查结果回写评价记录并追加保留；过期例外不豁免（expired 标签）。
+    #[test]
+    fn quality_recheck_rejects_failed_items_and_test_gate_ignores_exit_code() {
+        let mut env = governed_env("quality-recheck");
+        let alice = scoped_caller(1001);
+        let dave = scoped_caller(1004);
+        let digest = "sha256:artifact-b";
+        let future = now_ms() + 3_600_000;
+
+        quality_control_standard(&mut env.svc, alice, "gjb-r", "2024");
+        quality_clause(&mut env.svc, alice, "c-r", "gjb-r", "2024");
+        quality_signoff(&mut env.svc, alice, "c-r", digest, future);
+        quality_stage(&mut env.svc, alice, digest, "erin");
+
+        // ① 缺分级标记 → 拒绝并指明失效项“分级”
+        let no_mark = env.svc.handle_uds(alice, promotion("p-cls", digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&no_mark, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("重核未通过") && message.contains("分级")),
+            "{no_mark:?}"
+        );
+        let reject_audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| !a.allowed && a.target == "promotion:p-cls")
+            .expect("重核拒绝须落否认审计");
+        assert!(reject_audit.reason.starts_with("promotion-rejected"), "{}", reject_audit.reason);
+        assert!(reject_audit.reason.contains("分级"), "{}", reject_audit.reason);
+
+        quality_mark(&mut env.svc, alice, digest, ClassificationLevel::Internal);
+
+        // ② 签署独立性：dave 是 proj-a 的 PM（非 QA）→ 失败并指明“签署独立性”
+        let non_qa = env.svc.handle_uds(dave, promotion("p-sign", digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&non_qa, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("签署独立性=未通过")),
+            "{non_qa:?}"
+        );
+        // ②b 自签（作者 = 签署人 dave）→ 同样失败并指明不得签署自己
+        let self_digest = "sha256:artifact-self";
+        quality_signoff(&mut env.svc, alice, "c-r", self_digest, future);
+        quality_stage(&mut env.svc, alice, self_digest, "dave");
+        quality_mark(&mut env.svc, alice, self_digest, ClassificationLevel::Internal);
+        quality_assessment(&mut env.svc, alice, "as-self", self_digest, AssessmentConclusion::Passed, future);
+        let self_sign = env.svc.handle_uds(dave, promotion("p-self", self_digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&self_sign, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("签署独立性=未通过")),
+            "{self_sign:?}"
+        );
+        let self_report = quality_recheck_of(&mut env.svc, dave, self_digest);
+        assert!(
+            self_report.entries.iter().any(|e| e.item == RecheckItem::SignerIndependence
+                && e.status == RecheckStatus::Failed
+                && e.detail.contains("不得签署自己")),
+            "{}",
+            self_report.summary()
+        );
+
+        // ③ 缺主管方测评结论 → 显式未评定（unassessed 标签；不是静默通过/失败）
+        let unassessed = env.svc.handle_uds(alice, promotion("p-un", digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&unassessed, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with("unassessed") && message.contains("未评定") && message.contains("测评结论")),
+            "{unassessed:?}"
+        );
+        let unassessed_audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| !a.allowed && a.target == "promotion:p-un")
+            .expect("未评定拒绝须落审计");
+        assert!(unassessed_audit.reason.starts_with("unassessed"), "{}", unassessed_audit.reason);
+
+        quality_assessment(&mut env.svc, alice, "as-r", digest, AssessmentConclusion::Passed, future);
+
+        // ④ 跨域授权：密级升 Confidential → 无授权则失败并指明“跨域授权”
+        quality_mark(&mut env.svc, alice, digest, ClassificationLevel::Confidential);
+        let cross_fail = env.svc.handle_uds(alice, promotion("p-cross", digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&cross_fail, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("跨域授权")),
+            "{cross_fail:?}"
+        );
+        // 登记时已过期的跨域授权被拒（expired）
+        let expired_approval = env.svc.handle_uds(
+            alice,
+            FactoryRequest::CrossDomainApprove {
+                approval_id: "cd-old".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                from_space_id: None,
+                artifact_digest: digest.into(),
+                reason: "expired approval".into(),
+                valid_until_ms: now_ms() - 1,
+            },
+        );
+        assert!(
+            matches!(&expired_approval, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with("expired")),
+            "{expired_approval:?}"
+        );
+        // 有效期内的跨域授权 → dev → controlled 晋升通过
+        let approval = env.svc.handle_uds(
+            alice,
+            FactoryRequest::CrossDomainApprove {
+                approval_id: "cd-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                from_space_id: None,
+                artifact_digest: digest.into(),
+                reason: "confidential release".into(),
+                valid_until_ms: future,
+            },
+        );
+        assert!(matches!(approval, FactoryResponse::CrossDomainApproval(_)), "{approval:?}");
+        let ctrl = env.svc.handle_uds(alice, promotion("p-ctrl", digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&ctrl, FactoryResponse::Promotion { record, report }
+                if record.to_stage == LibraryStage::Controlled
+                    && report.outcome == RecheckOutcome::Passed
+                    && report.entries.iter().any(|e| e.item == RecheckItem::CrossDomain
+                        && e.status == RecheckStatus::Passed
+                        && e.detail.contains("cd-1"))),
+            "{ctrl:?}"
+        );
+
+        // ⑤ 1.06：进程退出码 0 但测试项有失败 → 不得达标；结果回写评价（未达标）
+        quality_test_result(&mut env.svc, alice, "tr-bad", digest, 0, &[("t-1", true), ("t-2", false)]);
+        let gate_bad = quality_gate(&mut env.svc, alice, "ev-bad", digest);
+        assert!(!gate_bad.met, "退出码 0 但有失败项不得达标：{gate_bad:?}");
+        assert_eq!(gate_bad.process_exit_code, Some(0), "退出码仅入档");
+        assert_eq!((gate_bad.total, gate_bad.passed, gate_bad.failed), (2, 1, 1));
+        assert!(!gate_bad.evaluation.met, "评价回写未达标");
+        assert_eq!(gate_bad.evaluation.evidence_ref.as_str(), "tr-bad");
+        assert_eq!(gate_bad.evaluation.subject.as_str(), "发布前质量评价");
+        assert!(gate_bad.reason.contains("不作判据"), "{}", gate_bad.reason);
+        let blocked_audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| !a.allowed && a.target == "evaluation:ev-bad")
+            .expect("未达标门禁须落否认审计");
+        assert!(blocked_audit.reason.starts_with("test-gate-blocked"), "{}", blocked_audit.reason);
+
+        // 产品库晋升被阻断：显式 test-gate-blocked + 原因
+        let blocked = env.svc.handle_uds(alice, promotion("p-prod-blocked", digest, LibraryStage::Product));
+        assert!(
+            matches!(&blocked, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with("test-gate-blocked") && message.contains("未达标")),
+            "{blocked:?}"
+        );
+        let prod_blocked_audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| !a.allowed && a.target == "promotion:p-prod-blocked")
+            .expect("发布阻断须落否认审计");
+        assert!(prod_blocked_audit.reason.starts_with("test-gate-blocked"), "{}", prod_blocked_audit.reason);
+
+        // 无测试结果记录 → 无记录视为未达标，评价证据引用为空
+        let no_result = quality_gate(&mut env.svc, alice, "ev-none", self_digest);
+        assert!(!no_result.met, "无记录视为未达标：{no_result:?}");
+        assert!(no_result.result.is_none());
+        assert_eq!(no_result.evaluation.evidence_ref, "");
+        assert!(no_result.reason.contains("无测试结果记录"), "{}", no_result.reason);
+
+        // 反向同样成立：退出码 1 但测试项全过 → 达标
+        quality_test_result(&mut env.svc, alice, "tr-good", digest, 1, &[("t-1", true), ("t-2", true)]);
+        let gate_good = quality_gate(&mut env.svc, alice, "ev-good", digest);
+        assert!(gate_good.met, "退出码 1 但测试项全过 → 达标（退出码不作判据）：{gate_good:?}");
+        assert_eq!(gate_good.process_exit_code, Some(1));
+        assert!(gate_good.evaluation.met);
+        assert_eq!(gate_good.evaluation.evidence_ref.as_str(), "tr-good");
+
+        // 最新评价达标 → 产品库晋升成功；评价记录追加保留（未达标与达标都在）
+        let prod = env.svc.handle_uds(alice, promotion("p-prod", digest, LibraryStage::Product));
+        assert!(
+            matches!(&prod, FactoryResponse::Promotion { record, report }
+                if record.to_stage == LibraryStage::Product && report.outcome == RecheckOutcome::Passed),
+            "{prod:?}"
+        );
+        let export = quality_status_of(&mut env.svc, alice, digest);
+        let eval_ids: Vec<&str> = export.evaluations.iter().map(|e| e.evaluation_id.as_str()).collect();
+        assert_eq!(eval_ids, vec!["ev-bad", "ev-good"], "评价记录追加保留：{eval_ids:?}");
+        assert!(!export.evaluations[0].met && export.evaluations[1].met);
+
+        // ⑥ 例外期限：已过期的 09.2 例外不豁免（夺冠失败场景的 expired 路径；只读注入不落盘）
+        let exp_digest = "sha256:artifact-exp";
+        quality_signoff(&mut env.svc, alice, "c-r", exp_digest, future);
+        quality_stage(&mut env.svc, alice, exp_digest, "erin");
+        quality_mark(&mut env.svc, alice, exp_digest, ClassificationLevel::Internal);
+        quality_assessment(&mut env.svc, alice, "as-exp", exp_digest, AssessmentConclusion::Passed, future);
+        let expired_at = now_ms().saturating_sub(1_000);
+        env.svc.provenance.exceptions.insert(
+            "exc-exp".into(),
+            factory_core::provenance::ProvenanceException {
+                exception_id: "exc-exp".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: exp_digest.into(),
+                requirement: "binding:source_commit".into(),
+                reason: "expired waiver".into(),
+                approved_by: "alice".into(),
+                valid_until_ms: expired_at,
+                at_ms: expired_at.saturating_sub(1_000),
+            },
+        );
+        let expired_promote = env.svc.handle_uds(alice, promotion("p-exp", exp_digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&expired_promote, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with("expired") && message.contains("例外期限")),
+            "{expired_promote:?}"
+        );
+        let expired_audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| !a.allowed && a.target == "promotion:p-exp")
+            .expect("过期例外拒绝须落审计");
+        assert!(expired_audit.reason.starts_with("expired"), "{}", expired_audit.reason);
+        // 归档标签落盘可检索：evidence / expired / test-gate-blocked 均在 audit.jsonl 里
+        let log = std::fs::read_to_string(env.dir.join("audit.jsonl")).expect("审计流水须落盘");
+        for label in [
+            format!("{AUDIT_LABEL_QUALITY_EVIDENCE}: "),
+            format!("{AUDIT_LABEL_QUALITY_EXPIRED}: "),
+            format!("{AUDIT_LABEL_TEST_GATE_BLOCKED}: "),
+        ] {
+            assert!(log.contains(&label), "审计流水缺归档标签 {label}");
+        }
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.3 分保/分级（6.14 P0）：先确认适用制度和范围（未确认 → 拒绝进入后续核查；草稿制度
+    /// 不可确认），再逐项验分级标记/跨域审批/审计材料/测评材料（缺项逐项列出，缺测评材料
+    /// 记未评定）；补全后通过；角色闸门（Developer 无批准类动作）。
+    #[test]
+    fn quality_assurance_confirms_scope_then_checks_classification_items() {
+        let mut env = governed_env("quality-assurance");
+        let alice = scoped_caller(1001);
+        let erin = scoped_caller(1005);
+        let digest = "sha256:artifact-c";
+        let future = now_ms() + 3_600_000;
+
+        let check = |svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+                     caller: UdsCaller|
+         -> FactoryResponse {
+            svc.handle_uds(
+                caller,
+                FactoryRequest::AssuranceCheck {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    object_type: "software".into(),
+                    artifact_digest: digest.into(),
+                },
+            )
+        };
+
+        // 未经确认适用制度和范围 → 拒绝进入后续核查（6.14 前置），审计 assurance-rejected
+        let unconfirmed = check(&mut env.svc, alice);
+        assert!(
+            matches!(&unconfirmed, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("未确认适用制度和范围")),
+            "{unconfirmed:?}"
+        );
+        let denied_audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| !a.allowed && a.target.starts_with("assurance:"))
+            .expect("未确认即核查须落否认审计");
+        assert!(denied_audit.reason.starts_with("assurance-rejected"), "{}", denied_audit.reason);
+
+        // 草稿制度（未受控）不得进入适用制度和范围确认
+        let draft = env.svc.handle_uds(
+            alice,
+            FactoryRequest::StandardsRegister {
+                standard_id: "gjb-draft".into(),
+                category: StandardCategory::Gjb,
+                version: "1".into(),
+                organizations: vec!["alpha".into()],
+                spaces: vec!["proj-a".into()],
+                object_types: vec![],
+                source: "src-formal".into(),
+            },
+        );
+        assert!(matches!(draft, FactoryResponse::Standard(_)), "{draft:?}");
+        let bad_confirm = env.svc.handle_uds(
+            alice,
+            FactoryRequest::AssuranceScopeConfirm {
+                confirmation_id: "cf-bad".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                object_type: "software".into(),
+                artifact_digest: digest.into(),
+                standards: vec!["gjb-draft@1".into()],
+            },
+        );
+        assert!(
+            matches!(&bad_confirm, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("未受控")),
+            "{bad_confirm:?}"
+        );
+        assert!(
+            env.svc.promotions.assurance_confirmation("alpha", "proj-a", "software", digest).is_none(),
+            "确认被拒不得落库"
+        );
+
+        // 受控制度 + 范围确认（确认人 = 认证调用方）
+        quality_control_standard(&mut env.svc, alice, "gjb-a", "2024");
+        let confirm = env.svc.handle_uds(
+            alice,
+            FactoryRequest::AssuranceScopeConfirm {
+                confirmation_id: "cf-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                object_type: "software".into(),
+                artifact_digest: digest.into(),
+                standards: vec!["gjb-a@2024".into()],
+            },
+        );
+        match confirm {
+            FactoryResponse::AssuranceScope(c) => {
+                assert_eq!(c.confirmed_by.as_str(), "alice");
+                assert_eq!(c.standards, vec!["gjb-a@2024".to_string()]);
+            }
+            other => panic!("预期 AssuranceScope，得到 {other:?}"),
+        }
+
+        // 确认后逐项核查：缺分级标记 + 缺审计材料（逐项列出）→ Failed；缺测评材料记未评定
+        let itemized = match check(&mut env.svc, alice) {
+            FactoryResponse::Assurance(report) => report,
+            other => panic!("预期 Assurance，得到 {other:?}"),
+        };
+        assert_eq!(itemized.outcome, RecheckOutcome::Failed, "{:?}", itemized.entries);
+        let failed_items: Vec<AssuranceItem> = itemized
+            .entries
+            .iter()
+            .filter(|e| e.status == RecheckStatus::Failed)
+            .map(|e| e.item)
+            .collect();
+        assert_eq!(
+            failed_items,
+            vec![AssuranceItem::Classification, AssuranceItem::Audit],
+            "缺项逐项列出：{:?}",
+            itemized.entries
+        );
+        let assessment_item = itemized
+            .entries
+            .iter()
+            .find(|e| e.item == AssuranceItem::AssessmentMaterials)
+            .expect("测评材料项须逐项列出");
+        assert_eq!(assessment_item.status, RecheckStatus::Unassessed, "缺测评材料 → 未评定：{:?}", assessment_item);
+        assert_eq!(itemized.confirmed_standards, vec!["gjb-a@2024".to_string()]);
+
+        // 分级 Internal + 分保材料（审计材料 + 测评材料）→ 逐项通过
+        quality_mark(&mut env.svc, alice, digest, ClassificationLevel::Internal);
+        let mats = env.svc.handle_uds(
+            alice,
+            FactoryRequest::AssuranceMaterialsRegister {
+                materials_id: "mat-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                audit_ref: "audit-log#1".into(),
+                assessment_ref: "assess-report#1".into(),
+            },
+        );
+        assert!(matches!(mats, FactoryResponse::AssuranceMaterials(_)), "{mats:?}");
+        let passed = match check(&mut env.svc, alice) {
+            FactoryResponse::Assurance(report) => report,
+            other => panic!("预期 Assurance，得到 {other:?}"),
+        };
+        assert_eq!(passed.outcome, RecheckOutcome::Passed, "{:?}", passed.entries);
+        assert!(!passed.unassessed);
+
+        // 密级升 Confidential：无跨域审批 → 该项失败（逐项）
+        quality_mark(&mut env.svc, alice, digest, ClassificationLevel::Confidential);
+        let needs_cross = match check(&mut env.svc, alice) {
+            FactoryResponse::Assurance(report) => report,
+            other => panic!("预期 Assurance，得到 {other:?}"),
+        };
+        assert_eq!(needs_cross.outcome, RecheckOutcome::Failed, "{:?}", needs_cross.entries);
+        assert!(
+            needs_cross.entries.iter().any(|e| e.item == AssuranceItem::CrossDomain
+                && e.status == RecheckStatus::Failed
+                && e.detail.contains("缺跨域审批")),
+            "{:?}",
+            needs_cross.entries
+        );
+        // 登记有效期内跨域审批 → 通过（过期不授权由 09.3 登记拒绝与重核期验证守）
+        let approval = env.svc.handle_uds(
+            alice,
+            FactoryRequest::CrossDomainApprove {
+                approval_id: "cd-a".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                from_space_id: None,
+                artifact_digest: digest.into(),
+                reason: "confidential assurance release".into(),
+                valid_until_ms: future,
+            },
+        );
+        assert!(matches!(approval, FactoryResponse::CrossDomainApproval(_)), "{approval:?}");
+        let passed2 = match check(&mut env.svc, alice) {
+            FactoryResponse::Assurance(report) => report,
+            other => panic!("预期 Assurance，得到 {other:?}"),
+        };
+        assert_eq!(passed2.outcome, RecheckOutcome::Passed, "{:?}", passed2.entries);
+
+        // 角色闸门：Developer（无 ApproveDesignGate）不能确认适用制度和范围
+        let erin_confirm = env.svc.handle_uds(
+            erin,
+            FactoryRequest::AssuranceScopeConfirm {
+                confirmation_id: "cf-erin".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                object_type: "software".into(),
+                artifact_digest: digest.into(),
+                standards: vec!["gjb-a@2024".into()],
+            },
+        );
+        assert!(
+            matches!(&erin_confirm, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{erin_confirm:?}"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.3 制度版本化与工单钉版（9.03）：受控版本才可钉版；新工单钉最新受控版本（新版），
+    /// 旧工单只能经授权重放钉死原版（未授权/过期/错版授权均拒）；重启（WAL 重放）后钉版、
+    /// 授权与重放台账一致且仍可授权重放；角色闸门与成员层拦截。
+    #[test]
+    fn quality_policy_versions_pin_new_orders_and_authorize_old_replay() {
+        let mut env = governed_env("quality-policy");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let erin = scoped_caller(1005);
+        let gina = scoped_caller(1007);
+        let future = now_ms() + 3_600_000;
+
+        // 制度 v1 登记（草稿态）→ 未受控不能钉版
+        let reg1 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PolicyVersionRegister {
+                policy_id: "proc-1".into(),
+                version: "1".into(),
+                source: "doc-v1".into(),
+            },
+        );
+        assert!(
+            matches!(&reg1, FactoryResponse::PolicyVersion(r) if r.status == PolicyVersionStatus::Draft),
+            "{reg1:?}"
+        );
+        let pin_uncontrolled = env.svc.handle_uds(
+            alice,
+            FactoryRequest::WorkOrderPin {
+                work_order_id: "wo-a".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                policy_id: "proc-1".into(),
+            },
+        );
+        assert!(
+            matches!(&pin_uncontrolled, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("没有受控版本")),
+            "{pin_uncontrolled:?}"
+        );
+
+        // 受控 v1（批准人 = 认证调用方）；工单 wo-a 创建时钉 v1（最新受控版本）
+        let ctl1 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PolicyVersionControl {
+                policy_id: "proc-1".into(),
+                version: "1".into(),
+            },
+        );
+        assert!(matches!(&ctl1, FactoryResponse::PolicyVersion(r) if r.controlled()), "{ctl1:?}");
+        // 重复批准受控拒绝
+        let ctl1_dup = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PolicyVersionControl {
+                policy_id: "proc-1".into(),
+                version: "1".into(),
+            },
+        );
+        assert!(
+            matches!(&ctl1_dup, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("已受控")),
+            "{ctl1_dup:?}"
+        );
+        let pin_a = env.svc.handle_uds(
+            alice,
+            FactoryRequest::WorkOrderPin {
+                work_order_id: "wo-a".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                policy_id: "proc-1".into(),
+            },
+        );
+        let pin_a = match pin_a {
+            FactoryResponse::WorkOrderPin(p) => p,
+            other => panic!("预期 WorkOrderPin，得到 {other:?}"),
+        };
+        assert_eq!(pin_a.pinned_version.as_str(), "1", "钉创建时最新受控版本 v1");
+        // 同一工单重复钉版拒绝
+        let pin_dup = env.svc.handle_uds(
+            alice,
+            FactoryRequest::WorkOrderPin {
+                work_order_id: "wo-a".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                policy_id: "proc-1".into(),
+            },
+        );
+        assert!(
+            matches!(&pin_dup, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("已钉版")),
+            "{pin_dup:?}"
+        );
+
+        // 制度修订 v2 登记并受控 → 新工单 wo-b 执行新版（钉 v2）
+        let reg2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PolicyVersionRegister {
+                policy_id: "proc-1".into(),
+                version: "2".into(),
+                source: "doc-v2".into(),
+            },
+        );
+        assert!(matches!(reg2, FactoryResponse::PolicyVersion(_)), "{reg2:?}");
+        let ctl2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PolicyVersionControl {
+                policy_id: "proc-1".into(),
+                version: "2".into(),
+            },
+        );
+        assert!(matches!(&ctl2, FactoryResponse::PolicyVersion(r) if r.controlled()), "{ctl2:?}");
+        let pin_b = env.svc.handle_uds(
+            alice,
+            FactoryRequest::WorkOrderPin {
+                work_order_id: "wo-b".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                policy_id: "proc-1".into(),
+            },
+        );
+        let pin_b = match pin_b {
+            FactoryResponse::WorkOrderPin(p) => p,
+            other => panic!("预期 WorkOrderPin，得到 {other:?}"),
+        };
+        assert_eq!(pin_b.pinned_version.as_str(), "2", "新工单钉最新受控版本 v2");
+
+        // 旧工单 wo-a 未授权重放被拒（replay-denied 审计），且不落重放记录
+        let unauthorized = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PolicyReplay {
+                replay_id: "rp-0".into(),
+                work_order_id: "wo-a".into(),
+            },
+        );
+        assert!(
+            matches!(&unauthorized, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with("replay-denied") && message.contains("没有重放授权")),
+            "{unauthorized:?}"
+        );
+        let denied_audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| !a.allowed && a.target == "policy-replay:rp-0")
+            .expect("未授权重放须落否认审计");
+        assert!(denied_audit.reason.starts_with("replay-denied"), "{}", denied_audit.reason);
+        assert!(env.svc.promotions.replays.is_empty(), "未授权重放不得落记录");
+
+        // 重放授权只能指向该工单钉死的原版（请求 v2 被拒）；登记时已过期被拒（expired）
+        let wrong_auth = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReplayAuthorizationRegister {
+                authorization_id: "ra-bad".into(),
+                work_order_id: "wo-a".into(),
+                policy_id: "proc-1".into(),
+                version: "2".into(),
+                valid_until_ms: future,
+            },
+        );
+        assert!(
+            matches!(&wrong_auth, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("钉死的原版")),
+            "{wrong_auth:?}"
+        );
+        let expired_auth = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReplayAuthorizationRegister {
+                authorization_id: "ra-exp".into(),
+                work_order_id: "wo-a".into(),
+                policy_id: "proc-1".into(),
+                version: "1".into(),
+                valid_until_ms: now_ms() - 1,
+            },
+        );
+        assert!(
+            matches!(&expired_auth, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with("expired")),
+            "{expired_auth:?}"
+        );
+
+        // 授权指向钉死原版 v1 → 旧工单在授权下重放原版（新版 v2 并存可见）
+        let auth = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReplayAuthorizationRegister {
+                authorization_id: "ra-1".into(),
+                work_order_id: "wo-a".into(),
+                policy_id: "proc-1".into(),
+                version: "1".into(),
+                valid_until_ms: future,
+            },
+        );
+        assert!(matches!(auth, FactoryResponse::ReplayAuthorization(_)), "{auth:?}");
+        let replay = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PolicyReplay {
+                replay_id: "rp-1".into(),
+                work_order_id: "wo-a".into(),
+            },
+        );
+        let record = match replay {
+            FactoryResponse::PolicyReplay(r) => r,
+            other => panic!("预期 PolicyReplay，得到 {other:?}"),
+        };
+        assert_eq!(record.version.as_str(), "1", "重放执行工单钉死的原版");
+        assert_eq!(record.latest_version.as_deref(), Some("2"), "当前最新受控版本 v2 并存可见");
+        assert_eq!(record.authorized_by.as_str(), "alice");
+        assert_eq!(record.work_order_id.as_str(), "wo-a");
+
+        // 新工单 wo-b 无授权 → 未授权重放被拒（不能借用 wo-a 的授权）
+        let b_denied = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PolicyReplay {
+                replay_id: "rp-2".into(),
+                work_order_id: "wo-b".into(),
+            },
+        );
+        assert!(
+            matches!(&b_denied, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with("replay-denied") && message.contains("没有重放授权")),
+            "{b_denied:?}"
+        );
+
+        // 角色闸门：Developer 无批准类动作 → 重放授权 EPERM；EndUser 无 WorkflowAdvance → 重放 EPERM
+        let erin_auth = env.svc.handle_uds(
+            erin,
+            FactoryRequest::ReplayAuthorizationRegister {
+                authorization_id: "ra-erin".into(),
+                work_order_id: "wo-a".into(),
+                policy_id: "proc-1".into(),
+                version: "1".into(),
+                valid_until_ms: future,
+            },
+        );
+        assert!(
+            matches!(&erin_auth, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{erin_auth:?}"
+        );
+        let gina_replay = env.svc.handle_uds(
+            gina,
+            FactoryRequest::PolicyReplay {
+                replay_id: "rp-gina".into(),
+                work_order_id: "wo-a".into(),
+            },
+        );
+        assert!(
+            matches!(&gina_replay, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{gina_replay:?}"
+        );
+        // 跨组织主体（beta 的 bob）按钉版空间做成员层拦截
+        let bob_replay = env.svc.handle_uds(
+            bob,
+            FactoryRequest::PolicyReplay {
+                replay_id: "rp-bob".into(),
+                work_order_id: "wo-a".into(),
+            },
+        );
+        assert!(
+            matches!(&bob_replay, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{bob_replay:?}"
+        );
+
+        // 重启（WAL 重放）一致：钉版/授权/重放台账一致；重启后仍可在原授权下重放
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.promotions, env.svc.promotions, "重启后制度钉版/授权/重放台账须一致");
+        let rp3 = restarted.handle_uds(
+            alice,
+            FactoryRequest::PolicyReplay {
+                replay_id: "rp-3".into(),
+                work_order_id: "wo-a".into(),
+            },
+        );
+        let record3 = match rp3 {
+            FactoryResponse::PolicyReplay(r) => r,
+            other => panic!("预期 PolicyReplay，得到 {other:?}"),
+        };
+        assert_eq!(record3.version.as_str(), "1", "重启后重放仍执行钉死原版");
+        assert_eq!(record3.latest_version.as_deref(), Some("2"));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.3 未评定显示 + 审计导出保留：缺制度版本 / 缺主管方测评结论两条路径都显式
+    /// `未评定`（枚举值，不是静默通过/失败）；导出面仍可用并带未评定标志与晋升/评价
+    /// 历史；补上测评结论后转为通过。
+    #[test]
+    fn quality_unassessed_display_and_export_is_retained() {
+        let mut env = governed_env("quality-unassessed");
+        let alice = scoped_caller(1001);
+        let future = now_ms() + 3_600_000;
+        let no_std = "sha256:artifact-nostd";
+        let no_assess = "sha256:artifact-noassess";
+
+        // 路径一：缺制度版本（无受控标准适用）→ 适用范围未评定；其余各项具备
+        quality_stage(&mut env.svc, alice, no_std, "erin");
+        quality_mark(&mut env.svc, alice, no_std, ClassificationLevel::Internal);
+        quality_assessment(&mut env.svc, alice, "as-nostd", no_std, AssessmentConclusion::Passed, future);
+        let r1 = quality_recheck_of(&mut env.svc, alice, no_std);
+        assert_eq!(r1.outcome, RecheckOutcome::Unassessed, "缺制度版本 → 未评定：{}", r1.summary());
+        assert!(r1.unassessed);
+        assert!(
+            r1.entries.iter().any(|e| e.item == RecheckItem::Applicability
+                && e.status == RecheckStatus::Unassessed
+                && e.detail.contains("缺制度版本")),
+            "{}",
+            r1.summary()
+        );
+        let export1 = quality_status_of(&mut env.svc, alice, no_std);
+        assert!(export1.unassessed, "导出带未评定标志");
+        assert_eq!(export1.outcome, RecheckOutcome::Unassessed);
+        assert!(export1.note.contains("未评定"), "{}", export1.note);
+        assert!(export1.note.contains("审计导出保留"), "{}", export1.note);
+        let export_audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| a.allowed && a.target == format!("quality-status:alpha:proj-a:{no_std}"))
+            .expect("导出须落审计");
+        assert!(export_audit.reason.starts_with("unassessed"), "{}", export_audit.reason);
+
+        // 路径二：制度具备（受控标准 + 条款 + 签署）但缺主管方测评结论 → 测评结论未评定
+        quality_control_standard(&mut env.svc, alice, "gjb-u", "2024");
+        quality_clause(&mut env.svc, alice, "c-u", "gjb-u", "2024");
+        quality_signoff(&mut env.svc, alice, "c-u", no_assess, future);
+        quality_stage(&mut env.svc, alice, no_assess, "erin");
+        quality_mark(&mut env.svc, alice, no_assess, ClassificationLevel::Internal);
+        // 回写一条未达标评价（无测试结果记录），证明未评定状态下审计导出仍保留评价记录
+        let gate = quality_gate(&mut env.svc, alice, "ev-u", no_assess);
+        assert!(!gate.met);
+        let r2 = quality_recheck_of(&mut env.svc, alice, no_assess);
+        assert_eq!(r2.outcome, RecheckOutcome::Unassessed, "缺测评结论 → 未评定：{}", r2.summary());
+        assert!(r2.unassessed);
+        assert!(
+            r2.entries.iter().any(|e| e.item == RecheckItem::Assessment
+                && e.status == RecheckStatus::Unassessed
+                && e.detail.contains("缺主管方测评结论")),
+            "{}",
+            r2.summary()
+        );
+        assert!(
+            r2.entries.iter().any(|e| e.item == RecheckItem::Applicability && e.status == RecheckStatus::Passed),
+            "{}",
+            r2.summary()
+        );
+        let export2 = quality_status_of(&mut env.svc, alice, no_assess);
+        assert!(export2.unassessed, "缺测评结论时导出带未评定标志");
+        assert_eq!(export2.outcome, RecheckOutcome::Unassessed);
+        assert!(export2.note.contains("未评定"));
+        assert_eq!(export2.evaluations.len(), 1, "未评定状态下评价记录仍随导出保留");
+        assert_eq!(export2.evaluations[0].evaluation_id, "ev-u");
+        assert!(!export2.evaluations[0].met);
+
+        // 未评定不得晋升：显式拒绝（unassessed，不是静默放行/失败）
+        let promote_un = env.svc.handle_uds(alice, promotion("p-u", no_assess, LibraryStage::Controlled));
+        assert!(
+            matches!(&promote_un, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with("unassessed")),
+            "{promote_un:?}"
+        );
+
+        // 补上主管方测评通过结论（带期限）→ 重核/导出转为通过，评价记录仍在历史
+        quality_assessment(&mut env.svc, alice, "as-ok", no_assess, AssessmentConclusion::Passed, future);
+        let r3 = quality_recheck_of(&mut env.svc, alice, no_assess);
+        assert_eq!(r3.outcome, RecheckOutcome::Passed, "{}", r3.summary());
+        assert!(!r3.unassessed);
+        let export3 = quality_status_of(&mut env.svc, alice, no_assess);
+        assert!(!export3.unassessed);
+        assert!(export3.note.contains("通过"), "{}", export3.note);
+        assert_eq!(export3.evaluations.len(), 1, "历史评价随导出保留");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.3 归档标签 `reviewed`：同一（条款 × 摘要）重新审签恢复归档为 `reviewed`，旧签署记录
+    /// 保留可追溯（不覆盖历史）；首次签署不是重签，不带 `reviewed` 标签。
+    #[test]
+    fn quality_re_signoff_is_archived_as_reviewed() {
+        let mut env = governed_env("quality-resign");
+        let alice = scoped_caller(1001);
+        let digest = "sha256:artifact-re";
+        let future = now_ms() + 3_600_000;
+
+        quality_control_standard(&mut env.svc, alice, "gjb-s", "2024");
+        quality_clause(&mut env.svc, alice, "c-s", "gjb-s", "2024");
+        // 首次签署：普通签署审计（不带 reviewed 归档标签）
+        quality_signoff(&mut env.svc, alice, "c-s", digest, future);
+        let first = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| a.allowed && a.target == "clause:c-s#signoff")
+            .expect("签署须落审计");
+        assert!(
+            !first.reason.starts_with(AUDIT_LABEL_QUALITY_REVIEWED),
+            "首次签署不是重签：{}",
+            first.reason
+        );
+        assert!(first.reason.contains("条款签署"), "{}", first.reason);
+
+        // 重新审签（同一 条款 × 摘要 追加新的有效期）→ 归档 reviewed
+        quality_signoff(&mut env.svc, alice, "c-s", digest, future + 60_000);
+        let resign = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| a.allowed && a.target == "clause:c-s#signoff")
+            .expect("重签须落审计");
+        assert!(
+            resign.reason.starts_with(AUDIT_LABEL_QUALITY_REVIEWED),
+            "重新审签恢复须归档 reviewed：{}",
+            resign.reason
+        );
+        assert!(
+            resign.reason.contains("重新审签恢复") && resign.reason.contains("旧签署记录留存可追溯"),
+            "{}",
+            resign.reason
+        );
+        assert_eq!(
+            env.svc
+                .standards
+                .signoffs
+                .iter()
+                .filter(|s| s.clause_id == "c-s" && s.digest == digest)
+                .count(),
+            2,
+            "重新审签保留旧签署记录（历史版本不覆盖）"
+        );
+        // reviewed 标签落盘可检索
+        let log = std::fs::read_to_string(env.dir.join("audit.jsonl")).expect("审计流水须落盘");
+        assert!(log.contains(&format!("{AUDIT_LABEL_QUALITY_REVIEWED}: ")), "审计流水缺 reviewed 归档标签");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }
