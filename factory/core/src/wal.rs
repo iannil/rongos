@@ -27,6 +27,7 @@ use crate::provenance::{
     ProvenanceBinding, ProvenanceException, ProvenanceStore, RulePack, SignaturePolicyRecord,
     SignatureSubmission, SignerRevocationRecord, ToolIdentity,
 };
+use crate::release::{PipelineFailure, ReleaseRecord, ReleaseStore};
 use crate::requirements::{
     AdjudicationOutcome, ItemPlan, ReportRecord, RequirementSetRecord, RequirementStore,
 };
@@ -142,6 +143,9 @@ pub struct FactoryStateSnapshot {
     /// 08.2 共享上下文、差异确认、隔离构建与测试执行；旧快照没有这个字段。
     #[serde(default)]
     pub builds: BuildStore,
+    /// 08.3 流水线故障与运维工单转交、发布记录与报告闸门晋升落账；旧快照没有这个字段。
+    #[serde(default)]
+    pub releases: ReleaseStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -776,6 +780,23 @@ pub enum FactoryWalOp {
     BuildCaseRecheck {
         organization: String,
         case_id: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.3 报告闸门晋升（重放走 `release::promote_with_report_gate`：报告前置闸门 +
+    /// 产品库独立 QA 签署闸门 + 09.3 `PromotionStore::promote`）
+    PromotionReportGatedCreate(PromotionRequest),
+    /// 08.3 发布记录登记（重放走 `ReleaseStore::register_release`：制品须经报告闸门晋升
+    /// 到产品库）
+    ReleaseRegister(ReleaseRecord),
+    /// 08.3 流水线故障登记（重放走 `ReleaseStore::register_failure`：构建与运行须存在且
+    /// 归属一致）
+    PipelineFailureRegister(PipelineFailure),
+    /// 08.3 流水线故障转交运维工单（重放走 `ReleaseStore::hand_off_failure`：复用同一
+    /// `TicketStore::open`，同一故障只转交一次）
+    PipelineFailureTicketHandoff {
+        failure_id: String,
+        ticket_id: String,
         by: String,
         at_ms: u64,
     },
@@ -1573,6 +1594,28 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::BuildCaseRecheck { organization, case_id, by, at_ms } => {
                 self.builds.recheck_case(&self.requirements, organization, case_id, by, *at_ms)?;
+            }
+            FactoryWalOp::PromotionReportGatedCreate(request) => {
+                crate::release::promote_with_report_gate(
+                    &mut self.promotions,
+                    &mut self.releases,
+                    &self.builds,
+                    &self.designs,
+                    &self.requirements,
+                    &self.standards,
+                    &self.provenance,
+                    request,
+                )?;
+            }
+            FactoryWalOp::ReleaseRegister(record) => {
+                self.releases.register_release(&self.promotions, record.clone())?;
+            }
+            FactoryWalOp::PipelineFailureRegister(record) => {
+                self.releases.register_failure(&self.builds, record.clone())?;
+            }
+            FactoryWalOp::PipelineFailureTicketHandoff { failure_id, ticket_id, by, at_ms } => {
+                self.releases
+                    .hand_off_failure(&mut self.tickets, failure_id, ticket_id, by, *at_ms)?;
             }
         }
         Ok(())

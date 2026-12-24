@@ -35,6 +35,7 @@ pub mod ontology;
 pub mod planning;
 pub mod promotion;
 pub mod provenance;
+pub mod release;
 pub mod roles;
 pub mod revocation;
 pub mod requirements;

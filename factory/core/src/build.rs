@@ -106,7 +106,7 @@ fn check_version(what: &str, value: &str) -> Result<(), String> {
 }
 
 /// 需求条目在其所属组织与空间内的最高修订：返回 `(需求集记录, 条目)`。
-fn current_item<'a>(
+pub fn current_item<'a>(
     requirements: &'a RequirementStore,
     organization: &str,
     space_id: &str,
@@ -1116,7 +1116,7 @@ impl BuildStore {
     }
 
     /// 某构建当前有效的一类运行（最新一条；无则 None）。
-    fn latest_run(&self, build_id: &str, kind: RunKind) -> Option<&TestRun> {
+    pub fn latest_run(&self, build_id: &str, kind: RunKind) -> Option<&TestRun> {
         self.runs
             .values()
             .filter(|run| run.build_id == build_id && run.kind == kind)

@@ -101,6 +101,15 @@ use factory_core::promotion::{
     AUDIT_LABEL_UNASSESSED,
 };
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
+use factory_core::release::{
+    check_report_resubmission, promote_with_report_gate, report_gate, requirement_coverage,
+    requirement_coverage_for_items, GatedPromotionRecord, PipelineFailure, PipelineFailureKind,
+    ReleaseRecord, ReleaseStore, ReleaseTrace, RequirementCoverageReport, ReportGateReport,
+    TicketHandoff, AUDIT_LABEL_PIPELINE_FAILURE, AUDIT_LABEL_PIPELINE_HANDOFF,
+    AUDIT_LABEL_RELEASE_COVERAGE, AUDIT_LABEL_RELEASE_GATE, AUDIT_LABEL_RELEASE_PROMOTION,
+    AUDIT_LABEL_RELEASE_RECORD, AUDIT_LABEL_RELEASE_TRACE,
+};
+use factory_core::build::{TestReport, AUDIT_LABEL_BUILD_COVERED, AUDIT_LABEL_BUILD_REBUILT};
 use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp, ToolGrantRecord};
 use factory_core::workflow::{
     next_stage, now_ms, primary_role_for_stage, AgentExit, ArtifactRef, StageEvent, WorkItem,
@@ -1394,6 +1403,72 @@ pub enum FactoryRequest {
         stage: String,
         object_id: String,
     },
+    /// 08.3 按需求列覆盖缺口（条目列表为空 = 范围内全部现行条目；未知条目显式拒绝）
+    RequirementCoverageQuery {
+        organization: String,
+        space_id: String,
+        #[serde(default)]
+        item_ids: Vec<String>,
+    },
+    /// 08.3 晋升报告闸门校验（只读；与闸门晋升同口径，不晋升）
+    PromotionReportGateCheck {
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+    },
+    /// 08.3 旧报告重投校验（报告 ID + 晋升制品摘要；缺报告/摘要错配/旧报告重投均拒绝）
+    ReportResubmissionCheck {
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+        report_id: String,
+    },
+    /// 08.3 报告闸门晋升（09.3 晋升 + 报告前置闸门；送产品库另须独立 QA 签署）
+    PromotionReportGatedCreate {
+        promotion_id: String,
+        organization: String,
+        space_id: String,
+        #[serde(default)]
+        target_space_id: Option<String>,
+        artifact_digest: String,
+        to_stage: LibraryStage,
+        object_type: String,
+    },
+    /// 08.3 发布记录登记（制品须经报告闸门晋升到产品库）
+    ReleaseRegister {
+        release_id: String,
+        organization: String,
+        space_id: String,
+        version_label: String,
+        artifact_digest: String,
+    },
+    /// 08.3 发布反查（按发布 ID 或制品摘要；两者都不给则拒绝）
+    ReleaseTraceQuery {
+        organization: String,
+        space_id: String,
+        #[serde(default)]
+        release_id: Option<String>,
+        #[serde(default)]
+        artifact_digest: Option<String>,
+    },
+    /// 08.3 流水线故障登记（构建/运行须存在且归属一致）
+    PipelineFailureRegister {
+        failure_id: String,
+        organization: String,
+        build_id: String,
+        #[serde(default)]
+        run_id: String,
+        kind: PipelineFailureKind,
+        detail: String,
+        evidence_ref: String,
+        owner: String,
+    },
+    /// 08.3 流水线故障转交运维工单（复用同一 `TicketStore`；同一故障只转交一次）
+    PipelineFailureTicketHandoff {
+        failure_id: String,
+        ticket_id: String,
+        organization: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -2006,6 +2081,42 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::MetricsRead,
             format!("build-trace:{organization}:{stage}:{object_id}"),
         )),
+        // —— 08.3 覆盖缺口、报告闸门晋升与运维工单（穷举，无兜底臂）——
+        // 查询按只读动作；报告闸门晋升与发布登记按资产晋升（发布类）动作；故障登记与
+        // 转交按创建类动作（研制单位侧运维面，不新增 RBAC 角色语义）
+        FactoryRequest::RequirementCoverageQuery { organization, space_id, .. } => Some((
+            Action::MetricsRead,
+            format!("requirement-coverage:{organization}:{space_id}"),
+        )),
+        FactoryRequest::PromotionReportGateCheck { organization, space_id, artifact_digest } => Some((
+            Action::MetricsRead,
+            format!("report-gate:{organization}:{space_id}:{artifact_digest}"),
+        )),
+        FactoryRequest::ReportResubmissionCheck { organization, space_id, report_id, .. } => Some((
+            Action::MetricsRead,
+            format!("report-resubmission:{organization}:{space_id}:{report_id}"),
+        )),
+        FactoryRequest::PromotionReportGatedCreate { promotion_id, .. } => {
+            Some((Action::AssetPromote, format!("promotion:{promotion_id}")))
+        }
+        FactoryRequest::ReleaseRegister { release_id, organization, .. } => {
+            Some((Action::AssetPromote, format!("release:{organization}:{release_id}")))
+        }
+        FactoryRequest::ReleaseTraceQuery { organization, space_id, release_id, artifact_digest } => Some((
+            Action::MetricsRead,
+            format!(
+                "release-trace:{organization}:{space_id}:{}",
+                release_id.as_deref().or(artifact_digest.as_deref()).unwrap_or("-")
+            ),
+        )),
+        FactoryRequest::PipelineFailureRegister { organization, failure_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("pipeline-failure:{organization}:{failure_id}"),
+        )),
+        FactoryRequest::PipelineFailureTicketHandoff { failure_id, ticket_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("pipeline-handoff:{failure_id}:{ticket_id}"),
+        )),
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -2233,6 +2344,26 @@ pub enum FactoryResponse {
     BuildFailures(Vec<FailureLocalization>),
     BuildFix(FixVerification),
     BuildAcceptance(AcceptanceReport),
+    // —— 08.3 覆盖缺口、报告闸门晋升与运维工单回执 ——
+    RequirementCoverage(RequirementCoverageReport),
+    ReportGate(ReportGateReport),
+    ReportResubmission(TestReport),
+    /// 08.3 报告闸门晋升结果：09.3 晋升台账记录 + 决策时刻重核 + 报告闸门报告 + 闸门落账
+    PromotionReportGated {
+        record: PromotionRecord,
+        report: RecheckReport,
+        gate: ReportGateReport,
+        gate_record: GatedPromotionRecord,
+    },
+    Release(ReleaseRecord),
+    ReleaseTrace(ReleaseTrace),
+    ReleaseTraces(Vec<ReleaseTrace>),
+    PipelineFailure(PipelineFailure),
+    PipelineFailureHandoff {
+        failure: PipelineFailure,
+        ticket: Ticket,
+        handoff: TicketHandoff,
+    },
 }
 
 /// 07.1 模板实例节点驱动动作（完成/重试/审批/超时巡检/观测触发/变更重开）
@@ -2318,6 +2449,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub designs: DesignStore,
     /// 08.2 共享上下文、差异确认、隔离构建与测试执行（WAL/快照侧）
     pub builds: BuildStore,
+    /// 08.3 流水线故障与运维工单转交、发布记录与报告闸门晋升落账（WAL/快照侧）
+    pub releases: ReleaseStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -2568,6 +2701,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             promotions: recovered.promotions,
             designs: recovered.designs,
             builds: recovered.builds,
+            releases: recovered.releases,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -2986,6 +3120,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             promotions: self.promotions.clone(),
             designs: self.designs.clone(),
             builds: self.builds.clone(),
+            releases: self.releases.clone(),
         }
     }
 
@@ -4115,6 +4250,53 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         .err()
                         .map(|(code, message)| (code, message, target)),
                     None => self.scope_check_organization_spaces(actor, organization, now),
+                }
+            }
+            // —— 08.3 覆盖缺口、报告闸门晋升与运维工单：显式点名空间的读写 ——
+            FactoryRequest::RequirementCoverageQuery { space_id, .. }
+            | FactoryRequest::PromotionReportGateCheck { space_id, .. }
+            | FactoryRequest::ReportResubmissionCheck { space_id, .. }
+            | FactoryRequest::ReleaseRegister { space_id, .. }
+            | FactoryRequest::ReleaseTraceQuery { space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("space:{space_id}"))),
+            // 报告闸门晋升：源空间 + 目标空间（跨空间发布两个空间都须可见）
+            FactoryRequest::PromotionReportGatedCreate { space_id, target_space_id, .. } => {
+                let source = self
+                    .scope_check_space(actor, space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("space:{space_id}")));
+                let target = target_space_id.as_deref().filter(|s| !s.is_empty() && *s != space_id);
+                match (source, target) {
+                    (Some(denied), _) => Some(denied),
+                    (None, Some(target_space)) => self
+                        .scope_check_space(actor, target_space, now)
+                        .err()
+                        .map(|(code, message)| (code, message, format!("space:{target_space}"))),
+                    (None, None) => None,
+                }
+            }
+            // 流水线故障：先反查构建所在空间；构建不存在回退到组织级校验
+            FactoryRequest::PipelineFailureRegister { organization, build_id, .. } => {
+                let target = format!("pipeline-failure:{organization}:{build_id}");
+                match self.builds.builds.get(build_id.as_str()) {
+                    Some(build) => self
+                        .scope_check_space(actor, &build.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => self.scope_check_organization_spaces(actor, organization, now),
+                }
+            }
+            // 故障转交：先反查故障所在空间；故障不存在显式拒绝
+            FactoryRequest::PipelineFailureTicketHandoff { failure_id, .. } => {
+                let target = format!("pipeline-handoff:{failure_id}");
+                match self.releases.failures.get(failure_id.as_str()) {
+                    Some(failure) => self
+                        .scope_check_space(actor, &failure.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => Some((abi::ESRCH, format!("流水线故障不存在: {failure_id}"), target)),
                 }
             }
             _ => None,
@@ -6435,6 +6617,94 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             FactoryRequest::BuildAcceptanceReverse { organization, stage, object_id } => {
                 self.build_acceptance_reverse(&organization, &stage, &object_id, actor, role)
+            }
+            // —— 08.3 覆盖缺口、报告闸门晋升、运维工单与发布反查 ——
+            FactoryRequest::RequirementCoverageQuery { organization, space_id, item_ids } => {
+                self.requirement_coverage_query(&organization, &space_id, item_ids, actor, role)
+            }
+            FactoryRequest::PromotionReportGateCheck { organization, space_id, artifact_digest } => {
+                self.report_gate_check(&organization, &space_id, &artifact_digest, actor, role)
+            }
+            FactoryRequest::ReportResubmissionCheck {
+                organization,
+                space_id,
+                artifact_digest,
+                report_id,
+            } => self.report_resubmission_check(
+                &organization,
+                &space_id,
+                &artifact_digest,
+                &report_id,
+                actor,
+                role,
+            ),
+            FactoryRequest::PromotionReportGatedCreate {
+                promotion_id,
+                organization,
+                space_id,
+                target_space_id,
+                artifact_digest,
+                to_stage,
+                object_type,
+            } => self.promotion_report_gated_create(
+                &promotion_id,
+                &organization,
+                &space_id,
+                target_space_id.as_deref(),
+                &artifact_digest,
+                to_stage,
+                &object_type,
+                actor,
+                role,
+            ),
+            FactoryRequest::ReleaseRegister {
+                release_id,
+                organization,
+                space_id,
+                version_label,
+                artifact_digest,
+            } => self.release_register(
+                &release_id,
+                &organization,
+                &space_id,
+                &version_label,
+                &artifact_digest,
+                actor,
+                role,
+            ),
+            FactoryRequest::ReleaseTraceQuery { organization, space_id, release_id, artifact_digest } => {
+                self.release_trace_query(
+                    &organization,
+                    &space_id,
+                    release_id.as_deref(),
+                    artifact_digest.as_deref(),
+                    actor,
+                    role,
+                )
+            }
+            FactoryRequest::PipelineFailureRegister {
+                failure_id,
+                organization,
+                build_id,
+                run_id,
+                kind,
+                detail,
+                evidence_ref,
+                owner,
+            } => self.pipeline_failure_register(
+                &failure_id,
+                &organization,
+                &build_id,
+                &run_id,
+                kind,
+                &detail,
+                &evidence_ref,
+                &owner,
+                actor,
+                role,
+            ),
+            FactoryRequest::PipelineFailureTicketHandoff { failure_id, ticket_id, organization } => {
+                self.pipeline_failure_handoff(&failure_id, &ticket_id, &organization, actor, role)
             }
         }
     }
@@ -13789,6 +14059,686 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return FactoryResponse::Err { code: abi::EIO, message: e };
         }
         FactoryResponse::Approval { record, report }
+    }
+
+    // —— 08.3 覆盖缺口、报告闸门晋升、运维工单与发布反查 ——
+
+    /// 08.3 写路径统一提交（与 08.2 `build_commit` 同构）：先在快照副本上 `apply`（落盘前
+    /// 校验，失败只拒本次请求并落否认审计、不落盘）→ `wal_append`（失败停机，EIO）。
+    /// core 以归档标签前缀给出的拒绝原因（`missing-report:` / `covered` / `rebuilt` /
+    /// `interface-invalidated:` / 09.3 标签）原样保留。
+    fn release_commit(
+        &mut self,
+        op: &FactoryWalOp,
+        action: Action,
+        target: String,
+        label: &str,
+        marker: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> Result<(), FactoryResponse> {
+        const PRESERVED: [&str; 10] = [
+            AUDIT_LABEL_BUILD_MISSING_REPORT,
+            AUDIT_LABEL_DESIGN_INVALIDATED,
+            AUDIT_LABEL_BUILD_COVERED,
+            AUDIT_LABEL_BUILD_REBUILT,
+            AUDIT_LABEL_QUALITY_EXPIRED,
+            AUDIT_LABEL_UNASSESSED,
+            AUDIT_LABEL_APPROVAL_REJECTED,
+            AUDIT_LABEL_PROMOTION_REJECTED,
+            AUDIT_LABEL_TEST_GATE_BLOCKED,
+            AUDIT_LABEL_RECHECK_FAILED,
+        ];
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(op) {
+            let reason = if PRESERVED.iter().any(|label| msg.starts_with(label)) {
+                format!("{msg}（{marker}：未落盘）")
+            } else {
+                format!("{label}: {marker} 未通过校验，未落盘: {msg}")
+            };
+            return Err(self.reject_with_audit(actor, role, action, target, reason));
+        }
+        if let Err(msg) = self.wal_append(snap, op) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: msg });
+        }
+        Ok(())
+    }
+
+    /// 08.3 按需求列覆盖缺口：范围内每条需求条目逐项列出（条目列表为空 = 全部现行条目；
+    /// 未知条目显式拒绝）。查询走 `list_scope` 与组织↔空间一致性（Admin 不豁免）。
+    fn requirement_coverage_query(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        item_ids: Vec<String>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("requirement-coverage:{organization}:{space_id}");
+        if let Some(denied) = self.provenance_scope_denial(organization, space_id, action, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = visible {
+            if !visible.contains(space_id) {
+                return FactoryResponse::Err {
+                    code: abi::EPERM,
+                    message: format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {space_id}（覆盖缺口报告不在可见域内）"
+                    ),
+                };
+            }
+        }
+        let scope = if item_ids.is_empty() {
+            format!("范围内全部现行条目（{} 条）", self.scope_item_count(organization, space_id))
+        } else {
+            format!("显式条目 {item_ids:?}")
+        };
+        let outcome = if item_ids.is_empty() {
+            requirement_coverage(&self.builds, &self.designs, &self.requirements, organization, space_id)
+        } else {
+            requirement_coverage_for_items(
+                &self.builds,
+                &self.designs,
+                &self.requirements,
+                organization,
+                space_id,
+                &item_ids,
+            )
+        };
+        match outcome {
+            Ok(report) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_RELEASE_COVERAGE}: 覆盖缺口报告（08.3）：{actor} 查询组织 {organization} 空间 {space_id}（{scope}）——条目 {} 条，已覆盖 {} 条，缺口 {} 项",
+                        report.entries.len(),
+                        report.covered_items.len(),
+                        report.gaps.len()
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::RequirementCoverage(report)
+            }
+            Err(msg) => self.reject_with_audit(
+                actor,
+                role,
+                action,
+                target,
+                format!("{AUDIT_LABEL_RELEASE_COVERAGE}: {msg}"),
+            ),
+        }
+    }
+
+    /// 覆盖缺口查询的作用域描述用：范围内现行条目数（组织/空间现行需求集的最高修订条目）。
+    fn scope_item_count(&self, organization: &str, space_id: &str) -> usize {
+        let mut latest: std::collections::BTreeMap<&str, &RequirementSetRecord> = Default::default();
+        for set in self.requirements.sets.values() {
+            if set.organization != organization || set.space_id != space_id {
+                continue;
+            }
+            let replace = match latest.get(set.set_id.as_str()) {
+                Some(current) => set.rev > current.rev,
+                None => true,
+            };
+            if replace {
+                latest.insert(set.set_id.as_str(), set);
+            }
+        }
+        latest.values().map(|set| set.items.len()).sum()
+    }
+
+    /// 08.3 晋升报告闸门校验（只读；与闸门晋升同口径，不晋升）。
+    fn report_gate_check(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        artifact_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("report-gate:{organization}:{space_id}:{artifact_digest}");
+        if let Some(denied) = self.provenance_scope_denial(organization, space_id, action, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = visible {
+            if !visible.contains(space_id) {
+                return FactoryResponse::Err {
+                    code: abi::EPERM,
+                    message: format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {space_id}（报告闸门校验不在可见域内）"
+                    ),
+                };
+            }
+        }
+        match report_gate(&self.builds, &self.designs, &self.requirements, organization, space_id, artifact_digest) {
+            Ok(gate) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_RELEASE_GATE}: 报告闸门校验（08.3）：制品 {artifact_digest} 绑定当前有效构建 {}（四类通过报告齐备，需求覆盖无缺口），归档标签 {}",
+                        gate.build_id, gate.label
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::ReportGate(gate)
+            }
+            Err(msg) => {
+                self.reject_with_audit(actor, role, action, target, msg)
+            }
+        }
+    }
+
+    /// 08.3 旧报告重投校验（只读）：报告须存在、属同一（组织, 空间）、绑定构建的制品摘要
+    /// 与查询摘要一致且未失效未被取代。摘要错配/旧报告重投一律拒绝并点名。
+    #[allow(clippy::too_many_arguments)]
+    fn report_resubmission_check(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        artifact_digest: &str,
+        report_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("report-resubmission:{organization}:{space_id}:{report_id}");
+        if let Some(denied) = self.provenance_scope_denial(organization, space_id, action, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = visible {
+            if !visible.contains(space_id) {
+                return FactoryResponse::Err {
+                    code: abi::EPERM,
+                    message: format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {space_id}（报告重投校验不在可见域内）"
+                    ),
+                };
+            }
+        }
+        match check_report_resubmission(
+            &self.builds,
+            &self.designs,
+            &self.requirements,
+            organization,
+            space_id,
+            artifact_digest,
+            report_id,
+        ) {
+            Ok(report) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_RELEASE_GATE}: 报告重投校验通过（08.3）：报告 {report_id} 绑定构建 {} 的制品摘要与查询摘要一致且当前有效",
+                        report.build_id
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::ReportResubmission(report)
+            }
+            Err(msg) => self.reject_with_audit(actor, role, action, target, msg),
+        }
+    }
+
+    /// 08.3 报告闸门晋升：09.3 晋升 + 报告前置闸门（四类通过报告 + 需求覆盖无缺口）；
+    /// 送产品库另须独立 QA 签署（沿 09.3 `QualityApprove` 语义，决策时刻重核）。
+    /// WAL-first；拒绝路径以 core 归档标签前缀落否认审计。
+    #[allow(clippy::too_many_arguments)]
+    fn promotion_report_gated_create(
+        &mut self,
+        promotion_id: &str,
+        organization: &str,
+        space_id: &str,
+        target_space_id: Option<&str>,
+        artifact_digest: &str,
+        to_stage: LibraryStage,
+        object_type: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("promotion:{promotion_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, Action::AssetPromote, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let target_space = target_space_id
+            .filter(|s| !s.is_empty() && *s != space_id)
+            .unwrap_or(space_id)
+            .to_string();
+        if target_space != space_id {
+            if let Some(denied) = self.provenance_scope_denial(
+                organization,
+                &target_space,
+                Action::AssetPromote,
+                target.clone(),
+                actor,
+                role,
+            ) {
+                return denied;
+            }
+        }
+        let request = PromotionRequest {
+            promotion_id: promotion_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            target_space_id: target_space,
+            artifact_digest: artifact_digest.into(),
+            to_stage,
+            object_type: object_type.into(),
+            signer: actor.into(),
+            qa: self.promotion_qa(space_id),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::PromotionReportGatedCreate(request.clone());
+        if let Err(resp) = self.release_commit(
+            &op,
+            Action::AssetPromote,
+            target.clone(),
+            AUDIT_LABEL_RELEASE_PROMOTION,
+            "报告闸门晋升",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let outcome = match promote_with_report_gate(
+            &mut self.promotions,
+            &mut self.releases,
+            &self.builds,
+            &self.designs,
+            &self.requirements,
+            &self.standards,
+            &self.provenance,
+            &request,
+        ) {
+            Ok(outcome) => outcome,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("晋升落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::AssetPromote,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_RELEASE_PROMOTION}: 报告闸门晋升（08.3）：{actor} 将制品 {artifact_digest} 从 {} 库晋升到 {} 库（组织 {organization}，空间 {space_id} → {}，晋升 ID {promotion_id}，构建 {}，闸门标签 {}，签署人 {actor}）；报告闸门（四类通过报告 + 需求覆盖）与决策时刻重核通过：{}",
+                outcome.record.from_stage.as_label(),
+                outcome.record.to_stage.as_label(),
+                outcome.record.target_space_id,
+                outcome.gate.build_id,
+                outcome.gate.label,
+                outcome.report.summary()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::PromotionReportGated {
+            record: outcome.record,
+            report: outcome.report,
+            gate: outcome.gate,
+            gate_record: outcome.gate_record,
+        }
+    }
+
+    /// 08.3 发布记录登记：制品须已在该空间的产品库且经报告闸门晋升（未过闸门的 09.3 直晋
+    /// 不得登记发布）；发布人 = 认证调用方。WAL-first。
+    fn release_register(
+        &mut self,
+        release_id: &str,
+        organization: &str,
+        space_id: &str,
+        version_label: &str,
+        artifact_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::AssetPromote;
+        let target = format!("release:{organization}:{release_id}");
+        if let Some(denied) = self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let record = ReleaseRecord {
+            release_id: release_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            version_label: version_label.into(),
+            artifact_digest: artifact_digest.into(),
+            released_by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::ReleaseRegister(record.clone());
+        if let Err(resp) =
+            self.release_commit(&op, ACTION, target.clone(), AUDIT_LABEL_RELEASE_RECORD, "发布登记", actor, role)
+        {
+            return resp;
+        }
+        if let Err(msg) = self.releases.register_release(&self.promotions, record.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("发布登记落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_RELEASE_RECORD}: 发布登记（08.3）：{actor} 登记发布 {release_id}（版本 {version_label}，制品 {artifact_digest}，组织 {organization} 空间 {space_id}）——制品经报告闸门晋升到产品库"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Release(record)
+    }
+
+    /// 08.3 发布反查：按发布 ID（或制品摘要）逐类列出七类活动与责任人，缺类显式列缺口。
+    fn release_trace_query(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        release_id: Option<&str>,
+        artifact_digest: Option<&str>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let key = release_id.or(artifact_digest).unwrap_or_else(|| "-".into());
+        let target = format!("release-trace:{organization}:{space_id}:{key}");
+        if let Some(denied) = self.provenance_scope_denial(organization, space_id, action, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = visible {
+            if !visible.contains(space_id) {
+                return FactoryResponse::Err {
+                    code: abi::EPERM,
+                    message: format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {space_id}（发布反查不在可见域内）"
+                    ),
+                };
+            }
+        }
+        let outcome = if let Some(release_id) = release_id {
+            self.releases
+                .trace_release(&self.promotions, &self.builds, &self.designs, organization, space_id, release_id)
+                .map(|trace| vec![trace])
+        } else if let Some(digest) = artifact_digest {
+            self.releases.traces_by_digest(
+                &self.promotions,
+                &self.builds,
+                &self.designs,
+                organization,
+                space_id,
+                digest,
+            )
+        } else {
+            Err("发布反查须给出发布 ID 或制品摘要之一（两者都不给则拒绝）".to_string())
+        };
+        match outcome {
+            Ok(traces) => {
+                let summary = traces
+                    .iter()
+                    .map(|trace| {
+                        format!(
+                            "{}（版本 {}，{} 项活动，{} 项缺口）",
+                            trace.release_id,
+                            trace.version_label,
+                            trace.activities.len(),
+                            trace.gaps.len()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("；");
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_RELEASE_TRACE}: 发布反查（08.3）：{actor} 反查组织 {organization} 空间 {space_id}——{}；七类活动逐类列出，缺类显式列缺口",
+                        if summary.is_empty() { "无发布".to_string() } else { summary }
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                if traces.len() == 1 && release_id.is_some() {
+                    let mut traces = traces;
+                    match traces.pop() {
+                        Some(trace) => FactoryResponse::ReleaseTrace(trace),
+                        None => FactoryResponse::ReleaseTraces(traces),
+                    }
+                } else {
+                    FactoryResponse::ReleaseTraces(traces)
+                }
+            }
+            Err(msg) => {
+                let code = if msg.contains("不存在") || msg.contains("没有制品摘要") {
+                    abi::ESRCH
+                } else {
+                    abi::EINVAL
+                };
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action,
+                    target: target.clone(),
+                    allowed: false,
+                    reason: format!("{AUDIT_LABEL_RELEASE_TRACE}: 发布反查被拒: {msg}"),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::Err { code, message: msg }
+            }
+        }
+    }
+
+    /// 08.3 流水线故障登记：构建/运行须存在且归属一致；登记人 = 认证调用方。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn pipeline_failure_register(
+        &mut self,
+        failure_id: &str,
+        organization: &str,
+        build_id: &str,
+        run_id: &str,
+        kind: PipelineFailureKind,
+        detail: &str,
+        evidence_ref: &str,
+        owner: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("pipeline-failure:{organization}:{failure_id}");
+        let space_id = self
+            .builds
+            .builds
+            .get(build_id)
+            .filter(|build| build.organization == organization)
+            .map(|build| build.space_id.clone());
+        if let Some(space_id) = &space_id {
+            if let Some(denied) = self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+            {
+                return denied;
+            }
+        }
+        let record = PipelineFailure {
+            failure_id: failure_id.into(),
+            organization: organization.into(),
+            space_id: space_id.unwrap_or_default(),
+            build_id: build_id.into(),
+            run_id: run_id.into(),
+            kind,
+            detail: detail.into(),
+            evidence_ref: evidence_ref.into(),
+            owner: owner.into(),
+            reported_by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::PipelineFailureRegister(record.clone());
+        if let Err(resp) =
+            self.release_commit(&op, ACTION, target.clone(), AUDIT_LABEL_PIPELINE_FAILURE, "故障登记", actor, role)
+        {
+            return resp;
+        }
+        if let Err(msg) = self.releases.register_failure(&self.builds, record.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("故障登记落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_PIPELINE_FAILURE}: 流水线故障登记（08.3）：{actor} 登记故障 {failure_id}（构建 {build_id}，运行 {}，类型 {}，责任人 {}，登记人 {actor}）；{}；证据 {}",
+                if record.run_id.is_empty() { "（无运行级来源）" } else { record.run_id.as_str() },
+                record.kind.as_label(),
+                record.owner,
+                record.detail,
+                record.evidence_ref
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::PipelineFailure(record)
+    }
+
+    /// 08.3 流水线故障转交运维工单：复用同一 `TicketStore::open`（工单空间 = 故障构建所属
+    /// 空间、报告方 = 研制单位、标题/详情含构建 ID、运行 ID 与故障类型）；转交记录留痕
+    /// （故障 ID ↔ 工单 ID）；同一故障重复转交显式拒绝。WAL-first。
+    fn pipeline_failure_handoff(
+        &mut self,
+        failure_id: &str,
+        ticket_id: &str,
+        organization: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("pipeline-handoff:{failure_id}:{ticket_id}");
+        let (space_id, failure) = match self.releases.failures.get(failure_id) {
+            Some(failure) if failure.organization == organization => {
+                (failure.space_id.clone(), failure.clone())
+            }
+            Some(failure) => {
+                let reason = format!(
+                    "{AUDIT_LABEL_PIPELINE_HANDOFF}: 故障 {failure_id} 声明的组织 {organization} 与登记组织 {} 不一致",
+                    failure.organization
+                );
+                return self.reject_with_audit(actor, role, ACTION, target, reason);
+            }
+            None => {
+                let reason = format!("流水线故障不存在: {failure_id}");
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: ACTION,
+                    target: target.clone(),
+                    allowed: false,
+                    reason: format!("{AUDIT_LABEL_PIPELINE_HANDOFF}: {reason}"),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                return FactoryResponse::Err { code: abi::ESRCH, message: reason };
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::PipelineFailureTicketHandoff {
+            failure_id: failure_id.into(),
+            ticket_id: ticket_id.into(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        if let Err(resp) =
+            self.release_commit(&op, ACTION, target.clone(), AUDIT_LABEL_PIPELINE_HANDOFF, "故障转交", actor, role)
+        {
+            return resp;
+        }
+        let handoff = match self.releases.hand_off_failure(&mut self.tickets, failure_id, ticket_id, actor, at)
+        {
+            Ok(handoff) => handoff,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("故障转交落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        let ticket = self.tickets.tickets.get(ticket_id).cloned();
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_PIPELINE_HANDOFF}: 故障转交运维工单（08.3）：{actor} 将故障 {failure_id}（构建 {}，运行 {}，类型 {}）转交为工单 {ticket_id}（空间 {space_id}，报告方 DevUnit）",
+                failure.build_id,
+                if failure.run_id.is_empty() { "（无运行级来源）" } else { failure.run_id.as_str() },
+                failure.kind.as_label(),
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        let Some(ticket) = ticket else {
+            return FactoryResponse::Err {
+                code: abi::EIO,
+                message: format!("故障转交落盘后工单 {ticket_id} 不在档（内部不一致）"),
+            };
+        };
+        FactoryResponse::PipelineFailureHandoff { failure, ticket, handoff }
     }
 
     /// 09.3 审批对象→制品摘要绑定（05 工单门禁 / 07 模板审批节点）：对象必须真实存在且属于
@@ -31786,6 +32736,681 @@ role = "end_user"
         let restarted = restart_governed(&env);
         assert_eq!(restarted.builds, env.svc.builds, "重启后 08.2 状态一致（WAL 重放）");
         assert_eq!(restarted.designs, env.svc.designs, "重启后 08.1 设计依赖一致（WAL 重放）");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 08.3 覆盖缺口、报告闸门晋升、运维工单转交与发布反查：daemon 接入端到端与治理测试 ——
+
+    use factory_core::release::{ActivityKind, PipelineFailureKind};
+
+    /// 08.3 隔离构建创建请求（制品摘要显式给定，供晋升/发布/反查同键关联）
+    #[allow(clippy::too_many_arguments)]
+    fn release_build_req(digest: &str) -> FactoryRequest {
+        FactoryRequest::BuildIsolatedCreate {
+            organization: "alpha".into(),
+            build_id: "bld-rel".into(),
+            project_id: "proj-1".into(),
+            change_id: "chg-a".into(),
+            diff_id: "diff-a".into(),
+            confirmation_id: "cfm-a".into(),
+            context_version: 1,
+            isolation_id: "iso-rel".into(),
+            isolation_digest: "dg-iso-rel".into(),
+            commit_id: "p0".into(),
+            artifact_digest: digest.into(),
+            interfaces: vec![ifref("cand-a", "ifc-a", "v1")],
+        }
+    }
+
+    /// 08.3 前置链：用例 case-1（set-a-0001）+ 通过构建 bld-rel（制品摘要 = digest，四类通过报告）
+    fn release_covered_build(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        digest: &str,
+    ) {
+        let case = svc.handle_uds(
+            caller,
+            FactoryRequest::BuildCaseRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                case_id: "case-rel".into(),
+                project_id: Some("proj-1".into()),
+                candidate_id: Some("cand-a".into()),
+                requirement_item_id: "set-a-0001".into(),
+                acceptance: Some("支持离线推理".into()),
+                expected: "冷启成功".into(),
+                steps: "启动后离线推理".into(),
+                interfaces: vec![ifref("cand-a", "ifc-a", "v1")],
+            },
+        );
+        assert!(matches!(case, FactoryResponse::BuildCase(_)), "{case:?}");
+        let created = svc.handle_uds(caller, release_build_req(digest));
+        assert!(matches!(created, FactoryResponse::BuildIsolated(_)), "{created:?}");
+        let exec = svc.handle_uds(
+            caller,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-rel".into() },
+        );
+        assert!(matches!(exec, FactoryResponse::BuildIsolated(_)), "{exec:?}");
+        build_four_runs(
+            svc,
+            caller,
+            "bld-rel",
+            "rel",
+            vec![CaseResult { case_id: "case-rel".into(), passed: true, reason: String::new() }],
+        );
+        let gate = svc.handle_uds(
+            caller,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-rel".into() },
+        );
+        let FactoryResponse::BuildGate(gate) = gate else { panic!("{gate:?}") };
+        assert_eq!(gate.label, AUDIT_LABEL_BUILD_COVERED);
+    }
+
+    /// 08.3 09.3 基线：受控标准 + 条款签署 + 入库（作者 erin）+ 分级 + 测评结论
+    fn release_quality_setup(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        registrar: UdsCaller,
+        author: UdsCaller,
+        digest: &str,
+    ) {
+        let future = now_ms() + 3_600_000;
+        quality_control_standard(svc, registrar, "gjb-rel", "2024");
+        quality_clause(svc, registrar, "c-rel", "gjb-rel", "2024");
+        quality_signoff(svc, registrar, "c-rel", digest, future);
+        quality_stage(svc, author, digest);
+        quality_mark(svc, registrar, digest, ClassificationLevel::Internal);
+        quality_assessment(svc, registrar, "as-rel", digest, AssessmentConclusion::Passed, future);
+    }
+
+    fn coverage_query(item_ids: Vec<String>) -> FactoryRequest {
+        FactoryRequest::RequirementCoverageQuery {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            item_ids,
+        }
+    }
+
+    fn gated_promotion(id: &str, digest: &str, to_stage: LibraryStage) -> FactoryRequest {
+        FactoryRequest::PromotionReportGatedCreate {
+            promotion_id: id.into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            target_space_id: None,
+            artifact_digest: digest.into(),
+            to_stage,
+            object_type: "software".into(),
+        }
+    }
+
+    fn release_reg(id: &str, version: &str, digest: &str) -> FactoryRequest {
+        FactoryRequest::ReleaseRegister {
+            release_id: id.into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            version_label: version.into(),
+            artifact_digest: digest.into(),
+        }
+    }
+
+    fn failure_reg(id: &str, build_id: &str, run_id: &str, kind: PipelineFailureKind) -> FactoryRequest {
+        FactoryRequest::PipelineFailureRegister {
+            failure_id: id.into(),
+            organization: "alpha".into(),
+            build_id: build_id.into(),
+            run_id: run_id.into(),
+            kind,
+            detail: "集成测试环境容器启动失败".into(),
+            evidence_ref: "ci/logs/7781".into(),
+            owner: "erin".into(),
+        }
+    }
+
+    /// 1/2/3/5/6/7：覆盖缺口端到端、报告闸门晋升与拒绝路径（标签与审计目标）、独立 QA
+    /// 签署、发布登记 → 反查七类、故障转交运维工单（可被 TicketTriage 接续）、重启重放一致。
+    #[test]
+    fn release_e2e_coverage_report_gate_handoff_and_trace() {
+        let mut env = governed_env("release-e2e");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let erin = scoped_caller(1005);
+        let digest = "sha256:rel-art";
+
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+        build_controlled_interface(&mut env.svc, alice, "cand-a", "set-a-0001");
+        build_open_chain(&mut env.svc, alice, carol);
+
+        // ① 覆盖缺口查询（构建前）：set-a 5 条逐项列出——尚无用例与构建，全部有缺口
+        let r = env.svc.handle_uds(alice, coverage_query(vec![]));
+        let FactoryResponse::RequirementCoverage(report) = r else { panic!("{r:?}") };
+        assert_eq!(report.entries.len(), 5);
+        let e1 = report.entries.iter().find(|e| e.item_id == "set-a-0001").unwrap();
+        assert!(!e1.covered && !e1.has_current_build);
+        assert!(e1.gap_reasons.contains(&"no-current-build".to_string()), "{:?}", e1.gap_reasons);
+        assert_eq!(
+            report.entries.iter().filter(|e| e.gap_reasons.contains(&"no-case".to_string())).count(),
+            5
+        );
+        assert!(!report.covered);
+        // 未知条目显式拒绝（不静默列缺）
+        let r = env.svc.handle_uds(alice, coverage_query(vec!["set-a-9999".into()]));
+        assert!(
+            matches!(&r, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("set-a-9999")),
+            "{r:?}"
+        );
+
+        // ② 通过构建 → 0001 covered；闸门校验（只读）报告 covered
+        release_covered_build(&mut env.svc, alice, digest);
+        let r = env.svc.handle_uds(alice, coverage_query(vec![]));
+        let FactoryResponse::RequirementCoverage(report) = r else { panic!("{r:?}") };
+        let e1 = report.entries.iter().find(|e| e.item_id == "set-a-0001").unwrap();
+        assert!(e1.covered && e1.has_current_build && e1.build_id == "bld-rel", "{e1:?}");
+        assert_eq!(report.covered_items, vec!["set-a-0001".to_string()]);
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PromotionReportGateCheck {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+            },
+        );
+        let FactoryResponse::ReportGate(gate) = r else { panic!("{r:?}") };
+        assert_eq!(gate.label, AUDIT_LABEL_BUILD_COVERED);
+        assert_eq!(gate.build_id, "bld-rel");
+
+        // ③ 缺报告晋升拒绝：`missing-report` 点名摘要 + allowed:false 审计（审计目标 promotion:{id}）
+        let ghost = "sha256:ghost";
+        let r = env.svc.handle_uds(alice, gated_promotion("pr-ghost", ghost, LibraryStage::Controlled));
+        assert!(
+            matches!(&r, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
+                    && message.contains(factory_core::release::REPORT_GATE_REASON_MISSING)
+                    && message.contains(ghost)),
+            "{r:?}"
+        );
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.target == "promotion:pr-ghost"
+                && a.reason.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)),
+            "缺报告拒绝须落否认审计"
+        );
+
+        // ④ 09.3 基线 + 闸门晋升 dev→controlled（QA alice 签署，covered）
+        release_quality_setup(&mut env.svc, alice, erin, digest);
+        let r = env.svc.handle_uds(alice, gated_promotion("pr-c", digest, LibraryStage::Controlled));
+        let FactoryResponse::PromotionReportGated { record, report, gate, gate_record } = r else {
+            panic!("{r:?}")
+        };
+        assert_eq!((record.from_stage, record.to_stage), (LibraryStage::Dev, LibraryStage::Controlled));
+        assert_eq!(report.outcome, RecheckOutcome::Passed, "{}", report.summary());
+        assert_eq!(gate.label, AUDIT_LABEL_BUILD_COVERED);
+        assert_eq!((gate_record.build_id.as_str(), gate_record.to_stage), ("bld-rel", LibraryStage::Controlled));
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.target == "promotion:pr-c"
+            && a.reason.starts_with(AUDIT_LABEL_RELEASE_PROMOTION)));
+
+        // ⑤ 旧报告重投/摘要错配校验：报告 rep-rel-1 绑定 digest，用另一摘要查 → 摘要错配拒绝
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReportResubmissionCheck {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: "sha256:other".into(),
+                report_id: "rel-rep-1".into(),
+            },
+        );
+        assert!(
+            matches!(&r, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("摘要错配") && message.contains("rel-rep-1")),
+            "{r:?}"
+        );
+        // 一致 → 返回报告
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReportResubmissionCheck {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                report_id: "rel-rep-1".into(),
+            },
+        );
+        assert!(matches!(&r, FactoryResponse::ReportResubmission(rep) if rep.report_id == "rel-rep-1"), "{r:?}");
+        // 不存在的报告 → 缺报告
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReportResubmissionCheck {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                report_id: "rep-ghost".into(),
+            },
+        );
+        assert!(
+            matches!(&r, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
+                    && message.contains("rep-ghost")),
+            "{r:?}"
+        );
+
+        // ⑥ 送产品库：缺独立 QA 签署 → 拒绝（approval-rejected），阶段停在受控库
+        quality_test_result(&mut env.svc, alice, "tr-rel", digest, 0, &[("t-1", true)]);
+        let gate = quality_gate(&mut env.svc, alice, "ev-rel", digest);
+        assert!(gate.met, "{gate:?}");
+        let r = env.svc.handle_uds(alice, gated_promotion("pr-p", digest, LibraryStage::Product));
+        assert!(
+            matches!(&r, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_APPROVAL_REJECTED)
+                    && message.contains("独立 QA")),
+            "{r:?}"
+        );
+        assert_eq!(
+            env.svc.promotions.stage_of("alpha", "proj-a", digest).map(|e| e.stage),
+            Some(LibraryStage::Controlled)
+        );
+        // 独立 QA carol 签署（作者 erin）→ 产品库晋升通过（报告闸门 + QA 签署齐备）
+        let approve = env.svc.handle_uds(
+            carol,
+            FactoryRequest::QualityApprove {
+                approval_id: "ap-rel".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                target_space_id: None,
+                artifact_digest: digest.into(),
+                object_type: "software".into(),
+                subject: "送产品库前独立 QA 签署".into(),
+            },
+        );
+        assert!(
+            matches!(&approve, FactoryResponse::Approval { record, report }
+                if record.approver == "carol" && record.author == "erin"
+                    && report.outcome == RecheckOutcome::Passed),
+            "{approve:?}"
+        );
+        let r = env.svc.handle_uds(alice, gated_promotion("pr-p", digest, LibraryStage::Product));
+        let FactoryResponse::PromotionReportGated { record, gate_record, .. } = r else { panic!("{r:?}") };
+        assert_eq!(record.to_stage, LibraryStage::Product);
+        assert_eq!(gate_record.to_stage, LibraryStage::Product);
+
+        // ⑦ 发布登记：未入库/非法版本/重复 ID 拒绝；成功后反查
+        let r = env.svc.handle_uds(
+            alice,
+            release_reg("rel-ghost", "1.0.0", "sha256:ghost"),
+        );
+        assert!(matches!(&r, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{r:?}");
+        let r = env.svc.handle_uds(alice, release_reg("rel-1", "1.0.0", digest));
+        let FactoryResponse::Release(rel) = r else { panic!("{r:?}") };
+        assert_eq!((rel.version_label.as_str(), rel.released_by.as_str()), ("1.0.0", "alice"));
+        assert_eq!(rel.artifact_digest, digest);
+        let dup = env.svc.handle_uds(alice, release_reg("rel-1", "1.0.1", digest));
+        assert!(
+            matches!(&dup, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("rel-1") && message.contains("重复")),
+            "{dup:?}"
+        );
+
+        // ⑧ 发布反查：七类活动与责任人逐类列出；按制品摘要反查一致；未知发布 ESRCH
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReleaseTraceQuery {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                release_id: Some("rel-1".into()),
+                artifact_digest: None,
+            },
+        );
+        let FactoryResponse::ReleaseTrace(trace) = r else { panic!("{r:?}") };
+        assert!(trace.complete, "{:?}", trace.gaps);
+        assert!(trace.gaps.is_empty());
+        for kind in ActivityKind::ALL {
+            let records: Vec<_> = trace.activities.iter().filter(|a| a.kind == kind).collect();
+            assert!(!records.is_empty(), "缺 {} 活动", kind.as_label());
+            assert!(records.iter().all(|a| !a.activity_id.is_empty() && !a.responsible.is_empty()));
+        }
+        let responsible = |kind: ActivityKind, id: &str| -> String {
+            trace
+                .activities
+                .iter()
+                .find(|a| a.kind == kind && a.activity_id == id)
+                .unwrap_or_else(|| panic!("缺活动 {kind:?} {id}: {:?}", trace.activities))
+                .responsible
+                .clone()
+        };
+        assert_eq!(responsible(ActivityKind::Collaboration, "cfm-a"), "carol");
+        assert_eq!(responsible(ActivityKind::Libraries, "pr-c"), "alice");
+        assert_eq!(responsible(ActivityKind::Libraries, "pr-p"), "alice");
+        assert_eq!(responsible(ActivityKind::Pipeline, "bld-rel"), "alice");
+        assert_eq!(responsible(ActivityKind::Pipeline, "rel-run-1"), "alice");
+        assert_eq!(responsible(ActivityKind::ComponentDevelopment, "chg-a"), "alice");
+        assert_eq!(responsible(ActivityKind::ComponentDevelopment, "diff-a"), "alice");
+        assert_eq!(responsible(ActivityKind::Version, "chg-a@1"), "alice");
+        assert_eq!(responsible(ActivityKind::Quality, "rel-rep-1"), "alice");
+        assert_eq!(responsible(ActivityKind::Quality, "ap-rel"), "carol");
+        assert_eq!(responsible(ActivityKind::RuntimeMonitoring, "rel-1"), "alice");
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReleaseTraceQuery {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                release_id: None,
+                artifact_digest: Some(digest.into()),
+            },
+        );
+        let FactoryResponse::ReleaseTraces(traces) = r else { panic!("{r:?}") };
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0], trace);
+        let unknown = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReleaseTraceQuery {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                release_id: Some("rel-x".into()),
+                artifact_digest: None,
+            },
+        );
+        assert!(matches!(&unknown, FactoryResponse::Err { code, .. } if *code == abi::ESRCH), "{unknown:?}");
+
+        // ⑧-2 旧报告重投：08.1 接口升版使构建失效 → 重投校验、闸门校验与闸门晋升均拒绝
+        // （`missing-report` 点名旧报告、旧构建与版本），晋升拒绝落 allowed:false 审计
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                candidate_id: "cand-a".into(),
+                interface_id: "ifc-a".into(),
+                version: "v2".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "grpc".into(),
+                endpoint_element_id: "elem-app".into(),
+                contract_digest: "dg-contract-v2".into(),
+                requires_external_receipt: false,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignInterface(_)), "{r:?}");
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceControl {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                interface_id: "ifc-a".into(),
+                version: "v2".into(),
+            },
+        );
+        let FactoryResponse::DesignInterfaceControl(outcome) = r else { panic!("{r:?}") };
+        assert!(outcome.invalidated_dependents.contains(&"bld-rel".to_string()), "{outcome:?}");
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReportResubmissionCheck {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                report_id: "rel-rep-1".into(),
+            },
+        );
+        assert!(
+            matches!(&r, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
+                    && message.contains("旧报告重投")
+                    && message.contains("rel-rep-1") && message.contains("bld-rel")
+                    && message.contains("当前变更版本 1")),
+            "{r:?}"
+        );
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PromotionReportGateCheck {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+            },
+        );
+        assert!(
+            matches!(&r, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
+                    && message.contains("旧报告重投")),
+            "{r:?}"
+        );
+        let stale = env.svc.handle_uds(alice, gated_promotion("pr-stale", digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&stale, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
+                    && message.contains("旧报告重投")),
+            "{stale:?}"
+        );
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.target == "promotion:pr-stale"
+                && a.reason.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
+                && a.reason.contains("旧报告重投")),
+            "旧报告重投拒绝须落否认审计"
+        );
+
+        // ⑨ 流水线故障登记与转交运维工单（同一工单存储；字段绑定；重复转交拒绝）
+        let r = env.svc.handle_uds(
+            erin,
+            failure_reg("f-1", "bld-rel", "rel-run-2", PipelineFailureKind::RunFailed),
+        );
+        let FactoryResponse::PipelineFailure(failure) = r else { panic!("{r:?}") };
+        assert_eq!(failure.space_id, "proj-a");
+        assert_eq!(failure.reported_by, "erin");
+        let dup = env.svc.handle_uds(
+            erin,
+            failure_reg("f-1", "bld-rel", "", PipelineFailureKind::MissingReport),
+        );
+        assert!(
+            matches!(&dup, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("f-1") && message.contains("重复")),
+            "{dup:?}"
+        );
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PipelineFailureTicketHandoff {
+                failure_id: "f-1".into(),
+                ticket_id: "t-ops-1".into(),
+                organization: "alpha".into(),
+            },
+        );
+        let FactoryResponse::PipelineFailureHandoff { ticket, handoff, .. } = r else { panic!("{r:?}") };
+        assert_eq!((handoff.failure_id.as_str(), handoff.ticket_id.as_str()), ("f-1", "t-ops-1"));
+        assert_eq!(ticket.space_id, "proj-a");
+        assert_eq!(ticket.reporter_party, TicketParty::DevUnit);
+        assert!(ticket.title.contains("bld-rel"), "{}", ticket.title);
+        assert!(
+            ticket.detail.contains("f-1")
+                && ticket.detail.contains("bld-rel")
+                && ticket.detail.contains("rel-run-2")
+                && ticket.detail.contains("run-failed"),
+            "{}",
+            ticket.detail
+        );
+        let dup = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PipelineFailureTicketHandoff {
+                failure_id: "f-1".into(),
+                ticket_id: "t-ops-2".into(),
+                organization: "alpha".into(),
+            },
+        );
+        assert!(
+            matches!(&dup, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("t-ops-1") && message.contains("重复")),
+            "{dup:?}"
+        );
+
+        // ⑩ 工单可被既有 TicketTriage 接续（ops 角色；身份与成员关系按文件重载）
+        let mut actors = std::fs::read_to_string(&env.actors_path).unwrap();
+        actors.push_str("[[actor]]\nuid = 1008\nname = \"henry\"\nrole = \"ops_engineer\"\n");
+        std::fs::write(&env.actors_path, actors).unwrap();
+        let mut members = standard_members();
+        members.push(("alpha", "proj-a", "henry", "ops", 1, None));
+        write_memberships_file(&env.memberships_path, &members);
+        let triaged = env.svc.handle_uds(
+            scoped_caller(1008),
+            FactoryRequest::TicketTriage { id: "t-ops-1".into(), ops_owner: "henry".into() },
+        );
+        assert!(
+            matches!(&triaged, FactoryResponse::Ticket(t)
+                if matches!(t.status, TicketStatus::Triaged { .. })),
+            "{triaged:?}"
+        );
+
+        // ⑪ 重启（WAL 重放）一致：08.3 状态、工单、晋升与反查结果逐字节相等
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.releases, env.svc.releases, "重启后 08.3 状态一致（WAL 重放）");
+        assert_eq!(restarted.tickets, env.svc.tickets, "重启后工单一致");
+        assert_eq!(restarted.promotions, env.svc.promotions, "重启后晋升台账一致");
+        let r = restarted.handle_uds(
+            alice,
+            FactoryRequest::ReleaseTraceQuery {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                release_id: Some("rel-1".into()),
+                artifact_digest: None,
+            },
+        );
+        let FactoryResponse::ReleaseTrace(replayed) = r else { panic!("{r:?}") };
+        // 活体服务此刻（含故障登记后）再查一次，与重放结果逐字节比对
+        let live = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReleaseTraceQuery {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                release_id: Some("rel-1".into()),
+                artifact_digest: None,
+            },
+        );
+        let FactoryResponse::ReleaseTrace(live) = live else { panic!("{live:?}") };
+        assert_eq!(
+            serde_json::to_string(&replayed).unwrap(),
+            serde_json::to_string(&live).unwrap(),
+            "重放后反查结果逐字节相等"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 角色闸门、list_scope、跨空间/跨组织拒绝（Admin 不豁免）与显式失败路径。
+    #[test]
+    fn release_requests_enforce_roles_list_scope_and_cross_org() {
+        let mut env = governed_env("release-gov");
+        let alice = scoped_caller(1001);
+        let erin = scoped_caller(1005);
+        let gina = scoped_caller(1007);
+        let bob = scoped_caller(1002);
+        let root = UdsCaller::root(None);
+
+        // 范围内没有需求条目 → 显式拒绝（不静默返回空报告）
+        let none = env.svc.handle_uds(alice, coverage_query(vec![]));
+        assert!(
+            matches!(&none, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("没有需求条目")),
+            "{none:?}"
+        );
+        // 组织↔空间一致性：Admin 不豁免
+        for caller in [alice, root] {
+            let mismatch = env.svc.handle_uds(
+                caller,
+                FactoryRequest::RequirementCoverageQuery {
+                    organization: "beta".into(),
+                    space_id: "proj-a".into(),
+                    item_ids: vec![],
+                },
+            );
+            assert!(
+                matches!(&mismatch, FactoryResponse::Err { code, message }
+                    if *code == abi::EINVAL && message.contains("不一致")),
+                "{mismatch:?}"
+            );
+        }
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.reason.contains("不一致")));
+        // 角色闸门：终端用户无成员关系 → 成员拦截（EPERM）
+        let gina_q = env.svc.handle_uds(gina, coverage_query(vec![]));
+        assert!(
+            matches!(&gina_q, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{gina_q:?}"
+        );
+        // 跨组织成员拦截：bob 是 beta/proj-b 的 QA，不可见 alpha
+        let bob_q = env.svc.handle_uds(bob, coverage_query(vec![]));
+        assert!(
+            matches!(&bob_q, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_q:?}"
+        );
+        // 角色闸门：开发者无晋升权（AssetPromote）→ 规制拦截
+        let dev_promote = env.svc.handle_uds(erin, gated_promotion("pr-dev", "sha256:x", LibraryStage::Controlled));
+        assert!(
+            matches!(&dev_promote, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("规制拦截")),
+            "{dev_promote:?}"
+        );
+        // 闸门晋升的组织↔空间一致性：Admin 不豁免
+        let mismatch = env.svc.handle_uds(
+            root,
+            FactoryRequest::PromotionReportGatedCreate {
+                promotion_id: "pr-mismatch".into(),
+                organization: "beta".into(),
+                space_id: "proj-a".into(),
+                target_space_id: None,
+                artifact_digest: "sha256:x".into(),
+                to_stage: LibraryStage::Controlled,
+                object_type: "software".into(),
+            },
+        );
+        assert!(
+            matches!(&mismatch, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不一致")),
+            "{mismatch:?}"
+        );
+        // 角色闸门：终端用户无发布权（AssetPromote）→ 规制拦截
+        let user_release = env.svc.handle_uds(gina, release_reg("rel-x", "1.0.0", "sha256:x"));
+        assert!(
+            matches!(&user_release, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("规制拦截")),
+            "{user_release:?}"
+        );
+        // 发布登记：制品未入库 → 显式拒绝并落否认审计（审计目标 release:alpha:rel-x）
+        let missing = env.svc.handle_uds(alice, release_reg("rel-x", "1.0.0", "sha256:x"));
+        assert!(
+            matches!(&missing, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("未登记入库")),
+            "{missing:?}"
+        );
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.target == "release:alpha:rel-x"
+                && a.reason.starts_with(AUDIT_LABEL_RELEASE_RECORD)),
+            "发布登记拒绝须落否认审计"
+        );
+        // 流水线故障登记：构建不存在 → 点名构建
+        let none_build = env.svc.handle_uds(
+            erin,
+            failure_reg("f-x", "bld-none", "", PipelineFailureKind::InfrastructureGateBlocked),
+        );
+        assert!(
+            matches!(&none_build, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("bld-none")),
+            "{none_build:?}"
+        );
+        // 转交未登记故障 → ESRCH
+        let none_failure = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PipelineFailureTicketHandoff {
+                failure_id: "f-none".into(),
+                ticket_id: "t-x".into(),
+                organization: "alpha".into(),
+            },
+        );
+        assert!(
+            matches!(&none_failure, FactoryResponse::Err { code, .. } if *code == abi::ESRCH),
+            "{none_failure:?}"
+        );
+        // Admin 通过角色闸门到达处理器（显式 EINVAL，而非 EPERM）
+        let admin_q = env.svc.handle_uds(root, coverage_query(vec![]));
+        assert!(
+            matches!(&admin_q, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("没有需求条目")),
+            "{admin_q:?}"
+        );
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }
