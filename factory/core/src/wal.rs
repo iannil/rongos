@@ -3,6 +3,10 @@
 //! 容忍崩溃截断尾行，与 `gateway/src/ledger.rs` 保持一致的零外部 C 依赖高可靠纪律。
 
 use crate::assets::{AssetCatalog, AssetRecord};
+use crate::build::{
+    BuildContext, BuildStore, CaseInput, CodeChange, ContextSource, IsolatedBuildInput, LowCodePreview,
+    ProjectRecord, RegressionDirection, RunInput, StateAction,
+};
 use crate::budget::BudgetStore;
 use crate::change::ChangeStore;
 use crate::countersign::{CountersignLedger, CountersignRecord};
@@ -135,6 +139,9 @@ pub struct FactoryStateSnapshot {
     /// 构建/用例依赖与失效传播、设计评审与接口冻结、外部建模器回执；旧快照没有这个字段。
     #[serde(default)]
     pub designs: DesignStore,
+    /// 08.2 共享上下文、差异确认、隔离构建与测试执行；旧快照没有这个字段。
+    #[serde(default)]
+    pub builds: BuildStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -630,6 +637,148 @@ pub enum FactoryWalOp {
     /// 身份须已在 09.2 工具登记中登记、登记人独立于候选作者、回执 ID 唯一、登记时已
     /// 过期拒绝）
     DesignModelerReceiptRegister(ModelerReceipt),
+    /// 08.2 共享上下文登记（重放走 `BuildStore::register_context` 同一校验：关联工单/
+    /// 需求条目须在同空间存在、派发记录非空、上下文 ID 唯一）
+    BuildContextRegister(BuildContext),
+    /// 08.2 上下文派发记录（重放走 `BuildStore::dispatch_context`）
+    BuildContextDispatch {
+        organization: String,
+        context_id: String,
+        source: ContextSource,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 上下文版本推进（重放走 `BuildStore::advance_context`：携带版本须为当前版本、
+    /// 源提交须有实质变化；旧差异/确认/构建随之失效）
+    BuildContextAdvance {
+        organization: String,
+        context_id: String,
+        context_version: u64,
+        source_commit: String,
+        commit_digest: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 上下文暂停/恢复/回退（重放走 `BuildStore::apply_context_state`）
+    BuildContextState {
+        organization: String,
+        context_id: String,
+        action: StateAction,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 变更登记（重放走 `BuildStore::register_change`：需求引用同空间存在、候选引用
+    /// 同空间存在、上下文版本须为当前版本）
+    BuildChangeRegister(CodeChange),
+    /// 08.2 变更修订（重放走 `BuildStore::revise_change`：新提议提交、上下文版本须为当前
+    /// 版本；旧差异/确认/构建失效）
+    BuildChangeRevise {
+        organization: String,
+        change_id: String,
+        context_version: u64,
+        proposed_commit: String,
+        commit_digest: String,
+        patch_digest: String,
+        patch: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 变更暂停/恢复/回退（重放走 `BuildStore::apply_change_state`）
+    BuildChangeState {
+        organization: String,
+        change_id: String,
+        action: StateAction,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 差异登记（重放走 `BuildStore::register_diff`：钉住当前变更版本与上下文版本；
+    /// 同版本旧差异被取代）
+    BuildDiffRegister {
+        organization: String,
+        diff_id: String,
+        change_id: String,
+        context_version: u64,
+        files: Vec<String>,
+        summary: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 人工确认（重放走 `BuildStore::confirm_diff`：确认人 ≠ 变更作者、确认只对这一份
+    /// 差异有效、拒绝须带原因）
+    BuildConfirmationSubmit {
+        organization: String,
+        confirmation_id: String,
+        change_id: String,
+        diff_id: String,
+        context_version: u64,
+        accept: bool,
+        reason: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 合入（重放走 `BuildStore::record_merge`：仅有效接受确认与现行通过构建之后）
+    BuildMergeRecord {
+        organization: String,
+        merge_id: String,
+        change_id: String,
+        confirmation_id: String,
+        context_version: u64,
+        commit_id: String,
+        commit_digest: String,
+        artifact_digest: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 项目登记（重放走 `BuildStore::register_project`）
+    BuildProjectRegister(ProjectRecord),
+    /// 08.2 隔离构建创建（重放走 `BuildStore::create_build` 与 08.1 `register_dependent`：
+    /// 无有效确认不得建构建、接口须现行受控）
+    BuildIsolatedCreate(IsolatedBuildInput),
+    /// 08.2 隔离构建执行（重放走 `BuildStore::execute_build`）
+    BuildExecute {
+        organization: String,
+        build_id: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 构建通过/未通过闸门（重放走 `BuildStore::pass_build` / `fail_build`：四类报告
+    /// 齐备、08.1 依赖有效、性能回归阈值）
+    BuildGate {
+        organization: String,
+        build_id: String,
+        passed: bool,
+        reason: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 低码预览登记（重放走 `BuildStore::register_preview`：须引用已成功构建）
+    BuildPreviewRegister(LowCodePreview),
+    /// 08.2 测试运行与报告登记（重放走 `BuildStore::record_run`：报告不可覆盖、报告与
+    /// 构建绑定、失败用例须带原因）
+    BuildRunRecord(RunInput),
+    /// 08.2 性能基线登记（重放走 `BuildStore::register_baseline`：须指向同一项目先前通过
+    /// 的性能运行、同一（项目, 指标）只登记一次）
+    BuildPerfBaselineRegister {
+        organization: String,
+        baseline_id: String,
+        project_id: String,
+        run_id: String,
+        metric: String,
+        direction: RegressionDirection,
+        max_regression_bps: u32,
+        by: String,
+        at_ms: u64,
+    },
+    /// 08.2 用例登记（重放走 `BuildStore::register_case` 与 08.1 `register_dependent`）：
+    /// 需求条目/验收条目须同空间存在）
+    BuildCaseRegister(CaseInput),
+    /// 08.2 用例复核（重放走 `BuildStore::recheck_case`：改绑现行需求修订）
+    BuildCaseRecheck {
+        organization: String,
+        case_id: String,
+        by: String,
+        at_ms: u64,
+    },
 }
 
 impl FactoryStateSnapshot {
@@ -1245,6 +1394,183 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::DesignModelerReceiptRegister(record) => {
                 self.designs.register_receipt(&self.provenance, record.clone())?;
+            }
+            FactoryWalOp::BuildContextRegister(record) => {
+                self.builds.register_context(&self.requirements, &self.workflows, record.clone())?;
+            }
+            FactoryWalOp::BuildContextDispatch { organization, context_id, source, by, at_ms } => {
+                self.builds.dispatch_context(organization, context_id, *source, by, *at_ms)?;
+            }
+            FactoryWalOp::BuildContextAdvance {
+                organization,
+                context_id,
+                context_version,
+                source_commit,
+                commit_digest,
+                by,
+                at_ms,
+            } => {
+                self.builds.advance_context(
+                    organization,
+                    context_id,
+                    *context_version,
+                    source_commit,
+                    commit_digest,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::BuildContextState { organization, context_id, action, by, at_ms } => {
+                self.builds.apply_context_state(organization, context_id, action, by, *at_ms)?;
+            }
+            FactoryWalOp::BuildChangeRegister(record) => {
+                self.builds.register_change(&self.requirements, &self.designs, record.clone())?;
+            }
+            FactoryWalOp::BuildChangeRevise {
+                organization,
+                change_id,
+                context_version,
+                proposed_commit,
+                commit_digest,
+                patch_digest,
+                patch,
+                by,
+                at_ms,
+            } => {
+                self.builds.revise_change(
+                    organization,
+                    change_id,
+                    *context_version,
+                    proposed_commit,
+                    commit_digest,
+                    patch_digest,
+                    patch,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::BuildChangeState { organization, change_id, action, by, at_ms } => {
+                self.builds.apply_change_state(organization, change_id, action, by, *at_ms)?;
+            }
+            FactoryWalOp::BuildDiffRegister {
+                organization,
+                diff_id,
+                change_id,
+                context_version,
+                files,
+                summary,
+                by,
+                at_ms,
+            } => {
+                self.builds.register_diff(
+                    organization,
+                    diff_id,
+                    change_id,
+                    *context_version,
+                    files.clone(),
+                    summary,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::BuildConfirmationSubmit {
+                organization,
+                confirmation_id,
+                change_id,
+                diff_id,
+                context_version,
+                accept,
+                reason,
+                by,
+                at_ms,
+            } => {
+                self.builds.confirm_diff(
+                    organization,
+                    confirmation_id,
+                    change_id,
+                    diff_id,
+                    *context_version,
+                    *accept,
+                    reason,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::BuildMergeRecord {
+                organization,
+                merge_id,
+                change_id,
+                confirmation_id,
+                context_version,
+                commit_id,
+                commit_digest,
+                artifact_digest,
+                by,
+                at_ms,
+            } => {
+                self.builds.record_merge(
+                    organization,
+                    merge_id,
+                    change_id,
+                    confirmation_id,
+                    *context_version,
+                    commit_id,
+                    commit_digest,
+                    artifact_digest,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::BuildProjectRegister(record) => {
+                self.builds.register_project(record.clone())?;
+            }
+            FactoryWalOp::BuildIsolatedCreate(input) => {
+                self.builds.create_build(&mut self.designs, input.clone())?;
+            }
+            FactoryWalOp::BuildExecute { organization, build_id, by, at_ms } => {
+                self.builds.execute_build(organization, build_id, by, *at_ms)?;
+            }
+            FactoryWalOp::BuildGate { organization, build_id, passed, reason, by, at_ms } => {
+                if *passed {
+                    self.builds.pass_build(&self.designs, organization, build_id, by, *at_ms)?;
+                } else {
+                    self.builds.fail_build(organization, build_id, reason, by, *at_ms)?;
+                }
+            }
+            FactoryWalOp::BuildPreviewRegister(record) => {
+                self.builds.register_preview(record.clone())?;
+            }
+            FactoryWalOp::BuildRunRecord(input) => {
+                self.builds.record_run(input.clone())?;
+            }
+            FactoryWalOp::BuildPerfBaselineRegister {
+                organization,
+                baseline_id,
+                project_id,
+                run_id,
+                metric,
+                direction,
+                max_regression_bps,
+                by,
+                at_ms,
+            } => {
+                self.builds.register_baseline(
+                    organization,
+                    baseline_id,
+                    project_id,
+                    run_id,
+                    metric,
+                    *direction,
+                    *max_regression_bps,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::BuildCaseRegister(input) => {
+                self.builds.register_case(&mut self.designs, &self.requirements, input.clone())?;
+            }
+            FactoryWalOp::BuildCaseRecheck { organization, case_id, by, at_ms } => {
+                self.builds.recheck_case(&self.requirements, organization, case_id, by, *at_ms)?;
             }
         }
         Ok(())

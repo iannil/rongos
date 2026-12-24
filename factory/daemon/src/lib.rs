@@ -23,6 +23,19 @@ use factory_core::design::{
     AUDIT_LABEL_DESIGN_MISSING_REPORT, AUDIT_LABEL_DESIGN_PROTOTYPE, AUDIT_LABEL_DESIGN_REBUILT,
     AUDIT_LABEL_DESIGN_RECEIPT, AUDIT_LABEL_DESIGN_REVIEW, AUDIT_LABEL_DESIGN_TRACE,
 };
+use factory_core::build::{
+    AcceptanceReport, BuildContext, BuildGateReport, BuildStore, CaseInput, CaseResult,
+    ChangeConfirmation, ChangeDiff, CodeChange, ContextSource, CoverageReport,
+    FailureLocalization, FixVerification, IsolatedBuild, IsolatedBuildInput, LifecycleStatus,
+    LowCodePreview, MergeRecord, PerfBaseline, PerfMetric, ProjectRecord, RegressionDirection,
+    RunInput, RunKind, RunOutcome, StateAction, TestRun, WorkRef, AUDIT_LABEL_BUILD_BASELINE,
+    AUDIT_LABEL_BUILD_CASE, AUDIT_LABEL_BUILD_CHANGE, AUDIT_LABEL_BUILD_CONFIRMATION,
+    AUDIT_LABEL_BUILD_CONTEXT, AUDIT_LABEL_BUILD_COVERAGE, AUDIT_LABEL_BUILD_DIFF,
+    AUDIT_LABEL_BUILD_FAILURE, AUDIT_LABEL_BUILD_GATE, AUDIT_LABEL_BUILD_ISOLATED,
+    AUDIT_LABEL_BUILD_MERGE, AUDIT_LABEL_BUILD_MISSING_REPORT, AUDIT_LABEL_BUILD_PREVIEW,
+    AUDIT_LABEL_BUILD_PROJECT, AUDIT_LABEL_BUILD_RUN, AUDIT_LABEL_BUILD_STATE,
+    AUDIT_LABEL_BUILD_TRACE,
+};
 use factory_core::governance::{
     authorize, Action, ActorRole, GovernanceAudit, AUDIT_LABEL_INDEPENDENT_QA,
     AUDIT_LABEL_REVOKED, AUDIT_LABEL_SELF_OR_FOREIGN,
@@ -1134,6 +1147,253 @@ pub enum FactoryRequest {
         organization: String,
         candidate_id: String,
     },
+    // —— 08.2 共享上下文、差异确认、隔离构建与测试执行 ——
+    /// 共享上下文登记（关联工单/需求条目须同空间存在；派发人 = 认证调用方）
+    BuildContextRegister {
+        organization: String,
+        space_id: String,
+        context_id: String,
+        work: WorkRef,
+        source_commit: String,
+        commit_digest: String,
+        source: ContextSource,
+    },
+    /// 上下文派发记录（IDE 与 CLI 两个来源面；不改上下文版本）
+    BuildContextDispatch {
+        organization: String,
+        context_id: String,
+        source: ContextSource,
+    },
+    /// 上下文查询
+    BuildContextQuery {
+        organization: String,
+        context_id: String,
+    },
+    /// 上下文版本推进（源提交变化 = 实质变化，版本 +1；旧差异/确认/构建失效）
+    BuildContextAdvance {
+        organization: String,
+        context_id: String,
+        context_version: u64,
+        source_commit: String,
+        commit_digest: String,
+    },
+    /// 上下文暂停
+    BuildContextPause {
+        organization: String,
+        context_id: String,
+        reason: String,
+    },
+    /// 上下文恢复
+    BuildContextResume {
+        organization: String,
+        context_id: String,
+        reason: String,
+    },
+    /// 上下文回退到先前版本（记录原因与目标版本；历史全留存）
+    BuildContextRollback {
+        organization: String,
+        context_id: String,
+        target_version: u64,
+        reason: String,
+    },
+    /// 变更登记（从需求建变更；需求引用同空间存在、上下文版本须为当前版本）
+    BuildChangeRegister {
+        organization: String,
+        space_id: String,
+        change_id: String,
+        context_id: String,
+        context_version: u64,
+        requirement_items: Vec<String>,
+        #[serde(default)]
+        candidate_id: Option<String>,
+        baseline_commit: String,
+        proposed_commit: String,
+        commit_digest: String,
+        patch_digest: String,
+        patch: String,
+    },
+    /// 变更修订（新提议提交，版本 +1；修订必须重新构建，旧构建/报告失效）
+    BuildChangeRevise {
+        organization: String,
+        change_id: String,
+        context_version: u64,
+        proposed_commit: String,
+        commit_digest: String,
+        patch_digest: String,
+        patch: String,
+    },
+    /// 变更暂停
+    BuildChangePause {
+        organization: String,
+        change_id: String,
+        reason: String,
+    },
+    /// 变更恢复
+    BuildChangeResume {
+        organization: String,
+        change_id: String,
+        reason: String,
+    },
+    /// 变更回退到先前版本（记录原因与目标版本；历史全留存）
+    BuildChangeRollback {
+        organization: String,
+        change_id: String,
+        target_version: u64,
+        reason: String,
+    },
+    /// 差异生成（变化文件清单 + 差异摘要；钉住上下文版本与变更版本）
+    BuildDiffRegister {
+        organization: String,
+        diff_id: String,
+        change_id: String,
+        context_version: u64,
+        files: Vec<String>,
+        summary: String,
+    },
+    /// 人工确认/拒绝（确认人须 ≠ 变更作者；只对这一份差异有效）
+    BuildConfirmationSubmit {
+        organization: String,
+        confirmation_id: String,
+        change_id: String,
+        diff_id: String,
+        context_version: u64,
+        accept: bool,
+        reason: String,
+    },
+    /// 合入（仅有效接受确认与现行通过构建之后）
+    BuildMergeRecord {
+        organization: String,
+        merge_id: String,
+        change_id: String,
+        confirmation_id: String,
+        context_version: u64,
+        commit_id: String,
+        commit_digest: String,
+        artifact_digest: String,
+    },
+    /// 项目登记
+    BuildProjectRegister {
+        organization: String,
+        space_id: String,
+        project_id: String,
+        owner: String,
+        name: String,
+        binding: String,
+    },
+    /// 隔离构建创建（只从已确认差异；登记为 08.1 设计依赖）
+    BuildIsolatedCreate {
+        organization: String,
+        build_id: String,
+        project_id: String,
+        change_id: String,
+        diff_id: String,
+        confirmation_id: String,
+        context_version: u64,
+        isolation_id: String,
+        isolation_digest: String,
+        commit_id: String,
+        artifact_digest: String,
+        interfaces: Vec<InterfaceRef>,
+    },
+    /// 隔离构建执行（已创建 → 已执行）
+    BuildExecute {
+        organization: String,
+        build_id: String,
+    },
+    /// 构建通过闸门（四类报告齐备、08.1 依赖有效、性能回归阈值）
+    BuildPass {
+        organization: String,
+        build_id: String,
+    },
+    /// 构建显式未通过
+    BuildFail {
+        organization: String,
+        build_id: String,
+        reason: String,
+    },
+    /// 低码预览登记（须引用已成功构建）
+    BuildPreviewRegister {
+        organization: String,
+        space_id: String,
+        preview_id: String,
+        project_id: String,
+        build_id: String,
+        artifact_digest: String,
+        surface: String,
+    },
+    /// 测试运行与报告登记（报告不可覆盖；报告与构建绑定）
+    BuildRunRecord {
+        organization: String,
+        run_id: String,
+        build_id: String,
+        kind: RunKind,
+        outcome: RunOutcome,
+        report_id: String,
+        report_digest: String,
+        report_summary: String,
+        case_results: Vec<CaseResult>,
+        metrics: Vec<PerfMetric>,
+    },
+    /// 性能基线登记（须指向同一项目先前通过的性能运行；阈值登记时给出）
+    BuildPerfBaselineRegister {
+        organization: String,
+        baseline_id: String,
+        project_id: String,
+        run_id: String,
+        metric: String,
+        direction: RegressionDirection,
+        max_regression_bps: u32,
+    },
+    /// 用例登记（关联需求条目/验收条目；登记为 08.1 用例依赖）
+    BuildCaseRegister {
+        organization: String,
+        space_id: String,
+        case_id: String,
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        candidate_id: Option<String>,
+        requirement_item_id: String,
+        #[serde(default)]
+        acceptance: Option<String>,
+        expected: String,
+        steps: String,
+        interfaces: Vec<InterfaceRef>,
+    },
+    /// 用例复核（需求条目修订后改绑现行修订）
+    BuildCaseRecheck {
+        organization: String,
+        case_id: String,
+    },
+    /// 覆盖率报告查询（未覆盖条目与需复核用例逐项列出）
+    BuildCoverageQuery {
+        organization: String,
+        build_id: String,
+        required_items: Vec<String>,
+    },
+    /// 失败定位查询（未通过运行逐条定位到变更与用例）
+    BuildFailureQuery {
+        organization: String,
+        build_id: String,
+    },
+    /// 修复回归校验（原失败用例全部转绿且无新增失败 → `rebuilt`）
+    BuildFixVerify {
+        organization: String,
+        change_id: String,
+        prior_build_id: String,
+        new_build_id: String,
+    },
+    /// 验收聚合查询（正向：需求 → 候选 → 变更 → 构建 → 报告 → 验收结论）
+    BuildAcceptanceQuery {
+        organization: String,
+        requirement_item_id: String,
+    },
+    /// 验收聚合查询（反向：变更/构建/用例 → 需求条目）
+    BuildAcceptanceReverse {
+        organization: String,
+        stage: String,
+        object_id: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -1649,6 +1909,103 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::MetricsRead,
             format!("design-contradictions:{organization}:{candidate_id}"),
         )),
+        // —— 08.2 共享上下文、差异确认、隔离构建与测试执行（穷举，无兜底臂） ——
+        FactoryRequest::BuildContextRegister { organization, context_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("build-context:{organization}:{context_id}"),
+        )),
+        FactoryRequest::BuildContextDispatch { organization, context_id, .. }
+        | FactoryRequest::BuildContextAdvance { organization, context_id, .. }
+        | FactoryRequest::BuildContextPause { organization, context_id, .. }
+        | FactoryRequest::BuildContextResume { organization, context_id, .. }
+        | FactoryRequest::BuildContextRollback { organization, context_id, .. } => Some((
+            Action::WorkflowAdvance,
+            format!("build-context:{organization}:{context_id}"),
+        )),
+        FactoryRequest::BuildContextQuery { organization, context_id } => Some((
+            Action::MetricsRead,
+            format!("build-context:{organization}:{context_id}"),
+        )),
+        FactoryRequest::BuildChangeRegister { organization, change_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("build-change:{organization}:{change_id}"),
+        )),
+        FactoryRequest::BuildChangeRevise { organization, change_id, .. }
+        | FactoryRequest::BuildChangePause { organization, change_id, .. }
+        | FactoryRequest::BuildChangeResume { organization, change_id, .. }
+        | FactoryRequest::BuildChangeRollback { organization, change_id, .. } => Some((
+            Action::WorkflowAdvance,
+            format!("build-change:{organization}:{change_id}"),
+        )),
+        FactoryRequest::BuildDiffRegister { organization, diff_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("build-diff:{organization}:{diff_id}"),
+        )),
+        FactoryRequest::BuildConfirmationSubmit { organization, confirmation_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("build-confirmation:{organization}:{confirmation_id}"),
+        )),
+        FactoryRequest::BuildMergeRecord { organization, merge_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("build-merge:{organization}:{merge_id}"),
+        )),
+        FactoryRequest::BuildProjectRegister { organization, project_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("build-project:{organization}:{project_id}"),
+        )),
+        FactoryRequest::BuildIsolatedCreate { organization, build_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("isolated-build:{organization}:{build_id}"),
+        )),
+        FactoryRequest::BuildExecute { organization, build_id } => Some((
+            Action::WorkflowAdvance,
+            format!("isolated-build:{organization}:{build_id}"),
+        )),
+        FactoryRequest::BuildPass { organization, build_id }
+        | FactoryRequest::BuildFail { organization, build_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("isolated-build:{organization}:{build_id}"),
+        )),
+        FactoryRequest::BuildPreviewRegister { organization, preview_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("build-preview:{organization}:{preview_id}"),
+        )),
+        FactoryRequest::BuildRunRecord { organization, run_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("test-run:{organization}:{run_id}"),
+        )),
+        FactoryRequest::BuildPerfBaselineRegister { organization, baseline_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("performance-baseline:{organization}:{baseline_id}"),
+        )),
+        FactoryRequest::BuildCaseRegister { organization, case_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("test-case:{organization}:{case_id}"),
+        )),
+        FactoryRequest::BuildCaseRecheck { organization, case_id } => Some((
+            Action::WorkflowAdvance,
+            format!("test-case:{organization}:{case_id}"),
+        )),
+        FactoryRequest::BuildCoverageQuery { organization, build_id, .. } => Some((
+            Action::MetricsRead,
+            format!("build-coverage:{organization}:{build_id}"),
+        )),
+        FactoryRequest::BuildFailureQuery { organization, build_id } => Some((
+            Action::MetricsRead,
+            format!("build-failure:{organization}:{build_id}"),
+        )),
+        FactoryRequest::BuildFixVerify { organization, change_id, .. } => Some((
+            Action::MetricsRead,
+            format!("build-fix:{organization}:{change_id}"),
+        )),
+        FactoryRequest::BuildAcceptanceQuery { organization, requirement_item_id } => Some((
+            Action::MetricsRead,
+            format!("build-trace:{organization}:{requirement_item_id}"),
+        )),
+        FactoryRequest::BuildAcceptanceReverse { organization, stage, object_id } => Some((
+            Action::MetricsRead,
+            format!("build-trace:{organization}:{stage}:{object_id}"),
+        )),
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -1859,6 +2216,23 @@ pub enum FactoryResponse {
     DesignTrace(TraceReport),
     DesignInvalidations(Vec<InvalidatedObject>),
     DesignContradictions(Vec<InterfaceContradiction>),
+    // —— 08.2 共享上下文、差异确认、隔离构建与测试执行回执 ——
+    BuildContext(BuildContext),
+    BuildChange(CodeChange),
+    BuildDiff(ChangeDiff),
+    BuildConfirmation(ChangeConfirmation),
+    BuildMerge(MergeRecord),
+    BuildProject(ProjectRecord),
+    BuildIsolated(IsolatedBuild),
+    BuildGate(BuildGateReport),
+    BuildPreview(LowCodePreview),
+    BuildRun(TestRun),
+    BuildBaseline(PerfBaseline),
+    BuildCase(factory_core::build::TestCaseRecord),
+    BuildCoverage(CoverageReport),
+    BuildFailures(Vec<FailureLocalization>),
+    BuildFix(FixVerification),
+    BuildAcceptance(AcceptanceReport),
 }
 
 /// 07.1 模板实例节点驱动动作（完成/重试/审批/超时巡检/观测触发/变更重开）
@@ -1942,6 +2316,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub promotions: PromotionStore,
     /// 08.1 设计工作台：候选、4A 元素与联动、接口版本与矛盾、依赖与失效、评审/冻结、建模器回执
     pub designs: DesignStore,
+    /// 08.2 共享上下文、差异确认、隔离构建与测试执行（WAL/快照侧）
+    pub builds: BuildStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -2191,6 +2567,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             provenance: recovered.provenance,
             promotions: recovered.promotions,
             designs: recovered.designs,
+            builds: recovered.builds,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -2608,6 +2985,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             provenance: self.provenance.clone(),
             promotions: self.promotions.clone(),
             designs: self.designs.clone(),
+            builds: self.builds.clone(),
         }
     }
 
@@ -3601,6 +3979,130 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         .map(|p| p.space_id.clone()),
                     "case" => self
                         .designs
+                        .cases
+                        .get(object_id.as_str())
+                        .filter(|c| c.organization.as_str() == organization.as_str())
+                        .map(|c| c.space_id.clone()),
+                    _ => None,
+                };
+                match space {
+                    Some(space) => self
+                        .scope_check_space(actor, &space, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => self.scope_check_organization_spaces(actor, organization, now),
+                }
+            }
+            // —— 08.2 共享上下文、差异确认、隔离构建与测试执行：显式点名空间的写入 ——
+            FactoryRequest::BuildContextRegister { space_id, .. }
+            | FactoryRequest::BuildChangeRegister { space_id, .. }
+            | FactoryRequest::BuildProjectRegister { space_id, .. }
+            | FactoryRequest::BuildPreviewRegister { space_id, .. }
+            | FactoryRequest::BuildCaseRegister { space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("space:{space_id}"))),
+            // 上下文引用的读写：先反查上下文所在空间
+            FactoryRequest::BuildContextDispatch { organization, context_id, .. }
+            | FactoryRequest::BuildContextQuery { organization, context_id }
+            | FactoryRequest::BuildContextAdvance { organization, context_id, .. }
+            | FactoryRequest::BuildContextPause { organization, context_id, .. }
+            | FactoryRequest::BuildContextResume { organization, context_id, .. }
+            | FactoryRequest::BuildContextRollback { organization, context_id, .. } => {
+                let target = format!("build-context:{organization}:{context_id}");
+                match self.builds.contexts.get(context_id.as_str()) {
+                    Some(context) => self
+                        .scope_check_space(actor, &context.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => self.scope_check_organization_spaces(actor, organization, now),
+                }
+            }
+            // 变更引用的读写：先反查变更所在空间
+            FactoryRequest::BuildChangeRevise { organization, change_id, .. }
+            | FactoryRequest::BuildChangePause { organization, change_id, .. }
+            | FactoryRequest::BuildChangeResume { organization, change_id, .. }
+            | FactoryRequest::BuildChangeRollback { organization, change_id, .. }
+            | FactoryRequest::BuildDiffRegister { organization, change_id, .. }
+            | FactoryRequest::BuildConfirmationSubmit { organization, change_id, .. }
+            | FactoryRequest::BuildMergeRecord { organization, change_id, .. } => {
+                let target = format!("build-change:{organization}:{change_id}");
+                match self.builds.changes.get(change_id.as_str()) {
+                    Some(change) => self
+                        .scope_check_space(actor, &change.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => self.scope_check_organization_spaces(actor, organization, now),
+                }
+            }
+            // 构建引用的读写：先反查构建所在空间
+            FactoryRequest::BuildExecute { organization, build_id }
+            | FactoryRequest::BuildPass { organization, build_id }
+            | FactoryRequest::BuildFail { organization, build_id, .. }
+            | FactoryRequest::BuildRunRecord { organization, build_id, .. }
+            | FactoryRequest::BuildCoverageQuery { organization, build_id, .. }
+            | FactoryRequest::BuildFailureQuery { organization, build_id } => {
+                let target = format!("isolated-build:{organization}:{build_id}");
+                match self.builds.builds.get(build_id.as_str()) {
+                    Some(build) => self
+                        .scope_check_space(actor, &build.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => self.scope_check_organization_spaces(actor, organization, now),
+                }
+            }
+            // 项目/用例/基线/修复校验引用的读写：先反查对象所在空间
+            FactoryRequest::BuildIsolatedCreate { organization, project_id, .. } => {
+                let target = format!("isolated-build:{organization}:{project_id}");
+                match self.builds.projects.get(project_id.as_str()) {
+                    Some(project) => self
+                        .scope_check_space(actor, &project.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => self.scope_check_organization_spaces(actor, organization, now),
+                }
+            }
+            FactoryRequest::BuildPerfBaselineRegister { organization, run_id, .. } => {
+                let target = format!("performance-baseline:{organization}:{run_id}");
+                match self.builds.runs.get(run_id.as_str()) {
+                    Some(run) => self
+                        .scope_check_space(actor, &run.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => self.scope_check_organization_spaces(actor, organization, now),
+                }
+            }
+            FactoryRequest::BuildCaseRecheck { organization, case_id } => {
+                let target = format!("test-case:{organization}:{case_id}");
+                match self.builds.cases.get(case_id.as_str()) {
+                    Some(case) => self
+                        .scope_check_space(actor, &case.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => self.scope_check_organization_spaces(actor, organization, now),
+                }
+            }
+            FactoryRequest::BuildFixVerify { organization, .. }
+            | FactoryRequest::BuildAcceptanceQuery { organization, .. } => {
+                self.scope_check_organization_spaces(actor, organization, now)
+            }
+            FactoryRequest::BuildAcceptanceReverse { organization, stage, object_id } => {
+                let target = format!("build-trace:{organization}:{stage}:{object_id}");
+                let space = match stage.as_str() {
+                    "change" => self
+                        .builds
+                        .changes
+                        .get(object_id.as_str())
+                        .filter(|c| c.organization.as_str() == organization.as_str())
+                        .map(|c| c.space_id.clone()),
+                    "build" => self
+                        .builds
+                        .builds
+                        .get(object_id.as_str())
+                        .filter(|b| b.organization.as_str() == organization.as_str())
+                        .map(|b| b.space_id.clone()),
+                    "case" => self
+                        .builds
                         .cases
                         .get(object_id.as_str())
                         .filter(|c| c.organization.as_str() == organization.as_str())
@@ -5581,6 +6083,359 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::DesignContradictionList { organization, candidate_id } => {
                 self.design_contradiction_list(&organization, &candidate_id, actor, role)
             }
+            // —— 08.2 共享上下文、差异确认、隔离构建与测试执行 ——
+            FactoryRequest::BuildContextRegister {
+                organization,
+                space_id,
+                context_id,
+                work,
+                source_commit,
+                commit_digest,
+                source,
+            } => self.build_context_register(
+                &organization,
+                &space_id,
+                &context_id,
+                work,
+                &source_commit,
+                &commit_digest,
+                source,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildContextDispatch { organization, context_id, source } => {
+                self.build_context_dispatch(&organization, &context_id, source, actor, role)
+            }
+            FactoryRequest::BuildContextQuery { organization, context_id } => {
+                self.build_context_query(&organization, &context_id, actor, role)
+            }
+            FactoryRequest::BuildContextAdvance {
+                organization,
+                context_id,
+                context_version,
+                source_commit,
+                commit_digest,
+            } => self.build_context_advance(
+                &organization,
+                &context_id,
+                context_version,
+                &source_commit,
+                &commit_digest,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildContextPause { organization, context_id, reason } => self
+                .build_context_state(
+                    &organization,
+                    &context_id,
+                    StateAction::Pause { reason },
+                    actor,
+                    role,
+                ),
+            FactoryRequest::BuildContextResume { organization, context_id, reason } => self
+                .build_context_state(
+                    &organization,
+                    &context_id,
+                    StateAction::Resume { reason },
+                    actor,
+                    role,
+                ),
+            FactoryRequest::BuildContextRollback { organization, context_id, target_version, reason } => {
+                self.build_context_state(
+                    &organization,
+                    &context_id,
+                    StateAction::Rollback { target_version, reason },
+                    actor,
+                    role,
+                )
+            }
+            FactoryRequest::BuildChangeRegister {
+                organization,
+                space_id,
+                change_id,
+                context_id,
+                context_version,
+                requirement_items,
+                candidate_id,
+                baseline_commit,
+                proposed_commit,
+                commit_digest,
+                patch_digest,
+                patch,
+            } => self.build_change_register(
+                &organization,
+                &space_id,
+                &change_id,
+                &context_id,
+                context_version,
+                requirement_items,
+                candidate_id,
+                &baseline_commit,
+                &proposed_commit,
+                &commit_digest,
+                &patch_digest,
+                &patch,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildChangeRevise {
+                organization,
+                change_id,
+                context_version,
+                proposed_commit,
+                commit_digest,
+                patch_digest,
+                patch,
+            } => self.build_change_revise(
+                &organization,
+                &change_id,
+                context_version,
+                &proposed_commit,
+                &commit_digest,
+                &patch_digest,
+                &patch,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildChangePause { organization, change_id, reason } => {
+                self.build_change_state(&organization, &change_id, StateAction::Pause { reason }, actor, role)
+            }
+            FactoryRequest::BuildChangeResume { organization, change_id, reason } => {
+                self.build_change_state(&organization, &change_id, StateAction::Resume { reason }, actor, role)
+            }
+            FactoryRequest::BuildChangeRollback { organization, change_id, target_version, reason } => self
+                .build_change_state(
+                    &organization,
+                    &change_id,
+                    StateAction::Rollback { target_version, reason },
+                    actor,
+                    role,
+                ),
+            FactoryRequest::BuildDiffRegister {
+                organization,
+                diff_id,
+                change_id,
+                context_version,
+                files,
+                summary,
+            } => self.build_diff_register(
+                &organization,
+                &diff_id,
+                &change_id,
+                context_version,
+                files,
+                &summary,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildConfirmationSubmit {
+                organization,
+                confirmation_id,
+                change_id,
+                diff_id,
+                context_version,
+                accept,
+                reason,
+            } => self.build_confirmation_submit(
+                &organization,
+                &confirmation_id,
+                &change_id,
+                &diff_id,
+                context_version,
+                accept,
+                &reason,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildMergeRecord {
+                organization,
+                merge_id,
+                change_id,
+                confirmation_id,
+                context_version,
+                commit_id,
+                commit_digest,
+                artifact_digest,
+            } => self.build_merge_record(
+                &organization,
+                &merge_id,
+                &change_id,
+                &confirmation_id,
+                context_version,
+                &commit_id,
+                &commit_digest,
+                &artifact_digest,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildProjectRegister {
+                organization,
+                space_id,
+                project_id,
+                owner,
+                name,
+                binding,
+            } => self.build_project_register(
+                &organization,
+                &space_id,
+                &project_id,
+                &owner,
+                &name,
+                &binding,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildIsolatedCreate {
+                organization,
+                build_id,
+                project_id,
+                change_id,
+                diff_id,
+                confirmation_id,
+                context_version,
+                isolation_id,
+                isolation_digest,
+                commit_id,
+                artifact_digest,
+                interfaces,
+            } => self.build_isolated_create(
+                &organization,
+                &build_id,
+                &project_id,
+                &change_id,
+                &diff_id,
+                &confirmation_id,
+                context_version,
+                &isolation_id,
+                &isolation_digest,
+                &commit_id,
+                &artifact_digest,
+                interfaces,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildExecute { organization, build_id } => {
+                self.build_execute(&organization, &build_id, actor, role)
+            }
+            FactoryRequest::BuildPass { organization, build_id } => {
+                self.build_pass(&organization, &build_id, actor, role)
+            }
+            FactoryRequest::BuildFail { organization, build_id, reason } => {
+                self.build_fail(&organization, &build_id, &reason, actor, role)
+            }
+            FactoryRequest::BuildPreviewRegister {
+                organization,
+                space_id,
+                preview_id,
+                project_id,
+                build_id,
+                artifact_digest,
+                surface,
+            } => self.build_preview_register(
+                &organization,
+                &space_id,
+                &preview_id,
+                &project_id,
+                &build_id,
+                &artifact_digest,
+                &surface,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildRunRecord {
+                organization,
+                run_id,
+                build_id,
+                kind,
+                outcome,
+                report_id,
+                report_digest,
+                report_summary,
+                case_results,
+                metrics,
+            } => self.build_run_record(
+                &organization,
+                &run_id,
+                &build_id,
+                kind,
+                outcome,
+                &report_id,
+                &report_digest,
+                &report_summary,
+                case_results,
+                metrics,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildPerfBaselineRegister {
+                organization,
+                baseline_id,
+                project_id,
+                run_id,
+                metric,
+                direction,
+                max_regression_bps,
+            } => self.build_perf_baseline_register(
+                &organization,
+                &baseline_id,
+                &project_id,
+                &run_id,
+                &metric,
+                direction,
+                max_regression_bps,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildCaseRegister {
+                organization,
+                space_id,
+                case_id,
+                project_id,
+                candidate_id,
+                requirement_item_id,
+                acceptance,
+                expected,
+                steps,
+                interfaces,
+            } => self.build_case_register(
+                &organization,
+                &space_id,
+                &case_id,
+                project_id,
+                candidate_id,
+                &requirement_item_id,
+                acceptance,
+                &expected,
+                &steps,
+                interfaces,
+                actor,
+                role,
+            ),
+            FactoryRequest::BuildCaseRecheck { organization, case_id } => {
+                self.build_case_recheck(&organization, &case_id, actor, role)
+            }
+            FactoryRequest::BuildCoverageQuery { organization, build_id, required_items } => {
+                self.build_coverage_query(&organization, &build_id, required_items, actor, role)
+            }
+            FactoryRequest::BuildFailureQuery { organization, build_id } => {
+                self.build_failure_query(&organization, &build_id, actor, role)
+            }
+            FactoryRequest::BuildFixVerify { organization, change_id, prior_build_id, new_build_id } => {
+                self.build_fix_verify(
+                    &organization,
+                    &change_id,
+                    &prior_build_id,
+                    &new_build_id,
+                    actor,
+                    role,
+                )
+            }
+            FactoryRequest::BuildAcceptanceQuery { organization, requirement_item_id } => {
+                self.build_acceptance_query(&organization, &requirement_item_id, actor, role)
+            }
+            FactoryRequest::BuildAcceptanceReverse { organization, stage, object_id } => {
+                self.build_acceptance_reverse(&organization, &stage, &object_id, actor, role)
+            }
         }
     }
 
@@ -7092,6 +7947,1727 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return self.reject_with_audit(actor, role, action, target, reason);
         }
         FactoryResponse::DesignContradictions(self.designs.contradictions(candidate_id))
+    }
+
+    // —— 08.2 共享上下文、差异确认、隔离构建与测试执行：WAL-first 写路径与查询处理器 ——
+
+    /// 08.2 写路径统一提交：先在快照副本上 `apply`（落盘前校验，失败只拒本次请求并落否认
+    /// 审计、不落盘）→ `wal_append`（失败停机，EIO）。core 以归档标签前缀给出的拒绝原因
+    /// （`missing-report:` / `interface-invalidated:`）原样保留；其余原因加写路径标签与
+    /// 对象标识。
+    #[allow(clippy::too_many_arguments)]
+    fn build_commit(
+        &mut self,
+        op: &FactoryWalOp,
+        action: Action,
+        target: String,
+        label: &str,
+        marker: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> Result<(), FactoryResponse> {
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(op) {
+            let reason = if msg.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
+                || msg.starts_with(AUDIT_LABEL_DESIGN_INVALIDATED)
+            {
+                format!("{msg}（{marker}：未落盘）")
+            } else {
+                format!("{label}: {marker} 未通过校验，未落盘: {msg}")
+            };
+            return Err(self.reject_with_audit(actor, role, action, target, reason));
+        }
+        if let Err(msg) = self.wal_append(snap, op) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: msg });
+        }
+        Ok(())
+    }
+
+    /// 08.2 落盘后内存写入失败：显式 EINVAL 点名内部不一致（状态已持久化，不回滚）
+    fn build_in_memory_failed(&self, msg: String) -> FactoryResponse {
+        FactoryResponse::Err {
+            code: abi::EINVAL,
+            message: format!("构建工作台落盘后内存写入失败（内部不一致）: {msg}"),
+        }
+    }
+
+    /// 08.2 共享上下文登记：关联工单/需求条目须在同空间存在；派发人 = 认证调用方。
+    #[allow(clippy::too_many_arguments)]
+    fn build_context_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        context_id: &str,
+        work: WorkRef,
+        source_commit: &str,
+        commit_digest: &str,
+        source: ContextSource,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("build-context:{organization}:{context_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record = BuildContext {
+            context_id: context_id.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            work: work.clone(),
+            source_commit: source_commit.to_string(),
+            commit_digest: commit_digest.to_string(),
+            version: 1,
+            status: LifecycleStatus::Active,
+            dispatches: vec![factory_core::build::ContextDispatch {
+                by: actor.to_string(),
+                source,
+                at_ms: at,
+            }],
+            history: Vec::new(),
+            events: Vec::new(),
+            created_by: actor.to_string(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::BuildContextRegister(record.clone());
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_CONTEXT,
+            "上下文登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.builds.register_context(&self.requirements, &self.workflows, record.clone()) {
+            return self.build_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_CONTEXT}: 上下文 {context_id} 登记（组织 {organization} 空间 {space_id}，关联 {}，源提交 {source_commit}，版本 1，来源面 {}，派发人 {actor}）",
+                work.key(),
+                source.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildContext(record)
+    }
+
+    /// 08.2 上下文派发记录（IDE 与 CLI 是同一上下文存储的两个来源面；不改上下文版本）。
+    fn build_context_dispatch(
+        &mut self,
+        organization: &str,
+        context_id: &str,
+        source: ContextSource,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("build-context:{organization}:{context_id}");
+        let Some(space_id) = self.builds.contexts.get(context_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_CONTEXT}: 上下文不存在: {context_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildContextDispatch {
+            organization: organization.to_string(),
+            context_id: context_id.to_string(),
+            source,
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_CONTEXT,
+            "上下文派发",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.builds.dispatch_context(organization, context_id, source, actor, at) {
+            Ok(c) => c,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_CONTEXT}: 上下文 {context_id} 派发（来源面 {}，派发人 {actor}，版本 {}；派发不改上下文版本）",
+                source.as_label(),
+                updated.version
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildContext(updated)
+    }
+
+    /// 08.2 上下文查询（结果按调用方 `list_scope` 可见空间过滤）。
+    fn build_context_query(
+        &mut self,
+        organization: &str,
+        context_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("build-context:{organization}:{context_id}");
+        let Some(context) = self.builds.contexts.get(context_id).cloned() else {
+            let reason = format!("{AUDIT_LABEL_BUILD_CONTEXT}: 上下文不存在: {context_id}");
+            return self.reject_with_audit(actor, role, action, target, reason);
+        };
+        if context.organization != organization {
+            let reason = format!(
+                "{AUDIT_LABEL_BUILD_CONTEXT}: 上下文 {context_id} 不属于组织 {organization}（实际 {}）",
+                context.organization
+            );
+            return self.reject_with_audit(actor, role, action, target, reason);
+        }
+        match self.list_scope(actor, role) {
+            Ok(None) => FactoryResponse::BuildContext(context),
+            Ok(Some(visible)) => {
+                if visible.contains(&context.space_id) {
+                    FactoryResponse::BuildContext(context)
+                } else {
+                    FactoryResponse::Err {
+                        code: abi::EPERM,
+                        message: format!(
+                            "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {}（上下文 {context_id} 不在可见域内）",
+                            context.space_id
+                        ),
+                    }
+                }
+            }
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
+    }
+
+    /// 08.2 上下文版本推进（源提交变化 = 实质变化；携带版本须等于当前版本）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_context_advance(
+        &mut self,
+        organization: &str,
+        context_id: &str,
+        context_version: u64,
+        source_commit: &str,
+        commit_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("build-context:{organization}:{context_id}");
+        let Some(space_id) = self.builds.contexts.get(context_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_CONTEXT}: 上下文不存在: {context_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildContextAdvance {
+            organization: organization.to_string(),
+            context_id: context_id.to_string(),
+            context_version,
+            source_commit: source_commit.to_string(),
+            commit_digest: commit_digest.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_CONTEXT,
+            "上下文版本推进",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.builds.advance_context(
+            organization,
+            context_id,
+            context_version,
+            source_commit,
+            commit_digest,
+            actor,
+            at,
+        ) {
+            Ok(c) => c,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_CONTEXT}: 上下文 {context_id} 推进到版本 {}（源提交 {source_commit}，操作人 {actor}；钉住旧版本的差异、确认与构建随之失效）",
+                updated.version
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildContext(updated)
+    }
+
+    /// 08.2 上下文暂停/恢复/回退（回退显式指向旧版本内容；历史全留存）。
+    fn build_context_state(
+        &mut self,
+        organization: &str,
+        context_id: &str,
+        action: StateAction,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const OPS: Action = Action::WorkflowAdvance;
+        let target = format!("build-context:{organization}:{context_id}");
+        let Some(space_id) = self.builds.contexts.get(context_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_STATE}: 上下文不存在: {context_id}");
+            return self.reject_with_audit(actor, role, OPS, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, OPS, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildContextState {
+            organization: organization.to_string(),
+            context_id: context_id.to_string(),
+            action: action.clone(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            OPS,
+            target.clone(),
+            AUDIT_LABEL_BUILD_STATE,
+            "上下文状态变更",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.builds.apply_context_state(organization, context_id, &action, actor, at) {
+            Ok(c) => c,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: OPS,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_STATE}: 上下文 {context_id} {}（操作人 {actor}，原因 {}，当前版本 {}，历史版本 {} 条）",
+                action.as_label(),
+                action.reason(),
+                updated.version,
+                updated.history.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildContext(updated)
+    }
+
+    /// 08.2 变更登记：从需求建变更（需求引用同空间存在、上下文版本须为当前版本）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_change_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        change_id: &str,
+        context_id: &str,
+        context_version: u64,
+        requirement_items: Vec<String>,
+        candidate_id: Option<String>,
+        baseline_commit: &str,
+        proposed_commit: &str,
+        commit_digest: &str,
+        patch_digest: &str,
+        patch: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("build-change:{organization}:{change_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record: CodeChange = CodeChange {
+            change_id: change_id.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            context_id: context_id.to_string(),
+            context_version,
+            requirement_items: requirement_items.clone(),
+            candidate_id: candidate_id.clone(),
+            baseline_commit: baseline_commit.to_string(),
+            proposed_commit: proposed_commit.to_string(),
+            commit_digest: commit_digest.to_string(),
+            patch_digest: patch_digest.to_string(),
+            patch: patch.to_string(),
+            version: 1,
+            status: LifecycleStatus::Active,
+            history: Vec::new(),
+            events: Vec::new(),
+            author: actor.to_string(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::BuildChangeRegister(record.clone());
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_CHANGE,
+            "变更登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) =
+            self.builds.register_change(&self.requirements, &self.designs, record.clone())
+        {
+            return self.build_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_CHANGE}: 变更 {change_id} 登记（组织 {organization} 空间 {space_id}，需求引用 {} 项，上下文 {context_id}@v{context_version}，提议提交 {proposed_commit}，作者 {actor}）",
+                requirement_items.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildChange(record)
+    }
+
+    /// 08.2 变更修订：新提议提交（版本 +1）；修订必须重新构建，旧构建/报告失效。
+    #[allow(clippy::too_many_arguments)]
+    fn build_change_revise(
+        &mut self,
+        organization: &str,
+        change_id: &str,
+        context_version: u64,
+        proposed_commit: &str,
+        commit_digest: &str,
+        patch_digest: &str,
+        patch: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("build-change:{organization}:{change_id}");
+        let Some(space_id) = self.builds.changes.get(change_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_CHANGE}: 变更不存在: {change_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildChangeRevise {
+            organization: organization.to_string(),
+            change_id: change_id.to_string(),
+            context_version,
+            proposed_commit: proposed_commit.to_string(),
+            commit_digest: commit_digest.to_string(),
+            patch_digest: patch_digest.to_string(),
+            patch: patch.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_CHANGE,
+            "变更修订",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.builds.revise_change(
+            organization,
+            change_id,
+            context_version,
+            proposed_commit,
+            commit_digest,
+            patch_digest,
+            patch,
+            actor,
+            at,
+        ) {
+            Ok(c) => c,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_CHANGE}: 变更 {change_id} 修订为版本 {}（新提议提交 {proposed_commit}，修订人 {actor}；旧差异、旧确认、旧构建与旧报告失效，修订必须重新构建）",
+                updated.version
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildChange(updated)
+    }
+
+    /// 08.2 变更暂停/恢复/回退（回退显式指向旧版本内容；历史全留存）。
+    fn build_change_state(
+        &mut self,
+        organization: &str,
+        change_id: &str,
+        action: StateAction,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const OPS: Action = Action::WorkflowAdvance;
+        let target = format!("build-change:{organization}:{change_id}");
+        let Some(space_id) = self.builds.changes.get(change_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_STATE}: 变更不存在: {change_id}");
+            return self.reject_with_audit(actor, role, OPS, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, OPS, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildChangeState {
+            organization: organization.to_string(),
+            change_id: change_id.to_string(),
+            action: action.clone(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            OPS,
+            target.clone(),
+            AUDIT_LABEL_BUILD_STATE,
+            "变更状态变更",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.builds.apply_change_state(organization, change_id, &action, actor, at) {
+            Ok(c) => c,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: OPS,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_STATE}: 变更 {change_id} {}（操作人 {actor}，原因 {}，当前版本 {}，历史版本 {} 条）",
+                action.as_label(),
+                action.reason(),
+                updated.version,
+                updated.history.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildChange(updated)
+    }
+
+    /// 08.2 差异生成（变化文件清单 + 差异摘要；钉住当前上下文版本与变更版本）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_diff_register(
+        &mut self,
+        organization: &str,
+        diff_id: &str,
+        change_id: &str,
+        context_version: u64,
+        files: Vec<String>,
+        summary: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("build-diff:{organization}:{diff_id}");
+        let Some(space_id) = self.builds.changes.get(change_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_DIFF}: 变更不存在: {change_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildDiffRegister {
+            organization: organization.to_string(),
+            diff_id: diff_id.to_string(),
+            change_id: change_id.to_string(),
+            context_version,
+            files: files.clone(),
+            summary: summary.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_DIFF,
+            "差异生成",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let record = match self.builds.register_diff(
+            organization,
+            diff_id,
+            change_id,
+            context_version,
+            files.clone(),
+            summary,
+            actor,
+            at,
+        ) {
+            Ok(d) => d,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_DIFF}: 差异 {diff_id} 生成（变更 {change_id}，上下文版本 {context_version}，变化文件 {} 项，差异摘要 {}，生成人 {actor}）",
+                files.len(),
+                record.digest
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildDiff(record)
+    }
+
+    /// 08.2 人工确认/拒绝（确认人须 ≠ 变更作者；只对这一份差异有效）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_confirmation_submit(
+        &mut self,
+        organization: &str,
+        confirmation_id: &str,
+        change_id: &str,
+        diff_id: &str,
+        context_version: u64,
+        accept: bool,
+        reason: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("build-confirmation:{organization}:{confirmation_id}");
+        let Some(space_id) = self.builds.changes.get(change_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_CONFIRMATION}: 变更不存在: {change_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildConfirmationSubmit {
+            organization: organization.to_string(),
+            confirmation_id: confirmation_id.to_string(),
+            change_id: change_id.to_string(),
+            diff_id: diff_id.to_string(),
+            context_version,
+            accept,
+            reason: reason.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_CONFIRMATION,
+            "人工确认",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let record = match self.builds.confirm_diff(
+            organization,
+            confirmation_id,
+            change_id,
+            diff_id,
+            context_version,
+            accept,
+            reason,
+            actor,
+            at,
+        ) {
+            Ok(c) => c,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_CONFIRMATION}: 确认 {confirmation_id} {}（变更 {change_id} 差异 {diff_id}，差异摘要 {}，上下文版本 {context_version}，确认人 {actor}，原因 {reason}）",
+                record.decision.as_label(),
+                record.diff_digest
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildConfirmation(record)
+    }
+
+    /// 08.2 合入：仅在有效「接受」确认与现行通过构建之后；关联提交、制品摘要与工单。
+    #[allow(clippy::too_many_arguments)]
+    fn build_merge_record(
+        &mut self,
+        organization: &str,
+        merge_id: &str,
+        change_id: &str,
+        confirmation_id: &str,
+        context_version: u64,
+        commit_id: &str,
+        commit_digest: &str,
+        artifact_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("build-merge:{organization}:{merge_id}");
+        let Some(space_id) = self.builds.changes.get(change_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_MERGE}: 变更不存在: {change_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildMergeRecord {
+            organization: organization.to_string(),
+            merge_id: merge_id.to_string(),
+            change_id: change_id.to_string(),
+            confirmation_id: confirmation_id.to_string(),
+            context_version,
+            commit_id: commit_id.to_string(),
+            commit_digest: commit_digest.to_string(),
+            artifact_digest: artifact_digest.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_MERGE,
+            "合入",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let record = match self.builds.record_merge(
+            organization,
+            merge_id,
+            change_id,
+            confirmation_id,
+            context_version,
+            commit_id,
+            commit_digest,
+            artifact_digest,
+            actor,
+            at,
+        ) {
+            Ok(m) => m,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_MERGE}: 变更 {change_id} 合入 {merge_id}（提交 {commit_id}，制品摘要 {artifact_digest}，确认 {confirmation_id}，差异 {}，关联 {}，合入人 {actor}）",
+                record.diff_id,
+                record.work.key()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildMerge(record)
+    }
+
+    /// 08.2 项目登记（用户创建项目、绑定信息）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_project_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        project_id: &str,
+        owner: &str,
+        name: &str,
+        binding: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("build-project:{organization}:{project_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record = ProjectRecord {
+            project_id: project_id.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            owner: owner.to_string(),
+            name: name.to_string(),
+            binding: binding.to_string(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::BuildProjectRegister(record.clone());
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_PROJECT,
+            "项目登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.builds.register_project(record.clone()) {
+            return self.build_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_PROJECT}: 项目 {project_id} 登记（组织 {organization} 空间 {space_id}，所有者 {owner}，名称 {name}，登记人 {actor}）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildProject(record)
+    }
+
+    /// 08.2 隔离构建创建：只从已确认差异创建，并登记为 08.1 设计依赖。
+    #[allow(clippy::too_many_arguments)]
+    fn build_isolated_create(
+        &mut self,
+        organization: &str,
+        build_id: &str,
+        project_id: &str,
+        change_id: &str,
+        diff_id: &str,
+        confirmation_id: &str,
+        context_version: u64,
+        isolation_id: &str,
+        isolation_digest: &str,
+        commit_id: &str,
+        artifact_digest: &str,
+        interfaces: Vec<InterfaceRef>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("isolated-build:{organization}:{build_id}");
+        let Some(space_id) = self.builds.projects.get(project_id).map(|p| p.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_ISOLATED}: 项目不存在: {project_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let interface_count = interfaces.len();
+        let input = IsolatedBuildInput {
+            organization: organization.to_string(),
+            build_id: build_id.to_string(),
+            project_id: project_id.to_string(),
+            change_id: change_id.to_string(),
+            diff_id: diff_id.to_string(),
+            confirmation_id: confirmation_id.to_string(),
+            context_version,
+            isolation_id: isolation_id.to_string(),
+            isolation_digest: isolation_digest.to_string(),
+            commit_id: commit_id.to_string(),
+            artifact_digest: artifact_digest.to_string(),
+            interfaces,
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::BuildIsolatedCreate(input.clone());
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_ISOLATED,
+            "隔离构建创建",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let record = match self.builds.create_build(&mut self.designs, input) {
+            Ok(b) => b,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_ISOLATED}: 隔离构建 {build_id} 创建（项目 {project_id}，变更 {change_id} 版本 {}，差异 {diff_id}，确认 {confirmation_id}，环境 {isolation_id}，制品摘要 {artifact_digest}，依赖接口 {interface_count} 项，创建人 {actor}）",
+                record.change_version
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildIsolated(record)
+    }
+
+    /// 08.2 隔离构建执行记录（已创建 → 已执行）。
+    fn build_execute(
+        &mut self,
+        organization: &str,
+        build_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("isolated-build:{organization}:{build_id}");
+        let Some(space_id) = self.builds.builds.get(build_id).map(|b| b.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_ISOLATED}: 构建不存在: {build_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildExecute {
+            organization: organization.to_string(),
+            build_id: build_id.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_ISOLATED,
+            "隔离构建执行",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.builds.execute_build(organization, build_id, actor, at) {
+            Ok(b) => b,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_ISOLATED}: 隔离构建 {build_id} 执行记录（状态 {}，执行人 {actor}）",
+                updated.status.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildIsolated(updated)
+    }
+
+    /// 08.2 构建通过闸门：四类报告齐备（缺类 `missing-report`）、08.1 依赖有效、性能
+    /// 回归阈值；正常通过归档 `covered`，失效后重建通过归档 `rebuilt`。
+    fn build_pass(
+        &mut self,
+        organization: &str,
+        build_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("isolated-build:{organization}:{build_id}");
+        let Some(space_id) = self.builds.builds.get(build_id).map(|b| b.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_GATE}: 构建不存在: {build_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildGate {
+            organization: organization.to_string(),
+            build_id: build_id.to_string(),
+            passed: true,
+            reason: String::new(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_GATE,
+            "构建通过",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let report = match self.builds.pass_build(&self.designs, organization, build_id, actor, at) {
+            Ok(r) => r,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{}: 构建 {build_id} 通过（四类报告齐备：{}；无基线指标 {} 项；通过人 {actor}）",
+                report.label,
+                report
+                    .reports
+                    .iter()
+                    .map(|r| format!("{}", r.kind.name()))
+                    .collect::<Vec<_>>()
+                    .join("、"),
+                report.unbaselined.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildGate(report)
+    }
+
+    /// 08.2 构建显式未通过（须带原因）。
+    fn build_fail(
+        &mut self,
+        organization: &str,
+        build_id: &str,
+        reason: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("isolated-build:{organization}:{build_id}");
+        let Some(space_id) = self.builds.builds.get(build_id).map(|b| b.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_GATE}: 构建不存在: {build_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildGate {
+            organization: organization.to_string(),
+            build_id: build_id.to_string(),
+            passed: false,
+            reason: reason.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_GATE,
+            "构建未通过登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.builds.fail_build(organization, build_id, reason, actor, at) {
+            Ok(b) => b,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_GATE}: 构建 {build_id} 未通过（原因 {reason}，登记人 {actor}）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildIsolated(updated)
+    }
+
+    /// 08.2 低码预览登记：须引用已成功构建，产物摘要与构建一致。
+    #[allow(clippy::too_many_arguments)]
+    fn build_preview_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        preview_id: &str,
+        project_id: &str,
+        build_id: &str,
+        artifact_digest: &str,
+        surface: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("build-preview:{organization}:{preview_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let record = LowCodePreview {
+            preview_id: preview_id.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            project_id: project_id.to_string(),
+            build_id: build_id.to_string(),
+            artifact_digest: artifact_digest.to_string(),
+            surface: surface.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::BuildPreviewRegister(record.clone());
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_PREVIEW,
+            "低码预览登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.builds.register_preview(record.clone()) {
+            return self.build_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_PREVIEW}: 低码预览 {preview_id} 登记（项目 {project_id}，构建 {build_id}，产物摘要 {artifact_digest}，登记人 {actor}）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildPreview(record)
+    }
+
+    /// 08.2 测试运行与报告登记（报告不可覆盖；报告与构建绑定）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_run_record(
+        &mut self,
+        organization: &str,
+        run_id: &str,
+        build_id: &str,
+        kind: RunKind,
+        outcome: RunOutcome,
+        report_id: &str,
+        report_digest: &str,
+        report_summary: &str,
+        case_results: Vec<CaseResult>,
+        metrics: Vec<PerfMetric>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("test-run:{organization}:{run_id}");
+        let Some(space_id) = self.builds.builds.get(build_id).map(|b| b.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_RUN}: 构建不存在: {build_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let input = RunInput {
+            run_id: run_id.to_string(),
+            organization: organization.to_string(),
+            build_id: build_id.to_string(),
+            kind,
+            outcome,
+            report_id: report_id.to_string(),
+            report_digest: report_digest.to_string(),
+            report_summary: report_summary.to_string(),
+            case_results: case_results.clone(),
+            metrics: metrics.clone(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::BuildRunRecord(input.clone());
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_RUN,
+            "测试运行登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let record = match self.builds.record_run(input) {
+            Ok(r) => r,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_RUN}: 运行 {run_id} 登记（构建 {build_id}，{}，结论 {}，报告 {report_id}，用例结果 {} 条，指标 {} 项，登记人 {actor}）",
+                kind.name(),
+                outcome.as_label(),
+                case_results.len(),
+                metrics.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildRun(record)
+    }
+
+    /// 08.2 性能基线登记：须指向同一项目先前通过的性能运行；阈值登记时给出。
+    #[allow(clippy::too_many_arguments)]
+    fn build_perf_baseline_register(
+        &mut self,
+        organization: &str,
+        baseline_id: &str,
+        project_id: &str,
+        run_id: &str,
+        metric: &str,
+        direction: RegressionDirection,
+        max_regression_bps: u32,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("performance-baseline:{organization}:{baseline_id}");
+        let Some(space_id) = self.builds.runs.get(run_id).map(|r| r.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_BASELINE}: 运行不存在: {run_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildPerfBaselineRegister {
+            organization: organization.to_string(),
+            baseline_id: baseline_id.to_string(),
+            project_id: project_id.to_string(),
+            run_id: run_id.to_string(),
+            metric: metric.to_string(),
+            direction,
+            max_regression_bps,
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_BASELINE,
+            "性能基线登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let record = match self.builds.register_baseline(
+            organization,
+            baseline_id,
+            project_id,
+            run_id,
+            metric,
+            direction,
+            max_regression_bps,
+            actor,
+            at,
+        ) {
+            Ok(b) => b,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_BASELINE}: 性能基线 {baseline_id} 登记（项目 {project_id}，指标 {}={} {}，方向 {}，阈值 {} bps，取自运行 {run_id}，登记人 {actor}）",
+                record.metric,
+                record.baseline_value,
+                record.unit,
+                direction.as_label(),
+                max_regression_bps
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildBaseline(record)
+    }
+
+    /// 08.2 用例登记：关联需求条目/验收条目（同空间存在）；登记为 08.1 用例依赖。
+    #[allow(clippy::too_many_arguments)]
+    fn build_case_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        case_id: &str,
+        project_id: Option<String>,
+        candidate_id: Option<String>,
+        requirement_item_id: &str,
+        acceptance: Option<String>,
+        expected: &str,
+        steps: &str,
+        interfaces: Vec<InterfaceRef>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("test-case:{organization}:{case_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let interface_count = interfaces.len();
+        let input = CaseInput {
+            case_id: case_id.to_string(),
+            organization: organization.to_string(),
+            space_id: space_id.to_string(),
+            project_id,
+            candidate_id,
+            requirement_item_id: requirement_item_id.to_string(),
+            acceptance: acceptance.clone(),
+            expected: expected.to_string(),
+            steps: steps.to_string(),
+            interfaces,
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::BuildCaseRegister(input.clone());
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_CASE,
+            "用例登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let record = match self.builds.register_case(&mut self.designs, &self.requirements, input) {
+            Ok(c) => c,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_CASE}: 用例 {case_id} 登记（组织 {organization} 空间 {space_id}，关联需求条目 {requirement_item_id}@v{}，验收条目 {}，依赖接口 {interface_count} 项，登记人 {actor}）",
+                record.rev,
+                acceptance.as_deref().unwrap_or("（未绑定）")
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildCase(record)
+    }
+
+    /// 08.2 用例复核：需求条目修订后改绑现行修订（旧绑定留存）。
+    fn build_case_recheck(
+        &mut self,
+        organization: &str,
+        case_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("test-case:{organization}:{case_id}");
+        let Some(space_id) = self.builds.cases.get(case_id).map(|c| c.space_id.clone()) else {
+            let reason = format!("{AUDIT_LABEL_BUILD_CASE}: 用例不存在: {case_id}");
+            return self.reject_with_audit(actor, role, ACTION, target, reason);
+        };
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, &space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at = now_ms();
+        let op = FactoryWalOp::BuildCaseRecheck {
+            organization: organization.to_string(),
+            case_id: case_id.to_string(),
+            by: actor.to_string(),
+            at_ms: at,
+        };
+        if let Err(resp) = self.build_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_BUILD_CASE,
+            "用例复核",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        let updated = match self.builds.recheck_case(&self.requirements, organization, case_id, actor, at) {
+            Ok(c) => c,
+            Err(msg) => return self.build_in_memory_failed(msg),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_BUILD_CASE}: 用例 {case_id} 复核改绑至现行需求修订 {}/{}（旧绑定留存 {} 条，复核人 {actor}）",
+                updated.set_id, updated.rev, updated.bindings.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::BuildCase(updated)
+    }
+
+    /// 08.2 覆盖率报告查询（与 `build_coverage::covered` 同口径；未覆盖条目逐项列出）；
+    /// 结果面按调用方 `list_scope` 可见空间过滤。
+    fn build_coverage_query(
+        &mut self,
+        organization: &str,
+        build_id: &str,
+        required_items: Vec<String>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("build-coverage:{organization}:{build_id}");
+        let Some(build) = self.builds.builds.get(build_id).cloned() else {
+            let reason = format!("{AUDIT_LABEL_BUILD_COVERAGE}: 构建不存在: {build_id}");
+            return self.reject_with_audit(actor, role, action, target, reason);
+        };
+        if build.organization != organization {
+            let reason = format!(
+                "{AUDIT_LABEL_BUILD_COVERAGE}: 构建 {build_id} 不属于组织 {organization}（实际 {}）",
+                build.organization
+            );
+            return self.reject_with_audit(actor, role, action, target, reason);
+        }
+        match self.list_scope(actor, role) {
+            Ok(None) => {}
+            Ok(Some(visible)) => {
+                if !visible.contains(&build.space_id) {
+                    return FactoryResponse::Err {
+                        code: abi::EPERM,
+                        message: format!(
+                            "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {}（构建 {build_id} 不在可见域内）",
+                            build.space_id
+                        ),
+                    };
+                }
+            }
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
+        match self.builds.coverage_report(&self.requirements, organization, build_id, &required_items) {
+            Ok(report) => FactoryResponse::BuildCoverage(report),
+            Err(msg) => self.reject_with_audit(
+                actor,
+                role,
+                action,
+                target,
+                format!("{AUDIT_LABEL_BUILD_COVERAGE}: {msg}"),
+            ),
+        }
+    }
+
+    /// 08.2 失败定位查询（未通过运行逐条定位到变更与用例）；结果面按可见空间过滤。
+    fn build_failure_query(
+        &mut self,
+        organization: &str,
+        build_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("build-failure:{organization}:{build_id}");
+        let Some(build) = self.builds.builds.get(build_id).cloned() else {
+            let reason = format!("{AUDIT_LABEL_BUILD_FAILURE}: 构建不存在: {build_id}");
+            return self.reject_with_audit(actor, role, action, target, reason);
+        };
+        if build.organization != organization {
+            let reason = format!(
+                "{AUDIT_LABEL_BUILD_FAILURE}: 构建 {build_id} 不属于组织 {organization}（实际 {}）",
+                build.organization
+            );
+            return self.reject_with_audit(actor, role, action, target, reason);
+        }
+        match self.list_scope(actor, role) {
+            Ok(None) => {}
+            Ok(Some(visible)) => {
+                if !visible.contains(&build.space_id) {
+                    return FactoryResponse::Err {
+                        code: abi::EPERM,
+                        message: format!(
+                            "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {}（构建 {build_id} 不在可见域内）",
+                            build.space_id
+                        ),
+                    };
+                }
+            }
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
+        match self.builds.failures(organization, build_id) {
+            Ok(list) => FactoryResponse::BuildFailures(list),
+            Err(msg) => self.reject_with_audit(
+                actor,
+                role,
+                action,
+                target,
+                format!("{AUDIT_LABEL_BUILD_FAILURE}: {msg}"),
+            ),
+        }
+    }
+
+    /// 08.2 修复回归校验查询（原失败用例全部转绿且无新增失败 → `rebuilt`）。
+    fn build_fix_verify(
+        &mut self,
+        organization: &str,
+        change_id: &str,
+        prior_build_id: &str,
+        new_build_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("build-fix:{organization}:{change_id}");
+        let prior_space = self
+            .builds
+            .builds
+            .get(prior_build_id)
+            .filter(|b| b.organization == organization)
+            .map(|b| b.space_id.clone());
+        let new_space = self
+            .builds
+            .builds
+            .get(new_build_id)
+            .filter(|b| b.organization == organization)
+            .map(|b| b.space_id.clone());
+        let (Some(prior_space), Some(new_space)) = (prior_space, new_space) else {
+            let reason = format!(
+                "{AUDIT_LABEL_BUILD_FAILURE}: 原构建 {prior_build_id} 或新构建 {new_build_id} 不存在或不属于组织 {organization}"
+            );
+            return self.reject_with_audit(actor, role, action, target, reason);
+        };
+        match self.list_scope(actor, role) {
+            Ok(None) => {}
+            Ok(Some(visible)) => {
+                if !visible.contains(&prior_space) || !visible.contains(&new_space) {
+                    return FactoryResponse::Err {
+                        code: abi::EPERM,
+                        message: format!(
+                            "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含原构建或新构建所在空间（{prior_space}、{new_space}）"
+                        ),
+                    };
+                }
+            }
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
+        match self.builds.verify_fix(organization, change_id, prior_build_id, new_build_id) {
+            Ok(verification) => FactoryResponse::BuildFix(verification),
+            Err(msg) => self.reject_with_audit(
+                actor,
+                role,
+                action,
+                target,
+                format!("{AUDIT_LABEL_BUILD_FAILURE}: {msg}"),
+            ),
+        }
+    }
+
+    /// 08.2 验收聚合正向查询：需求 → 候选 → 变更 → 构建 → 报告 → 验收结论；缺口逐项列出。
+    fn build_acceptance_query(
+        &mut self,
+        organization: &str,
+        requirement_item_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("build-trace:{organization}:{requirement_item_id}");
+        match self.list_scope(actor, role) {
+            Ok(None) => {}
+            Ok(Some(visible)) => {
+                let space = self
+                    .requirements
+                    .sets
+                    .values()
+                    .filter(|set| {
+                        set.organization == organization
+                            && set.items.iter().any(|item| item.item_id == requirement_item_id)
+                    })
+                    .map(|set| set.space_id.clone())
+                    .next();
+                let Some(space) = space else {
+                    let reason = format!(
+                        "{AUDIT_LABEL_BUILD_TRACE}: 需求条目 {requirement_item_id} 在组织 {organization} 内不存在"
+                    );
+                    return self.reject_with_audit(actor, role, action, target, reason);
+                };
+                if !visible.contains(&space) {
+                    return FactoryResponse::Err {
+                        code: abi::EPERM,
+                        message: format!(
+                            "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {space}（需求条目 {requirement_item_id} 不在可见域内）"
+                        ),
+                    };
+                }
+            }
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
+        let report = self.builds.acceptance_from_requirement(&self.designs, organization, requirement_item_id);
+        FactoryResponse::BuildAcceptance(report)
+    }
+
+    /// 08.2 验收聚合反向查询：变更/构建/用例 → 需求条目（结果按可见空间过滤）。
+    fn build_acceptance_reverse(
+        &mut self,
+        organization: &str,
+        stage: &str,
+        object_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("build-trace:{organization}:{stage}:{object_id}");
+        let report = match self.builds.acceptance_to_requirement(organization, stage, object_id) {
+            Ok(r) => r,
+            Err(msg) => {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!("{AUDIT_LABEL_BUILD_TRACE}: {msg}"),
+                );
+            }
+        };
+        match self.list_scope(actor, role) {
+            Ok(None) => FactoryResponse::BuildAcceptance(report),
+            Ok(Some(visible)) => {
+                if !visible.contains(&report.space_id) {
+                    return FactoryResponse::Err {
+                        code: abi::EPERM,
+                        message: format!(
+                            "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {}（追溯起点不在可见域内）",
+                            report.space_id
+                        ),
+                    };
+                }
+                FactoryResponse::BuildAcceptance(report)
+            }
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
     }
 
     /// 08.1 组织级查询的成员校验：非管理员须在组织内至少可见一个空间；组织无空间时放行
@@ -13207,6 +15783,7 @@ fn keep_last<T>(v: &mut Vec<T>, cap: usize) {
 mod tests {
     use super::*;
     use crate::auth::{ActorDirectory, TokenStore};
+    use factory_core::build::{AUDIT_LABEL_BUILD_COVERED, AUDIT_LABEL_BUILD_REBUILT};
     use factory_core::promotion::{AssuranceItem, RecheckItem, RecheckStatus};
     use factory_core::runtime::MockRuntimeClient;
     use factory_core::space::SpaceKind;
@@ -27612,6 +30189,1247 @@ role = "end_user"
             message.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && message.contains("rev-2"),
             "撤回后旧评审失效不得冻结: {message}"
         );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 08.2 共享上下文、差异确认、隔离构建与测试执行：daemon 接入端到端与治理测试 ——
+
+    /// 08.1 受控接口准备：候选 + 应用元素 + 接口 v1 草稿 → 受控（08.2 构建/用例依赖接口）
+    fn build_controlled_interface(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        candidate_id: &str,
+        item_id: &str,
+    ) {
+        let r = svc.handle_uds(caller, design_candidate_req("alpha", "proj-a", candidate_id, item_id));
+        assert!(matches!(r, FactoryResponse::DesignCandidate(_)), "{r:?}");
+        let r = svc.handle_uds(
+            caller,
+            FactoryRequest::DesignElementRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                element_id: "elem-app".into(),
+                view: ViewKind::Application,
+                element_type: "ApplicationComponent".into(),
+                anchor: "arch#app".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignElement(_)), "{r:?}");
+        let r = svc.handle_uds(
+            caller,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                candidate_id: candidate_id.into(),
+                interface_id: "ifc-a".into(),
+                version: "v1".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "grpc".into(),
+                endpoint_element_id: "elem-app".into(),
+                contract_digest: "dg-contract".into(),
+                requires_external_receipt: false,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignInterface(_)), "{r:?}");
+        let r = svc.handle_uds(
+            caller,
+            FactoryRequest::DesignInterfaceControl {
+                organization: "alpha".into(),
+                candidate_id: candidate_id.into(),
+                interface_id: "ifc-a".into(),
+                version: "v1".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignInterfaceControl(_)), "{r:?}");
+    }
+
+    /// 08.2 基础链：上下文登记 → 变更登记 → 差异登记 → 人工确认 → 项目登记
+    fn build_open_chain(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        author: UdsCaller,
+        reviewer: UdsCaller,
+    ) {
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildContextRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                context_id: "ctx-a".into(),
+                work: WorkRef::RequirementItem { item_id: "set-a-0001".into() },
+                source_commit: "c0".into(),
+                commit_digest: "dg-c0".into(),
+                source: ContextSource::Ide,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildContext(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildChangeRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                change_id: "chg-a".into(),
+                context_id: "ctx-a".into(),
+                context_version: 1,
+                requirement_items: vec!["set-a-0001".into()],
+                candidate_id: Some("cand-a".into()),
+                baseline_commit: "b0".into(),
+                proposed_commit: "p0".into(),
+                commit_digest: "dg-p0".into(),
+                patch_digest: "dg-patch-0".into(),
+                patch: "diff --git a/x b/x".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildChange(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildDiffRegister {
+                organization: "alpha".into(),
+                diff_id: "diff-a".into(),
+                change_id: "chg-a".into(),
+                context_version: 1,
+                files: vec!["src/a.rs".into()],
+                summary: "首版差异".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildDiff(_)), "{r:?}");
+        let r = svc.handle_uds(
+            reviewer,
+            FactoryRequest::BuildConfirmationSubmit {
+                organization: "alpha".into(),
+                confirmation_id: "cfm-a".into(),
+                change_id: "chg-a".into(),
+                diff_id: "diff-a".into(),
+                context_version: 1,
+                accept: true,
+                reason: "人审通过".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildConfirmation(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildProjectRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                project_id: "proj-1".into(),
+                owner: "alice".into(),
+                name: "应用".into(),
+                binding: "repo#a".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildProject(_)), "{r:?}");
+    }
+
+    /// 08.2 隔离构建创建请求（接口引用受控的 ifc-a v1）
+    fn build_create_req(
+        build_id: &str,
+        diff_id: &str,
+        confirmation_id: &str,
+        context_version: u64,
+    ) -> FactoryRequest {
+        FactoryRequest::BuildIsolatedCreate {
+            organization: "alpha".into(),
+            build_id: build_id.into(),
+            project_id: "proj-1".into(),
+            change_id: "chg-a".into(),
+            diff_id: diff_id.into(),
+            confirmation_id: confirmation_id.into(),
+            context_version,
+            isolation_id: "iso-1".into(),
+            isolation_digest: "dg-iso".into(),
+            commit_id: "p0".into(),
+            artifact_digest: format!("art-{build_id}"),
+            interfaces: vec![ifref("cand-a", "ifc-a", "v1")],
+        }
+    }
+
+    /// 08.2 测试运行与报告登记请求
+    fn build_run_req(
+        run_id: &str,
+        build_id: &str,
+        kind: RunKind,
+        outcome: RunOutcome,
+        report_id: &str,
+        case_results: Vec<CaseResult>,
+        metrics: Vec<PerfMetric>,
+    ) -> FactoryRequest {
+        FactoryRequest::BuildRunRecord {
+            organization: "alpha".into(),
+            run_id: run_id.into(),
+            build_id: build_id.into(),
+            kind,
+            outcome,
+            report_id: report_id.into(),
+            report_digest: format!("dg-{report_id}"),
+            report_summary: "报告摘要".into(),
+            case_results,
+            metrics,
+        }
+    }
+
+    /// 1.13/1.15/1.16/4.01：IDE/CLI 共享上下文 → 变更 → 差异 → 人工确认（作者自确认拒）
+    /// → 隔离构建（无确认拒）→ 四类运行 → 缺失报告拒（`missing-report`）→ 通过（`covered`）
+    /// → 预览 → 基线 → 合入 → 验收/覆盖率查询 → 跨组织拒绝（Admin 不豁免）→ 重启重放一致。
+    #[test]
+    fn build_e2e_shared_context_confirmation_isolated_build_four_runs_covered() {
+        let mut env = governed_env("build-e2e");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let carol = scoped_caller(1003);
+        let erin = scoped_caller(1005);
+        let gina = scoped_caller(1007);
+        let root = UdsCaller::root(None);
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+        build_controlled_interface(&mut env.svc, alice, "cand-a", "set-a-0001");
+
+        // 1) IDE 登记共享上下文：派发人 = 认证调用方，来源面 ide
+        let reg = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildContextRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                context_id: "ctx-a".into(),
+                work: WorkRef::RequirementItem { item_id: "set-a-0001".into() },
+                source_commit: "c0".into(),
+                commit_digest: "dg-c0".into(),
+                source: ContextSource::Ide,
+            },
+        );
+        let FactoryResponse::BuildContext(ctx) = reg else { panic!("{reg:?}"); };
+        assert_eq!(ctx.version, 1);
+        assert_eq!(ctx.dispatches.len(), 1);
+        assert_eq!(ctx.dispatches[0].by, "alice");
+        assert_eq!(ctx.dispatches[0].source, ContextSource::Ide);
+        assert_eq!(ctx.status, LifecycleStatus::Active);
+        assert!(ctx.history.is_empty());
+
+        // 2) CLI 面派发同一上下文：同一存储，派发不改版本
+        let disp = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildContextDispatch {
+                organization: "alpha".into(),
+                context_id: "ctx-a".into(),
+                source: ContextSource::Cli,
+            },
+        );
+        let FactoryResponse::BuildContext(ctx) = disp else { panic!("{disp:?}"); };
+        assert_eq!(ctx.version, 1);
+        assert_eq!(ctx.dispatches.len(), 2);
+        assert_eq!(ctx.dispatches[1].by, "carol");
+        assert_eq!(ctx.dispatches[1].source, ContextSource::Cli);
+
+        // 3) 从需求建变更 → 差异
+        let chg = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildChangeRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                change_id: "chg-a".into(),
+                context_id: "ctx-a".into(),
+                context_version: 1,
+                requirement_items: vec!["set-a-0001".into()],
+                candidate_id: Some("cand-a".into()),
+                baseline_commit: "b0".into(),
+                proposed_commit: "p0".into(),
+                commit_digest: "dg-p0".into(),
+                patch_digest: "dg-patch-0".into(),
+                patch: "diff --git a/x b/x".into(),
+            },
+        );
+        let FactoryResponse::BuildChange(chg) = chg else { panic!("{chg:?}"); };
+        assert_eq!((chg.version, chg.author.as_str()), (1, "alice"));
+        let diff = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildDiffRegister {
+                organization: "alpha".into(),
+                diff_id: "diff-a".into(),
+                change_id: "chg-a".into(),
+                context_version: 1,
+                files: vec!["src/a.rs".into()],
+                summary: "首版差异".into(),
+            },
+        );
+        let FactoryResponse::BuildDiff(diff) = diff else { panic!("{diff:?}"); };
+        assert_eq!(diff.status.as_label(), "current");
+        assert!(!diff.digest.is_empty());
+
+        // 4) 作者自确认拒绝；落后上下文版本拒绝；角色闸门
+        let self_confirm = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildConfirmationSubmit {
+                organization: "alpha".into(),
+                confirmation_id: "cfm-self".into(),
+                change_id: "chg-a".into(),
+                diff_id: "diff-a".into(),
+                context_version: 1,
+                accept: true,
+                reason: "自审".into(),
+            },
+        );
+        let FactoryResponse::Err { code, message } = self_confirm else { panic!("{self_confirm:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("alice") && message.contains("作者"), "{message}");
+
+        let stale = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildConfirmationSubmit {
+                organization: "alpha".into(),
+                confirmation_id: "cfm-stale".into(),
+                change_id: "chg-a".into(),
+                diff_id: "diff-a".into(),
+                context_version: 2,
+                accept: true,
+                reason: "落后版本".into(),
+            },
+        );
+        let FactoryResponse::Err { code, message } = stale else { panic!("{stale:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(
+            message.contains("ctx-a") && message.contains("携带版本 2") && message.contains("当前版本 1"),
+            "{message}"
+        );
+
+        // 开发者无门禁审批权；终端用户无写权
+        let dev_confirm = env.svc.handle_uds(
+            erin,
+            FactoryRequest::BuildConfirmationSubmit {
+                organization: "alpha".into(),
+                confirmation_id: "cfm-dev".into(),
+                change_id: "chg-a".into(),
+                diff_id: "diff-a".into(),
+                context_version: 1,
+                accept: true,
+                reason: "越权".into(),
+            },
+        );
+        assert!(
+            matches!(&dev_confirm, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{dev_confirm:?}"
+        );
+        let user_reg = env.svc.handle_uds(
+            gina,
+            FactoryRequest::BuildContextRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                context_id: "ctx-z".into(),
+                work: WorkRef::RequirementItem { item_id: "set-a-0001".into() },
+                source_commit: "c0".into(),
+                commit_digest: "dg-c0".into(),
+                source: ContextSource::Ide,
+            },
+        );
+        assert!(
+            matches!(&user_reg, FactoryResponse::Err { code, message } if *code == abi::EPERM && message.contains("规制拦截")),
+            "{user_reg:?}"
+        );
+
+        // 5) 人工确认（确认人 ≠ 作者，携带当前上下文版本与差异摘要）
+        let confirmed = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildConfirmationSubmit {
+                organization: "alpha".into(),
+                confirmation_id: "cfm-a".into(),
+                change_id: "chg-a".into(),
+                diff_id: "diff-a".into(),
+                context_version: 1,
+                accept: true,
+                reason: "人审通过".into(),
+            },
+        );
+        let FactoryResponse::BuildConfirmation(conf) = confirmed else { panic!("{confirmed:?}"); };
+        assert_eq!(conf.by, "carol");
+        assert_eq!(conf.decision.as_label(), "accepted");
+        assert_eq!(conf.diff_digest, diff.digest);
+
+        // 6) 项目、隔离构建（无有效确认拒绝；只从已确认差异创建）
+        let proj = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildProjectRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                project_id: "proj-1".into(),
+                owner: "alice".into(),
+                name: "应用".into(),
+                binding: "repo#a".into(),
+            },
+        );
+        assert!(matches!(proj, FactoryResponse::BuildProject(_)), "{proj:?}");
+        let no_conf = env.svc.handle_uds(alice, build_create_req("bld-x", "diff-a", "cfm-none", 1));
+        let FactoryResponse::Err { code, message } = no_conf else { panic!("{no_conf:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("cfm-none") && message.contains("确认"), "{message}");
+
+        let created = env.svc.handle_uds(alice, build_create_req("bld-1", "diff-a", "cfm-a", 1));
+        let FactoryResponse::BuildIsolated(build) = created else { panic!("{created:?}"); };
+        assert_eq!(build.status.as_label(), "created");
+        assert_eq!(build.rebuilt_from, None);
+        assert_eq!(build.organization, "alpha");
+
+        // 用例登记（按验收条目）
+        let case1 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildCaseRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                case_id: "case-1".into(),
+                project_id: Some("proj-1".into()),
+                candidate_id: Some("cand-a".into()),
+                requirement_item_id: "set-a-0001".into(),
+                acceptance: Some("支持离线推理".into()),
+                expected: "冷启成功".into(),
+                steps: "启动后离线推理".into(),
+                interfaces: vec![ifref("cand-a", "ifc-a", "v1")],
+            },
+        );
+        assert!(matches!(case1, FactoryResponse::BuildCase(_)), "{case1:?}");
+
+        // 7) 执行构建；预览须引用已成功构建（执行后未通过仍拒绝）
+        let exec = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        let FactoryResponse::BuildIsolated(b) = exec else { panic!("{exec:?}"); };
+        assert_eq!(b.status.as_label(), "executed");
+        let early_preview = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPreviewRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                preview_id: "pv-eye".into(),
+                project_id: "proj-1".into(),
+                build_id: "bld-1".into(),
+                artifact_digest: "art-bld-1".into(),
+                surface: "http://preview".into(),
+            },
+        );
+        assert!(matches!(&early_preview, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{early_preview:?}");
+
+        // 缺报告拒绝：点名缺哪类并带 missing-report 标签
+        let missing = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        let FactoryResponse::Err { code, message } = missing else { panic!("{missing:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT), "{message}");
+        assert!(message.contains("bld-1") && message.contains("规则检查"), "{message}");
+
+        // 8) 四类运行与报告：规则检查、单元测试（含用例结果）、集成测试、性能测试（含指标）
+        for (run_id, kind, report_id, cases, metrics) in [
+            ("run-rule", RunKind::RuleCheck, "rep-rule", vec![], vec![]),
+            (
+                "run-unit",
+                RunKind::UnitTest,
+                "rep-unit",
+                vec![CaseResult { case_id: "case-1".into(), passed: true, reason: String::new() }],
+                vec![],
+            ),
+            ("run-int", RunKind::IntegrationTest, "rep-int", vec![], vec![]),
+            (
+                "run-perf",
+                RunKind::PerformanceTest,
+                "rep-perf",
+                vec![],
+                vec![PerfMetric { name: "latency_p95".into(), value: 100, unit: "ms".into() }],
+            ),
+        ] {
+            let r = env.svc.handle_uds(
+                alice,
+                build_run_req(run_id, "bld-1", kind, RunOutcome::Passed, report_id, cases, metrics),
+            );
+            assert!(matches!(r, FactoryResponse::BuildRun(_)), "{run_id}: {r:?}");
+        }
+        // 报告不可覆盖：同一报告 ID 重投拒绝，点名报告 ID
+        let dup_report = env.svc.handle_uds(
+            alice,
+            build_run_req("run-dup", "bld-1", RunKind::UnitTest, RunOutcome::Passed, "rep-unit", vec![], vec![]),
+        );
+        let FactoryResponse::Err { code, message } = dup_report else { panic!("{dup_report:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("rep-unit"), "{message}");
+
+        // 9) 四类报告齐备 → 构建通过（正常通过归档 covered）；无基线指标显式列出
+        let gate = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        let FactoryResponse::BuildGate(gate) = gate else { panic!("{gate:?}"); };
+        assert_eq!(gate.label, AUDIT_LABEL_BUILD_COVERED);
+        assert_eq!(gate.reports.len(), 4);
+        assert_eq!(gate.unbaselined, vec!["latency_p95".to_string()]);
+        assert_eq!(gate.build.status.as_label(), "passed");
+        assert!(
+            env.svc
+                .audits
+                .iter()
+                .any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_BUILD_COVERED) && a.reason.contains("bld-1")),
+            "缺少 covered 成功审计"
+        );
+        assert!(
+            env.svc
+                .audits
+                .iter()
+                .any(|a| !a.allowed && a.reason.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT) && a.reason.contains("bld-1")),
+            "缺少 missing-report 拒绝审计"
+        );
+
+        // 10) 预览（引用已成功构建，产物摘要一致）
+        let pv = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPreviewRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                preview_id: "pv-1".into(),
+                project_id: "proj-1".into(),
+                build_id: "bld-1".into(),
+                artifact_digest: "art-bld-1".into(),
+                surface: "http://preview/app".into(),
+            },
+        );
+        assert!(matches!(pv, FactoryResponse::BuildPreview(_)), "{pv:?}");
+
+        // 11) 性能基线登记（同一项目先前通过的性能运行；阈值 1000 bps）
+        let base = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPerfBaselineRegister {
+                organization: "alpha".into(),
+                baseline_id: "base-lat".into(),
+                project_id: "proj-1".into(),
+                run_id: "run-perf".into(),
+                metric: "latency_p95".into(),
+                direction: RegressionDirection::LowerIsBetter,
+                max_regression_bps: 1000,
+            },
+        );
+        let FactoryResponse::BuildBaseline(base) = base else { panic!("{base:?}"); };
+        assert_eq!((base.baseline_value, base.unit.as_str()), (100, "ms"));
+
+        // 12) 合入（仅有效接受确认与现行通过构建之后；关联提交、制品摘要与任务）
+        let mrg = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildMergeRecord {
+                organization: "alpha".into(),
+                merge_id: "mrg-a".into(),
+                change_id: "chg-a".into(),
+                confirmation_id: "cfm-a".into(),
+                context_version: 1,
+                commit_id: "m1".into(),
+                commit_digest: "dg-m1".into(),
+                artifact_digest: "art-bld-1".into(),
+            },
+        );
+        let FactoryResponse::BuildMerge(mrg) = mrg else { panic!("{mrg:?}"); };
+        assert_eq!(mrg.work, WorkRef::RequirementItem { item_id: "set-a-0001".into() });
+        assert_eq!(mrg.diff_id, "diff-a");
+
+        // 13) 验收聚合正向/反向与覆盖率查询
+        let acc = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildAcceptanceQuery {
+                organization: "alpha".into(),
+                requirement_item_id: "set-a-0001".into(),
+            },
+        );
+        let FactoryResponse::BuildAcceptance(acc) = acc else { panic!("{acc:?}"); };
+        assert_eq!(acc.conclusion, "accepted");
+        for stage in ["requirement", "candidate", "change", "build", "report", "merge"] {
+            assert!(acc.hops.iter().any(|h| h.stage == stage), "缺少 {stage} 跳: {:?}", acc.hops);
+        }
+        assert!(acc.gaps.is_empty(), "完成链不应有缺口: {:?}", acc.gaps);
+        let rev = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildAcceptanceReverse {
+                organization: "alpha".into(),
+                stage: "build".into(),
+                object_id: "bld-1".into(),
+            },
+        );
+        let FactoryResponse::BuildAcceptance(rev) = rev else { panic!("{rev:?}"); };
+        assert_eq!(rev.direction, "reverse");
+        assert!(rev.hops.iter().any(|h| h.stage == "requirement" && h.id == "set-a-0001"), "{:?}", rev.hops);
+
+        let cov = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildCoverageQuery {
+                organization: "alpha".into(),
+                build_id: "bld-1".into(),
+                required_items: vec!["set-a-0001".into()],
+            },
+        );
+        let FactoryResponse::BuildCoverage(cov) = cov else { panic!("{cov:?}"); };
+        assert!(cov.covered);
+        assert_eq!(cov.covered_items, vec!["set-a-0001".to_string()]);
+        let cov_bad = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildCoverageQuery {
+                organization: "alpha".into(),
+                build_id: "bld-1".into(),
+                required_items: vec!["set-a-9999".into()],
+            },
+        );
+        let FactoryResponse::Err { code, message } = cov_bad else { panic!("{cov_bad:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("set-a-9999"), "{message}");
+
+        // 14) 组织↔空间一致性：请求组织与空间所属组织不一致一律拒绝（Admin 不豁免）
+        for caller in [alice, root] {
+            let mismatch = env.svc.handle_uds(
+                caller,
+                FactoryRequest::BuildContextRegister {
+                    organization: "beta".into(),
+                    space_id: "proj-a".into(),
+                    context_id: "ctx-bad".into(),
+                    work: WorkRef::RequirementItem { item_id: "set-a-0001".into() },
+                    source_commit: "c0".into(),
+                    commit_digest: "dg-c0".into(),
+                    source: ContextSource::Cli,
+                },
+            );
+            let FactoryResponse::Err { code, message } = mismatch else { panic!("{mismatch:?}"); };
+            assert_eq!(code, abi::EINVAL);
+            assert!(message.contains("不一致"), "{message}");
+        }
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed && a.reason.contains("不一致")),
+            "组织↔空间不一致须落否认审计"
+        );
+
+        // 15) 跨组织成员拦截（bob 是 beta/proj-b 的 QA，看不到 alpha 的对象）
+        let bob_q = env.svc.handle_uds(
+            bob,
+            FactoryRequest::BuildContextQuery { organization: "alpha".into(), context_id: "ctx-a".into() },
+        );
+        assert!(
+            matches!(&bob_q, FactoryResponse::Err { code, message } if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_q:?}"
+        );
+        let bob_p = env.svc.handle_uds(
+            bob,
+            FactoryRequest::BuildProjectRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                project_id: "proj-b".into(),
+                owner: "bob".into(),
+                name: "越权".into(),
+                binding: "repo#b".into(),
+            },
+        );
+        assert!(
+            matches!(&bob_p, FactoryResponse::Err { code, message } if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_p:?}"
+        );
+
+        // list_scope：Admin（None）与本人（可见空间）均可查询上下文
+        let admin_q = env.svc.handle_uds(
+            root,
+            FactoryRequest::BuildContextQuery { organization: "alpha".into(), context_id: "ctx-a".into() },
+        );
+        assert!(matches!(admin_q, FactoryResponse::BuildContext(_)), "{admin_q:?}");
+        let own_q = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildContextQuery { organization: "alpha".into(), context_id: "ctx-a".into() },
+        );
+        assert!(matches!(own_q, FactoryResponse::BuildContext(_)), "{own_q:?}");
+
+        // 16) 重启（WAL 重放）一致
+        let restarted = restart_governed(&env);
+        assert_eq!(restarted.builds, env.svc.builds, "重启后 08.2 状态一致（WAL 重放）");
+        assert_eq!(restarted.designs, env.svc.designs, "重启后 08.1 设计依赖一致（WAL 重放）");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 4.04/2.06/1.16：失败定位 → 变更修订（旧构建/旧报告失效）→ 重投旧报告拒（`missing-report`）
+    /// → 重新确认与重建 → 性能退化拒（点名指标、回归与基线）→ 修正后通过（`rebuilt`）
+    /// → 修复回归校验（`rebuilt`）→ 覆盖率/验收缺口逐项 → 暂停/恢复/回退（历史全留存）
+    /// → 重启重放一致。
+    #[test]
+    fn build_revision_rebuild_recovery_regression_and_rollback() {
+        let mut env = governed_env("build-rebuild");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+        build_controlled_interface(&mut env.svc, alice, "cand-a", "set-a-0001");
+        build_open_chain(&mut env.svc, alice, carol);
+
+        for (case_id, item_id) in [("case-1", "set-a-0001"), ("case-2", "set-a-0002")] {
+            let r = env.svc.handle_uds(
+                alice,
+                FactoryRequest::BuildCaseRegister {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    case_id: case_id.into(),
+                    project_id: Some("proj-1".into()),
+                    candidate_id: Some("cand-a".into()),
+                    requirement_item_id: item_id.into(),
+                    acceptance: None,
+                    expected: "预期".into(),
+                    steps: "步骤".into(),
+                    interfaces: vec![ifref("cand-a", "ifc-a", "v1")],
+                },
+            );
+            assert!(matches!(r, FactoryResponse::BuildCase(_)), "{case_id}: {r:?}");
+        }
+
+        // 首构建与四类运行：单元测试失败（含失败用例结果与原因引用）
+        let created = env.svc.handle_uds(alice, build_create_req("bld-1", "diff-a", "cfm-a", 1));
+        assert!(matches!(created, FactoryResponse::BuildIsolated(_)), "{created:?}");
+        let exec = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        assert!(matches!(exec, FactoryResponse::BuildIsolated(_)), "{exec:?}");
+        let runs = [
+            ("b1-rule", RunKind::RuleCheck, RunOutcome::Passed, "rep-b1-rule", vec![], vec![]),
+            (
+                "b1-unit",
+                RunKind::UnitTest,
+                RunOutcome::Failed,
+                "rep-b1-unit",
+                vec![CaseResult { case_id: "case-1".into(), passed: false, reason: "断言失败：冷启 90%".into() }],
+                vec![],
+            ),
+            ("b1-int", RunKind::IntegrationTest, RunOutcome::Passed, "rep-b1-int", vec![], vec![]),
+            (
+                "b1-perf",
+                RunKind::PerformanceTest,
+                RunOutcome::Passed,
+                "rep-b1-perf",
+                vec![],
+                vec![PerfMetric { name: "latency_p95".into(), value: 100, unit: "ms".into() }],
+            ),
+        ];
+        for (run_id, kind, outcome, report_id, cases, metrics) in runs {
+            let r = env.svc.handle_uds(
+                alice,
+                build_run_req(run_id, "bld-1", kind, outcome, report_id, cases, metrics),
+            );
+            assert!(matches!(r, FactoryResponse::BuildRun(_)), "{run_id}: {r:?}");
+        }
+        let failed_gate = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        let FactoryResponse::Err { code, message } = failed_gate else { panic!("{failed_gate:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("单元测试") && message.contains("未通过"), "{message}");
+
+        let failed = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildFail {
+                organization: "alpha".into(),
+                build_id: "bld-1".into(),
+                reason: "单元测试未通过".into(),
+            },
+        );
+        let FactoryResponse::BuildIsolated(b) = failed else { panic!("{failed:?}"); };
+        assert_eq!(b.status.as_label(), "failed");
+
+        // 基线：同一项目先前通过的性能报告（100 ms，阈值 1000 bps）
+        let base = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPerfBaselineRegister {
+                organization: "alpha".into(),
+                baseline_id: "base-lat".into(),
+                project_id: "proj-1".into(),
+                run_id: "b1-perf".into(),
+                metric: "latency_p95".into(),
+                direction: RegressionDirection::LowerIsBetter,
+                max_regression_bps: 1000,
+            },
+        );
+        assert!(matches!(base, FactoryResponse::BuildBaseline(_)), "{base:?}");
+
+        // 失败定位：逐条定位到变更（变更 ID/修订）与用例、原因引用
+        let failures = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildFailureQuery { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        let FactoryResponse::BuildFailures(list) = failures else { panic!("{failures:?}"); };
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].case_id.as_deref(), Some("case-1"));
+        assert_eq!((list[0].change_id.as_str(), list[0].change_version), ("chg-a", 1));
+        assert_eq!(list[0].context_version, 1);
+        assert_eq!(list[0].kind, RunKind::UnitTest);
+        assert!(list[0].reason.contains("断言"), "{}", list[0].reason);
+
+        // 变更修订（新提议提交，版本 +1）：旧构建与旧报告失效
+        let revised = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildChangeRevise {
+                organization: "alpha".into(),
+                change_id: "chg-a".into(),
+                context_version: 1,
+                proposed_commit: "p1".into(),
+                commit_digest: "dg-p1".into(),
+                patch_digest: "dg-patch-1".into(),
+                patch: "diff --git a/x b/x（修复）".into(),
+            },
+        );
+        let FactoryResponse::BuildChange(revised) = revised else { panic!("{revised:?}"); };
+        assert_eq!(revised.version, 2);
+        assert_eq!(env.svc.builds.builds["bld-1"].status.as_label(), "invalidated");
+
+        // 失效构建不得通过；旧报告不得重投（`missing-report`）
+        let stale_pass = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        let FactoryResponse::Err { code, message } = stale_pass else { panic!("{stale_pass:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT), "{message}");
+        assert!(message.contains("bld-1") && message.contains("失效"), "{message}");
+        let resubmit = env.svc.handle_uds(
+            alice,
+            build_run_req("b1-old", "bld-1", RunKind::UnitTest, RunOutcome::Passed, "rep-b1-old", vec![], vec![]),
+        );
+        let FactoryResponse::Err { code, message } = resubmit else { panic!("{resubmit:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT), "{message}");
+        assert!(message.contains("bld-1"), "{message}");
+
+        // 新差异 + 重新确认；旧确认、旧差异不可再用
+        let diff_b = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildDiffRegister {
+                organization: "alpha".into(),
+                diff_id: "diff-b".into(),
+                change_id: "chg-a".into(),
+                context_version: 1,
+                files: vec!["src/a.rs".into(), "src/b.rs".into()],
+                summary: "修复差异".into(),
+            },
+        );
+        assert!(matches!(diff_b, FactoryResponse::BuildDiff(_)), "{diff_b:?}");
+        let old_diff_build = env.svc.handle_uds(alice, build_create_req("bld-old", "diff-a", "cfm-a", 1));
+        assert!(matches!(&old_diff_build, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{old_diff_build:?}");
+        let old_conf_build = env.svc.handle_uds(alice, build_create_req("bld-old", "diff-b", "cfm-a", 1));
+        let FactoryResponse::Err { code, message } = old_conf_build else { panic!("{old_conf_build:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("cfm-a") && message.contains("确认"), "{message}");
+        let confirm_b = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildConfirmationSubmit {
+                organization: "alpha".into(),
+                confirmation_id: "cfm-b".into(),
+                change_id: "chg-a".into(),
+                diff_id: "diff-b".into(),
+                context_version: 1,
+                accept: true,
+                reason: "复评通过".into(),
+            },
+        );
+        assert!(matches!(confirm_b, FactoryResponse::BuildConfirmation(_)), "{confirm_b:?}");
+
+        // 重建（rebuilt_from 指向失效的原构建）
+        let created2 = env.svc.handle_uds(alice, build_create_req("bld-2", "diff-b", "cfm-b", 1));
+        let FactoryResponse::BuildIsolated(build2) = created2 else { panic!("{created2:?}"); };
+        assert_eq!(build2.rebuilt_from.as_deref(), Some("bld-1"));
+        let exec2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-2".into() },
+        );
+        assert!(matches!(exec2, FactoryResponse::BuildIsolated(_)), "{exec2:?}");
+        for (run_id, kind, outcome, report_id, cases, metrics) in [
+            ("b2-rule", RunKind::RuleCheck, RunOutcome::Passed, "rep-b2-rule", vec![], vec![]),
+            (
+                "b2-unit",
+                RunKind::UnitTest,
+                RunOutcome::Passed,
+                "rep-b2-unit",
+                vec![
+                    CaseResult { case_id: "case-1".into(), passed: true, reason: String::new() },
+                    CaseResult { case_id: "case-2".into(), passed: true, reason: String::new() },
+                ],
+                vec![],
+            ),
+            ("b2-int", RunKind::IntegrationTest, RunOutcome::Passed, "rep-b2-int", vec![], vec![]),
+            (
+                "b2-perf",
+                RunKind::PerformanceTest,
+                RunOutcome::Passed,
+                "rep-b2-perf",
+                vec![],
+                vec![PerfMetric { name: "latency_p95".into(), value: 140, unit: "ms".into() }],
+            ),
+        ] {
+            let r = env.svc.handle_uds(
+                alice,
+                build_run_req(run_id, "bld-2", kind, outcome, report_id, cases, metrics),
+            );
+            assert!(matches!(r, FactoryResponse::BuildRun(_)), "{run_id}: {r:?}");
+        }
+
+        // 性能退化拒绝发布：点名指标、回归幅度与基线
+        let regression = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-2".into() },
+        );
+        let FactoryResponse::Err { code, message } = regression else { panic!("{regression:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(
+            message.contains("性能退化")
+                && message.contains("latency_p95")
+                && message.contains("140")
+                && message.contains("100")
+                && message.contains("base-lat")
+                && message.contains("b1-perf"),
+            "{message}"
+        );
+
+        // 修正性能运行后通过：失效后重建恢复归档 rebuilt
+        let perf_fixed = env.svc.handle_uds(
+            alice,
+            build_run_req(
+                "b2-perf-2",
+                "bld-2",
+                RunKind::PerformanceTest,
+                RunOutcome::Passed,
+                "rep-b2-perf-2",
+                vec![],
+                vec![PerfMetric { name: "latency_p95".into(), value: 100, unit: "ms".into() }],
+            ),
+        );
+        assert!(matches!(perf_fixed, FactoryResponse::BuildRun(_)), "{perf_fixed:?}");
+        let gate = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-2".into() },
+        );
+        let FactoryResponse::BuildGate(gate) = gate else { panic!("{gate:?}"); };
+        assert_eq!(gate.label, AUDIT_LABEL_BUILD_REBUILT);
+        assert_eq!(gate.reports.len(), 4);
+        assert!(
+            env.svc
+                .audits
+                .iter()
+                .any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_BUILD_REBUILT) && a.reason.contains("bld-2")),
+            "缺少 rebuilt 成功审计"
+        );
+
+        // 修复回归校验：原失败用例转绿且无新增失败 → 通过（rebuilt）
+        let fix = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildFixVerify {
+                organization: "alpha".into(),
+                change_id: "chg-a".into(),
+                prior_build_id: "bld-1".into(),
+                new_build_id: "bld-2".into(),
+            },
+        );
+        let FactoryResponse::BuildFix(fix) = fix else { panic!("{fix:?}"); };
+        assert!(fix.passed, "{fix:?}");
+        assert_eq!(fix.label, AUDIT_LABEL_BUILD_REBUILT);
+        assert_eq!(fix.prior_failed_cases, vec!["case-1".to_string()]);
+        assert!(fix.still_failing.is_empty() && fix.new_failures.is_empty());
+
+        // 覆盖率报告：必测条目全部有用例通过（未覆盖逐项列出）
+        let cov = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildCoverageQuery {
+                organization: "alpha".into(),
+                build_id: "bld-2".into(),
+                required_items: vec!["set-a-0001".into(), "set-a-0002".into()],
+            },
+        );
+        let FactoryResponse::BuildCoverage(cov) = cov else { panic!("{cov:?}"); };
+        assert!(cov.covered, "{cov:?}");
+        assert_eq!(cov.covered_items, vec!["set-a-0001".to_string(), "set-a-0002".to_string()]);
+        assert!(cov.gaps.is_empty(), "{cov:?}");
+
+        // 验收聚合：set-a-0001 已到构建/报告但未合入 → 缺口逐项（merge）；set-a-0002 未开始
+        let acc = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildAcceptanceQuery {
+                organization: "alpha".into(),
+                requirement_item_id: "set-a-0001".into(),
+            },
+        );
+        let FactoryResponse::BuildAcceptance(acc) = acc else { panic!("{acc:?}"); };
+        assert_eq!(acc.conclusion, "verified");
+        assert!(acc.gaps.iter().any(|g| g.stage == "merge"), "{:?}", acc.gaps);
+        let acc2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildAcceptanceQuery {
+                organization: "alpha".into(),
+                requirement_item_id: "set-a-0002".into(),
+            },
+        );
+        let FactoryResponse::BuildAcceptance(acc2) = acc2 else { panic!("{acc2:?}"); };
+        assert_eq!(acc2.conclusion, "not-started");
+        assert!(acc2.gaps.iter().any(|g| g.stage == "change"), "{:?}", acc2.gaps);
+        // 反向追溯错误路径：未知阶段与未知对象显式失败并点名
+        let bad_stage = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildAcceptanceReverse {
+                organization: "alpha".into(),
+                stage: "bogus".into(),
+                object_id: "bld-2".into(),
+            },
+        );
+        let FactoryResponse::Err { code, message } = bad_stage else { panic!("{bad_stage:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("bogus"), "{message}");
+        let bad_obj = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildAcceptanceReverse {
+                organization: "alpha".into(),
+                stage: "build".into(),
+                object_id: "bld-9".into(),
+            },
+        );
+        let FactoryResponse::Err { code, message } = bad_obj else { panic!("{bad_obj:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("bld-9"), "{message}");
+
+        // 暂停/恢复（记录时刻与操作人）；暂停期间推进拒绝；重复暂停拒绝
+        let paused = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildContextPause {
+                organization: "alpha".into(),
+                context_id: "ctx-a".into(),
+                reason: "等待评审".into(),
+            },
+        );
+        let FactoryResponse::BuildContext(ctx) = paused else { panic!("{paused:?}"); };
+        assert_eq!(ctx.status, LifecycleStatus::Paused);
+        assert_eq!(ctx.events.len(), 1);
+        assert_eq!(ctx.events[0].action, "pause");
+        let paused_again = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildContextPause {
+                organization: "alpha".into(),
+                context_id: "ctx-a".into(),
+                reason: "重复暂停".into(),
+            },
+        );
+        assert!(matches!(&paused_again, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{paused_again:?}");
+        let paused_advance = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildContextAdvance {
+                organization: "alpha".into(),
+                context_id: "ctx-a".into(),
+                context_version: 1,
+                source_commit: "c1".into(),
+                commit_digest: "dg-c1".into(),
+            },
+        );
+        assert!(matches!(&paused_advance, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{paused_advance:?}");
+        let resumed = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildContextResume {
+                organization: "alpha".into(),
+                context_id: "ctx-a".into(),
+                reason: "评审完成".into(),
+            },
+        );
+        let FactoryResponse::BuildContext(ctx) = resumed else { panic!("{resumed:?}"); };
+        assert_eq!(ctx.status, LifecycleStatus::Active);
+
+        // 上下文版本推进（源提交变化）→ 版本 +1，旧版本留存；再回退到版本 1（显式指向、历史全留存）
+        let advanced = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildContextAdvance {
+                organization: "alpha".into(),
+                context_id: "ctx-a".into(),
+                context_version: 1,
+                source_commit: "c1".into(),
+                commit_digest: "dg-c1".into(),
+            },
+        );
+        let FactoryResponse::BuildContext(ctx) = advanced else { panic!("{advanced:?}"); };
+        assert_eq!(ctx.version, 2);
+        assert_eq!(ctx.history.len(), 1);
+        let rolled = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildContextRollback {
+                organization: "alpha".into(),
+                context_id: "ctx-a".into(),
+                target_version: 1,
+                reason: "回到基线上下文".into(),
+            },
+        );
+        let FactoryResponse::BuildContext(ctx) = rolled else { panic!("{rolled:?}"); };
+        assert_eq!(ctx.source_commit, "c0");
+        assert_eq!(ctx.version, 3);
+        assert_eq!(ctx.history.len(), 2);
+        assert_eq!(ctx.history[1].restored_from, Some(1));
+        assert_eq!(ctx.events.last().unwrap().target_version, Some(1));
+
+        // 变更回退到版本 1（当前显式指向旧版本内容，历史全留存）
+        let change_rolled = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildChangeRollback {
+                organization: "alpha".into(),
+                change_id: "chg-a".into(),
+                target_version: 1,
+                reason: "回到首版提案".into(),
+            },
+        );
+        let FactoryResponse::BuildChange(chg) = change_rolled else { panic!("{change_rolled:?}"); };
+        assert_eq!(chg.proposed_commit, "p0");
+        assert_eq!(chg.version, 3);
+        assert_eq!(chg.history.len(), 2);
+        assert_eq!(chg.history[1].restored_from, Some(1));
+
+        // 重启（WAL 重放）一致
+        let restarted = restart_governed(&env);
+        assert_eq!(restarted.builds, env.svc.builds, "重启后 08.2 状态一致（WAL 重放）");
+        assert_eq!(restarted.designs, env.svc.designs, "重启后 08.1 设计依赖一致（WAL 重放）");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 08.2 治理：角色闸门、跨组织/跨空间拒绝与 `list_scope` 结果面过滤、Admin 不豁免。
+    #[test]
+    fn build_role_gates_list_scope_and_cross_space_rejections() {
+        let mut env = governed_env("build-gov");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let erin = scoped_caller(1005);
+        let gina = scoped_caller(1007);
+        let root = UdsCaller::root(None);
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+        build_controlled_interface(&mut env.svc, alice, "cand-a", "set-a-0001");
+
+        // 终端用户无权登记上下文（写动作受 RBAC 约束）
+        let user = env.svc.handle_uds(
+            gina,
+            FactoryRequest::BuildContextRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                context_id: "ctx-g".into(),
+                work: WorkRef::RequirementItem { item_id: "set-a-0001".into() },
+                source_commit: "c0".into(),
+                commit_digest: "dg-c0".into(),
+                source: ContextSource::Ide,
+            },
+        );
+        assert!(
+            matches!(&user, FactoryResponse::Err { code, message } if *code == abi::EPERM && message.contains("规制拦截")),
+            "{user:?}"
+        );
+
+        // 开发者可登记上下文（WorkflowCreate）但无门禁审批权（ApproveDesignGate）
+        let dev = env.svc.handle_uds(
+            erin,
+            FactoryRequest::BuildContextRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                context_id: "ctx-dev".into(),
+                work: WorkRef::RequirementItem { item_id: "set-a-0001".into() },
+                source_commit: "c0".into(),
+                commit_digest: "dg-c0".into(),
+                source: ContextSource::Cli,
+            },
+        );
+        let FactoryResponse::BuildContext(ctx) = dev else { panic!("{dev:?}"); };
+        assert_eq!(ctx.dispatches[0].by, "erin");
+        let dev_confirm = env.svc.handle_uds(
+            erin,
+            FactoryRequest::BuildConfirmationSubmit {
+                organization: "alpha".into(),
+                confirmation_id: "cfm-dev".into(),
+                change_id: "chg-none".into(),
+                diff_id: "diff-none".into(),
+                context_version: 1,
+                accept: true,
+                reason: "越权".into(),
+            },
+        );
+        assert!(
+            matches!(&dev_confirm, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{dev_confirm:?}"
+        );
+
+        // 跨组织（bob 是 beta/proj-b 的 QA）：看不到 / 派发不了 / 聚合不了 alpha 的对象
+        let by_alice = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildContextRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                context_id: "ctx-a".into(),
+                work: WorkRef::RequirementItem { item_id: "set-a-0001".into() },
+                source_commit: "c0".into(),
+                commit_digest: "dg-c0".into(),
+                source: ContextSource::Ide,
+            },
+        );
+        assert!(matches!(by_alice, FactoryResponse::BuildContext(_)), "{by_alice:?}");
+        let bob_q = env.svc.handle_uds(
+            bob,
+            FactoryRequest::BuildContextQuery { organization: "alpha".into(), context_id: "ctx-a".into() },
+        );
+        assert!(
+            matches!(&bob_q, FactoryResponse::Err { code, message } if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_q:?}"
+        );
+        let bob_disp = env.svc.handle_uds(
+            bob,
+            FactoryRequest::BuildContextDispatch {
+                organization: "alpha".into(),
+                context_id: "ctx-a".into(),
+                source: ContextSource::Cli,
+            },
+        );
+        assert!(
+            matches!(&bob_disp, FactoryResponse::Err { code, message } if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_disp:?}"
+        );
+        let bob_acc = env.svc.handle_uds(
+            bob,
+            FactoryRequest::BuildAcceptanceQuery {
+                organization: "alpha".into(),
+                requirement_item_id: "set-a-0001".into(),
+            },
+        );
+        assert!(
+            matches!(&bob_acc, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{bob_acc:?}"
+        );
+        // 跨空间：bob 在 alpha 无可见空间，登记项目被拒
+        let bob_p = env.svc.handle_uds(
+            bob,
+            FactoryRequest::BuildProjectRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                project_id: "proj-b".into(),
+                owner: "bob".into(),
+                name: "越权".into(),
+                binding: "repo#b".into(),
+            },
+        );
+        assert!(
+            matches!(&bob_p, FactoryResponse::Err { code, message } if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_p:?}"
+        );
+
+        // 组织↔空间一致性（Admin 不豁免）：请求组织 beta 与空间 proj-a 所属 alpha 不一致
+        let mismatch = env.svc.handle_uds(
+            root,
+            FactoryRequest::BuildContextRegister {
+                organization: "beta".into(),
+                space_id: "proj-a".into(),
+                context_id: "ctx-bad".into(),
+                work: WorkRef::RequirementItem { item_id: "set-a-0001".into() },
+                source_commit: "c0".into(),
+                commit_digest: "dg-c0".into(),
+                source: ContextSource::Cli,
+            },
+        );
+        let FactoryResponse::Err { code, message } = mismatch else { panic!("{mismatch:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("不一致"), "{message}");
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed && a.reason.contains("不一致")),
+            "组织↔空间不一致须落否认审计"
+        );
+
+        // Admin 经 list_scope（None）可查询任意上下文
+        let admin_q = env.svc.handle_uds(
+            root,
+            FactoryRequest::BuildContextQuery { organization: "alpha".into(), context_id: "ctx-a".into() },
+        );
+        assert!(matches!(admin_q, FactoryResponse::BuildContext(_)), "{admin_q:?}");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }
