@@ -22,6 +22,7 @@ use crate::ids::{is_safe_id, is_safe_version};
 use crate::ontology::SbomDocument;
 use ring::signature::{self, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
 /// 09.2 归档标签：正常归档（制品绑定/工具身份/规则库等入档）——逐字写在
@@ -74,6 +75,9 @@ pub const GAP_TOOL_IDENTITY: &str = "binding:tool_identity";
 pub const GAP_SIGNER: &str = "binding:signer";
 pub const GAP_REVOCATION_STATUS: &str = "binding:revocation_status";
 pub const GAP_SIGNATURE_VERIFICATION: &str = "signature_verification";
+/// 准出缺项：有效验签的签发者与绑定声明的签发者不符（**不可豁免**——签发者绑定须有
+/// 证据支撑）。
+pub const GAP_SIGNER_MISMATCH: &str = "binding:signer_mismatch";
 
 /// 可被例外审批豁免的缺项（带期限，过期不豁免）。
 /// 撤销状态与签名验证**不可豁免**：撤销优先、未经验证的签名保持拒绝。
@@ -457,6 +461,10 @@ pub struct SignatureVerification {
     pub algorithm: SignatureAlgorithm,
     pub trust_root: String,
     pub signer: String,
+    /// 签名字节的 SHA-256（召回判据）：撤销使该验签记录失效时，这枚签名被**永久召回**——
+    /// 恢复签发者不得让同一份签名字节复活。旧快照无此字段时为空串（空串永不匹配真实摘要）。
+    #[serde(default)]
+    pub signature_digest: String,
     pub verified_by: String,
     pub at_ms: u64,
 }
@@ -699,6 +707,14 @@ pub fn verify_ed25519(public_key: &str, message: &[u8], signature_hex: &str) -> 
         .map_err(|_| "Ed25519 签名校验未通过".to_string())
 }
 
+/// 签名字节的 SHA-256（召回判据）：对解码后的签名字节取摘要（hex 大小写归一）。
+fn signature_digest_of(signature_hex: &str) -> Result<String, String> {
+    let bytes = decode_hex(signature_hex).map_err(|e| format!("签名串非法（{e}）"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(encode_hex(&hasher.finalize()))
+}
+
 impl ProvenanceStore {
     /// 复合键：`ID@版本`（两字段字符集不含 `@`，编码无歧义）。
     pub fn key(id: &str, version: &str) -> String {
@@ -868,6 +884,14 @@ impl ProvenanceStore {
             return Err(format!("验签 {verification_id} 的验签人不能为空"));
         }
         submission.validate()?;
+        // 召回判据：撤销时失效的验签记录上的签名被**永久召回**——恢复签发者不得让同一份
+        // 签名字节复活，须提交新签名。
+        let signature_digest = signature_digest_of(&submission.signature)?;
+        if self.signature_recalled(artifact_digest, &signature_digest) {
+            return Err(format!(
+                "签名（摘要 {signature_digest}）在签发者撤销时已被召回：撤销后该签名永久失效，恢复签发者须提交新签名"
+            ));
+        }
         if self
             .verifications
             .iter()
@@ -923,6 +947,7 @@ impl ProvenanceStore {
             algorithm,
             trust_root: submission.trust_root.clone(),
             signer: submission.signer.clone(),
+            signature_digest,
             verified_by: by.to_string(),
             at_ms,
         };
@@ -1026,20 +1051,52 @@ impl ProvenanceStore {
         })
     }
 
+    /// 指定签发者的有效验签（准出要求验签人与绑定声明的签发者一致）。
+    pub fn effective_verification_by_signer(
+        &self,
+        organization: &str,
+        space_id: &str,
+        artifact_digest: &str,
+        signer: &str,
+    ) -> Option<&SignatureVerification> {
+        self.verifications.iter().rev().find(|v| {
+            v.organization == organization
+                && v.space_id == space_id
+                && v.artifact_digest == artifact_digest
+                && v.signer == signer
+                && self.verification_intact(v)
+        })
+    }
+
+    /// 签名字节是否已被永久召回：该摘要上出现过这枚签名的验签记录，且该记录已被其后的
+    /// 撤销失效（撤销优先于恢复——恢复不解除召回）。
+    pub fn signature_recalled(&self, artifact_digest: &str, signature_digest: &str) -> bool {
+        self.verifications.iter().any(|v| {
+            !v.signature_digest.is_empty()
+                && v.artifact_digest == artifact_digest
+                && v.signature_digest == signature_digest
+                && self.revocation_invalidated(v)
+        })
+    }
+
+    /// 验签记录是否被其后的撤销失效（撤销发生在验签之后）。
+    fn revocation_invalidated(&self, verification: &SignatureVerification) -> bool {
+        self.signer_revocations.iter().any(|r| {
+            r.organization == verification.organization
+                && r.signer == verification.signer
+                && r.action == SignerRevocationAction::Revoke
+                && r.at_ms >= verification.at_ms
+        })
+    }
+
     /// 验签记录是否仍然有效：策略受控、签发者当前未撤销、且签发之后未发生过撤销。
     fn verification_intact(&self, verification: &SignatureVerification) -> bool {
         let policy_controlled = self
             .policies
             .get(&verification.policy)
             .is_some_and(|policy| policy.controlled());
-        let invalidated = self.signer_revocations.iter().any(|r| {
-            r.organization == verification.organization
-                && r.signer == verification.signer
-                && r.action == SignerRevocationAction::Revoke
-                && r.at_ms >= verification.at_ms
-        });
         policy_controlled
-            && !invalidated
+            && !self.revocation_invalidated(verification)
             && !self.signer_revoked(&verification.organization, &verification.signer)
     }
 
@@ -1133,17 +1190,51 @@ impl ProvenanceStore {
                 }
             }
         }
-        let signature_verified = self
-            .effective_verification(organization, space_id, artifact_digest)
-            .is_some();
-        if !signature_verified {
-            gaps.push(ProvenanceGap {
-                requirement: GAP_SIGNATURE_VERIFICATION.to_string(),
-                detail: format!(
-                    "制品 {artifact_digest} 没有有效验签记录（须经受控策略与受控信任根验签通过；签发者撤销或策略未受控的验签不生效）"
-                ),
-                waived_by: None,
-            });
+        // 签名证据：已绑定时要求有效验签由**绑定声明的签发者**作出（签发者绑定须有证据
+        // 支撑）；签发者不符产生不可豁免缺项；完全没有有效验签则是签名验证缺项。
+        let mut signature_verified = false;
+        match &binding {
+            None => {
+                signature_verified = self
+                    .effective_verification(organization, space_id, artifact_digest)
+                    .is_some();
+                if !signature_verified {
+                    gaps.push(ProvenanceGap {
+                        requirement: GAP_SIGNATURE_VERIFICATION.to_string(),
+                        detail: format!(
+                            "制品 {artifact_digest} 没有有效验签记录（须经受控策略与受控信任根验签通过；签发者撤销或策略未受控的验签不生效）"
+                        ),
+                        waived_by: None,
+                    });
+                }
+            }
+            Some(bound) => {
+                if self
+                    .effective_verification_by_signer(organization, space_id, artifact_digest, &bound.signer)
+                    .is_some()
+                {
+                    signature_verified = true;
+                } else if let Some(other) =
+                    self.effective_verification(organization, space_id, artifact_digest)
+                {
+                    gaps.push(ProvenanceGap {
+                        requirement: GAP_SIGNER_MISMATCH.to_string(),
+                        detail: format!(
+                            "绑定的签发者 {} 没有有效验签记录；该摘要的有效验签由 {} 作出（验签 {}）——签发者绑定无证据支撑，不予准出",
+                            bound.signer, other.signer, other.verification_id
+                        ),
+                        waived_by: None,
+                    });
+                } else {
+                    gaps.push(ProvenanceGap {
+                        requirement: GAP_SIGNATURE_VERIFICATION.to_string(),
+                        detail: format!(
+                            "制品 {artifact_digest} 没有有效验签记录（须经受控策略与受控信任根验签通过；签发者撤销或策略未受控的验签不生效）"
+                        ),
+                        waived_by: None,
+                    });
+                }
+            }
         }
         // 例外审批（4.03）：只可豁免来源绑定类缺项；未过期才豁免，过期不豁免并注明
         for gap in gaps.iter_mut() {
@@ -1619,11 +1710,31 @@ mod tests {
                 at_ms: 2_600,
             })
             .is_err(), "未撤销不得恢复");
-        store
+        // 撤销后恢复：同一份旧签名被永久召回——撤销对**签名本身**持久生效，恢复签发者
+        // 不得让旧签名字节复活
+        let recalled = store
             .verify_signature("ver-2", "alpha", "proj-a", &digest, "sig-pol", "1", &submission, "erin", 2_700)
+            .unwrap_err();
+        assert!(recalled.contains("召回"), "{recalled}");
+        assert_eq!(store.verifications.len(), 1, "被召回的签名不得入新档");
+        assert!(!store.release_gate("alpha", "proj-a", &digest, &packs, 2_800).unwrap().passed);
+        // 换发新密钥后的新签名才可重新审签（策略新版本只信任新根）
+        let (public_b, pair_b) = keypair(&SEED_B);
+        store
+            .register_policy(policy("sig-pol", "2", vec![root("root-b", &public_b)], &["signer-1"]))
+            .unwrap();
+        store.control_policy("sig-pol", "2", "carol", 2_750).unwrap();
+        let fresh = SignatureSubmission {
+            algorithm: "ed25519".into(),
+            trust_root: "root-b".into(),
+            signer: "signer-1".into(),
+            signature: sign(&pair_b, &digest),
+        };
+        store
+            .verify_signature("ver-2", "alpha", "proj-a", &digest, "sig-pol", "2", &fresh, "erin", 2_800)
             .unwrap();
         assert_eq!(store.verifications.len(), 2, "重新审签保留历史版本");
-        assert!(store.release_gate("alpha", "proj-a", &digest, &packs, 2_800).unwrap().passed);
+        assert!(store.release_gate("alpha", "proj-a", &digest, &packs, 2_900).unwrap().passed);
         // 从未撤销的签发者不可恢复
         assert!(store
             .record_signer_revocation(SignerRevocationRecord {
@@ -1635,6 +1746,163 @@ mod tests {
                 at_ms: 2_900,
             })
             .is_err());
+    }
+
+    /// I-3 回归：撤销时召回的签名**永久失效**——恢复签发者、并已有新的有效验签后，
+    /// 同一份旧签名字节（换任意新验签 ID、换策略版本）仍然被拒。
+    #[test]
+    fn recalled_signature_stays_invalid_even_after_a_fresh_verification() {
+        let (mut store, digest) = ready_store();
+        let packs = vec![ProvenanceStore::key("rules-gjb", "2024")];
+        let (_public_a, pair_a) = keypair(&SEED_A);
+        let (public_b, pair_b) = keypair(&SEED_B);
+        let old = SignatureSubmission {
+            algorithm: "ed25519".into(),
+            trust_root: "root-a".into(),
+            signer: "signer-1".into(),
+            signature: sign(&pair_a, &digest),
+        };
+        store
+            .record_signer_revocation(SignerRevocationRecord {
+                organization: "alpha".into(),
+                signer: "signer-1".into(),
+                action: SignerRevocationAction::Revoke,
+                reason: "密钥泄露".into(),
+                by: "carol".into(),
+                at_ms: 2_100,
+            })
+            .unwrap();
+        store
+            .record_signer_revocation(SignerRevocationRecord {
+                organization: "alpha".into(),
+                signer: "signer-1".into(),
+                action: SignerRevocationAction::Reinstate,
+                reason: "换发新密钥".into(),
+                by: "carol".into(),
+                at_ms: 2_200,
+            })
+            .unwrap();
+        assert!(!store.signer_revoked("alpha", "signer-1"));
+
+        // 恢复后：同一份旧签名（新的验签 ID）被拒——撤销对签名本身持久生效
+        let err = store
+            .verify_signature("ver-old-again", "alpha", "proj-a", &digest, "sig-pol", "1", &old, "erin", 2_300)
+            .unwrap_err();
+        assert!(err.contains("召回"), "{err}");
+        assert!(store.verifications.iter().all(|v| v.verification_id != "ver-old-again"));
+        assert!(!store.release_gate("alpha", "proj-a", &digest, &packs, 2_400).unwrap().passed);
+
+        // 换发新密钥（策略新版本只信任新根）后，新签名可以重新审签
+        store
+            .register_policy(policy("sig-pol", "2", vec![root("root-b", &public_b)], &["signer-1"]))
+            .unwrap();
+        store.control_policy("sig-pol", "2", "carol", 2_450).unwrap();
+        let fresh = SignatureSubmission {
+            algorithm: "ed25519".into(),
+            trust_root: "root-b".into(),
+            signer: "signer-1".into(),
+            signature: sign(&pair_b, &digest),
+        };
+        store
+            .verify_signature("ver-fresh", "alpha", "proj-a", &digest, "sig-pol", "2", &fresh, "erin", 2_500)
+            .unwrap();
+        assert!(store.release_gate("alpha", "proj-a", &digest, &packs, 2_600).unwrap().passed);
+
+        // 已有新的有效验签后，旧签名字节仍被拒（召回不因后续验签而解除）
+        for (verification_id, policy_version, trust_root) in [
+            ("ver-old-again-2", "1", "root-a"),
+            ("ver-old-again-3", "2", "root-b"),
+        ] {
+            let resubmit = SignatureSubmission {
+                trust_root: trust_root.into(),
+                ..old.clone()
+            };
+            let err = store
+                .verify_signature(
+                    verification_id,
+                    "alpha",
+                    "proj-a",
+                    &digest,
+                    "sig-pol",
+                    policy_version,
+                    &resubmit,
+                    "erin",
+                    2_700,
+                )
+                .unwrap_err();
+            assert!(err.contains("召回"), "{verification_id}: {err}");
+        }
+    }
+
+    /// I-6 回归：准出要求有效验签由**绑定里声明的签发者**作出；验签人另有其人时
+    /// 产生不可豁免缺项（签发者绑定无证据支撑），改由绑定签发者验签后才准出。
+    #[test]
+    fn release_gate_requires_verification_by_the_bound_signer() {
+        let (public_a, pair_a) = keypair(&SEED_A);
+        let (public_b, pair_b) = keypair(&SEED_B);
+        let digest = "sha256:artifact-mismatch";
+        let mut store = ProvenanceStore::default();
+        store.register_tool(tool("acme", "builder", "2.0")).unwrap();
+        store
+            .register_policy(policy(
+                "sig-pol",
+                "1",
+                vec![root("root-a", &public_a), root("root-b", &public_b)],
+                &["signer-1", "signer-2"],
+            ))
+            .unwrap();
+        store.control_policy("sig-pol", "1", "carol", 1_100).unwrap();
+        // 绑定声明签发者 signer-2
+        store
+            .register_binding(binding("bind-m", digest, "commit-m", tool("acme", "builder", "2.0"), "signer-2"))
+            .unwrap();
+        // 但验签由 signer-1 作出（同一摘要、同一受控策略、策略允许的签发者）
+        let by_other = SignatureSubmission {
+            algorithm: "ed25519".into(),
+            trust_root: "root-a".into(),
+            signer: "signer-1".into(),
+            signature: sign(&pair_a, digest),
+        };
+        store
+            .verify_signature("ver-other", "alpha", "proj-a", digest, "sig-pol", "1", &by_other, "erin", 1_200)
+            .unwrap();
+        let report = store.release_gate("alpha", "proj-a", digest, &[], 1_300).unwrap();
+        assert!(!report.passed, "验签签发者与绑定签发者不符不得准出: {:?}", report.gaps);
+        assert!(!report.signature_verified, "绑定签发者的签名未获验证");
+        let gap = report
+            .gaps
+            .iter()
+            .find(|g| g.requirement == "binding:signer_mismatch")
+            .expect("须给出签发者不符缺项");
+        assert!(gap.waived_by.is_none(), "签发者不符缺项不可豁免");
+        assert!(gap.detail.contains("signer-2") && gap.detail.contains("signer-1"), "{}", gap.detail);
+        // 该缺项不可豁免：例外登记被拒
+        let err = store
+            .register_exception(ProvenanceException {
+                exception_id: "exc-mismatch".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                requirement: "binding:signer_mismatch".into(),
+                reason: "x".into(),
+                approved_by: "carol".into(),
+                valid_until_ms: 9_000,
+                at_ms: 1_400,
+            })
+            .unwrap_err();
+        assert!(err.contains("不可豁免"), "{err}");
+        // 由绑定签发者 signer-2 验签后准出
+        let by_bound = SignatureSubmission {
+            algorithm: "ed25519".into(),
+            trust_root: "root-b".into(),
+            signer: "signer-2".into(),
+            signature: sign(&pair_b, digest),
+        };
+        store
+            .verify_signature("ver-bound", "alpha", "proj-a", digest, "sig-pol", "1", &by_bound, "erin", 1_500)
+            .unwrap();
+        let report = store.release_gate("alpha", "proj-a", digest, &[], 1_600).unwrap();
+        assert!(report.passed && report.signature_verified, "{:?}", report.gaps);
     }
 
     /// 离线规则库过期：查询面显示过期；已过期规则库使要求新鲜证据的准出被拒（`expired`，

@@ -2455,6 +2455,27 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         format!("release:{organization}:{space_id}:{artifact_digest}"),
                     )
                 }),
+            // 09.2 签发者撤销/恢复台账是按组织记的：非 Admin 主体须对目标组织至少
+            // 可见一个空间（组织授权）；在 A 组织无可见域的主体不得撤销/恢复 B 组织
+            // 的签发者
+            FactoryRequest::ProvenanceSignerRevoke { organization, signer, .. }
+            | FactoryRequest::ProvenanceSignerReinstate { organization, signer, .. } => {
+                match self.memberships.visible_spaces(&self.spaces, actor, organization, now) {
+                    Ok(visible) if !visible.is_empty() => None,
+                    Ok(_) => Some((
+                        abi::EPERM,
+                        format!(
+                            "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 在组织 {organization} 无可见空间，无权撤销/恢复签发者 {signer}"
+                        ),
+                        format!("signer:{organization}:{signer}"),
+                    )),
+                    Err(e) => Some((
+                        abi::EINVAL,
+                        format!("成员关系表与空间目录漂移: {e}"),
+                        format!("signer:{organization}:{signer}"),
+                    )),
+                }
+            }
             FactoryRequest::StandardsRegister { spaces, .. } => {
                 self.scope_check_standard_spaces(actor, spaces, now)
             }
@@ -6926,6 +6947,44 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         FactoryResponse::Err { code: abi::EINVAL, message: reason }
     }
 
+    /// 09.2 带空间的 provenance 变体的组织↔空间一致性校验（数据一致性，不是权限
+    /// 问题，Admin 也不放过；与 06.x 先例同口径）：请求组织必须等于空间所属组织，
+    /// 否则改写组织标签即可把证据落到别的组织名下或绕过按组织记的签发者撤销。
+    /// 拒绝落否认审计（`allowed: false`）后按原错误码返回；一致返回 `None`。
+    fn provenance_scope_denial(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        action: Action,
+        target: String,
+        actor: &str,
+        role: ActorRole,
+    ) -> Option<FactoryResponse> {
+        let (code, message) = if self.spaces.get(space_id).is_none() {
+            (abi::ESRCH, format!("空间不存在: {space_id}"))
+        } else {
+            match self.memberships.organization_of(&self.spaces, space_id) {
+                Err(e) => (abi::EINVAL, format!("成员关系表与空间目录漂移: {e}")),
+                Ok(Some(space_org)) if space_org != organization => (
+                    abi::EINVAL,
+                    format!("请求组织 {organization} 与空间 {space_id} 所属组织 {space_org} 不一致"),
+                ),
+                Ok(_) => return None,
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: false,
+            reason: message.clone(),
+        }) {
+            return Some(FactoryResponse::Err { code: abi::EIO, message: e });
+        }
+        Some(FactoryResponse::Err { code, message })
+    }
+
     /// 09.2 工具身份登记（2.08 P0）：工具身份是数据——替换供应商工具不改权限判定、
     /// 审计形态、错误码与制品格式（判定路径不对任何 vendor 特判）。WAL-first。
     fn provenance_tool_register(
@@ -7129,6 +7188,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         role: ActorRole,
     ) -> FactoryResponse {
         let target = format!("provenance:{binding_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::WorkflowCreate,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
         let binding = ProvenanceBinding {
             binding_id: binding_id.into(),
             organization: organization.into(),
@@ -7231,6 +7300,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         role: ActorRole,
     ) -> FactoryResponse {
         let target = format!("signature:{verification_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::WorkflowAdvance,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
         let at = now_ms();
         let op = FactoryWalOp::ProvenanceSignatureVerify {
             verification_id: verification_id.into(),
@@ -7460,6 +7539,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         role: ActorRole,
     ) -> FactoryResponse {
         let target = format!("provenance-exception:{exception_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::ApproveDesignGate,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
         let at = now_ms();
         if valid_until_ms <= at {
             return self.reject_with_audit(
@@ -7533,6 +7622,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     ) -> FactoryResponse {
         let now = now_ms();
         let target = format!("release:{organization}:{space_id}:{artifact_digest}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            Action::MetricsRead,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
         let report = match self.provenance.release_gate(organization, space_id, artifact_digest, rule_packs, now) {
             Ok(report) => report,
             Err(msg) => {
@@ -16659,6 +16758,11 @@ role = "end_user"
         0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
         0x7f, 0x60,
     ];
+    const PROV_SEED_B: [u8; 32] = [
+        0x4c, 0xcd, 0x08, 0x9b, 0x28, 0xff, 0x96, 0xda, 0x9d, 0xb6, 0xc3, 0x46, 0xec, 0x11, 0x4e,
+        0x0f, 0x5b, 0x8a, 0x31, 0x9f, 0x35, 0xab, 0xa6, 0x24, 0xda, 0x8c, 0xf6, 0xed, 0x4f, 0xb8,
+        0xa6, 0xfb,
+    ];
     fn prov_hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -16681,12 +16785,21 @@ role = "end_user"
     }
 
     fn prov_policy_register(policy_id: &str, algorithm: &str, public_key: &str) -> FactoryRequest {
+        prov_policy_register_with_root(policy_id, algorithm, "root-a", public_key)
+    }
+
+    fn prov_policy_register_with_root(
+        policy_id: &str,
+        algorithm: &str,
+        root_id: &str,
+        public_key: &str,
+    ) -> FactoryRequest {
         FactoryRequest::ProvenancePolicyRegister {
             policy_id: policy_id.into(),
             version: "1.0".into(),
             algorithm: algorithm.into(),
             trust_roots: vec![TrustRoot {
-                root_id: "root-a".into(),
+                root_id: root_id.into(),
                 public_key: public_key.into(),
             }],
             required_signers: vec!["release-signer".into()],
@@ -16735,12 +16848,32 @@ role = "end_user"
         signer: &str,
         signature: &str,
     ) -> FactoryRequest {
+        prov_verify_under(
+            "sigpol-01",
+            verification_id,
+            digest,
+            algorithm,
+            root,
+            signer,
+            signature,
+        )
+    }
+
+    fn prov_verify_under(
+        policy_id: &str,
+        verification_id: &str,
+        digest: &str,
+        algorithm: &str,
+        root: &str,
+        signer: &str,
+        signature: &str,
+    ) -> FactoryRequest {
         FactoryRequest::ProvenanceSignatureVerify {
             organization: "alpha".into(),
             space_id: "proj-a".into(),
             verification_id: verification_id.into(),
             artifact_digest: digest.into(),
-            policy_id: "sigpol-01".into(),
+            policy_id: policy_id.into(),
             policy_version: "1.0".into(),
             submission: SignatureSubmission {
                 algorithm: algorithm.into(),
@@ -17278,9 +17411,13 @@ role = "end_user"
         );
         assert!(
             matches!(&verify_after_revoke, FactoryResponse::Err { code, message }
-                if *code == abi::EINVAL && message.contains("已撤销")),
+                if *code == abi::EINVAL && message.contains("撤销") && message.contains("召回")),
             "{verify_after_revoke:?}"
         );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.actor == "alice"
+            && a.target == "signature:ver-2"
+            && a.reason.starts_with(AUDIT_LABEL_SIGNATURE_REJECTED)));
 
         // 恢复签发者（归档 `reviewed` 语义的数据面）：撤销历史保留，旧验签不复活
         std::thread::sleep(std::time::Duration::from_millis(3));
@@ -17314,14 +17451,54 @@ role = "end_user"
             vec!["signature_verification"]
         );
 
-        // 重新审签：新验签记录入档，历史验签版本保留（两条并存，各带验证 ID）
+        // 重新审签（I-3）：恢复后同一份旧签名字节被永久召回——换新验签 ID 也不得复活
         std::thread::sleep(std::time::Duration::from_millis(3));
-        let fresh = env.svc.handle_uds(
+        let recalled = env.svc.handle_uds(
             alice,
             prov_verify("ver-3", digest, "ed25519", "root-a", "release-signer", &signature),
         );
         assert!(
-            matches!(&fresh, FactoryResponse::SignatureVerification(v) if v.verification_id == "ver-3"),
+            matches!(&recalled, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("召回")),
+            "{recalled:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.actor == "alice"
+            && a.target == "signature:ver-3"
+            && a.reason.starts_with(AUDIT_LABEL_SIGNATURE_REJECTED)));
+        let still_blocked = match env.svc.handle_uds(alice, prov_gate(digest, &["rp-1@1"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(!still_blocked.passed, "被召回的旧签名不得准出");
+
+        // 换发新密钥（策略新版本只信任新根）后的**新签名**才可重新审签；历史验签版本保留
+        let (public_b, pair_b) = prov_key(&PROV_SEED_B);
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                prov_policy_register_with_root("sigpol-02", "ed25519", "root-b", &public_b),
+            ),
+            FactoryResponse::SignaturePolicy(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_policy_control("sigpol-02")),
+            FactoryResponse::SignaturePolicy(p) if p.controlled()
+        ));
+        let fresh = env.svc.handle_uds(
+            alice,
+            prov_verify_under(
+                "sigpol-02",
+                "ver-4",
+                digest,
+                "ed25519",
+                "root-b",
+                "release-signer",
+                &prov_sign(&pair_b, digest),
+            ),
+        );
+        assert!(
+            matches!(&fresh, FactoryResponse::SignatureVerification(v) if v.verification_id == "ver-4"),
             "{fresh:?}"
         );
         let ids: Vec<&str> = env
@@ -17331,12 +17508,22 @@ role = "end_user"
             .iter()
             .map(|v| v.verification_id.as_str())
             .collect();
-        assert_eq!(ids, vec!["ver-1", "ver-3"], "重新审签保留历史验签版本");
+        assert_eq!(ids, vec!["ver-1", "ver-4"], "重新审签保留历史验签版本");
+        // 旧签名字节在换发后仍被召回（召回是永久的）
+        let recalled_again = env.svc.handle_uds(
+            alice,
+            prov_verify_under("sigpol-02", "ver-5", digest, "ed25519", "root-b", "release-signer", &signature),
+        );
+        assert!(
+            matches!(&recalled_again, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("召回")),
+            "{recalled_again:?}"
+        );
         let passed_again = match env.svc.handle_uds(alice, prov_gate(digest, &["rp-1@1"])) {
             FactoryResponse::ProvenanceReport(report) => report,
             other => panic!("预期 ProvenanceReport，得到 {other:?}"),
         };
-        assert!(passed_again.passed, "重新审签后准出恢复：{passed_again:?}");
+        assert!(passed_again.passed, "新签名重新审签后准出恢复：{passed_again:?}");
         assert!(passed_again.signature_verified && !passed_again.signer_revoked);
         let _ = std::fs::remove_dir_all(&env.dir);
     }
@@ -17714,6 +17901,322 @@ role = "end_user"
                     && message.contains("rp-short@1")),
             "{expired_gate:?}"
         );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// I-4 回归：四个带空间的 provenance 变体必须校验「请求组织 == 空间所属组织」
+    /// （数据一致性，与 06.x 先例同口径，Admin 也不放过）——改写组织标签不得把
+    /// 证据落到别的组织名下，也不得绕过签发者撤销。
+    #[test]
+    fn provenance_organization_must_match_the_space_organization() {
+        let (mut env, _public_key, pair) = prov_ready("prov-org", "vendor-a");
+        let alice = scoped_caller(1001);
+        let root = UdsCaller::root(None);
+        let digest = "sha256:art-org";
+        let signature = prov_sign(&pair, digest);
+        let valid_until = now_ms() + 3_600_000;
+        // 基线：组织 alpha 与空间 proj-a 所属组织一致 → 绑定与验签照常通过
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_binding("bind-1", "vendor-a", "release-signer", digest)),
+            FactoryResponse::ProvenanceBound { .. }
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                prov_verify("ver-1", digest, "ed25519", "root-a", "release-signer", &signature),
+            ),
+            FactoryResponse::SignatureVerification(_)
+        ));
+
+        // 组织标签改写为 beta，空间仍是 proj-a：四个变体一律 EINVAL，且不落任何状态
+        let mismatched = vec![
+            (
+                "provenance:bind-beta",
+                FactoryRequest::ProvenanceBindingRegister {
+                    organization: "beta".into(),
+                    space_id: "proj-a".into(),
+                    binding_id: "bind-beta".into(),
+                    artifact_id: "art-beta".into(),
+                    artifact_digest: "sha256:art-beta".into(),
+                    source_commit: "commit-abc123".into(),
+                    dependencies: vec![ProvenanceDependency {
+                        name: "libx".into(),
+                        version: "1.0".into(),
+                        digest: "sha256:dep-1".into(),
+                    }],
+                    build_env: BuildEnvironment {
+                        toolchain: "rustc-1.80".into(),
+                        target: "aarch64-unknown-linux-gnu".into(),
+                        env_id: "builder-1".into(),
+                    },
+                    tool: ToolIdentity {
+                        vendor: "vendor-a".into(),
+                        tool_id: "scanner".into(),
+                        version: "1.0".into(),
+                    },
+                    signer: "release-signer".into(),
+                },
+            ),
+            (
+                "signature:ver-beta",
+                FactoryRequest::ProvenanceSignatureVerify {
+                    organization: "beta".into(),
+                    space_id: "proj-a".into(),
+                    verification_id: "ver-beta".into(),
+                    artifact_digest: digest.into(),
+                    policy_id: "sigpol-01".into(),
+                    policy_version: "1.0".into(),
+                    submission: SignatureSubmission {
+                        algorithm: "ed25519".into(),
+                        trust_root: "root-a".into(),
+                        signer: "release-signer".into(),
+                        signature: signature.clone(),
+                    },
+                },
+            ),
+            (
+                "provenance-exception:exc-beta",
+                FactoryRequest::ProvenanceExceptionRegister {
+                    organization: "beta".into(),
+                    space_id: "proj-a".into(),
+                    exception_id: "exc-beta".into(),
+                    artifact_digest: digest.into(),
+                    requirement: "binding:source_commit".into(),
+                    reason: "x".into(),
+                    valid_until_ms: valid_until,
+                },
+            ),
+            (
+                "release:beta:proj-a:sha256:art-org",
+                FactoryRequest::ProvenanceReleaseGate {
+                    organization: "beta".into(),
+                    space_id: "proj-a".into(),
+                    artifact_digest: digest.into(),
+                    rule_packs: vec![],
+                },
+            ),
+        ];
+        for (target, request) in &mismatched {
+            for (who, caller) in [("alice", alice), ("root", root)] {
+                let denied = env.svc.handle_uds(caller, request.clone());
+                assert!(
+                    matches!(&denied, FactoryResponse::Err { code, message }
+                        if *code == abi::EINVAL && message.contains("不一致")),
+                    "{target}/{who}: {denied:?}"
+                );
+                assert!(
+                    env.svc.audits.iter().any(|a| !a.allowed
+                        && a.target == *target
+                        && a.reason.contains("不一致")),
+                    "改写组织的 {target}/{who} 须入否认审计"
+                );
+            }
+        }
+        assert!(env.svc.provenance.bindings.get("bind-beta").is_none(), "改写组织的绑定不得落库");
+        assert!(
+            env.svc.provenance.verifications.iter().all(|v| v.verification_id != "ver-beta"),
+            "改写组织的验签不得入档"
+        );
+        assert!(env.svc.provenance.exceptions.get("exc-beta").is_none(), "改写组织的例外不得落库");
+
+        // 撤销绕过场景：alpha 撤销签发者后，以组织标签 beta 重新验签/准出仍被一致性校验拦住
+        let revoked = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ProvenanceSignerRevoke {
+                organization: "alpha".into(),
+                signer: "release-signer".into(),
+                reason: "key-compromise".into(),
+            },
+        );
+        assert!(matches!(&revoked, FactoryResponse::SignerRevocation(_)), "{revoked:?}");
+        let blocked = match env.svc.handle_uds(alice, prov_gate(digest, &[])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(!blocked.passed && blocked.signer_revoked, "{blocked:?}");
+        let gate_beta = mismatched[3].1.clone();
+        let evade = env.svc.handle_uds(alice, gate_beta);
+        assert!(
+            matches!(&evade, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不一致")),
+            "改组织标签的准出不得绕过撤销：{evade:?}"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// I-5 回归：签发者撤销/恢复台账按组织记，非 Admin 主体只可在自己有可见空间
+    /// 的组织内撤销/恢复；跨组织（另一组织的 Architect）被成员层拦截并入否认审计。
+    #[test]
+    fn cross_organization_signer_revocation_is_denied() {
+        let (mut env, _public_key, _pair) = prov_ready("prov-org-auth", "vendor-a");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002); // beta 的架构师（proj-b QA），在 alpha 无成员关系
+        let revoke = |organization: &str, signer: &str| FactoryRequest::ProvenanceSignerRevoke {
+            organization: organization.into(),
+            signer: signer.into(),
+            reason: "key-compromise".into(),
+        };
+        let reinstate = |organization: &str, signer: &str| FactoryRequest::ProvenanceSignerReinstate {
+            organization: organization.into(),
+            signer: signer.into(),
+            basis: "re-reviewed".into(),
+        };
+
+        // bob 跨组织撤销 alpha 的签发者 → EPERM（成员拦截）+ 否认审计 + 台账不变
+        let bob_revoke = env.svc.handle_uds(bob, revoke("alpha", "release-signer"));
+        assert!(
+            matches!(&bob_revoke, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_revoke:?}"
+        );
+        assert!(env.svc.provenance.signer_revocations.is_empty(), "跨组织撤销不得落台账");
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.actor == "bob"
+            && a.target == "signer:alpha:release-signer"));
+        // bob 跨组织恢复 alpha 的签发者同样 EPERM
+        let bob_reinstate = env.svc.handle_uds(bob, reinstate("alpha", "release-signer"));
+        assert!(
+            matches!(&bob_reinstate, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_reinstate:?}"
+        );
+        assert!(env.svc.provenance.signer_revocations.is_empty());
+
+        // 本组织（alpha）的 alice 撤销成功
+        let alice_revoke = env.svc.handle_uds(alice, revoke("alpha", "release-signer"));
+        assert!(
+            matches!(&alice_revoke, FactoryResponse::SignerRevocation(r)
+                if r.action == SignerRevocationAction::Revoke),
+            "{alice_revoke:?}"
+        );
+        // bob 仍不得跨组织恢复 alpha 的签发者；撤销态保持
+        let bob_reinstate_again = env.svc.handle_uds(bob, reinstate("alpha", "release-signer"));
+        assert!(
+            matches!(&bob_reinstate_again, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{bob_reinstate_again:?}"
+        );
+        assert_eq!(env.svc.provenance.signer_revocations.len(), 1);
+        assert!(env.svc.provenance.signer_revocations[0].action == SignerRevocationAction::Revoke);
+
+        // 本组织（beta）内授权成立：bob 在 beta 有可见域，可撤销/恢复 beta 的签发者
+        let bob_own_revoke = env.svc.handle_uds(bob, revoke("beta", "beta-signer"));
+        assert!(
+            matches!(&bob_own_revoke, FactoryResponse::SignerRevocation(r)
+                if r.action == SignerRevocationAction::Revoke && r.organization == "beta"),
+            "{bob_own_revoke:?}"
+        );
+        let bob_own_reinstate = env.svc.handle_uds(bob, reinstate("beta", "beta-signer"));
+        assert!(
+            matches!(&bob_own_reinstate, FactoryResponse::SignerRevocation(r)
+                if r.action == SignerRevocationAction::Reinstate && r.organization == "beta"),
+            "{bob_own_reinstate:?}"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// I-6 回归：验签必须与绑定声明的签发者一致（策略允许的另一签发者验签不算
+    /// 证据）；不符为不可豁免缺项 `binding:signer_mismatch`，由绑定签发者验签后准出恢复。
+    #[test]
+    fn release_gate_blocks_when_verification_signer_differs_from_binding_signer() {
+        let mut env = governed_env("prov-signer-mismatch");
+        let alice = scoped_caller(1001);
+        let (public_a, pair_a) = prov_key(&PROV_SEED_A);
+        let (public_b, pair_b) = prov_key(&PROV_SEED_B);
+        let digest = "sha256:art-mismatch";
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_tool("vendor-a")),
+            FactoryResponse::ProvenanceTool(_)
+        ));
+        // 策略信任两个根、允许两个签发者
+        let policy = FactoryRequest::ProvenancePolicyRegister {
+            policy_id: "sigpol-01".into(),
+            version: "1.0".into(),
+            algorithm: "ed25519".into(),
+            trust_roots: vec![
+                TrustRoot {
+                    root_id: "root-a".into(),
+                    public_key: public_a.clone(),
+                },
+                TrustRoot {
+                    root_id: "root-b".into(),
+                    public_key: public_b.clone(),
+                },
+            ],
+            required_signers: vec!["release-signer".into(), "release-signer-2".into()],
+        };
+        assert!(matches!(
+            env.svc.handle_uds(alice, policy),
+            FactoryResponse::SignaturePolicy(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_policy_control("sigpol-01")),
+            FactoryResponse::SignaturePolicy(p) if p.controlled()
+        ));
+        // 绑定声明签发者 release-signer-2
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                prov_binding("bind-1", "vendor-a", "release-signer-2", digest),
+            ),
+            FactoryResponse::ProvenanceBound { .. }
+        ));
+        // 验签由同策略允许的另一签发者 release-signer 作出（数学有效、策略放行）
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                prov_verify("ver-other", digest, "ed25519", "root-a", "release-signer", &prov_sign(&pair_a, digest)),
+            ),
+            FactoryResponse::SignatureVerification(_)
+        ));
+        let blocked = match env.svc.handle_uds(alice, prov_gate(digest, &[])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(!blocked.passed, "验签人与绑定签发者不一致不得准出：{blocked:?}");
+        assert!(!blocked.signature_verified, "不一致的验签不算绑定签名的证据");
+        let mismatch = blocked
+            .gaps
+            .iter()
+            .find(|g| g.requirement == "binding:signer_mismatch")
+            .unwrap_or_else(|| panic!("须报 setup 缺项 binding:signer_mismatch：{blocked:?}"));
+        assert!(mismatch.waived_by.is_none(), "签发者不一致不可豁免");
+        assert!(
+            mismatch.detail.contains("release-signer-2") && mismatch.detail.contains("release-signer"),
+            "{:?}",
+            mismatch.detail
+        );
+        // 该缺项不可豁免（登记拒绝）
+        let waive = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ProvenanceExceptionRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                exception_id: "exc-mismatch".into(),
+                artifact_digest: digest.into(),
+                requirement: "binding:signer_mismatch".into(),
+                reason: "try-waive".into(),
+                valid_until_ms: now_ms() + 3_600_000,
+            },
+        );
+        assert!(
+            matches!(&waive, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不可豁免")),
+            "{waive:?}"
+        );
+        // 由绑定声明的签发者 release-signer-2 验签后准出恢复
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                prov_verify("ver-bound", digest, "ed25519", "root-b", "release-signer-2", &prov_sign(&pair_b, digest)),
+            ),
+            FactoryResponse::SignatureVerification(_)
+        ));
+        let passed = match env.svc.handle_uds(alice, prov_gate(digest, &[])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(passed.passed, "由绑定签发者验签后准出：{passed:?}");
+        assert!(passed.signature_verified);
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

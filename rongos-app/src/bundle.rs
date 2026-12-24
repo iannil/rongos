@@ -83,10 +83,23 @@ impl Bundle {
         self.digest_files(files)
     }
 
-    /// 载荷摘要（09.2）：与 `content_digest` 同算法，但不含 `Contents/Info.plist`
-    /// ——签名声明内嵌在 Info.plist 里，签名不能覆盖包含自身的摘要。签名覆盖
-    /// 该摘要串（UTF-8 字节）。
+    /// 签名载荷摘要（09.2）：覆盖「除签名字节外的整份清单 + 其余全部文件」。
+    ///
+    /// - 清单段：解析 `Contents/Info.plist` 字典、递归按键名升序重建（规范序，与文件里
+    ///   的键顺序无关）后序列化，并把签名条目里的**签名字节**置空——自指只约束签名值
+    ///   本身；签发者/算法声明与其余全部清单字段（能力授予、主可执行文件、服务、配额、
+    ///   内容摘要等）都在载荷保护范围内。
+    /// - 文件段：其余每个文件按相对路径字节排序，路径与内容各带 8 字节小端长度前缀
+    ///   （无歧义帧）。既有 `content_digest()` 的 `路径 + 0x00 + 内容 + 0x00` 编码没有
+    ///   长度前缀（合并/删除文件可产生相同哈希输入），不得作为签名载荷。
+    ///
+    /// 前缀 `sha256v2:` 与既有 `content_digest()` 区分；签名覆盖该摘要串（UTF-8 字节）。
     pub fn payload_digest(&self) -> Result<String, AppError> {
+        let mut hasher = Sha256::new();
+        let manifest = canonical_manifest_bytes(&self.root.join("Contents/Info.plist"))?;
+        hasher.update(PAYLOAD_MANIFEST_LABEL);
+        hasher.update((manifest.len() as u64).to_le_bytes());
+        hasher.update(&manifest);
         let mut files = Vec::new();
         visit_regular_files(&self.root, &mut |file| files.push(file))?;
         files.retain(|file| {
@@ -94,7 +107,24 @@ impl Bundle {
                 .map(|relative| relative != Path::new("Contents/Info.plist"))
                 .unwrap_or(true)
         });
-        self.digest_files(files)
+        files.sort_unstable_by(|a, b| digest_path_bytes(a).cmp(digest_path_bytes(b)));
+        for file in files {
+            let relative = file.strip_prefix(&self.root).expect("visited Bundle child");
+            let path_bytes = digest_path_bytes(relative);
+            let bytes = fs::read(&file).map_err(|source| AppError::io(&file, source))?;
+            hasher.update((path_bytes.len() as u64).to_le_bytes());
+            hasher.update(path_bytes);
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+        Ok(format!(
+            "sha256v2:{}",
+            hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ))
     }
 
     fn digest_files(&self, mut files: Vec<PathBuf>) -> Result<String, AppError> {
@@ -287,6 +317,58 @@ fn digest_path_bytes(path: &Path) -> &[u8] {
     }
     #[cfg(not(unix))]
     path.as_os_str().as_encoded_bytes()
+}
+
+/// 载荷摘要里清单段的固定标签（与文件段的帧区分）。
+const PAYLOAD_MANIFEST_LABEL: &[u8] = b"rongos.bundle-payload.v2/manifest\0";
+/// 清单里的签名条目键。
+const SIGNATURE_KEY: &str = "RongOSSignature";
+
+/// 清单的规范序列化（签名载荷的清单段）：解析字典 → 签名条目里的签名字节置空 →
+/// 递归按键名升序重建后序列化。plist 的 `Dictionary` 按插入序保存与写出，故重建为
+/// 排序后的插入序即可得到与文件键顺序无关的规范字节。
+fn canonical_manifest_bytes(path: &Path) -> Result<Vec<u8>, AppError> {
+    let value = plist::Value::from_file(path)
+        .map_err(|source| AppError::Plist { path: path.to_path_buf(), source })?;
+    let mut dictionary = value.as_dictionary().cloned().ok_or_else(|| AppError::InvalidField {
+        field: "Contents/Info.plist".to_string(),
+        reason: "manifest must be a dictionary".to_string(),
+    })?;
+    if let Some(entry) = dictionary.get_mut(SIGNATURE_KEY) {
+        match entry {
+            // 只豁免签名字节本身；algorithm/signer 声明仍计入载荷。
+            plist::Value::Dictionary(signature) => {
+                signature.insert("signature".to_string(), plist::Value::String(String::new()));
+            }
+            other => *other = plist::Value::String(String::new()),
+        }
+    }
+    let mut out = Vec::new();
+    canonical_value(&plist::Value::Dictionary(dictionary))
+        .to_writer_xml(&mut out)
+        .map_err(|source| AppError::Plist { path: path.to_path_buf(), source })?;
+    Ok(out)
+}
+
+/// 递归重建为按键名升序的字典/数组（其余标量原样保留）。
+fn canonical_value(value: &plist::Value) -> plist::Value {
+    match value {
+        plist::Value::Array(items) => {
+            plist::Value::Array(items.iter().map(canonical_value).collect())
+        }
+        plist::Value::Dictionary(dictionary) => {
+            let mut keys: Vec<&String> = dictionary.keys().collect();
+            keys.sort_unstable();
+            let mut sorted = plist::Dictionary::new();
+            for key in keys {
+                if let Some(child) = dictionary.get(key) {
+                    sorted.insert(key.clone(), canonical_value(child));
+                }
+            }
+            plist::Value::Dictionary(sorted)
+        }
+        other => other.clone(),
+    }
 }
 
 fn validate_bundle_tree(root: &Path) -> Result<(), AppError> {
