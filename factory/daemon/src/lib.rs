@@ -985,6 +985,17 @@ fn exit_is_ok(exit: &AgentExit) -> bool {
     exit.code == Some(0) && exit.signal.is_none()
 }
 
+/// 09.1 冲突裁决条款对的规范化顺序（与 core `StandardsStore::adjudicate` 同口径：
+/// 按字节序升序）。成员层校验与审计目标都用规范化后的顺序，使结果与调用方给的
+/// 参数顺序无关。
+fn normalized_conflict_pair<'a>(left: &'a str, right: &'a str) -> (&'a str, &'a str) {
+    if left <= right {
+        (left, right)
+    } else {
+        (right, left)
+    }
+}
+
 /// 穷举式映射：每个 FactoryRequest 必须显式对应所需 RBAC Action（编译期防遗漏）
 pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Option<(Action, String)> {
     match req {
@@ -1148,6 +1159,8 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Some((Action::WorkflowAdvance, format!("clause:{clause_id}#signoff")))
         }
         FactoryRequest::StandardsAdjudicate { left, right, .. } => {
+            // 审计目标按规范化顺序（与 core `adjudicate` 同口径），不随调用方参数顺序漂移
+            let (left, right) = normalized_conflict_pair(left, right);
             Some((Action::WorkflowAdvance, format!("standards-conflict:{left}|{right}")))
         }
         FactoryRequest::StandardsList { .. } => {
@@ -2985,21 +2998,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     .unwrap_or_default();
                 self.scope_check_standard_spaces(actor, &spaces, now)
             }
-            FactoryRequest::StandardsClauseSignoff { clause_id, .. }
-            | FactoryRequest::StandardsAdjudicate { left: clause_id, .. } => {
-                // 裁决按左条款反查其标准适用范围（右条款同一冲突对，范围已重叠）
-                let spaces = self
-                    .standards
-                    .clauses
-                    .get(clause_id)
-                    .and_then(|c| {
-                        self.standards
-                            .standards
-                            .get(&StandardsStore::key(&c.standard_id, &c.standard_version))
-                    })
-                    .map(|s| s.scope.spaces.clone())
-                    .unwrap_or_default();
+            FactoryRequest::StandardsClauseSignoff { clause_id, .. } => {
+                let spaces = self.standard_spaces_of_clause(clause_id);
                 self.scope_check_standard_spaces(actor, &spaces, now)
+            }
+            FactoryRequest::StandardsAdjudicate { left, right, .. } => {
+                // 裁决对的两条条款各自所属标准的适用范围都须在调用方可见域内：范围重叠
+                // 只说明两个标准共享某个空间，不能推出「看得见 left 的某个空间 ⇒ 看得见
+                // right 的空间」。按 core 的同一规范化逐条校验，任一条不可见即拒绝，结果
+                // 与调用方给的参数顺序无关；未知条款的适用范围为空，按既有口径放行，由
+                // core 校验报 EINVAL（不引入新的错误次序）。
+                let (left, right) = normalized_conflict_pair(left, right);
+                self.scope_check_standard_spaces(actor, &self.standard_spaces_of_clause(left), now)
+                    .or_else(|| {
+                        self.scope_check_standard_spaces(actor, &self.standard_spaces_of_clause(right), now)
+                    })
             }
             // 门禁审批：成员校验之后再做独立签署强制（9.01）
             FactoryRequest::WorkflowApproveGate { id } => {
@@ -3090,6 +3103,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 ),
             ))
         }
+    }
+
+    /// 09.1 条款所属标准的适用范围空间（条款或标准不存在时为空——按既有口径不拦，
+    /// 由后续校验报错）。
+    fn standard_spaces_of_clause(&self, clause_id: &str) -> Vec<String> {
+        self.standards
+            .clauses
+            .get(clause_id)
+            .and_then(|c| {
+                self.standards
+                    .standards
+                    .get(&StandardsStore::key(&c.standard_id, &c.standard_version))
+            })
+            .map(|s| s.scope.spaces.clone())
+            .unwrap_or_default()
     }
 
     /// 09.1 标准域成员校验：标准适用范围含空间时，调用方须对其中至少一个空间可见；
@@ -7317,7 +7345,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         actor: &str,
         role: ActorRole,
     ) -> FactoryResponse {
-        let target = format!("standards-conflict:{left}|{right}");
+        let (target_left, target_right) = normalized_conflict_pair(left, right);
+        let target = format!("standards-conflict:{target_left}|{target_right}");
         let at = now_ms();
         let op = FactoryWalOp::StandardsAdjudicate {
             left: left.into(),
@@ -18437,6 +18466,198 @@ role = "end_user"
         };
         assert_eq!(statuses(&restarted_listing), statuses(&listing_after), "重启后逐条适用清单一致");
         let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.1 冲突裁决的成员层（终审 I-1 / M-6）：裁决对的两条条款各自所属标准的适用范围
+    /// 都须在调用方可见域内——按 core `adjudicate` 的同一规范化（字节序）逐条校验，任一条
+    /// 不可见即拒绝，结果与调用方给的参数顺序无关；审计目标同样按规范化顺序落账。
+    #[test]
+    fn conflict_adjudication_scope_checks_both_clauses_order_independently() {
+        let dir = std::env::temp_dir().join(format!("rongos-factoryd-adj-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("workspaces").join("wf");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut svc = mk_svc(&dir);
+        // 同一组织下的两个并列项目空间：dept-a（部门根）→ s1 / s2
+        for (id, kind, parent) in [
+            ("dept-a", SpaceKind::Department, None),
+            ("s1", SpaceKind::Project, Some("dept-a")),
+            ("s2", SpaceKind::Project, Some("dept-a")),
+        ] {
+            let mut sp = sample_space(id);
+            sp.kind = kind;
+            sp.parent_id = parent.map(String::from);
+            assert!(matches!(
+                svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sp)),
+                FactoryResponse::Ok
+            ));
+        }
+        let actors_path = dir.join("actors.toml");
+        std::fs::write(&actors_path, GOV_ACTORS_TOML).unwrap();
+        let memberships_path = dir.join("memberships.toml");
+        // alice（Architect）锚定部门根 → s1、s2 都可见；erin（Developer）只锚定 s1
+        write_memberships_file(
+            &memberships_path,
+            &[
+                ("alpha", "dept-a", "alice", "qa", 1, None),
+                ("alpha", "s1", "erin", "dev", 1, None),
+            ],
+        );
+        let mut svc = svc.with_auth(&actors_path, None).unwrap().with_memberships(&memberships_path).unwrap();
+
+        let alice = scoped_caller(1001);
+        let erin = scoped_caller(1005);
+        let gina = scoped_caller(1007);
+
+        // 标准 A 适用范围 s1+s2，标准 B 适用范围只有 s2（两者在 s2 重叠 → 同主题条款成冲突对）
+        for (id, category, spaces) in [
+            ("std-a", StandardCategory::National, vec!["s1".to_string(), "s2".to_string()]),
+            ("std-b", StandardCategory::Gjb, vec!["s2".to_string()]),
+        ] {
+            assert!(
+                matches!(
+                    svc.handle_uds(
+                        alice,
+                        FactoryRequest::StandardsRegister {
+                            standard_id: id.into(),
+                            category,
+                            version: "1".into(),
+                            organizations: vec!["alpha".into()],
+                            spaces,
+                            object_types: vec!["srs".into()],
+                            source: "src-formal".into(),
+                        },
+                    ),
+                    FactoryResponse::Standard(_)
+                ),
+                "标准 {id} 登记失败"
+            );
+            assert!(
+                matches!(
+                    svc.handle_uds(
+                        alice,
+                        FactoryRequest::StandardsControl { standard_id: id.into(), version: "1".into() },
+                    ),
+                    FactoryResponse::Standard(_)
+                ),
+                "标准 {id} 受控失败"
+            );
+        }
+        for (clause_id, std) in [("a1", "std-a"), ("b1", "std-b")] {
+            assert!(
+                matches!(
+                    svc.handle_uds(
+                        alice,
+                        FactoryRequest::StandardsClauseRegister {
+                            clause_id: clause_id.into(),
+                            standard_id: std.into(),
+                            standard_version: "1".into(),
+                            topic: "crypto".into(),
+                            anchor: "a1#1".into(),
+                            rule_version: "r1".into(),
+                        },
+                    ),
+                    FactoryResponse::Clause(_)
+                ),
+                "条款 {clause_id} 登记失败"
+            );
+        }
+        // 前提：冲突检测确实给出该对（跨标准、同主题、范围在 s2 重叠；规范化 left=a1）
+        assert_eq!(
+            svc.standards
+                .detect_conflicts()
+                .iter()
+                .map(|p| (p.left.as_str(), p.right.as_str(), p.topic.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("a1", "b1", "crypto")],
+            "A/B 同主题且范围在 s2 重叠 → 冲突对"
+        );
+
+        let deadline = now_ms() + 60_000;
+        let exempt = |left: &str, right: &str| FactoryRequest::StandardsAdjudicate {
+            left: left.into(),
+            right: right.into(),
+            outcome: Adjudication::Exempt {
+                clause: "b1".into(),
+                reason: "过渡期沿用旧规".into(),
+                valid_until_ms: deadline,
+            },
+            basis: "项目过渡期豁免".into(),
+        };
+        let adopt = |left: &str, right: &str| FactoryRequest::StandardsAdjudicate {
+            left: left.into(),
+            right: right.into(),
+            outcome: Adjudication::Adopt { winner: "b1".into() },
+            basis: "采纳 b1".into(),
+        };
+
+        // 只看得见 s1 的主体：两种参数顺序、两种裁决结果都须被成员层拒绝（与顺序无关）
+        for req in [exempt("a1", "b1"), exempt("b1", "a1"), adopt("a1", "b1"), adopt("b1", "a1")] {
+            let denied = svc.handle_uds(erin, req);
+            assert!(
+                matches!(&denied, FactoryResponse::Err { code, message }
+                    if *code == abi::EPERM && message.contains("成员拦截")),
+                "只看得见 s1 的主体不得裁决跨 s2 的冲突对: {denied:?}"
+            );
+        }
+        // 否认审计落在规范化右条款所属标准 B 的范围空间上（四次一致，不随参数顺序漂移）
+        assert_eq!(
+            svc.audits
+                .iter()
+                .filter(|a| !a.allowed && a.actor == "erin" && a.target == "standard-scope:s2")
+                .count(),
+            4,
+            "四次拒绝都须落 standard-scope:s2 否认审计"
+        );
+        // 拒绝不得落裁决台账、不得落放行审计，s2 的条款面不受影响（b1 仍为 Applied）
+        assert!(svc.standards.adjudications.is_empty(), "成员层拒绝不得落裁决台账");
+        assert!(
+            !svc.audits.iter().any(|a| a.allowed && a.target.starts_with("standards-conflict:")),
+            "成员层拒绝不得落放行审计"
+        );
+        let listing_s2 = applicability_of(&mut svc, alice, "alpha", "s2", "srs");
+        assert!(
+            listing_s2.iter().all(|e| matches!(e.status, ClauseCompliance::Applied)),
+            "跨空间拒绝后 s2 的条款面不得变化: {listing_s2:?}"
+        );
+
+        // 角色层拒绝的审计目标同样用规范化顺序（EndUser 反序提交）
+        let role_denied = svc.handle_uds(gina, adopt("b1", "a1"));
+        assert!(
+            matches!(&role_denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{role_denied:?}"
+        );
+        assert!(
+            svc.audits
+                .iter()
+                .any(|a| !a.allowed && a.actor == "gina" && a.target == "standards-conflict:a1|b1"),
+            "角色层拒绝的审计目标须按规范化顺序"
+        );
+
+        // 对照：s1+s2 都可见的主体（alice）以反序提交同一对 → 裁决成功（证明构造本身可裁决），
+        // 台账与审计目标都是规范化顺序
+        let adjudicated = match svc.handle_uds(alice, adopt("b1", "a1")) {
+            FactoryResponse::StandardsAdjudication(rec) => rec,
+            other => panic!("预期 StandardsAdjudication（s1+s2 都可见的主体可裁决），得到 {other:?}"),
+        };
+        assert_eq!(
+            (adjudicated.left.as_str(), adjudicated.right.as_str()),
+            ("a1", "b1"),
+            "裁决台账按规范化顺序"
+        );
+        assert!(
+            svc.audits.iter().any(|a| a.allowed
+                && a.actor == "alice"
+                && a.target == "standards-conflict:a1|b1"
+                && a.reason.starts_with(AUDIT_LABEL_CONFLICT_ADJUDICATED)),
+            "放行审计目标须按规范化顺序"
+        );
+        assert!(
+            !svc.audits.iter().any(|a| a.target == "standards-conflict:b1|a1"),
+            "审计目标不得随调用方参数顺序漂移"
+        );
+        assert_eq!(svc.standards.adjudications.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 09.1 质量证据中心（6.12 P0）：证据登记 → 证据包端到端——六布尔只从登记证据推导
