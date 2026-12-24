@@ -9269,6 +9269,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return resp;
         }
         let record = match self.builds.register_baseline(
+            &self.designs,
             organization,
             baseline_id,
             project_id,

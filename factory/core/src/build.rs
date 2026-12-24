@@ -1056,15 +1056,15 @@ pub fn case_is_current(designs: &DesignStore, case_id: &str) -> Result<(), Strin
 }
 
 impl BuildStore {
-    /// 消费「已通过构建」的闸门统一口径（合入 / 预览 / 覆盖率 / 修复校验）：构建状态须为
-    /// 通过；08.1 依赖须有效（接口版本变更致失效的构建不得再被消费）；绑定的变更版本、
-    /// 差异与确认须仍现行。08.1 失效不镜像进 `BuildStatus`。
-    pub fn build_is_current(&self, designs: &DesignStore, build: &IsolatedBuild) -> Result<(), String> {
-        if build.status != BuildStatus::Passed {
+    /// 绑定现行性（不要求通过）：构建未失效、08.1 依赖有效、绑定的变更版本 / 差异 / 确认
+    /// 仍现行。修复校验用这一条——重跑仍红的新构建也要能列明失败用例。08.1 失效不镜像进
+    /// `BuildStatus`（单一事实源在 design.rs）。
+    pub fn build_binding_current(&self, designs: &DesignStore, build: &IsolatedBuild) -> Result<(), String> {
+        if build.status == BuildStatus::Invalidated {
             return Err(format!(
-                "构建 {} 状态为 {}，不是现行通过构建（消费方只接受已通过且未失效的构建）",
+                "构建 {} 已失效（{}），须重新构建",
                 build.build_id,
-                build.status.as_label()
+                build.invalidations.last().map(|i| i.reason.as_str()).unwrap_or("失效原因未记录")
             ));
         }
         designs
@@ -1100,6 +1100,19 @@ impl BuildStore {
             ));
         }
         Ok(())
+    }
+
+    /// 消费「已通过构建」的闸门统一口径（合入 / 预览 / 覆盖率 / 验收聚合）：构建状态须为
+    /// 通过，且绑定现行（`build_binding_current`）。
+    pub fn build_is_current(&self, designs: &DesignStore, build: &IsolatedBuild) -> Result<(), String> {
+        if build.status != BuildStatus::Passed {
+            return Err(format!(
+                "构建 {} 状态为 {}，不是现行通过构建（消费方只接受已通过且未失效的构建）",
+                build.build_id,
+                build.status.as_label()
+            ));
+        }
+        self.build_binding_current(designs, build)
     }
 
     /// 某构建当前有效的一类运行（最新一条；无则 None）。
@@ -1945,24 +1958,51 @@ impl BuildStore {
         if self.merges.values().any(|m| m.confirmation_id == confirmation_id) {
             return Err(format!("确认 {confirmation_id} 已合入过，同一确认不得重复合入"));
         }
-        // 验证构建须绑定该变更的现行版本、现行差异与该确认（修订后旧版本构建不得验证新版本合入）
-        let validating = self
+        // 验证构建须绑定该变更的现行版本、现行差异与该确认（修订后旧版本构建不得验证新版本
+        // 合入）；同键多条构建时优先取现行通过的那一条（同键未通过的构建不得造成误拒）
+        let candidates: Vec<IsolatedBuild> = self
             .builds
             .values()
-            .find(|b| {
+            .filter(|b| {
                 b.change_id == change_id
                     && b.change_version == change_version
                     && b.diff_id == diff_id
                     && b.confirmation_id == confirmation_id
             })
-            .cloned();
-        let Some(build) = validating else {
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
             return Err(format!(
                 "变更 {change_id} 版本 {change_version} 没有绑定差异 {diff_id} 与确认 {confirmation_id} 的构建（修订后须重新构建；人审与回归之后才合入）"
             ));
+        }
+        let mut validating: Option<IsolatedBuild> = None;
+        let mut first_error = String::new();
+        for candidate in &candidates {
+            match self.build_is_current(designs, candidate) {
+                Ok(()) => {
+                    validating = Some(candidate.clone());
+                    break;
+                }
+                Err(msg) => {
+                    if first_error.is_empty() {
+                        first_error = format!("{}: {msg}", candidate.build_id);
+                    }
+                }
+            }
+        }
+        let Some(build) = validating else {
+            return Err(format!(
+                "合入 {merge_id} 没有可用的验证构建（绑定差异 {diff_id} 与确认 {confirmation_id} 的构建共 {} 条，均不可用；首条 {}）",
+                candidates.len(),
+                first_error
+            ));
         };
-        if let Err(msg) = self.build_is_current(designs, &build) {
-            return Err(format!("合入 {merge_id} 的验证构建 {} 不可用: {msg}", build.build_id));
+        if build.artifact_digest != artifact_digest {
+            return Err(format!(
+                "合入 {merge_id} 的制品摘要 {artifact_digest} 与验证构建 {} 绑定的制品摘要 {} 不一致（合入记录须与验证构建同一制品）",
+                build.build_id, build.artifact_digest
+            ));
         }
         let record = MergeRecord {
             merge_id: merge_id.to_string(),
@@ -2546,10 +2586,12 @@ impl BuildStore {
     }
 
     /// 性能基线登记：指向同一项目先前通过的性能运行；阈值在登记时给出；同一（项目, 指标）
-    /// 只登记一次（重定基线属专项规格，不得静默覆盖）。
+    /// 只登记一次（重定基线属专项规格，不得静默覆盖）；来源运行的构建 08.1 依赖须有效
+    /// （不要求构建通过——基线取自通过的性能报告）。
     #[allow(clippy::too_many_arguments)]
     pub fn register_baseline(
         &mut self,
+        designs: &DesignStore,
         organization: &str,
         baseline_id: &str,
         project_id: &str,
@@ -2604,6 +2646,13 @@ impl BuildStore {
                 build.project_id
             ));
         }
+        // 08.1 依赖闸门：接口版本变更致失效的构建，其性能运行不得登记为基线
+        designs.admit_dependent(DependentKind::Build, &build.build_id).map_err(|msg| {
+            format!(
+                "{AUDIT_LABEL_DESIGN_INVALIDATED}: 基线 {baseline_id} 引用的运行 {run_id} 所属构建 {} 的 08.1 依赖已失效: {msg}",
+                build.build_id
+            )
+        })?;
         let found = run
             .metrics
             .iter()
@@ -3109,8 +3158,8 @@ impl BuildStore {
                 prior.status.as_label()
             ));
         }
-        if let Err(msg) = self.build_is_current(designs, new) {
-            return Err(format!("新构建 {new_build_id} 不是现行通过构建，不得做修复校验: {msg}"));
+        if let Err(msg) = self.build_binding_current(designs, new) {
+            return Err(format!("新构建 {new_build_id} 不是现行构建，不得做修复校验: {msg}"));
         }
         let prior_runs: Vec<&TestRun> = self.runs.values().filter(|r| r.build_id == prior_build_id).collect();
         let mut prior_failed_cases: BTreeSet<String> = BTreeSet::new();
@@ -4167,6 +4216,7 @@ mod tests {
         // 基线须指向同一项目先前通过的性能 run；阈值登记时给出（1000 bps = 10%）
         let baseline = store
             .register_baseline(
+                &design_store,
                 ORG,
                 "base-lat",
                 "proj-1",
@@ -4181,14 +4231,14 @@ mod tests {
         assert_eq!((baseline.baseline_value, baseline.unit.as_str()), (100, "ms"));
         // 非性能 run、未知指标、他项目 run 一律拒绝
         assert!(store
-            .register_baseline(ORG, "base-x", "proj-1", "bld-1-run-1", "latency_p95", RegressionDirection::LowerIsBetter, 1_000, "alice", 4_210)
+            .register_baseline(&design_store, ORG, "base-x", "proj-1", "bld-1-run-1", "latency_p95", RegressionDirection::LowerIsBetter, 1_000, "alice", 4_210)
             .is_err());
         assert!(store
-            .register_baseline(ORG, "base-y", "proj-1", "bld-1-run-3", "unknown", RegressionDirection::LowerIsBetter, 1_000, "alice", 4_220)
+            .register_baseline(&design_store, ORG, "base-y", "proj-1", "bld-1-run-3", "unknown", RegressionDirection::LowerIsBetter, 1_000, "alice", 4_220)
             .is_err());
         // 同一（项目, 指标）只登记一次
         assert!(store
-            .register_baseline(ORG, "base-z", "proj-1", "bld-1-run-3", "latency_p95", RegressionDirection::LowerIsBetter, 1_000, "alice", 4_230)
+            .register_baseline(&design_store, ORG, "base-z", "proj-1", "bld-1-run-3", "latency_p95", RegressionDirection::LowerIsBetter, 1_000, "alice", 4_230)
             .is_err());
 
         // 第二次构建：延迟 100 → 140（+40%，超过 10% 阈值）→ 拒绝并点名指标/回归/基线
@@ -4235,7 +4285,7 @@ mod tests {
         executed_build(&mut store3, &mut designs3, "bld-1", 4_000);
         store3.pass_build(&designs3, ORG, "bld-1", "alice", 4_100).unwrap();
         store3
-            .register_baseline(ORG, "base-lat", "proj-1", "bld-1-run-3", "latency_p95", RegressionDirection::LowerIsBetter, 1_000, "alice", 4_200)
+            .register_baseline(&designs3, ORG, "base-lat", "proj-1", "bld-1-run-3", "latency_p95", RegressionDirection::LowerIsBetter, 1_000, "alice", 4_200)
             .unwrap();
         store3
             .create_build(&mut designs3, build_input("bld-2", "proj-1", "chg-a", "diff-a", "cfm-a", 1, "alice", 5_000))
@@ -4421,7 +4471,7 @@ mod tests {
             ))
             .is_err());
 
-        // 修复：变更新修订 → 原构建与报告失效 → 新构建上原用例转绿（修复校验只消费现行通过构建）
+        // 修复：变更新修订 → 原构建与报告失效 → 新构建上原用例转绿
         store.revise_change(ORG, "chg-a", 1, "p2", "cd-p2", "pd-p2", "patch of p2", "alice", 5_000).unwrap();
         assert_eq!(store.builds["bld-1"].status, BuildStatus::Invalidated);
         store
@@ -4432,24 +4482,28 @@ mod tests {
             .create_build(&mut designs, build_input("bld-2", "proj-1", "chg-a", "diff-b", "cfm-b", 1, "alice", 5_300))
             .unwrap();
         store.execute_build(ORG, "bld-2", "alice", 5_400).unwrap();
-        four_passing_runs(&mut store, "bld-2", &[("case-1", true, ""), ("case-2", true, "")], 5_500);
-        store.pass_build(&designs, ORG, "bld-2", "alice", 5_550).unwrap();
+        store
+            .record_run(run_input(
+                "b2-run-u",
+                "bld-2",
+                RunKind::UnitTest,
+                RunOutcome::Passed,
+                "b2-rep-u",
+                &[("case-1", true, ""), ("case-2", true, "")],
+                &[],
+                "alice",
+                5_500,
+            ))
+            .unwrap();
         let verification = store.verify_fix(&designs, ORG, "chg-a", "bld-1", "bld-2").unwrap();
         assert!(verification.passed, "{verification:?}");
         assert_eq!(verification.label, AUDIT_LABEL_BUILD_REBUILT);
         assert_eq!(verification.prior_failed_cases, vec!["case-2".to_string()]);
         assert!(verification.still_failing.is_empty() && verification.new_failures.is_empty());
         assert!(verification.invalidated_cases.is_empty(), "{verification:?}");
+        assert!(verification.unverified_kinds.is_empty(), "{verification:?}");
 
-        // 新构建未过闸门不得做修复校验（只消费现行通过构建）
-        store
-            .create_build(&mut designs, build_input("bld-x", "proj-1", "chg-a", "diff-b", "cfm-b", 1, "alice", 5_560))
-            .unwrap();
-        store.execute_build(ORG, "bld-x", "alice", 5_570).unwrap();
-        let err = store.verify_fix(&designs, ORG, "chg-a", "bld-1", "bld-x").unwrap_err();
-        assert!(err.contains("bld-x"), "{err}");
-
-        // 原用例转绿但出现新增失败（早期运行留下新增失败，重跑后闸门通过）→ 继续拒绝并列明
+        // 原用例转绿但出现新增失败 → 继续拒绝并列明（重跑仍红的类别计入 unverified_kinds）
         store
             .create_build(&mut designs, build_input("bld-3", "proj-1", "chg-a", "diff-b", "cfm-b", 1, "alice", 5_600))
             .unwrap();
@@ -4467,25 +4521,42 @@ mod tests {
                 5_800,
             ))
             .unwrap();
-        four_passing_runs(&mut store, "bld-3", &[("case-1", true, ""), ("case-2", true, "")], 5_900);
-        store.pass_build(&designs, ORG, "bld-3", "alice", 5_950).unwrap();
         let verification = store.verify_fix(&designs, ORG, "chg-a", "bld-1", "bld-3").unwrap();
         assert!(!verification.passed);
         assert_eq!(verification.new_failures, vec!["case-1".to_string()]);
+        assert_eq!(verification.unverified_kinds, vec![RunKind::UnitTest]);
 
-        // 原失败用例未在新构建上重跑（无转绿证据）→ 继续拒绝并列明
+        // 原失败用例重跑仍红 → 继续拒绝并列明（原用例仍在 still_failing）
         store
-            .create_build(&mut designs, build_input("bld-4", "proj-1", "chg-a", "diff-b", "cfm-b", 1, "alice", 6_000))
+            .create_build(&mut designs, build_input("bld-4", "proj-1", "chg-a", "diff-b", "cfm-b", 1, "alice", 5_900))
             .unwrap();
-        store.execute_build(ORG, "bld-4", "alice", 6_050).unwrap();
-        four_passing_runs(&mut store, "bld-4", &[("case-1", true, "")], 6_100);
-        store.pass_build(&designs, ORG, "bld-4", "alice", 6_150).unwrap();
+        store.execute_build(ORG, "bld-4", "alice", 5_950).unwrap();
+        store
+            .record_run(run_input(
+                "b4-run-u",
+                "bld-4",
+                RunKind::UnitTest,
+                RunOutcome::Failed,
+                "b4-rep-u",
+                &[("case-2", false, "仍未修复")],
+                &[],
+                "alice",
+                6_000,
+            ))
+            .unwrap();
         let verification = store.verify_fix(&designs, ORG, "chg-a", "bld-1", "bld-4").unwrap();
         assert!(!verification.passed);
         assert_eq!(verification.still_failing, vec!["case-2".to_string()]);
+        assert_eq!(verification.unverified_kinds, vec![RunKind::UnitTest]);
 
         // 原构建未失效不得做修复校验
         assert!(store.verify_fix(&designs, ORG, "chg-a", "bld-3", "bld-4").is_err());
+
+        // 新构建已失效（非现行）不得做修复校验
+        store.revise_change(ORG, "chg-a", 1, "p3", "cd-p3", "pd-p3", "patch of p3", "alice", 6_100).unwrap();
+        assert_eq!(store.builds["bld-4"].status, BuildStatus::Invalidated);
+        let err = store.verify_fix(&designs, ORG, "chg-a", "bld-1", "bld-4").unwrap_err();
+        assert!(err.contains("bld-4"), "{err}");
     }
 
     /// 6.10：按验收条目生成用例；覆盖率报告逐项列出未覆盖条目（与 `build_coverage::covered`
@@ -4712,7 +4783,7 @@ mod tests {
 
         // 合入：关联提交、制品摘要与工单，可追溯到变更、差异与确认
         let merge = store
-            .record_merge(&designs, ORG, "mrg-1", "chg-a", "cfm-a", 1, "m1", "md1", "ad1", "alice", 4_300)
+            .record_merge(&designs, ORG, "mrg-1", "chg-a", "cfm-a", 1, "m1", "md1", "art-bld-1", "alice", 4_300)
             .unwrap();
         assert_eq!((merge.change_version, merge.diff_id.as_str(), merge.confirmation_id.as_str()), (1, "diff-a", "cfm-a"));
         assert_eq!(merge.work, WorkRef::WorkItem { id: "wf-1".into() });
@@ -4829,7 +4900,7 @@ mod tests {
         let mut store = chain();
         executed_build(&mut store, &mut designs, "bld-1", 4_000);
         store.pass_build(&designs, ORG, "bld-1", "alice", 4_100).unwrap();
-        store.record_merge(&designs, ORG, "mrg-1", "chg-a", "cfm-a", 1, "m1", "md1", "ad1", "alice", 4_200).unwrap();
+        store.record_merge(&designs, ORG, "mrg-1", "chg-a", "cfm-a", 1, "m1", "md1", "art-bld-1", "alice", 4_200).unwrap();
 
         // 修订到 v2：已合入的 v1 构建留作历史（不被失效），但不得再验证 v2 合入
         let revised = store
@@ -4855,7 +4926,7 @@ mod tests {
         four_passing_runs(&mut store, "bld-2", &[], 5_600);
         store.pass_build(&designs, ORG, "bld-2", "alice", 5_700).unwrap();
         let merge = store
-            .record_merge(&designs, ORG, "mrg-2", "chg-a", "cfm-b", 1, "m2", "md2", "ad2", "alice", 5_800)
+            .record_merge(&designs, ORG, "mrg-2", "chg-a", "cfm-b", 1, "m2", "md2", "art-bld-2", "alice", 5_800)
             .unwrap();
         assert_eq!((merge.change_version, merge.diff_id.as_str()), (2, "diff-b"));
     }
@@ -4958,16 +5029,11 @@ mod tests {
         assert!(verification.passed, "{verification:?}");
         assert_eq!(verification.label, AUDIT_LABEL_BUILD_REBUILT);
 
-        // 新构建非现行通过构建（未过闸门）不得做修复校验
-        store2
-            .create_build(
-                &mut designs2,
-                build_input_on("ifc-a", "v2", "bld-m", "chg-a", "diff-a", "cfm-a", 1, "alice", 5_600),
-            )
-            .unwrap();
-        store2.execute_build(ORG, "bld-m", "alice", 5_700).unwrap();
-        let err = store2.verify_fix(&designs2, ORG, "chg-a", "bld-p", "bld-m").unwrap_err();
-        assert!(err.contains("bld-m"), "{err}");
+        // 新构建非现行（08.1 依赖失效）不得做修复校验
+        designs2.register_interface(interface("v3", "d-a3")).unwrap();
+        designs2.control_interface(ORG, "cand-a", "ifc-a", "v3", "carol", 5_600).unwrap();
+        let err = store2.verify_fix(&designs2, ORG, "chg-a", "bld-p", "bld-n").unwrap_err();
+        assert!(err.contains("bld-n"), "{err}");
     }
 
     /// I-3（C1/C2）：08.1 用例依赖失效后，该用例的通过结果不得计入覆盖率（显式缺口），
@@ -5050,5 +5116,78 @@ mod tests {
         let err = store.pass_build(&designs, ORG, "bld-2", "alice", 6_400).unwrap_err();
         assert!(err.contains("case-1") && err.contains("失效"), "{err}");
         assert_eq!(store.builds["bld-2"].status, BuildStatus::Executed, "被拒通过不得改状态");
+    }
+
+    /// F1：绑定键相同的多条构建中须优先取现行通过构建（同键的未通过构建不得造成误拒）。
+    #[test]
+    fn merge_prefers_passed_build_among_same_binding_key() {
+        let mut designs = designs();
+        let mut store = chain();
+        store.register_project(project("proj-1", "alice", 2_500)).unwrap();
+        // bld-1：同键但仅执行、未过闸门
+        store
+            .create_build(&mut designs, build_input("bld-1", "proj-1", "chg-a", "diff-a", "cfm-a", 1, "alice", 4_000))
+            .unwrap();
+        store.execute_build(ORG, "bld-1", "alice", 4_100).unwrap();
+        // bld-2：同键且已通过
+        store
+            .create_build(&mut designs, build_input("bld-2", "proj-1", "chg-a", "diff-a", "cfm-a", 1, "alice", 4_200))
+            .unwrap();
+        store.execute_build(ORG, "bld-2", "alice", 4_300).unwrap();
+        four_passing_runs(&mut store, "bld-2", &[], 4_400);
+        store.pass_build(&designs, ORG, "bld-2", "alice", 4_500).unwrap();
+
+        let merge = store
+            .record_merge(&designs, ORG, "mrg-1", "chg-a", "cfm-a", 1, "m1", "md1", "art-bld-2", "alice", 4_600)
+            .unwrap();
+        assert_eq!(merge.artifact_digest, "art-bld-2");
+        assert_eq!(merge.change_version, 1);
+    }
+
+    /// F2：合入记录的制品摘要须与验证构建绑定的制品摘要一致（不一致显式拒绝并点名两个摘要）。
+    #[test]
+    fn merge_rejects_artifact_digest_mismatch() {
+        let mut designs = designs();
+        let mut store = chain();
+        executed_build(&mut store, &mut designs, "bld-1", 4_000);
+        store.pass_build(&designs, ORG, "bld-1", "alice", 4_100).unwrap();
+
+        let err = store
+            .record_merge(&designs, ORG, "mrg-1", "chg-a", "cfm-a", 1, "m1", "md1", "art-other", "alice", 4_200)
+            .unwrap_err();
+        assert!(err.contains("art-other") && err.contains("art-bld-1"), "{err}");
+        assert!(store.merges.get("mrg-1").is_none(), "被拒合入不得落状态");
+
+        let merge = store
+            .record_merge(&designs, ORG, "mrg-1", "chg-a", "cfm-a", 1, "m1", "md1", "art-bld-1", "alice", 4_300)
+            .unwrap();
+        assert_eq!(merge.artifact_digest, "art-bld-1");
+    }
+
+    /// D1：基线来源运行的构建 08.1 依赖失效后不得登记为基线（不要求构建通过）。
+    #[test]
+    fn baseline_rejects_design_invalidated_source_build() {
+        let mut designs = designs();
+        let mut store = chain();
+        executed_build(&mut store, &mut designs, "bld-1", 4_000);
+        store.pass_build(&designs, ORG, "bld-1", "alice", 4_100).unwrap();
+        designs.control_interface(ORG, "cand-a", "ifc-a", "v2", "carol", 5_000).unwrap();
+
+        let err = store
+            .register_baseline(
+                &designs,
+                ORG,
+                "base-lat",
+                "proj-1",
+                "bld-1-run-3",
+                "latency_p95",
+                RegressionDirection::LowerIsBetter,
+                1_000,
+                "alice",
+                5_100,
+            )
+            .unwrap_err();
+        assert!(err.contains("bld-1") && err.contains("失效"), "{err}");
+        assert!(store.baselines.get("base-lat").is_none(), "被拒基线不得落状态");
     }
 }

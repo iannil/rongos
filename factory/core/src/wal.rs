@@ -1556,6 +1556,7 @@ impl FactoryStateSnapshot {
                 at_ms,
             } => {
                 self.builds.register_baseline(
+                    &self.designs,
                     organization,
                     baseline_id,
                     project_id,
