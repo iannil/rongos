@@ -6554,6 +6554,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 // 入库记录一律未晋升：WAL 与内存都只写入库后的记录，不回显客户端自称的 `shared_verified`
                 let mut stored_input = asset.clone();
                 stored_input.shared_verified = false;
+                // I-2 / n-7：登记前校验（纯校验、不写）——该 ID 已有市场版本 / 旧资产补录时记录必须声明
+                // 属主空间且与之一致（否则属主会被锁在自己的构件 ID 之外）；共享目录不得与另一条资产
+                // 记录相同（否则被指向的资产会被挡在补录 / 晋升 / 组装之外）。拒绝落 `allowed:false`
+                // 审计、不落盘；WAL 重放臂走同一校验。
+                if let Err(msg) = self.market.check_asset_registration(&self.assets, &stored_input) {
+                    return self.reject_with_audit(
+                        actor,
+                        role,
+                        ACTION,
+                        target.clone(),
+                        format!("{AUDIT_LABEL_MARKET_CATALOG}: 资产登记 未通过校验，未落盘: {msg}"),
+                    );
+                }
                 let op = FactoryWalOp::AssetRegister(stored_input.clone());
                 if let Err(resp) = self.market_commit(
                     &op,
@@ -37698,11 +37711,11 @@ role = "end_user"
 
         // 影子资产（共享目录与 comp-x 相同）：补录被拒并落 allowed:false 审计
         // （夹具顺序：成功组装在影子资产登记之前——m-2 把影子守卫扩到判定面后，同目录冲突会拦住组装）
+        // 修复轮 3（n-7）：登记路径已拒绝目录别名，这条记录改为直接入库（模拟闸门上线前写入的数据），
+        // 以保留补录时点与判定面守卫的纵深覆盖；登记路径的拒绝见
+        // `directory_alias_registration_is_rejected_and_the_aliased_asset_still_assembles_e2e`。
         let shadow = AssetRecord { id: "comp-x-shadow".into(), name: "影子构件".into(), ..asset.clone() };
-        assert!(matches!(
-            env.svc.handle_uds(root, FactoryRequest::AssetRegister(shadow)),
-            FactoryResponse::Asset(_)
-        ));
+        env.svc.assets.register(shadow).unwrap();
         let shadow_sup = env.svc.handle_uds(
             alice,
             market_legacy_supplement_req("alpha", "proj-a", "comp-x-shadow", digest, "bld-a1", &reports),
@@ -38055,6 +38068,216 @@ role = "end_user"
             "{blocked:?}"
         );
         assert_eq!(env.svc.market.all_usages().len(), 1, "被拒的组装不得新增使用记录");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 修复轮 3（I-2）：资产记录登记这第三条写路径也受「构件 ID 属主唯一」约束——版本先登记后，
+    /// 另一（组织, 空间）为同一 ID 登记资产记录（带其它空间 / 空空间）被拒并落 `allowed:false` 审计；
+    /// 属主空间仍可用属主空间登记自己的资产记录、继续发版本并通过组装面的市场闸门；属主空间按
+    /// 正常 4.06 流程登记自己的资产记录并组装成功。
+    #[test]
+    fn asset_registration_is_rejected_when_the_id_is_owned_by_another_space_e2e() {
+        use factory_core::lines::{AssemblyPlan, DeployTarget, LineKind};
+
+        let mut env = governed_env("market-asset-ownership");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        let digest = "art-ao-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "ao1");
+        let reports = market_reports("ao1");
+        let record = |id: &str, space: &str, rel_path: &str| AssetRecord {
+            id: id.into(),
+            kind: AssetKind::Component,
+            name: format!("构件 {id}"),
+            version: "1.0.0".into(),
+            rel_path: rel_path.into(),
+            source_line: "component".into(),
+            space_id: space.into(),
+            shared_verified: false,
+            tags: vec![],
+        };
+
+        // proj-a 先登记市场版本（daemon 的版本登记不要求目录里已有资产记录）
+        let reg = env.svc.handle_uds(
+            alice,
+            market_register_req("alpha", "proj-a", "comp-d", "1.0.0", ComponentCategory::Business, digest),
+        );
+        assert!(matches!(reg, FactoryResponse::MarketVersion(_)), "{reg:?}");
+
+        // beta 的 proj-b 为同一 ID 登记资产记录：拒绝，点名属主（组织, 空间）与自称空间，落否认审计
+        let refused = env.svc.handle_uds(
+            bob,
+            FactoryRequest::AssetRegister(record("comp-d", "proj-b", "components/comp-d")),
+        );
+        assert!(
+            matches!(&refused, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("comp-d")
+                    && message.contains("alpha") && message.contains("proj-a") && message.contains("proj-b")),
+            "{refused:?}"
+        );
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "asset:comp-d"));
+        assert!(env.svc.assets.assets.get("comp-d").is_none(), "被拒的记录不得入库");
+
+        // 空空间同样被拒：已有属主的构件 ID，其资产记录必须声明属主空间
+        let blank = env.svc.handle_uds(
+            bob,
+            FactoryRequest::AssetRegister(record("comp-d", "", "components/comp-d")),
+        );
+        assert!(
+            matches!(&blank, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("comp-d")
+                    && message.contains("alpha") && message.contains("proj-a")),
+            "{blank:?}"
+        );
+        assert!(env.svc.assets.assets.get("comp-d").is_none(), "被拒的记录不得入库");
+
+        // 属主空间自己登记：放行（属主不被锁在自己的构件 ID 之外）
+        let own = env.svc.handle_uds(
+            alice,
+            FactoryRequest::AssetRegister(record("comp-d", "proj-a", "components/comp-d")),
+        );
+        let FactoryResponse::Asset(stored) = own else { panic!("{own:?}") };
+        assert_eq!(stored.space_id, "proj-a");
+        assert!(!stored.shared_verified, "注册不得自封已晋升");
+
+        // 属主空间仍可继续发版本，并通过组装面的市场闸门（草稿预览不要求资产已晋升）
+        let reg = env.svc.handle_uds(
+            alice,
+            market_register_req("alpha", "proj-a", "comp-d", "2.0.0", ComponentCategory::Business, digest),
+        );
+        assert!(matches!(reg, FactoryResponse::MarketVersion(_)), "{reg:?}");
+        let plan = AssemblyPlan {
+            app_id: "app-ao".into(),
+            space_id: "proj-a".into(),
+            line: LineKind::Component,
+            component_asset_ids: vec!["comp-d".into()],
+            target: DeployTarget::EdgeArm64,
+        };
+        let preview = env.svc.handle_uds(
+            root,
+            FactoryRequest::AssemblyBuildDeployment { plan, require_verified: false },
+        );
+        assert!(matches!(preview, FactoryResponse::Deployment(_)), "{preview:?}");
+
+        // 属主空间按正常 4.06 流程登记自己的资产记录 → 补录 → 晋升 → 组装成功并落使用记录
+        let own = env.svc.handle_uds(
+            alice,
+            FactoryRequest::AssetRegister(record("comp-own", "proj-a", "components/comp-own")),
+        );
+        assert!(matches!(own, FactoryResponse::Asset(_)), "{own:?}");
+        let sup = env.svc.handle_uds(
+            alice,
+            market_legacy_supplement_req("alpha", "proj-a", "comp-own", digest, "bld-ao1", &reports),
+        );
+        assert!(matches!(sup, FactoryResponse::MarketLegacySupplement(_)), "{sup:?}");
+        let promoted = env.svc.handle_uds(alice, FactoryRequest::AssetPromote { id: "comp-own".into() });
+        assert!(matches!(&promoted, FactoryResponse::Asset(r) if r.shared_verified), "{promoted:?}");
+        let comp_dir = env.dir.join("shared").join("components").join("comp-own");
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        std::fs::write(comp_dir.join("hook.sh"), "#!/bin/sh\n").unwrap();
+        let plan = AssemblyPlan {
+            app_id: "app-own".into(),
+            space_id: "proj-a".into(),
+            line: LineKind::Component,
+            component_asset_ids: vec!["comp-own".into()],
+            target: DeployTarget::EdgeArm64,
+        };
+        let assembled = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan });
+        assert!(matches!(assembled, FactoryResponse::Assembled(_)), "{assembled:?}");
+        assert_eq!(env.svc.market.all_usages().len(), 1, "属主空间组装必须落使用记录");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 修复轮 3（n-7）：登记时拒绝指向另一条资产记录共享目录的别名资产（Developer 与 Admin
+    /// 都不豁免）并落 `allowed:false` 审计；被别名指向的遗留资产仍可正常补录 / 晋升 / 组装。
+    #[test]
+    fn directory_alias_registration_is_rejected_and_the_aliased_asset_still_assembles_e2e() {
+        use factory_core::lines::{AssemblyPlan, DeployTarget, LineKind};
+
+        let mut env = governed_env("market-asset-alias");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        let digest = "art-al-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "al1");
+        let reports = market_reports("al1");
+        let record = |id: &str, space: &str, rel_path: &str| AssetRecord {
+            id: id.into(),
+            kind: AssetKind::Component,
+            name: format!("构件 {id}"),
+            version: "1.0.0".into(),
+            rel_path: rel_path.into(),
+            source_line: "component".into(),
+            space_id: space.into(),
+            shared_verified: false,
+            tags: vec![],
+        };
+
+        // 属主空间登记自己的遗留资产
+        let reg = env.svc.handle_uds(
+            alice,
+            FactoryRequest::AssetRegister(record("comp-v", "proj-a", "components/comp-v")),
+        );
+        assert!(matches!(reg, FactoryResponse::Asset(_)), "{reg:?}");
+
+        // 另一空间的 Developer 登记指向同一共享目录的别名资产：拒绝，点名冲突资产 ID 与路径
+        let alias = env.svc.handle_uds(
+            bob,
+            FactoryRequest::AssetRegister(record("comp-v-alias", "proj-b", "components/comp-v")),
+        );
+        assert!(
+            matches!(&alias, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("comp-v-alias")
+                    && message.contains("comp-v") && message.contains("components/comp-v")),
+            "{alias:?}"
+        );
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "asset:comp-v-alias"));
+        assert!(env.svc.assets.assets.get("comp-v-alias").is_none(), "被拒的记录不得入库");
+
+        // Admin 同样不豁免
+        let alias = env.svc.handle_uds(
+            root,
+            FactoryRequest::AssetRegister(record("comp-v-alias", "", "components/comp-v")),
+        );
+        assert!(
+            matches!(&alias, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("comp-v-alias") && message.contains("comp-v")),
+            "{alias:?}"
+        );
+        assert!(env.svc.assets.assets.get("comp-v-alias").is_none(), "被拒的记录不得入库");
+
+        // 被别名指向的遗留资产仍可正常补录 / 晋升 / 组装
+        let sup = env.svc.handle_uds(
+            alice,
+            market_legacy_supplement_req("alpha", "proj-a", "comp-v", digest, "bld-al1", &reports),
+        );
+        assert!(matches!(sup, FactoryResponse::MarketLegacySupplement(_)), "{sup:?}");
+        let promoted = env.svc.handle_uds(alice, FactoryRequest::AssetPromote { id: "comp-v".into() });
+        assert!(matches!(&promoted, FactoryResponse::Asset(r) if r.shared_verified), "{promoted:?}");
+        let comp_dir = env.dir.join("shared").join("components").join("comp-v");
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        std::fs::write(comp_dir.join("hook.sh"), "#!/bin/sh\n").unwrap();
+        let plan = AssemblyPlan {
+            app_id: "app-al".into(),
+            space_id: "proj-a".into(),
+            line: LineKind::Component,
+            component_asset_ids: vec!["comp-v".into()],
+            target: DeployTarget::EdgeArm64,
+        };
+        let assembled = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan });
+        assert!(matches!(assembled, FactoryResponse::Assembled(_)), "{assembled:?}");
+        assert_eq!(env.svc.market.all_usages().len(), 1, "组装式复用必须落使用记录");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

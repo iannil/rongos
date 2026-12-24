@@ -904,6 +904,10 @@ impl FactoryStateSnapshot {
                 }
             }
             FactoryWalOp::AssetRegister(a) => {
+                // I-2 / n-7：资产记录登记与 daemon 处理器同一校验（该 ID 已有市场版本 / 旧资产补录时
+                // 须声明属主空间且与之一致；共享目录不得与另一条资产记录相同）。被拒的行按既有重放
+                // 语义由 `load` 跳过并打印行号。
+                self.market.check_asset_registration(&self.assets, a)?;
                 self.assets.register(a.clone())?;
             }
             FactoryWalOp::AssetPromote { id, by, at_ms } => {
@@ -2031,6 +2035,98 @@ mod tests {
             recovered.assets.assets.get("../evil").is_none(),
             "被当前校验拒绝的记录不得进入状态"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I-2 / n-7：WAL 重放臂的 `AssetRegister` 与 daemon 处理器走同一校验——该 ID 已有市场版本时
+    /// 资产记录须声明属主空间且与之一致，且不得指向另一条资产记录已占用的共享目录；被拒的行按
+    /// 既有重放语义跳过（打印行号、不进入状态）。
+    #[test]
+    fn wal_replay_skips_asset_registration_violating_component_ownership_or_aliasing() {
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-asset-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("factory.state.json");
+
+        let version = ComponentVersion {
+            component_id: "comp-d".into(),
+            version: "1.0.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            category: crate::market::ComponentCategory::Business,
+            name: "构件 comp-d".into(),
+            artifact_digest: "sha256:artifact-a".into(),
+            interfaces: crate::dsl::DslInterfaces::default(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            properties: Vec::new(),
+            entrypoint: Some("hook.sh".into()),
+            dependencies: Vec::new(),
+            license: None,
+            source: None,
+            quality: None,
+            status: crate::market::VersionStatus::Draft,
+            registered_by: "alice".into(),
+            at_ms: 5_000,
+            history: Vec::new(),
+        };
+        let asset = |id: &str, space: &str, rel_path: &str| AssetRecord {
+            id: id.into(),
+            kind: crate::assets::AssetKind::Component,
+            name: id.into(),
+            version: "1.0.0".into(),
+            rel_path: rel_path.into(),
+            source_line: "component".into(),
+            space_id: space.into(),
+            shared_verified: false,
+            tags: vec![],
+        };
+
+        let mut snap = FactoryStateSnapshot::default();
+        snap.market.register_version(&snap.assets, version.clone()).unwrap();
+
+        // 另一空间：拒绝并点名属主与自称空间；记录不得进入状态
+        let foreign = FactoryWalOp::AssetRegister(asset("comp-d", "proj-b", "components/comp-d"));
+        let err = snap.apply(&foreign).unwrap_err();
+        assert!(
+            err.contains("comp-d") && err.contains("alpha") && err.contains("proj-a") && err.contains("proj-b"),
+            "{err}"
+        );
+        assert!(snap.assets.assets.is_empty(), "被拒的记录不得进入状态");
+
+        // 空空间：同样拒绝
+        let blank = FactoryWalOp::AssetRegister(asset("comp-d", "", "components/comp-d"));
+        assert!(snap.apply(&blank).is_err(), "已有市场版本时空空间必须被拒");
+        assert!(snap.assets.assets.is_empty());
+
+        // 属主空间自己：放行
+        let own = FactoryWalOp::AssetRegister(asset("comp-d", "proj-a", "components/comp-d"));
+        snap.apply(&own).unwrap();
+        assert_eq!(snap.assets.assets["comp-d"].space_id, "proj-a");
+
+        // 目录别名：另一条资产记录已占用同一共享目录 → 拒绝，点名冲突资产 ID
+        let alias = FactoryWalOp::AssetRegister(asset("comp-d-alias", "proj-a", "components/comp-d"));
+        let err = snap.apply(&alias).unwrap_err();
+        assert!(err.contains("comp-d-alias") && err.contains("comp-d"), "{err}");
+        assert!(snap.assets.assets.get("comp-d-alias").is_none());
+
+        // 重放：被拒的行跳过，合法的行落账
+        let wal = FactoryWal::new(snap_path.clone(), 100);
+        let version_op = FactoryWalOp::MarketVersionRegister(version.clone());
+        std::fs::write(
+            wal.wal_path(),
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                serde_json::to_string(&version_op).unwrap(),
+                serde_json::to_string(&foreign).unwrap(),
+                serde_json::to_string(&own).unwrap(),
+                serde_json::to_string(&alias).unwrap()
+            ),
+        )
+        .unwrap();
+        let recovered = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert!(recovered.assets.assets.get("comp-d").is_some(), "合法行必须落账");
+        assert!(recovered.assets.assets.get("comp-d-alias").is_none(), "被拒的行不得进入状态");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
