@@ -95,7 +95,31 @@ pub fn assemble(
     shared_root: &Path,
     dist_root: &Path,
 ) -> Result<AssemblyResult, AssemblyError> {
-    let mut manifest = plan.build_deployment(catalog, true)?;
+    let manifest = plan.build_deployment(catalog, true)?;
+    assemble_with_manifest(plan, catalog, manifest, shared_root, dist_root)
+}
+
+/// 10.1 构件市场感知的组装（加性扩展）：在 `build_deployment_in_market` 校验后产出文件
+/// —— 拒绝非可执行类别（数据集 / 解决方案）、已撤回版本、跨空间无有效授权或授权过期的构件。
+pub fn assemble_in_market(
+    plan: &AssemblyPlan,
+    catalog: &AssetCatalog,
+    market: &crate::market::MarketStore,
+    now_ms: u64,
+    shared_root: &Path,
+    dist_root: &Path,
+) -> Result<AssemblyResult, AssemblyError> {
+    let manifest = plan.build_deployment_in_market(catalog, market, true, now_ms)?;
+    assemble_with_manifest(plan, catalog, manifest, shared_root, dist_root)
+}
+
+fn assemble_with_manifest(
+    plan: &AssemblyPlan,
+    catalog: &AssetCatalog,
+    mut manifest: DeploymentManifest,
+    shared_root: &Path,
+    dist_root: &Path,
+) -> Result<AssemblyResult, AssemblyError> {
     let shared_canon = shared_root.canonicalize().map_err(|e| {
         AssemblyError::Invalid(format!("共享资源库不可访问 ({}): {e}", shared_root.display()))
     })?;

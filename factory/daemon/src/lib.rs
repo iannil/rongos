@@ -7,8 +7,21 @@
 use abi::{AgentSpec, Aid, ExitStatus, MountSpec, Quota};
 use crate::auth::{ActorDirectory, TokenStore};
 use crate::cred::UdsCaller;
-use factory_core::assembler::{assemble, AssemblyResult};
+use factory_core::assembler::{assemble_in_market, AssemblyResult};
 use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
+use factory_core::dsl::{ComponentDsl, DslInterfaces};
+use factory_core::market::{
+    AcceptanceRecord, AffectedReport, AssetLineage, ComponentCategory, ComponentVersion,
+    ConsumptionInput, DependencyRef, EncapsulationInput, EncapsulationOutcome, GrantRecord,
+    GrantStatus, GrantTarget, LegacyPromotionOutcome, LegacySupplement, LicenseRef, MarketEntry,
+    MarketStore, PromotionOutcome, QualityRef, SourceRef, UsageRecord, VersionStatus,
+    AUDIT_LABEL_MARKET_ACCEPTANCE, AUDIT_LABEL_MARKET_CATALOG, AUDIT_LABEL_MARKET_CONSUMPTION,
+    AUDIT_LABEL_MARKET_ENCAPSULATION, AUDIT_LABEL_MARKET_GRANT, AUDIT_LABEL_MARKET_GRANT_EXPIRED,
+    AUDIT_LABEL_MARKET_NON_EXECUTABLE, AUDIT_LABEL_MARKET_PROMOTION,
+    AUDIT_LABEL_MARKET_REVOCATION, AUDIT_LABEL_MARKET_REVOKED, AUDIT_LABEL_MARKET_SUPPLEMENT,
+    AUDIT_LABEL_MARKET_UNSUPPLEMENTED, AUDIT_LABEL_MARKET_UNVERIFIED,
+    AUDIT_LABEL_MARKET_VERSION,
+};
 use factory_core::audit::{RotatingAuditLog, DEFAULT_AUDIT_MAX_BYTES};
 use factory_core::countersign::{CountersignLedger, CountersignRecord};
 use factory_core::design::{
@@ -1469,6 +1482,149 @@ pub enum FactoryRequest {
         ticket_id: String,
         organization: String,
     },
+    // —— 10.1 构件市场：版本 / 摘要 / 授权维度、旧资产补录、六类依赖与晋升报告闸门 ——
+    /// 版本登记（同 ID 多版本并存；登记态一律草稿；登记人 = 认证调用方）
+    MarketVersionRegister {
+        organization: String,
+        space_id: String,
+        component_id: String,
+        version: String,
+        category: ComponentCategory,
+        name: String,
+        artifact_digest: String,
+        #[serde(default)]
+        interfaces: DslInterfaces,
+        #[serde(default)]
+        inputs: Vec<String>,
+        #[serde(default)]
+        outputs: Vec<String>,
+        #[serde(default)]
+        properties: Vec<String>,
+        #[serde(default)]
+        entrypoint: Option<String>,
+        #[serde(default)]
+        dependencies: Vec<DependencyRef>,
+    },
+    /// 市场版本补录（质量 + 许可证 + 来源；质量项须引用真实构建/报告）
+    MarketVersionSupplement {
+        component_id: String,
+        version: String,
+        license: LicenseRef,
+        source: SourceRef,
+        quality: QualityRef,
+    },
+    /// 旧资产补录（4.06）：显式动作，记录补录人、时刻与三项内容
+    MarketLegacySupplement {
+        organization: String,
+        space_id: String,
+        asset_id: String,
+        artifact_digest: String,
+        license: LicenseRef,
+        source: SourceRef,
+        quality: QualityRef,
+    },
+    /// 一键封装（4.06）：既有项目 → 构件版本（来源项目/空间、提交、摘要、构件声明显式输入）
+    MarketEncapsulate {
+        organization: String,
+        space_id: String,
+        component_id: String,
+        version: String,
+        name: String,
+        source_project_id: String,
+        source_commit: String,
+        artifact_digest: String,
+        category: ComponentCategory,
+        #[serde(default)]
+        declaration: Option<String>,
+        #[serde(default)]
+        dependencies: Vec<DependencyRef>,
+    },
+    /// 按（构件 ID, 版本）查询版本 + 使用记录 + 验收记录
+    MarketVersionQuery {
+        component_id: String,
+        version: String,
+    },
+    /// 按制品摘要查询版本
+    MarketDigestQuery {
+        artifact_digest: String,
+    },
+    /// 按类别查询版本（六类各自可查）
+    MarketCategoryQuery {
+        category: ComponentCategory,
+    },
+    /// 构件市场目录清单（区分 旧资产（未补录）/ 已补录 / 已验证（受控））
+    MarketListing,
+    /// 授权登记（目标 = 构件 ID+版本 或 摘要，二选一）
+    MarketGrantRegister {
+        grant_id: String,
+        organization: String,
+        space_id: String,
+        grantee_spaces: Vec<String>,
+        #[serde(default)]
+        target_component_id: Option<String>,
+        #[serde(default)]
+        target_version: Option<String>,
+        #[serde(default)]
+        target_digest: Option<String>,
+        valid_until_ms: u64,
+    },
+    /// 授权查询（过期标志 + 受影响的既有项目/蓝图/发布逐项列出）
+    MarketGrantQuery {
+        grant_id: String,
+    },
+    /// 消费锁定（锁定 版本 + 摘要，留使用记录；跨空间须有有效授权）
+    MarketConsume {
+        usage_id: String,
+        organization: String,
+        consumer_space_id: String,
+        consumer_project_id: String,
+        #[serde(default)]
+        blueprint_id: String,
+        #[serde(default)]
+        release_id: String,
+        component_id: String,
+        version: String,
+        artifact_digest: String,
+        #[serde(default)]
+        grant_id: Option<String>,
+        #[serde(default)]
+        executable: bool,
+    },
+    /// 使用记录查询（追溯使用者；可按构件 ID+版本过滤）
+    MarketUsageQuery {
+        #[serde(default)]
+        component_id: String,
+        #[serde(default)]
+        version: String,
+    },
+    /// 受影响清单查询（撤回或授权过期后逐项列出既有受影响的项目/蓝图/发布）
+    MarketAffectedQuery {
+        component_id: String,
+        version: String,
+        #[serde(default)]
+        grant_id: Option<String>,
+    },
+    /// 验收登记（验收人 = 认证调用方）
+    MarketAcceptanceRegister {
+        acceptance_id: String,
+        organization: String,
+        space_id: String,
+        component_id: String,
+        version: String,
+        artifact_digest: String,
+        evidence_ref: String,
+    },
+    /// 版本晋升（补录三要件 + `release::report_gate`）
+    MarketVersionPromote {
+        component_id: String,
+        version: String,
+    },
+    /// 版本撤回（显式动作：撤回人 = 认证调用方，带原因）
+    MarketVersionRevoke {
+        component_id: String,
+        version: String,
+        reason: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -2118,6 +2274,72 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::WorkflowCreate,
             format!("pipeline-handoff:{failure_id}:{ticket_id}"),
         )),
+        // —— 10.1 构件市场（穷举，无兜底臂）：写路径按创建/推进/晋升/审批类动作，查询按只读 ——
+        FactoryRequest::MarketVersionRegister { organization, component_id, version, .. } => Some((
+            Action::WorkflowCreate,
+            format!("market-version:{organization}:{component_id}@{version}"),
+        )),
+        FactoryRequest::MarketEncapsulate { organization, component_id, version, .. } => Some((
+            Action::WorkflowCreate,
+            format!("market-encapsulation:{organization}:{component_id}@{version}"),
+        )),
+        FactoryRequest::MarketVersionSupplement { component_id, version, .. } => Some((
+            Action::WorkflowAdvance,
+            format!("market-version-supplement:{component_id}@{version}"),
+        )),
+        FactoryRequest::MarketLegacySupplement { organization, asset_id, .. } => Some((
+            Action::WorkflowAdvance,
+            format!("market-asset-supplement:{organization}:{asset_id}"),
+        )),
+        FactoryRequest::MarketGrantRegister { organization, grant_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("market-grant:{organization}:{grant_id}"),
+        )),
+        FactoryRequest::MarketGrantQuery { grant_id } => {
+            Some((Action::MetricsRead, format!("market-grant:{grant_id}")))
+        }
+        FactoryRequest::MarketConsume { organization, component_id, version, usage_id, .. } => Some((
+            Action::WorkflowAdvance,
+            format!("market-consume:{organization}:{component_id}@{version}:{usage_id}"),
+        )),
+        FactoryRequest::MarketUsageQuery { component_id, version } => Some((
+            Action::MetricsRead,
+            if component_id.is_empty() {
+                "market-usage:*".to_string()
+            } else {
+                format!("market-usage:{component_id}@{version}")
+            },
+        )),
+        FactoryRequest::MarketAffectedQuery { component_id, version, grant_id } => Some((
+            Action::MetricsRead,
+            match grant_id.as_deref() {
+                Some(id) if !id.is_empty() => format!("market-affected-grant:{id}"),
+                _ => format!("market-affected:{component_id}@{version}"),
+            },
+        )),
+        FactoryRequest::MarketVersionQuery { component_id, version } => Some((
+            Action::MetricsRead,
+            format!("market-version-query:{component_id}@{version}"),
+        )),
+        FactoryRequest::MarketDigestQuery { artifact_digest } => {
+            Some((Action::MetricsRead, format!("market-digest:{artifact_digest}")))
+        }
+        FactoryRequest::MarketCategoryQuery { category } => {
+            Some((Action::MetricsRead, format!("market-category:{}", category.as_label())))
+        }
+        FactoryRequest::MarketListing => Some((Action::MetricsRead, "market-listing:all".into())),
+        FactoryRequest::MarketAcceptanceRegister { organization, acceptance_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("market-acceptance:{organization}:{acceptance_id}"),
+        )),
+        FactoryRequest::MarketVersionPromote { component_id, version } => Some((
+            Action::AssetPromote,
+            format!("market-promotion:{component_id}@{version}"),
+        )),
+        FactoryRequest::MarketVersionRevoke { component_id, version, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("market-revocation:{component_id}@{version}"),
+        )),
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -2365,6 +2587,29 @@ pub enum FactoryResponse {
         ticket: Ticket,
         handoff: TicketHandoff,
     },
+    // —— 10.1 构件市场回执 ——
+    MarketVersion(ComponentVersion),
+    MarketVersions(Vec<ComponentVersion>),
+    /// 按（ID, 版本）查询：版本记录 + 使用记录 + 验收记录（追溯使用者）
+    MarketVersionTrace(MarketVersionTrace),
+    MarketListing(Vec<MarketEntry>),
+    MarketEncapsulation(EncapsulationOutcome),
+    MarketLegacySupplement(LegacySupplement),
+    MarketGrantStatus(GrantStatus),
+    MarketUsage(UsageRecord),
+    MarketUsages(Vec<UsageRecord>),
+    MarketAcceptance(AcceptanceRecord),
+    MarketAffected(AffectedReport),
+    MarketPromotion(PromotionOutcome),
+    MarketLegacyPromotion(LegacyPromotionOutcome),
+}
+
+/// 10.1 按（构件 ID, 版本）的查询回执：版本记录 + 使用记录 + 验收记录
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MarketVersionTrace {
+    pub version: ComponentVersion,
+    pub usages: Vec<UsageRecord>,
+    pub acceptances: Vec<AcceptanceRecord>,
 }
 
 /// 07.1 模板实例节点驱动动作（完成/重试/审批/超时巡检/观测触发/变更重开）
@@ -2452,6 +2697,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub builds: BuildStore,
     /// 08.3 流水线故障与运维工单转交、发布记录与报告闸门晋升落账（WAL/快照侧）
     pub releases: ReleaseStore,
+    /// 10.1 构件市场：版本 / 授权 / 使用 / 验收 / 旧资产补录 / 封装记录（WAL/快照侧）
+    pub market: MarketStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -2703,6 +2950,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             designs: recovered.designs,
             builds: recovered.builds,
             releases: recovered.releases,
+            market: recovered.market,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -3122,6 +3370,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             designs: self.designs.clone(),
             builds: self.builds.clone(),
             releases: self.releases.clone(),
+            market: self.market.clone(),
         }
     }
 
@@ -4300,6 +4549,47 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     None => Some((abi::ESRCH, format!("流水线故障不存在: {failure_id}"), target)),
                 }
             }
+            // —— 10.1 构件市场：显式点名空间的写入 ——
+            FactoryRequest::MarketVersionRegister { space_id, .. }
+            | FactoryRequest::MarketEncapsulate { space_id, .. }
+            | FactoryRequest::MarketLegacySupplement { space_id, .. }
+            | FactoryRequest::MarketAcceptanceRegister { space_id, .. }
+            | FactoryRequest::MarketGrantRegister { space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("space:{space_id}"))),
+            // 消费锁定：对象在消费方空间（跨空间消费时消费方须对该空间可见）
+            FactoryRequest::MarketConsume { consumer_space_id, .. } => self
+                .scope_check_space(actor, consumer_space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("space:{consumer_space_id}"))),
+            // 版本维度的写入：先反查版本属主空间；版本不存在显式 ESRCH（fail-closed）
+            FactoryRequest::MarketVersionSupplement { component_id, version, .. }
+            | FactoryRequest::MarketVersionPromote { component_id, version }
+            | FactoryRequest::MarketVersionRevoke { component_id, version, .. } => {
+                let target = format!("market-version:{component_id}@{version}");
+                match self.market.version(component_id, version) {
+                    Some(v) => self
+                        .scope_check_space(actor, &v.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => Some((
+                        abi::ESRCH,
+                        format!("构件版本不存在: {component_id}@{version}"),
+                        target,
+                    )),
+                }
+            }
+            // 查询面（版本 / 摘要 / 类别 / 清单 / 授权 / 使用记录 / 受影响清单）：成员可见性
+            // 由处理器按 `list_scope` 过滤并决定（属主空间、被授权空间或使用方空间可见），
+            // 不在此处拦截
+            FactoryRequest::MarketVersionQuery { .. }
+            | FactoryRequest::MarketDigestQuery { .. }
+            | FactoryRequest::MarketCategoryQuery { .. }
+            | FactoryRequest::MarketListing
+            | FactoryRequest::MarketGrantQuery { .. }
+            | FactoryRequest::MarketUsageQuery { .. }
+            | FactoryRequest::MarketAffectedQuery { .. } => None,
             _ => None,
         }
     }
@@ -5044,6 +5334,93 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 let failure = self.releases.failures.get(failure_id)?;
                 (!failure.space_id.is_empty()).then(|| failure.space_id.clone())
             }
+            // —— 10.1 构件市场：版本 / 授权 / 使用 / 验收 / 撤回的审计目标 → 空间 ——
+            "market-version"
+            | "market-encapsulation"
+            | "market-version-query"
+            | "market-version-supplement"
+            | "market-promotion"
+            | "market-revocation" => {
+                // 形如 <kind>:<org>:<构件 ID>@<版本>，或无组织字段的写入形如 <kind>:<构件 ID>@<版本>
+                let (organization, key) = match id.split_once(':') {
+                    Some((org, rest)) if rest.contains('@') => (Some(org), rest),
+                    _ => (None, id),
+                };
+                if organization == Some("") {
+                    return None;
+                }
+                let (component_id, version) = key.split_once('@')?;
+                if component_id.is_empty() || version.is_empty() {
+                    return None;
+                }
+                let v = self.market.version(component_id, version)?;
+                if let Some(org) = organization {
+                    if v.organization != org {
+                        return None;
+                    }
+                }
+                (!v.space_id.is_empty()).then(|| v.space_id.clone())
+            }
+            "market-asset-supplement" | "market-legacy-promotion" => {
+                // 形如 market-asset-supplement:<org>:<资产 ID> 或 market-legacy-promotion:<资产 ID>
+                let (organization, asset_id) = match id.split_once(':') {
+                    Some((org, rest)) => (Some(org), rest),
+                    None => (None, id),
+                };
+                if organization == Some("") || asset_id.is_empty() {
+                    return None;
+                }
+                if let Some(s) = self.market.legacy_supplements.get(asset_id) {
+                    if organization.is_some_and(|org| s.organization != org) {
+                        return None;
+                    }
+                    return (!s.space_id.is_empty()).then(|| s.space_id.clone());
+                }
+                // 尚未补录（拒绝审计）：回退到资产自身的空间归属（空则 fail-closed）
+                let a = self.assets.assets.get(asset_id)?;
+                (!a.space_id.is_empty()).then(|| a.space_id.clone())
+            }
+            "market-grant" | "market-affected-grant" => {
+                // 形如 market-grant:<org>:<授权 ID>（登记）或 market-grant:<授权 ID>（查询）
+                let (organization, grant_id) = match id.split_once(':') {
+                    Some((org, rest)) => (Some(org), rest),
+                    None => (None, id),
+                };
+                if organization == Some("") || grant_id.is_empty() {
+                    return None;
+                }
+                let g = self.market.grants.get(grant_id)?;
+                if organization.is_some_and(|org| g.organization != org) {
+                    return None;
+                }
+                (!g.space_id.is_empty()).then(|| g.space_id.clone())
+            }
+            "market-consume" => {
+                // 形如 market-consume:<org>:<构件 ID>@<版本>:<使用 ID>：空间 = 使用记录的消费方空间
+                let (organization, rest) = id.split_once(':')?;
+                let (key, usage_id) = rest.split_once(':')?;
+                let (component_id, version) = key.split_once('@')?;
+                let usage = self.market.usage(usage_id)?;
+                if usage.organization != organization
+                    || usage.component_id != component_id
+                    || usage.version != version
+                    || usage.consumer_space_id.is_empty()
+                {
+                    return None;
+                }
+                Some(usage.consumer_space_id.clone())
+            }
+            "market-acceptance" => {
+                // 形如 market-acceptance:<org>:<验收 ID>
+                let (organization, acceptance_id) = id.split_once(':')?;
+                let record = self.market.acceptances.get(acceptance_id)?;
+                (record.organization == organization && !record.space_id.is_empty())
+                    .then(|| record.space_id.clone())
+            }
+            // 查询面（摘要 / 类别 / 清单 / 使用记录 / 受影响清单）在处理器里按 list_scope 过滤：
+            // 解析不出空间的审计目标一律 fail-closed
+            "market-digest" | "market-category" | "market-listing" | "market-usage"
+            | "market-affected" => None,
             _ => None,
         }
     }
@@ -6170,33 +6547,54 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             },
 
             FactoryRequest::AssetRegister(asset) => {
-                if let Err(msg) = self.assets.register(asset.clone()) {
-                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                // 10.1：遗留资产登记改为 WAL-first（与 08.2/08.3 提交同构）；入库后记录一律
+                // `shared_verified = false`（晋升只能走 AssetPromote 的报告闸门路径）
+                const ACTION: Action = Action::WorkflowAdvance;
+                let target = format!("asset:{}", asset.id);
+                // 入库记录一律未晋升：WAL 与内存都只写入库后的记录，不回显客户端自称的 `shared_verified`
+                let mut stored_input = asset.clone();
+                stored_input.shared_verified = false;
+                let op = FactoryWalOp::AssetRegister(stored_input.clone());
+                if let Err(resp) = self.market_commit(
+                    &op,
+                    ACTION,
+                    target.clone(),
+                    AUDIT_LABEL_MARKET_CATALOG,
+                    "资产登记",
+                    actor,
+                    role,
+                ) {
+                    return resp;
                 }
-                // 只把入库后的记录写进 WAL 并回给客户端：不回显客户端原记录
+                if let Err(msg) = self.assets.register(stored_input) {
+                    return self.market_in_memory_failed(msg);
+                }
+                // 只把入库后的记录回给客户端：不回显客户端原记录
                 let stored = match self.assets.assets.get(&asset.id).cloned() {
                     Some(rec) => rec,
                     None => {
-                        return FactoryResponse::Err {
-                            code: abi::EINVAL,
-                            message: "资产入库后读取失败".into(),
-                        }
+                        return self.market_in_memory_failed(format!("资产入库后读取失败: {}", asset.id))
                     }
                 };
-                if let Err(msg) = self.persist_wal(&FactoryWalOp::AssetRegister(stored.clone())) {
-                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: ACTION,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "asset-register: 资产登记（10.1）：{actor} 登记遗留资产 {}（类别 {}，版本 {}，空间 {}）——未晋升，须补录质量/许可证/来源并过报告闸门后才可 `shared_verified`",
+                        stored.id,
+                        stored.kind.as_label(),
+                        stored.version,
+                        if stored.space_id.is_empty() { "(无归属)" } else { stored.space_id.as_str() }
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
                 }
                 FactoryResponse::Asset(stored)
             }
-            FactoryRequest::AssetPromote { id } => match self.assets.promote(&id).cloned() {
-                Ok(rec) => {
-                    if let Err(msg) = self.persist_wal(&FactoryWalOp::AssetPromote { id }) {
-                        return FactoryResponse::Err { code: abi::EIO, message: msg };
-                    }
-                    FactoryResponse::Asset(rec)
-                }
-                Err(msg) => FactoryResponse::Err { code: abi::ESRCH, message: msg },
-            },
+            FactoryRequest::AssetPromote { id } => self.asset_promote_gated(&id, actor, role),
             FactoryRequest::AssetSearch { kind, keyword, verified_only } => {
                 let list = match self.list_scope(actor, role) {
                     Ok(None) => self.assets.search(kind, keyword.as_deref(), verified_only),
@@ -6390,14 +6788,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
             }
             FactoryRequest::AssemblyBuildDeployment { plan, require_verified } => {
-                match plan.build_deployment(&self.assets, require_verified) {
+                // 10.1：市场感知校验（非可执行类别 / 已撤回版本 / 跨空间无有效授权逐项点名）
+                match plan.build_deployment_in_market(&self.assets, &self.market, require_verified, now_ms())
+                {
                     Ok(manifest) => FactoryResponse::Deployment(manifest),
                     Err(err) => assembly_err(err),
                 }
             }
             FactoryRequest::AssemblyExecute { plan } => {
                 // 先校验蓝图（不碰磁盘）：非法或未晋升是 EINVAL，构件资产不存在是 ESRCH
-                if let Err(err) = plan.build_deployment(&self.assets, true) {
+                if let Err(err) =
+                    plan.build_deployment_in_market(&self.assets, &self.market, true, now_ms())
+                {
                     return assembly_err(err);
                 }
                 if self.spaces.get(&plan.space_id).is_none() {
@@ -6418,7 +6820,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         };
                     }
                 }
-                match assemble(&plan, &self.assets, &self.shared_root, &dist_root) {
+                match assemble_in_market(&plan, &self.assets, &self.market, now_ms(), &self.shared_root, &dist_root) {
                     Ok(res) => FactoryResponse::Assembled(res),
                     Err(err) => assembly_err(err),
                 }
@@ -7093,6 +7495,181 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             ),
             FactoryRequest::PipelineFailureTicketHandoff { failure_id, ticket_id, organization } => {
                 self.pipeline_failure_handoff(&failure_id, &ticket_id, &organization, actor, role)
+            }
+            // —— 10.1 构件市场 ——
+            FactoryRequest::MarketVersionRegister {
+                organization,
+                space_id,
+                component_id,
+                version,
+                category,
+                name,
+                artifact_digest,
+                interfaces,
+                inputs,
+                outputs,
+                properties,
+                entrypoint,
+                dependencies,
+            } => self.market_version_register(
+                &organization,
+                &space_id,
+                &component_id,
+                &version,
+                category,
+                &name,
+                &artifact_digest,
+                interfaces,
+                inputs,
+                outputs,
+                properties,
+                entrypoint,
+                dependencies,
+                actor,
+                role,
+            ),
+            FactoryRequest::MarketVersionSupplement { component_id, version, license, source, quality } => {
+                self.market_version_supplement(
+                    &component_id, &version, license, source, quality, actor, role,
+                )
+            }
+            FactoryRequest::MarketLegacySupplement {
+                organization,
+                space_id,
+                asset_id,
+                artifact_digest,
+                license,
+                source,
+                quality,
+            } => self.market_legacy_supplement(
+                &organization,
+                &space_id,
+                &asset_id,
+                &artifact_digest,
+                license,
+                source,
+                quality,
+                actor,
+                role,
+            ),
+            FactoryRequest::MarketEncapsulate {
+                organization,
+                space_id,
+                component_id,
+                version,
+                name,
+                source_project_id,
+                source_commit,
+                artifact_digest,
+                category,
+                declaration,
+                dependencies,
+            } => self.market_encapsulate(
+                &organization,
+                &space_id,
+                &component_id,
+                &version,
+                &name,
+                &source_project_id,
+                &source_commit,
+                &artifact_digest,
+                category,
+                declaration,
+                dependencies,
+                actor,
+                role,
+            ),
+            FactoryRequest::MarketVersionQuery { component_id, version } => {
+                self.market_version_query(&component_id, &version, actor, role)
+            }
+            FactoryRequest::MarketDigestQuery { artifact_digest } => {
+                self.market_digest_query(&artifact_digest, actor, role)
+            }
+            FactoryRequest::MarketCategoryQuery { category } => {
+                self.market_category_query(category, actor, role)
+            }
+            FactoryRequest::MarketListing => self.market_listing(actor, role),
+            FactoryRequest::MarketGrantRegister {
+                grant_id,
+                organization,
+                space_id,
+                grantee_spaces,
+                target_component_id,
+                target_version,
+                target_digest,
+                valid_until_ms,
+            } => self.market_grant_register(
+                &grant_id,
+                &organization,
+                &space_id,
+                grantee_spaces,
+                target_component_id,
+                target_version,
+                target_digest,
+                valid_until_ms,
+                actor,
+                role,
+            ),
+            FactoryRequest::MarketGrantQuery { grant_id } => {
+                self.market_grant_query(&grant_id, actor, role)
+            }
+            FactoryRequest::MarketConsume {
+                usage_id,
+                organization,
+                consumer_space_id,
+                consumer_project_id,
+                blueprint_id,
+                release_id,
+                component_id,
+                version,
+                artifact_digest,
+                grant_id,
+                executable,
+            } => self.market_consume(
+                &usage_id,
+                &organization,
+                &consumer_space_id,
+                &consumer_project_id,
+                &blueprint_id,
+                &release_id,
+                &component_id,
+                &version,
+                &artifact_digest,
+                grant_id,
+                executable,
+                actor,
+                role,
+            ),
+            FactoryRequest::MarketUsageQuery { component_id, version } => {
+                self.market_usage_query(&component_id, &version, actor, role)
+            }
+            FactoryRequest::MarketAffectedQuery { component_id, version, grant_id } => {
+                self.market_affected_query(&component_id, &version, grant_id, actor, role)
+            }
+            FactoryRequest::MarketAcceptanceRegister {
+                acceptance_id,
+                organization,
+                space_id,
+                component_id,
+                version,
+                artifact_digest,
+                evidence_ref,
+            } => self.market_acceptance_register(
+                &acceptance_id,
+                &organization,
+                &space_id,
+                &component_id,
+                &version,
+                &artifact_digest,
+                &evidence_ref,
+                actor,
+                role,
+            ),
+            FactoryRequest::MarketVersionPromote { component_id, version } => {
+                self.market_version_promote(&component_id, &version, actor, role)
+            }
+            FactoryRequest::MarketVersionRevoke { component_id, version, reason } => {
+                self.market_version_revoke(&component_id, &version, &reason, actor, role)
             }
         }
     }
@@ -14462,6 +15039,1290 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return FactoryResponse::Err { code: abi::EIO, message: e };
         }
         FactoryResponse::Approval { record, report }
+    }
+
+    // —— 10.1 构件市场：版本 / 摘要 / 授权维度、旧资产补录、六类依赖与晋升报告闸门 ——
+
+    /// 10.1 构件市场写路径统一提交（与 08.2 `build_commit` / 08.3 `release_commit` 同构）：
+    /// 先在快照副本上 `apply`（落盘前校验，失败只拒本次请求并落否认审计、不落盘）→
+    /// `wal_append`（失败停机，EIO）。core 以归档标签前缀给出的拒绝原因
+    /// （`missing-report` / `unsupplemented` / `non-executable` / `version-revoked` /
+    /// `grant-expired` / `unverified-version` / `market-grant`）原样保留并加对象标识。
+    #[allow(clippy::too_many_arguments)]
+    fn market_commit(
+        &mut self,
+        op: &FactoryWalOp,
+        action: Action,
+        target: String,
+        label: &str,
+        marker: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> Result<(), FactoryResponse> {
+        const PRESERVED: [&str; 8] = [
+            AUDIT_LABEL_BUILD_MISSING_REPORT,
+            AUDIT_LABEL_MARKET_UNSUPPLEMENTED,
+            AUDIT_LABEL_MARKET_NON_EXECUTABLE,
+            AUDIT_LABEL_MARKET_REVOKED,
+            AUDIT_LABEL_MARKET_GRANT_EXPIRED,
+            AUDIT_LABEL_MARKET_UNVERIFIED,
+            AUDIT_LABEL_MARKET_GRANT,
+            AUDIT_LABEL_MARKET_CATALOG,
+        ];
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(op) {
+            let reason = if PRESERVED.iter().any(|prefix| msg.starts_with(prefix)) {
+                format!("{msg}（{marker}：未落盘）")
+            } else {
+                format!("{label}: {marker} 未通过校验，未落盘: {msg}")
+            };
+            return Err(self.reject_with_audit(actor, role, action, target, reason));
+        }
+        if let Err(msg) = self.wal_append(snap, op) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: msg });
+        }
+        Ok(())
+    }
+
+    /// 10.1 落盘后内存写入失败：显式 EINVAL 点名内部不一致（状态已持久化，不回滚）
+    fn market_in_memory_failed(&self, msg: String) -> FactoryResponse {
+        FactoryResponse::Err {
+            code: abi::EINVAL,
+            message: format!("构件市场落盘后内存写入失败（内部不一致）: {msg}"),
+        }
+    }
+
+    /// 10.1 对象不存在类拒绝：落否认审计后按 ESRCH 返回
+    fn reject_not_found_with_audit(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        action: Action,
+        target: String,
+        reason: String,
+    ) -> FactoryResponse {
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: false,
+            reason: reason.clone(),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Err { code: abi::ESRCH, message: reason }
+    }
+
+    /// 10.1 使用记录按空间归并（项目 / 蓝图 / 发布各去重排序；非 Admin 过滤后重算）
+    fn usage_rollup(usages: &[UsageRecord]) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let pick = |field: fn(&UsageRecord) -> &str| -> Vec<String> {
+            usages
+                .iter()
+                .map(field)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        (
+            pick(|u| u.consumer_project_id.as_str()),
+            pick(|u| u.blueprint_id.as_str()),
+            pick(|u| u.release_id.as_str()),
+        )
+    }
+
+    /// 10.1 版本登记：登记态一律草稿，登记人 = 认证调用方；同（ID, 版本）只登记一次。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn market_version_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        component_id: &str,
+        version: &str,
+        category: ComponentCategory,
+        name: &str,
+        artifact_digest: &str,
+        interfaces: DslInterfaces,
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+        properties: Vec<String>,
+        entrypoint: Option<String>,
+        dependencies: Vec<DependencyRef>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("market-version:{organization}:{component_id}@{version}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at_ms = now_ms();
+        let record = ComponentVersion {
+            component_id: component_id.into(),
+            version: version.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            category,
+            name: name.into(),
+            artifact_digest: artifact_digest.into(),
+            interfaces,
+            inputs,
+            outputs,
+            properties,
+            entrypoint,
+            dependencies,
+            license: None,
+            source: None,
+            quality: None,
+            status: VersionStatus::Draft,
+            registered_by: actor.into(),
+            at_ms,
+            history: Vec::new(),
+        };
+        let op = FactoryWalOp::MarketVersionRegister(record.clone());
+        if let Err(resp) =
+            self.market_commit(&op, ACTION, target.clone(), AUDIT_LABEL_MARKET_VERSION, "版本登记", actor, role)
+        {
+            return resp;
+        }
+        if let Err(msg) = self.market.register_version(record) {
+            return self.market_in_memory_failed(msg);
+        }
+        let stored = match self.market.version(component_id, version).cloned() {
+            Some(v) => v,
+            None => {
+                return self.market_in_memory_failed(format!("登记后读取失败: {component_id}@{version}"))
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_MARKET_VERSION}: 版本登记（10.1）：{actor} 登记构件 {component_id}@{version}（类别 {}，摘要 {artifact_digest}，组织 {organization} 属主空间 {space_id}）——草稿态，须补录三要件并过报告闸门后才受控",
+                category.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::MarketVersion(stored)
+    }
+
+    /// 10.1 市场版本补录：显式补质量、许可证和来源；质量项须引用真实构建/报告。WAL-first。
+    fn market_version_supplement(
+        &mut self,
+        component_id: &str,
+        version: &str,
+        license: LicenseRef,
+        source: SourceRef,
+        quality: QualityRef,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("market-version-supplement:{component_id}@{version}");
+        let Some(current) = self.market.version(component_id, version).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("构件版本不存在: {component_id}@{version}"),
+            );
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &current.organization,
+            &current.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at_ms = now_ms();
+        let op = FactoryWalOp::MarketVersionSupplement {
+            component_id: component_id.into(),
+            version: version.into(),
+            license: license.clone(),
+            source: source.clone(),
+            quality: quality.clone(),
+            by: actor.into(),
+            at_ms,
+        };
+        if let Err(resp) = self.market_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_MARKET_SUPPLEMENT,
+            "版本补录",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        match self
+            .market
+            .supplement_version(&self.builds, component_id, version, license, source, quality, actor, at_ms)
+        {
+            Ok(stored) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: ACTION,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_MARKET_SUPPLEMENT}: 版本补录（10.1）：{actor} 为构件 {component_id}@{version} 补录质量、许可证和来源（补录人 {actor}，时刻 {at_ms}）"
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::MarketVersion(stored)
+            }
+            Err(msg) => self.market_in_memory_failed(msg),
+        }
+    }
+
+    /// 10.1 旧资产补录（4.06）：遗留资产（无市场版本）须显式补质量、许可证和来源。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn market_legacy_supplement(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        asset_id: &str,
+        artifact_digest: &str,
+        license: LicenseRef,
+        source: SourceRef,
+        quality: QualityRef,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("market-asset-supplement:{organization}:{asset_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let Some(asset) = self.assets.assets.get(asset_id).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("旧资产不存在: {asset_id}"),
+            );
+        };
+        if !self.market.versions_of(asset_id).is_empty() {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("资产 {asset_id} 已有市场版本记录，旧资产补录只作用于遗留资产（请使用版本补录）"),
+            );
+        }
+        if !asset.space_id.is_empty() && asset.space_id != space_id {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("旧资产 {asset_id} 归属空间 {} 与补录属主空间 {space_id} 不一致", asset.space_id),
+            );
+        }
+        let at_ms = now_ms();
+        let record = LegacySupplement {
+            asset_id: asset_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            artifact_digest: artifact_digest.into(),
+            license,
+            source,
+            quality,
+            by: actor.into(),
+            at_ms,
+        };
+        let op = FactoryWalOp::MarketLegacySupplement(record.clone());
+        if let Err(resp) = self.market_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_MARKET_SUPPLEMENT,
+            "旧资产补录",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        match self.market.supplement_legacy(&self.builds, record) {
+            Ok(stored) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: ACTION,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_MARKET_SUPPLEMENT}: 旧资产补录（10.1 / 4.06）：{actor} 为旧资产 {asset_id} 补录质量、许可证和来源（组织 {organization} 属主空间 {space_id}，摘要 {artifact_digest}，时刻 {at_ms}）"
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::MarketLegacySupplement(stored)
+            }
+            Err(msg) => self.market_in_memory_failed(msg),
+        }
+    }
+
+    /// 10.1 一键封装（4.06）：既有项目 → 构件版本（来源项目/空间、提交、摘要、声明显式输入）。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn market_encapsulate(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        component_id: &str,
+        version: &str,
+        name: &str,
+        source_project_id: &str,
+        source_commit: &str,
+        artifact_digest: &str,
+        category: ComponentCategory,
+        declaration: Option<String>,
+        dependencies: Vec<DependencyRef>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("market-encapsulation:{organization}:{component_id}@{version}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        // 构件声明显式输入：TOML 文本，按既有 DSL 校验（非法即拒，点名原因）
+        let declaration = match declaration {
+            None => None,
+            Some(raw) if raw.trim().is_empty() => None,
+            Some(raw) => match ComponentDsl::parse_toml(&raw) {
+                Ok(dsl) => Some(dsl),
+                Err(msg) => {
+                    return self.reject_with_audit(
+                        actor,
+                        role,
+                        ACTION,
+                        target,
+                        format!(
+                            "{AUDIT_LABEL_MARKET_ENCAPSULATION}: 一键封装 未通过校验，未落盘: {msg}"
+                        ),
+                    )
+                }
+            },
+        };
+        let at_ms = now_ms();
+        let input = EncapsulationInput {
+            organization: organization.into(),
+            space_id: space_id.into(),
+            component_id: component_id.into(),
+            version: version.into(),
+            name: name.into(),
+            source_project_id: source_project_id.into(),
+            source_commit: source_commit.into(),
+            artifact_digest: artifact_digest.into(),
+            category,
+            declaration,
+            dependencies,
+            by: actor.into(),
+            at_ms,
+        };
+        let op = FactoryWalOp::MarketEncapsulate(input.clone());
+        if let Err(resp) = self.market_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_MARKET_ENCAPSULATION,
+            "一键封装",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        match self.market.encapsulate(input) {
+            Ok(outcome) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: ACTION,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_MARKET_ENCAPSULATION}: 一键封装（10.1 / 4.06）：{actor} 把项目 {source_project_id}（提交 {source_commit}）封装为构件 {component_id}@{version}（类别 {}，摘要 {artifact_digest}）",
+                        category.as_label()
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::MarketEncapsulation(outcome)
+            }
+            Err(msg) => self.market_in_memory_failed(msg),
+        }
+    }
+
+    /// 10.1 授权登记：按组织授权（被授权空间列表 + 目标 ID+版本 或 摘要 + 有效期）。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn market_grant_register(
+        &mut self,
+        grant_id: &str,
+        organization: &str,
+        space_id: &str,
+        grantee_spaces: Vec<String>,
+        target_component_id: Option<String>,
+        target_version: Option<String>,
+        target_digest: Option<String>,
+        valid_until_ms: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("market-grant:{organization}:{grant_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let target_spec = match (target_component_id, target_version, target_digest) {
+            (Some(id), Some(ver), None) if !id.is_empty() && !ver.is_empty() => {
+                GrantTarget::Version { component_id: id, version: ver }
+            }
+            (None, None, Some(digest)) if !digest.is_empty() => {
+                GrantTarget::Digest { artifact_digest: digest }
+            }
+            _ => {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("授权 {grant_id} 须且只能给出目标之一：构件 ID+版本，或制品摘要"),
+                )
+            }
+        };
+        let at_ms = now_ms();
+        let record = GrantRecord {
+            grant_id: grant_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            grantee_spaces,
+            target: target_spec,
+            valid_until_ms,
+            granted_by: actor.into(),
+            at_ms,
+        };
+        let op = FactoryWalOp::MarketGrantRegister(record.clone());
+        if let Err(resp) =
+            self.market_commit(&op, ACTION, target.clone(), AUDIT_LABEL_MARKET_GRANT, "授权登记", actor, role)
+        {
+            return resp;
+        }
+        if let Err(msg) = self.market.register_grant(record) {
+            return self.market_in_memory_failed(msg);
+        }
+        let status = match self.market.grant_status(grant_id, at_ms) {
+            Some(status) => status,
+            None => return self.market_in_memory_failed(format!("授权登记后读取失败: {grant_id}")),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_MARKET_GRANT}: 授权登记（10.1）：{actor} 签发授权 {grant_id}（组织 {organization}，签发空间 {space_id}，被授权空间 {:?}，有效期截止 {valid_until_ms}）",
+                status.grant.grantee_spaces
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::MarketGrantStatus(status)
+    }
+
+    /// 10.1 消费锁定：锁定（版本, 摘要）并留使用记录；跨空间须有效授权、未过期；撤回/未验证/
+    /// 数据集可执行消费统统拒绝。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn market_consume(
+        &mut self,
+        usage_id: &str,
+        organization: &str,
+        consumer_space_id: &str,
+        consumer_project_id: &str,
+        blueprint_id: &str,
+        release_id: &str,
+        component_id: &str,
+        version: &str,
+        artifact_digest: &str,
+        grant_id: Option<String>,
+        executable: bool,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let target = format!("market-consume:{organization}:{component_id}@{version}:{usage_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            consumer_space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at_ms = now_ms();
+        let input = ConsumptionInput {
+            usage_id: usage_id.into(),
+            organization: organization.into(),
+            consumer_space_id: consumer_space_id.into(),
+            consumer_project_id: consumer_project_id.into(),
+            blueprint_id: blueprint_id.into(),
+            release_id: release_id.into(),
+            component_id: component_id.into(),
+            version: version.into(),
+            artifact_digest: artifact_digest.into(),
+            grant_id: grant_id.filter(|g| !g.is_empty()),
+            executable,
+            by: actor.into(),
+            at_ms,
+        };
+        let op = FactoryWalOp::MarketConsume(input.clone());
+        if let Err(resp) = self.market_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_MARKET_CONSUMPTION,
+            "消费锁定",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        match self.market.consume(input) {
+            Ok(usage) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: ACTION,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_MARKET_CONSUMPTION}: 消费锁定（10.1）：{actor} 为项目 {consumer_project_id}（空间 {consumer_space_id}）锁定构件 {component_id}@{version} 的摘要 {artifact_digest}（使用记录 {usage_id}，授权 {:?}，可执行 {executable}）",
+                        usage.grant_id
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::MarketUsage(usage)
+            }
+            Err(msg) => self.market_in_memory_failed(msg),
+        }
+    }
+
+    /// 10.1 验收登记：验收人 = 认证调用方，须绑定版本登记的摘要。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn market_acceptance_register(
+        &mut self,
+        acceptance_id: &str,
+        organization: &str,
+        space_id: &str,
+        component_id: &str,
+        version: &str,
+        artifact_digest: &str,
+        evidence_ref: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("market-acceptance:{organization}:{acceptance_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at_ms = now_ms();
+        let record = AcceptanceRecord {
+            acceptance_id: acceptance_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            component_id: component_id.into(),
+            version: version.into(),
+            artifact_digest: artifact_digest.into(),
+            evidence_ref: evidence_ref.into(),
+            by: actor.into(),
+            at_ms,
+        };
+        let op = FactoryWalOp::MarketAcceptanceRegister(record.clone());
+        if let Err(resp) = self.market_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_MARKET_ACCEPTANCE,
+            "验收登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.market.register_acceptance(record.clone()) {
+            return self.market_in_memory_failed(msg);
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_MARKET_ACCEPTANCE}: 验收登记（10.1）：{actor} 验收构件 {component_id}@{version}（摘要 {artifact_digest}，证据 {evidence_ref}）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::MarketAcceptance(record)
+    }
+
+    /// 10.1 版本晋升为受控（已验证）：补录三要件齐备 + `release::report_gate`（缺报告 / 摘要不符
+    /// 拒绝并点名）。WAL-first。
+    fn market_version_promote(
+        &mut self,
+        component_id: &str,
+        version: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::AssetPromote;
+        let target = format!("market-promotion:{component_id}@{version}");
+        let Some(current) = self.market.version(component_id, version).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("构件版本不存在: {component_id}@{version}"),
+            );
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &current.organization,
+            &current.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at_ms = now_ms();
+        let op = FactoryWalOp::MarketVersionPromote {
+            component_id: component_id.into(),
+            version: version.into(),
+            by: actor.into(),
+            at_ms,
+        };
+        if let Err(resp) = self.market_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_MARKET_PROMOTION,
+            "版本晋升",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        match self.market.promote_version(
+            &self.builds,
+            &self.designs,
+            &self.requirements,
+            component_id,
+            version,
+            actor,
+            at_ms,
+        ) {
+            Ok(outcome) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: ACTION,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_MARKET_PROMOTION}: 版本晋升（10.1 / 1.05）：{actor} 把构件 {component_id}@{version} 晋升为受控（已验证）——报告闸门通过：构建 {}（标签 {}），{} 份报告，摘要 {}",
+                        outcome.build_id,
+                        outcome.label,
+                        outcome.report_ids.len(),
+                        outcome.artifact_digest
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::MarketPromotion(outcome)
+            }
+            Err(msg) => self.market_in_memory_failed(msg),
+        }
+    }
+
+    /// 10.1 版本撤回（显式动作）：撤回人 = 认证调用方，带原因；阻止新增消费/组装/授权，
+    /// 历史使用记录与构建证据保留。WAL-first。
+    fn market_version_revoke(
+        &mut self,
+        component_id: &str,
+        version: &str,
+        reason: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveDesignGate;
+        let target = format!("market-revocation:{component_id}@{version}");
+        let Some(current) = self.market.version(component_id, version).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("构件版本不存在: {component_id}@{version}"),
+            );
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &current.organization,
+            &current.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at_ms = now_ms();
+        let op = FactoryWalOp::MarketVersionRevoke {
+            component_id: component_id.into(),
+            version: version.into(),
+            reason: reason.into(),
+            by: actor.into(),
+            at_ms,
+        };
+        if let Err(resp) = self.market_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_MARKET_REVOCATION,
+            "版本撤回",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        match self.market.revoke_version(component_id, version, reason, actor, at_ms) {
+            Ok(stored) => {
+                let affected = self.market.affected(component_id, version);
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: ACTION,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_MARKET_REVOCATION}: 版本撤回（10.1 / 1.20）：{actor} 撤回构件 {component_id}@{version}（原因 {reason}）——受影响项目 {:?}、蓝图 {:?}、发布 {:?}；历史使用记录与构建证据保留",
+                        affected.projects, affected.blueprints, affected.releases
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                FactoryResponse::MarketVersion(stored)
+            }
+            Err(msg) => self.market_in_memory_failed(msg),
+        }
+    }
+
+    /// 10.1 遗留资产晋升（`AssetPromote` 的唯一路径）：未补录拒绝（点名缺质量/许可证/来源）；
+    /// 补录 + `release::report_gate` 通过后才置 `shared_verified`。WAL-first。
+    fn asset_promote_gated(&mut self, id: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        const ACTION: Action = Action::AssetPromote;
+        let target = format!("asset:{id}");
+        if !self.assets.assets.contains_key(id) {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("资产不存在: {id}"),
+            );
+        }
+        let at_ms = now_ms();
+        let op = FactoryWalOp::AssetPromote { id: id.into(), by: actor.into(), at_ms };
+        if let Err(resp) = self.market_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_MARKET_PROMOTION,
+            "旧资产晋升",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        match self.market.promote_legacy_asset(
+            &mut self.assets,
+            &self.builds,
+            &self.designs,
+            &self.requirements,
+            id,
+            actor,
+            at_ms,
+        ) {
+            Ok(outcome) => {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: ACTION,
+                    target,
+                    allowed: true,
+                    reason: format!(
+                        "{AUDIT_LABEL_MARKET_PROMOTION}: 旧资产晋升（10.1 / 1.05）：{actor} 把旧资产 {id} 晋升为已验证（受控）——补录三要件齐备 + 报告闸门通过：构建 {}（标签 {}），{} 份报告，摘要 {}",
+                        outcome.build_id,
+                        outcome.label,
+                        outcome.report_ids.len(),
+                        outcome.artifact_digest
+                    ),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+                match self.assets.assets.get(id).cloned() {
+                    Some(rec) => FactoryResponse::Asset(rec),
+                    None => self.market_in_memory_failed(format!("旧资产晋升后读取失败: {id}")),
+                }
+            }
+            Err(msg) => self.market_in_memory_failed(msg),
+        }
+    }
+
+    /// 10.1 按（构件 ID, 版本）查询：版本 + 使用记录 + 验收记录（追溯使用者）
+    fn market_version_query(
+        &mut self,
+        component_id: &str,
+        version: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("market-version-query:{component_id}@{version}");
+        let Some(record) = self.market.version(component_id, version).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                action,
+                target,
+                format!("构件版本不存在: {component_id}@{version}"),
+            );
+        };
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let mut usages: Vec<UsageRecord> = self
+            .market
+            .usages_of(component_id, version)
+            .into_iter()
+            .cloned()
+            .collect();
+        if let Some(visible) = &visible {
+            let owner_visible = !record.space_id.is_empty() && visible.contains(&record.space_id);
+            let consumer_visible = usages.iter().any(|u| visible.contains(&u.consumer_space_id));
+            if !owner_visible && !consumer_visible {
+                return self.deny_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含构件 {component_id}@{version} 的属主空间 {}，也不含任何使用方空间",
+                        record.space_id
+                    ),
+                );
+            }
+            usages.retain(|u| visible.contains(&u.consumer_space_id));
+        }
+        let acceptances: Vec<AcceptanceRecord> = self
+            .market
+            .acceptances_of(component_id, version)
+            .into_iter()
+            .filter(|a| match &visible {
+                None => true,
+                Some(visible) => !a.space_id.is_empty() && visible.contains(&a.space_id),
+            })
+            .cloned()
+            .collect();
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_MARKET_VERSION}: 版本查询（10.1）：{actor} 查询构件 {component_id}@{version}（状态 {}，摘要 {}，{} 条使用记录，{} 条验收记录）",
+                record.status.as_label(),
+                record.artifact_digest,
+                usages.len(),
+                acceptances.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::MarketVersionTrace(MarketVersionTrace { version: record, usages, acceptances })
+    }
+
+    /// 10.1 按摘要查询（非 Admin 按 `list_scope` 过滤；空结果不泄露别处存在性）
+    fn market_digest_query(&mut self, artifact_digest: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("market-digest:{artifact_digest}");
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let found: Vec<ComponentVersion> = self
+            .market
+            .versions_by_digest(artifact_digest)
+            .into_iter()
+            .filter(|v| match &visible {
+                None => true,
+                Some(vis) => !v.space_id.is_empty() && vis.contains(&v.space_id),
+            })
+            .cloned()
+            .collect();
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_MARKET_VERSION}: 摘要查询（10.1）：{actor} 按摘要 {artifact_digest} 查到 {} 个版本",
+                found.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::MarketVersions(found)
+    }
+
+    /// 10.1 按类别查询（六类各自可查；非 Admin 按 `list_scope` 过滤）
+    fn market_category_query(
+        &mut self,
+        category: ComponentCategory,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("market-category:{}", category.as_label());
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let found: Vec<ComponentVersion> = self
+            .market
+            .versions_by_category(category)
+            .into_iter()
+            .filter(|v| match &visible {
+                None => true,
+                Some(vis) => !v.space_id.is_empty() && vis.contains(&v.space_id),
+            })
+            .cloned()
+            .collect();
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_MARKET_VERSION}: 类别查询（10.1）：{actor} 按类别 {} 查到 {} 个版本",
+                category.as_label(),
+                found.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::MarketVersions(found)
+    }
+
+    /// 10.1 构件市场目录清单：区分 旧资产（未补录）/ 已补录 / 已验证（受控）；非 Admin 按可见域过滤
+    fn market_listing(&mut self, actor: &str, role: ActorRole) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = "market-listing:all".to_string();
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let entries: Vec<MarketEntry> = self
+            .market
+            .listing(&self.assets)
+            .into_iter()
+            .filter(|e| match &visible {
+                None => true,
+                Some(vis) => !e.space_id.is_empty() && vis.contains(&e.space_id),
+            })
+            .collect();
+        let count = |lineage: AssetLineage| entries.iter().filter(|e| e.lineage == lineage).count();
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_MARKET_CATALOG}: 市场清单（10.1）：{actor} 列出 {} 条（旧资产未补录 {} / 已补录 {} / 已验证（受控）{}）",
+                entries.len(),
+                count(AssetLineage::Unsupplemented),
+                count(AssetLineage::Supplemented),
+                count(AssetLineage::Verified)
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::MarketListing(entries)
+    }
+
+    /// 10.1 授权查询：过期标志 + 受影响的既有项目/蓝图/发布逐项列出（非 Admin 过滤后重算）
+    fn market_grant_query(&mut self, grant_id: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("market-grant:{grant_id}");
+        let Some(mut status) = self.market.grant_status(grant_id, now_ms()) else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                action,
+                target,
+                format!("授权不存在: {grant_id}"),
+            );
+        };
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = &visible {
+            let issuer_visible = !status.grant.space_id.is_empty() && visible.contains(&status.grant.space_id);
+            let grantee_visible = status.grant.grantee_spaces.iter().any(|s| visible.contains(s));
+            if !issuer_visible && !grantee_visible {
+                return self.deny_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间既不含授权 {grant_id} 的签发空间 {}，也不含任何被授权空间 {:?}",
+                        status.grant.space_id, status.grant.grantee_spaces
+                    ),
+                );
+            }
+            if !issuer_visible {
+                status.usages.retain(|u| visible.contains(&u.consumer_space_id));
+                let (projects, blueprints, releases) = Self::usage_rollup(&status.usages);
+                status.projects = projects;
+                status.blueprints = blueprints;
+                status.releases = releases;
+            }
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_MARKET_GRANT}: 授权查询（10.1）：{actor} 查询授权 {grant_id}（过期 {}，受影响项目 {:?}、蓝图 {:?}、发布 {:?}）",
+                status.expired, status.projects, status.blueprints, status.releases
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::MarketGrantStatus(status)
+    }
+
+    /// 10.1 使用记录查询（追溯使用者；可按构件 ID+版本过滤；非 Admin 按可见域过滤）
+    fn market_usage_query(
+        &mut self,
+        component_id: &str,
+        version: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = if component_id.is_empty() {
+            "market-usage:*".to_string()
+        } else {
+            format!("market-usage:{component_id}@{version}")
+        };
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let raw: Vec<UsageRecord> = if component_id.is_empty() {
+            self.market.all_usages().into_iter().cloned().collect()
+        } else {
+            self.market
+                .usages_of(component_id, version)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        let owner_space_visible = match (&visible, component_id.is_empty()) {
+            (Some(vis), false) => match self.market.version(component_id, version) {
+                Some(v) => !v.space_id.is_empty() && vis.contains(&v.space_id),
+                None => false,
+            },
+            _ => false,
+        };
+        let usages: Vec<UsageRecord> = raw
+            .into_iter()
+            .filter(|u| match &visible {
+                None => true,
+                Some(vis) => vis.contains(&u.consumer_space_id) || owner_space_visible,
+            })
+            .collect();
+        let count = usages.len();
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: true,
+            reason: format!("{AUDIT_LABEL_MARKET_CONSUMPTION}: 使用记录查询（10.1）：{actor} 查到 {count} 条使用记录（追溯使用者）"),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::MarketUsages(usages)
+    }
+
+    /// 10.1 受影响清单查询：按版本或按授权逐项列出既有受影响的项目/蓝图/发布
+    fn market_affected_query(
+        &mut self,
+        component_id: &str,
+        version: &str,
+        grant_id: Option<String>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(gid) = grant_id.as_deref().filter(|g| !g.is_empty()) {
+            let target = format!("market-affected-grant:{gid}");
+            let Some(mut status) = self.market.grant_status(gid, now_ms()) else {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!("授权不存在: {gid}"),
+                );
+            };
+            if let Some(visible) = &visible {
+                let issuer_visible =
+                    !status.grant.space_id.is_empty() && visible.contains(&status.grant.space_id);
+                let grantee_visible =
+                    status.grant.grantee_spaces.iter().any(|s| visible.contains(s));
+                if !issuer_visible && !grantee_visible {
+                    return self.deny_audit(
+                        actor,
+                        role,
+                        action,
+                        target,
+                        format!(
+                            "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间既不含授权 {gid} 的签发空间 {}，也不含任何被授权空间 {:?}",
+                            status.grant.space_id, status.grant.grantee_spaces
+                        ),
+                    );
+                }
+                if !issuer_visible {
+                    status.usages.retain(|u| visible.contains(&u.consumer_space_id));
+                    let (projects, blueprints, releases) = Self::usage_rollup(&status.usages);
+                    status.projects = projects;
+                    status.blueprints = blueprints;
+                    status.releases = releases;
+                }
+            }
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.into(),
+                actor_role: Some(role),
+                action,
+                target,
+                allowed: true,
+                reason: format!(
+                    "{AUDIT_LABEL_MARKET_GRANT}: 授权受影响清单（10.1）：{actor} 查询授权 {gid}（过期 {}，受影响项目 {:?}、蓝图 {:?}、发布 {:?}）",
+                    status.expired, status.projects, status.blueprints, status.releases
+                ),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+            return FactoryResponse::MarketGrantStatus(status);
+        }
+        let target = format!("market-affected:{component_id}@{version}");
+        let Some(record) = self.market.version(component_id, version).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                action,
+                target,
+                format!("构件版本不存在: {component_id}@{version}"),
+            );
+        };
+        let mut report = self.market.affected(component_id, version);
+        if let Some(visible) = &visible {
+            let owner_visible = !record.space_id.is_empty() && visible.contains(&record.space_id);
+            if !owner_visible && !report.usages.iter().any(|u| visible.contains(&u.consumer_space_id)) {
+                return self.deny_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含构件 {component_id}@{version} 的属主空间 {}，也不含任何使用方空间",
+                        record.space_id
+                    ),
+                );
+            }
+            if !owner_visible {
+                report.usages.retain(|u| visible.contains(&u.consumer_space_id));
+                let (projects, blueprints, releases) = Self::usage_rollup(&report.usages);
+                report.projects = projects;
+                report.blueprints = blueprints;
+                report.releases = releases;
+            }
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_MARKET_REVOCATION}: 受影响清单（10.1）：{actor} 查询构件 {component_id}@{version}（状态 {}）的受影响项目 {:?}、蓝图 {:?}、发布 {:?}",
+                report.status.as_label(),
+                report.projects,
+                report.blueprints,
+                report.releases
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::MarketAffected(report)
     }
 
     // —— 08.3 覆盖缺口、报告闸门晋升、运维工单与发布反查 ——
@@ -34580,6 +36441,1026 @@ role = "end_user"
                 if *code == abi::EINVAL && message.contains("没有需求条目")),
             "{admin_q:?}"
         );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 10.1 构件市场：栏位/摘要/授权维度、旧资产补录、六类依赖与晋升报告闸门 ——
+
+    fn market_lic() -> LicenseRef {
+        LicenseRef { license_id: "apache-2.0".into(), text_ref: "licenses/apache-2.0.txt".into() }
+    }
+
+    fn market_src() -> SourceRef {
+        SourceRef {
+            source_commit: "c0".into(),
+            tool: ToolIdentity { vendor: "rongos".into(), tool_id: "cargo".into(), version: "1.85".into() },
+            source_ref: "src/comp".into(),
+        }
+    }
+
+    fn market_quality(build: &str, reports: &[String]) -> QualityRef {
+        QualityRef { build_id: build.into(), report_ids: reports.to_vec() }
+    }
+
+    fn market_register_req(
+        org: &str,
+        space: &str,
+        id: &str,
+        version: &str,
+        category: ComponentCategory,
+        digest: &str,
+    ) -> FactoryRequest {
+        FactoryRequest::MarketVersionRegister {
+            organization: org.into(),
+            space_id: space.into(),
+            component_id: id.into(),
+            version: version.into(),
+            category,
+            name: format!("构件 {id}"),
+            artifact_digest: digest.into(),
+            interfaces: DslInterfaces { provides: vec!["sensor.read@1".into()], requires: vec![] },
+            inputs: vec!["sensor.in@1".into()],
+            outputs: vec!["sensor.out@1".into()],
+            properties: vec!["props/config.toml".into()],
+            entrypoint: if category.executable() { Some("hook.sh".into()) } else { None },
+            dependencies: vec![],
+        }
+    }
+
+    fn market_supplement_req(id: &str, version: &str, build: &str, reports: &[String]) -> FactoryRequest {
+        FactoryRequest::MarketVersionSupplement {
+            component_id: id.into(),
+            version: version.into(),
+            license: market_lic(),
+            source: market_src(),
+            quality: market_quality(build, reports),
+        }
+    }
+
+    fn market_legacy_supplement_req(
+        org: &str,
+        space: &str,
+        asset_id: &str,
+        digest: &str,
+        build: &str,
+        reports: &[String],
+    ) -> FactoryRequest {
+        FactoryRequest::MarketLegacySupplement {
+            organization: org.into(),
+            space_id: space.into(),
+            asset_id: asset_id.into(),
+            artifact_digest: digest.into(),
+            license: market_lic(),
+            source: market_src(),
+            quality: market_quality(build, reports),
+        }
+    }
+
+    fn market_grant_req(
+        grant_id: &str,
+        org: &str,
+        space: &str,
+        grantees: &[&str],
+        version_target: Option<(&str, &str)>,
+        digest_target: Option<&str>,
+        valid_until_ms: u64,
+    ) -> FactoryRequest {
+        FactoryRequest::MarketGrantRegister {
+            grant_id: grant_id.into(),
+            organization: org.into(),
+            space_id: space.into(),
+            grantee_spaces: grantees.iter().map(|s| s.to_string()).collect(),
+            target_component_id: version_target.map(|(id, _)| id.to_string()),
+            target_version: version_target.map(|(_, v)| v.to_string()),
+            target_digest: digest_target.map(str::to_string),
+            valid_until_ms,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn market_consume_req(
+        usage_id: &str,
+        org: &str,
+        consumer_space: &str,
+        project: &str,
+        blueprint: &str,
+        release: &str,
+        id: &str,
+        version: &str,
+        digest: &str,
+        grant_id: Option<&str>,
+        executable: bool,
+    ) -> FactoryRequest {
+        FactoryRequest::MarketConsume {
+            usage_id: usage_id.into(),
+            organization: org.into(),
+            consumer_space_id: consumer_space.into(),
+            consumer_project_id: project.into(),
+            blueprint_id: blueprint.into(),
+            release_id: release.into(),
+            component_id: id.into(),
+            version: version.into(),
+            artifact_digest: digest.into(),
+            grant_id: grant_id.map(str::to_string),
+            executable,
+        }
+    }
+
+    /// 在 alpha 的 dept-a 下新增第二个项目空间 proj-a2，并补 carol/alice 的成员关系
+    fn add_second_alpha_project(env: &mut GovEnv) {
+        let mut sp = sample_space("proj-a2");
+        sp.kind = SpaceKind::Project;
+        sp.parent_id = Some("dept-a".into());
+        assert!(matches!(
+            env.svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sp)),
+            FactoryResponse::Ok
+        ));
+        let mut members = standard_members();
+        members.push(("alpha", "proj-a2", "carol", "qa", 1, None));
+        members.push(("alpha", "proj-a2", "alice", "qa", 1, None));
+        write_memberships_file(&env.memberships_path, &members);
+    }
+
+    fn market_reports(tag: &str) -> Vec<String> {
+        (0..4).map(|i| format!("{tag}-rep-{i}")).collect()
+    }
+
+    /// 10.1 / 1.05 / 6.09 / 7.03 / 9.12：登记（草稿）→ 未补录晋升拒 → 补录三要件 → 报告闸门晋升
+    /// → 另一空间按组织授权 + 锁定（版本, 摘要）复用 → acceptance → 追溯使用者 → 清单/摘要/类别
+    /// → 重启 WAL 重放一致。
+    #[test]
+    fn market_version_register_supplement_promote_and_cross_space_grant_reuse_e2e() {
+        let mut env = governed_env("market-e2e");
+        add_second_alpha_project(&mut env);
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let digest = "art-e2e-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "m1");
+        let reports = market_reports("m1");
+
+        // 版本登记：草稿态、登记人 = 认证调用方、历史追加
+        let reg = env.svc.handle_uds(
+            alice,
+            market_register_req("alpha", "proj-a", "comp-m", "1.0.0", ComponentCategory::Business, digest),
+        );
+        let FactoryResponse::MarketVersion(v) = reg else { panic!("{reg:?}") };
+        assert_eq!(v.status, VersionStatus::Draft);
+        assert_eq!(v.registered_by, "alice");
+        assert_eq!(v.history.len(), 1);
+        assert!(v.license.is_none() && v.source.is_none() && v.quality.is_none());
+
+        // 未补录直接晋升：拒绝（unsupplemented 点名缺质量/许可证/来源），审计落在晋升目标且 allowed=false
+        let refused = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketVersionPromote { component_id: "comp-m".into(), version: "1.0.0".into() },
+        );
+        assert!(
+            matches!(&refused, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("unsupplemented")
+                    && message.contains("comp-m@1.0.0")
+                    && message.contains("质量") && message.contains("许可证") && message.contains("来源")),
+            "{refused:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-promotion:comp-m@1.0.0"
+            && a.reason.contains(AUDIT_LABEL_MARKET_UNSUPPLEMENTED)));
+
+        // 补录三要件（质量引用真实构建与四类报告）→ 晋升过报告闸门 → 受控（已验证）
+        let sup = env.svc.handle_uds(alice, market_supplement_req("comp-m", "1.0.0", "bld-m1", &reports));
+        let FactoryResponse::MarketVersion(v) = sup else { panic!("{sup:?}") };
+        assert!(v.license.is_some() && v.source.is_some() && v.quality.is_some());
+        assert_eq!(v.history.len(), 2);
+        let promoted = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketVersionPromote { component_id: "comp-m".into(), version: "1.0.0".into() },
+        );
+        let FactoryResponse::MarketPromotion(outcome) = promoted else { panic!("{promoted:?}") };
+        assert_eq!(outcome.build_id, "bld-m1");
+        assert_eq!(outcome.report_ids.len(), 4);
+        assert_eq!(outcome.artifact_digest, digest);
+        assert_eq!(env.svc.market.version("comp-m", "1.0.0").unwrap().status, VersionStatus::Controlled);
+
+        // 授权：按组织、被授权空间 proj-a2、目标 ID+版本、有效期、授权人 = alice
+        let valid_until = now_ms() + 3_600_000;
+        let grant = env.svc.handle_uds(
+            alice,
+            market_grant_req("g-1", "alpha", "proj-a", &["proj-a2"], Some(("comp-m", "1.0.0")), None, valid_until),
+        );
+        let FactoryResponse::MarketGrantStatus(g) = grant else { panic!("{grant:?}") };
+        assert!(!g.expired);
+        assert_eq!(g.grant.granted_by, "alice");
+        assert_eq!(g.grant.grantee_spaces, vec!["proj-a2".to_string()]);
+
+        // 另一空间按版本复用：授权有效 + 消费锁定（版本, 摘要）；不复制证据
+        let used = env.svc.handle_uds(
+            carol,
+            market_consume_req("u-1", "alpha", "proj-a2", "app-a2", "bp-a2", "rel-a2", "comp-m", "1.0.0", digest, Some("g-1"), true),
+        );
+        let FactoryResponse::MarketUsage(u) = used else { panic!("{used:?}") };
+        assert_eq!(u.artifact_digest, digest);
+        assert_eq!(u.grant_id.as_deref(), Some("g-1"));
+        assert_eq!(u.consumer_space_id, "proj-a2");
+        assert_eq!(u.locked_by, "carol");
+
+        // acceptance 记录：验收人 = 认证调用方、绑定摘要
+        let acc = env.svc.handle_uds(
+            carol,
+            FactoryRequest::MarketAcceptanceRegister {
+                acceptance_id: "acc-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                component_id: "comp-m".into(),
+                version: "1.0.0".into(),
+                artifact_digest: digest.into(),
+                evidence_ref: "evidence/acc-1.json".into(),
+            },
+        );
+        let FactoryResponse::MarketAcceptance(a) = acc else { panic!("{acc:?}") };
+        assert_eq!(a.by, "carol");
+        assert_eq!(a.artifact_digest, digest);
+
+        // 追溯使用者：版本查询含使用与验收记录
+        let trace = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketVersionQuery { component_id: "comp-m".into(), version: "1.0.0".into() },
+        );
+        let FactoryResponse::MarketVersionTrace(t) = trace else { panic!("{trace:?}") };
+        assert_eq!(t.version.status, VersionStatus::Controlled);
+        assert_eq!(t.version.history.len(), 3);
+        assert_eq!(t.usages.len(), 1);
+        assert_eq!(t.acceptances.len(), 1);
+
+        // 目录清单（已验证（受控））/ 摘要 / 类别查询；证据仍在属主空间、不复制
+        let listing = env.svc.handle_uds(alice, FactoryRequest::MarketListing);
+        let FactoryResponse::MarketListing(entries) = listing else { panic!("{listing:?}") };
+        assert!(
+            entries.iter().any(|e| e.component_id == "comp-m"
+                && e.version == "1.0.0"
+                && e.origin == "market"
+                && e.lineage == AssetLineage::Verified),
+            "{entries:?}"
+        );
+        let by_digest = env.svc.handle_uds(alice, FactoryRequest::MarketDigestQuery { artifact_digest: digest.into() });
+        assert!(matches!(&by_digest, FactoryResponse::MarketVersions(vs) if vs.len() == 1 && vs[0].component_id == "comp-m"));
+        let by_cat = env.svc.handle_uds(alice, FactoryRequest::MarketCategoryQuery { category: ComponentCategory::Business });
+        assert!(matches!(&by_cat, FactoryResponse::MarketVersions(vs) if vs.len() == 1));
+        let other_cat = env.svc.handle_uds(alice, FactoryRequest::MarketCategoryQuery { category: ComponentCategory::Algorithm });
+        assert!(matches!(&other_cat, FactoryResponse::MarketVersions(vs) if vs.is_empty()));
+        assert_eq!(env.svc.market.versions_of("comp-m").len(), 1, "跨空间复用不复制版本与证据");
+        assert_eq!(env.svc.market.version("comp-m", "1.0.0").unwrap().space_id, "proj-a");
+
+        // 重启（WAL 重放）一致
+        let recovered = restart_governed(&env);
+        let rv = recovered.market.version("comp-m", "1.0.0").expect("版本应恢复");
+        assert_eq!(rv.status, VersionStatus::Controlled);
+        assert_eq!(rv.history.len(), 3);
+        assert!(rv.quality.as_ref().is_some_and(|q| q.build_id == "bld-m1"));
+        assert_eq!(recovered.market.usages_of("comp-m", "1.0.0").len(), 1);
+        assert_eq!(recovered.market.acceptances_of("comp-m", "1.0.0").len(), 1);
+        assert!(recovered.market.grants.contains_key("g-1"));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 / 1.05 P0：晋升闸门缺报告（missing-report）与摘要不符（点名两个摘要）拒绝，
+    /// 审计目标指向晋升/补录且 allowed=false。
+    #[test]
+    fn market_promotion_rejects_missing_report_and_wrong_digest() {
+        let mut env = governed_env("market-gate");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", "art-g1-ok", "g1");
+        let ok_reports = market_reports("g1");
+
+        // 摘要不符：版本登记摘要 ≠ 质量证据引用构建的制品摘要 → 拒绝并点名两个摘要
+        let reg = env.svc.handle_uds(
+            alice,
+            market_register_req("alpha", "proj-a", "comp-bad", "1.0.0", ComponentCategory::Business, "art-g1-wrong"),
+        );
+        assert!(matches!(reg, FactoryResponse::MarketVersion(_)), "{reg:?}");
+        let bad = env.svc.handle_uds(alice, market_supplement_req("comp-bad", "1.0.0", "bld-g1", &ok_reports));
+        assert!(
+            matches!(&bad, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("missing-report")
+                    && message.contains("art-g1-wrong") && message.contains("art-g1-ok")),
+            "{bad:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-version-supplement:comp-bad@1.0.0"
+            && a.reason.contains(AUDIT_LABEL_BUILD_MISSING_REPORT)));
+
+        // 不完整报告：与登记摘要一致的新构建只跑了一类（规则检查）→ 晋升闸门 missing-report 点名缺报告
+        let created = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildIsolatedCreate {
+                organization: "alpha".into(),
+                build_id: "bld-g2".into(),
+                project_id: "proj-g1".into(),
+                change_id: "chg-g1".into(),
+                diff_id: "diff-g1".into(),
+                confirmation_id: "cfm-g1".into(),
+                context_version: 1,
+                isolation_id: "iso-g2".into(),
+                isolation_digest: "iso-dg-g2".into(),
+                commit_id: "p0".into(),
+                artifact_digest: "art-g2-partial".into(),
+                interfaces: vec![ifref("cand-g1", "ifc-g1", "v1")],
+            },
+        );
+        assert!(matches!(created, FactoryResponse::BuildIsolated(_)), "{created:?}");
+        let exec = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-g2".into() },
+        );
+        assert!(matches!(exec, FactoryResponse::BuildIsolated(_)), "{exec:?}");
+        let run = env.svc.handle_uds(
+            alice,
+            build_run_req("g2-run-0", "bld-g2", RunKind::RuleCheck, RunOutcome::Passed, "g2-rep-0", vec![], vec![]),
+        );
+        assert!(matches!(run, FactoryResponse::BuildRun(_)), "{run:?}");
+        let reg = env.svc.handle_uds(
+            alice,
+            market_register_req("alpha", "proj-a", "comp-g2", "2.0.0", ComponentCategory::Business, "art-g2-partial"),
+        );
+        assert!(matches!(reg, FactoryResponse::MarketVersion(_)), "{reg:?}");
+        let sup = env.svc.handle_uds(
+            alice,
+            market_supplement_req("comp-g2", "2.0.0", "bld-g2", &["g2-rep-0".to_string()]),
+        );
+        assert!(matches!(sup, FactoryResponse::MarketVersion(_)), "{sup:?}");
+        let refused = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketVersionPromote { component_id: "comp-g2".into(), version: "2.0.0".into() },
+        );
+        assert!(
+            matches!(&refused, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("missing-report")
+                    && message.contains("bld-g2") && message.contains("非当前有效通过构建")),
+            "{refused:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-promotion:comp-g2@2.0.0"
+            && a.reason.contains(AUDIT_LABEL_BUILD_MISSING_REPORT)
+            && a.reason.contains("bld-g2")));
+        assert_eq!(env.svc.market.version("comp-g2", "2.0.0").unwrap().status, VersionStatus::Draft);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 / 9.13：授权过期后阻止新项目使用（点名授权 ID 与过期时刻），并列出既有受影响项目/蓝图/发布。
+    #[test]
+    fn market_expired_grant_blocks_new_use_and_lists_affected_releases() {
+        let mut env = governed_env("market-expired");
+        add_second_alpha_project(&mut env);
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let digest = "art-exp-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "x1");
+        let reports = market_reports("x1");
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                market_register_req("alpha", "proj-a", "comp-x", "1.0.0", ComponentCategory::Business, digest),
+            ),
+            FactoryResponse::MarketVersion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, market_supplement_req("comp-x", "1.0.0", "bld-x1", &reports)),
+            FactoryResponse::MarketVersion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::MarketVersionPromote { component_id: "comp-x".into(), version: "1.0.0".into() },
+            ),
+            FactoryResponse::MarketPromotion(_)
+        ));
+        let until = now_ms() + 400;
+        let grant = env.svc.handle_uds(
+            alice,
+            market_grant_req("g-exp", "alpha", "proj-a", &["proj-a2"], Some(("comp-x", "1.0.0")), None, until),
+        );
+        assert!(matches!(grant, FactoryResponse::MarketGrantStatus(_)), "{grant:?}");
+
+        // 过期前：可消费并留使用记录
+        let used = env.svc.handle_uds(
+            carol,
+            market_consume_req("u-x1", "alpha", "proj-a2", "app-x", "bp-x", "rel-x", "comp-x", "1.0.0", digest, Some("g-exp"), true),
+        );
+        assert!(matches!(used, FactoryResponse::MarketUsage(_)), "{used:?}");
+
+        std::thread::sleep(std::time::Duration::from_millis(700));
+
+        // 过期后：阻止新消费，点名授权 ID 与过期时刻；落否认审计
+        let blocked = env.svc.handle_uds(
+            carol,
+            market_consume_req("u-x2", "alpha", "proj-a2", "app-x", "bp-x", "rel-x", "comp-x", "1.0.0", digest, Some("g-exp"), true),
+        );
+        assert!(
+            matches!(&blocked, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("grant-expired")
+                    && message.contains("g-exp")
+                    && message.contains(&until.to_string())
+                    && message.contains("comp-x@1.0.0")),
+            "{blocked:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-consume:alpha:comp-x@1.0.0:u-x2"
+            && a.reason.contains(AUDIT_LABEL_MARKET_GRANT_EXPIRED)));
+
+        // 授权查询：过期标志 + 既有受影响项目/蓝图/发布逐项列出（不静默）
+        let status = env.svc.handle_uds(alice, FactoryRequest::MarketGrantQuery { grant_id: "g-exp".into() });
+        let FactoryResponse::MarketGrantStatus(st) = status else { panic!("{status:?}") };
+        assert!(st.expired);
+        assert_eq!(st.projects, vec!["app-x".to_string()]);
+        assert_eq!(st.blueprints, vec!["bp-x".to_string()]);
+        assert_eq!(st.releases, vec!["rel-x".to_string()]);
+        assert_eq!(st.usages.len(), 1);
+
+        // 受影响清单：按版本 / 按授权两条入口
+        let aff = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketAffectedQuery {
+                component_id: "comp-x".into(),
+                version: "1.0.0".into(),
+                grant_id: None,
+            },
+        );
+        let FactoryResponse::MarketAffected(a) = aff else { panic!("{aff:?}") };
+        assert_eq!(a.projects, vec!["app-x".to_string()]);
+        assert_eq!(a.blueprints, vec!["bp-x".to_string()]);
+        assert_eq!(a.releases, vec!["rel-x".to_string()]);
+        let by_grant = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketAffectedQuery {
+                component_id: String::new(),
+                version: String::new(),
+                grant_id: Some("g-exp".into()),
+            },
+        );
+        assert!(matches!(&by_grant, FactoryResponse::MarketGrantStatus(s)
+            if s.expired && s.projects == vec!["app-x".to_string()] && s.releases == vec!["rel-x".to_string()]));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 / 1.20 / 9.12 / 7.04：撤回阻止新增消费/授权/验收，列出受影响项目/蓝图/发布，
+    /// 历史使用与验收记录、构建证据保留；重启后一致。
+    #[test]
+    fn market_revocation_blocks_new_consumption_and_grants_and_keeps_history() {
+        let mut env = governed_env("market-revoke");
+        add_second_alpha_project(&mut env);
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let digest = "art-rv-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "r1");
+        let reports = market_reports("r1");
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                market_register_req("alpha", "proj-a", "comp-rv", "1.0.0", ComponentCategory::Business, digest),
+            ),
+            FactoryResponse::MarketVersion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, market_supplement_req("comp-rv", "1.0.0", "bld-r1", &reports)),
+            FactoryResponse::MarketVersion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::MarketVersionPromote { component_id: "comp-rv".into(), version: "1.0.0".into() },
+            ),
+            FactoryResponse::MarketPromotion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                market_grant_req("g-rv", "alpha", "proj-a", &["proj-a2"], Some(("comp-rv", "1.0.0")), None, now_ms() + 3_600_000),
+            ),
+            FactoryResponse::MarketGrantStatus(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                carol,
+                market_consume_req("u-rv1", "alpha", "proj-a2", "app-rv", "bp-rv", "rel-rv", "comp-rv", "1.0.0", digest, Some("g-rv"), true),
+            ),
+            FactoryResponse::MarketUsage(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                carol,
+                FactoryRequest::MarketAcceptanceRegister {
+                    acceptance_id: "acc-rv".into(),
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    component_id: "comp-rv".into(),
+                    version: "1.0.0".into(),
+                    artifact_digest: digest.into(),
+                    evidence_ref: "evidence/acc-rv.json".into(),
+                },
+            ),
+            FactoryResponse::MarketAcceptance(_)
+        ));
+
+        // 撤回是显式动作：撤回人 = 认证调用方、原因、时刻
+        let revoked = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketVersionRevoke {
+                component_id: "comp-rv".into(),
+                version: "1.0.0".into(),
+                reason: "发现缺陷".into(),
+            },
+        );
+        let FactoryResponse::MarketVersion(rv) = revoked else { panic!("{revoked:?}") };
+        assert_eq!(rv.status, VersionStatus::Revoked);
+        assert_eq!(rv.history.len(), 4);
+        let last = rv.history.last().unwrap();
+        assert_eq!(last.action, "revoked");
+        assert_eq!(last.by, "alice");
+        assert!(last.detail.contains("发现缺陷"));
+
+        // 新增消费被拒（version-revoked）
+        let blocked = env.svc.handle_uds(
+            carol,
+            market_consume_req("u-rv2", "alpha", "proj-a2", "app-rv", "bp-rv", "rel-rv", "comp-rv", "1.0.0", digest, Some("g-rv"), true),
+        );
+        assert!(
+            matches!(&blocked, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("version-revoked") && message.contains("comp-rv@1.0.0")),
+            "{blocked:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-consume:alpha:comp-rv@1.0.0:u-rv2"
+            && a.reason.contains(AUDIT_LABEL_MARKET_REVOKED)));
+
+        // 新增授权被拒
+        let grant2 = env.svc.handle_uds(
+            alice,
+            market_grant_req("g-rv2", "alpha", "proj-a", &["proj-a2"], Some(("comp-rv", "1.0.0")), None, now_ms() + 3_600_000),
+        );
+        assert!(
+            matches!(&grant2, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("version-revoked")),
+            "{grant2:?}"
+        );
+        // 新增验收被拒
+        let acc2 = env.svc.handle_uds(
+            carol,
+            FactoryRequest::MarketAcceptanceRegister {
+                acceptance_id: "acc-rv2".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                component_id: "comp-rv".into(),
+                version: "1.0.0".into(),
+                artifact_digest: digest.into(),
+                evidence_ref: "evidence/acc-rv2.json".into(),
+            },
+        );
+        assert!(
+            matches!(&acc2, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("version-revoked")),
+            "{acc2:?}"
+        );
+
+        // 受影响清单逐项列出；历史使用与验收记录保留
+        let aff = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketAffectedQuery {
+                component_id: "comp-rv".into(),
+                version: "1.0.0".into(),
+                grant_id: None,
+            },
+        );
+        let FactoryResponse::MarketAffected(a) = aff else { panic!("{aff:?}") };
+        assert_eq!(a.status, VersionStatus::Revoked);
+        assert_eq!(a.projects, vec!["app-rv".to_string()]);
+        assert_eq!(a.blueprints, vec!["bp-rv".to_string()]);
+        assert_eq!(a.releases, vec!["rel-rv".to_string()]);
+        assert_eq!(a.usages.len(), 1);
+        let trace = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketVersionQuery { component_id: "comp-rv".into(), version: "1.0.0".into() },
+        );
+        let FactoryResponse::MarketVersionTrace(t) = trace else { panic!("{trace:?}") };
+        assert_eq!(t.version.history.len(), 4);
+        assert_eq!(t.usages.len(), 1, "历史使用记录保留");
+        assert_eq!(t.acceptances.len(), 1, "历史验收记录保留");
+        assert!(t.version.quality.is_some(), "构建证据保留");
+
+        // 重启 WAL 重放一致
+        let recovered = restart_governed(&env);
+        let rv = recovered.market.version("comp-rv", "1.0.0").expect("版本应恢复");
+        assert_eq!(rv.status, VersionStatus::Revoked);
+        assert_eq!(rv.history.len(), 4);
+        assert_eq!(recovered.market.usages_of("comp-rv", "1.0.0").len(), 1);
+        assert_eq!(recovered.market.acceptances_of("comp-rv", "1.0.0").len(), 1);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 / 4.06 / 1.05：旧资产未补录不得晋升；补录三要件（质量证据引用真实构建/报告）后
+    /// 仍走同一报告闸门；旧 ID 查询入口不回归；重启一致。
+    #[test]
+    fn legacy_asset_supplement_and_promotion_use_the_single_report_gate_path() {
+        let mut env = governed_env("market-legacy");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        let digest = "art-legacy-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "l1");
+        let reports = market_reports("l1");
+        // 遗留资产登记（无空间归属）：客户端自称已晋升也一律存为未晋升
+        let asset = AssetRecord {
+            id: "comp-legacy".into(),
+            kind: AssetKind::Component,
+            name: "旧构件".into(),
+            version: "1.0.0".into(),
+            rel_path: "components/comp-legacy".into(),
+            source_line: "component".into(),
+            space_id: String::new(),
+            shared_verified: true,
+            tags: vec![],
+        };
+        let reg = env.svc.handle_uds(root, FactoryRequest::AssetRegister(asset.clone()));
+        let FactoryResponse::Asset(rec) = reg else { panic!("{reg:?}") };
+        assert!(!rec.shared_verified, "注册不得自封已晋升");
+
+        // 未补录直接晋升 → 拒绝（unsupplemented 点名缺质量/许可证/来源），否认审计目标 asset:comp-legacy
+        let refused = env.svc.handle_uds(alice, FactoryRequest::AssetPromote { id: "comp-legacy".into() });
+        assert!(
+            matches!(&refused, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("unsupplemented")
+                    && message.contains("comp-legacy")
+                    && message.contains("质量") && message.contains("许可证") && message.contains("来源")),
+            "{refused:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "asset:comp-legacy"
+            && a.reason.contains(AUDIT_LABEL_MARKET_UNSUPPLEMENTED)));
+
+        // 补录质量证据的摘要与资产不符：拒绝并点名两个摘要
+        let bad_asset = AssetRecord {
+            id: "comp-legacy-bad".into(),
+            name: "旧构件二".into(),
+            ..asset.clone()
+        };
+        let reg = env.svc.handle_uds(root, FactoryRequest::AssetRegister(bad_asset));
+        assert!(matches!(reg, FactoryResponse::Asset(_)), "{reg:?}");
+        let bad_sup = env.svc.handle_uds(
+            alice,
+            market_legacy_supplement_req("alpha", "proj-a", "comp-legacy-bad", "art-wrong", "bld-l1", &reports),
+        );
+        assert!(
+            matches!(&bad_sup, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("missing-report")
+                    && message.contains("art-wrong") && message.contains(digest)),
+            "{bad_sup:?}"
+        );
+
+        // 补录三要件：显式记录补录人、时刻与三项内容
+        let sup = env.svc.handle_uds(
+            alice,
+            market_legacy_supplement_req("alpha", "proj-a", "comp-legacy", digest, "bld-l1", &reports),
+        );
+        let FactoryResponse::MarketLegacySupplement(s) = sup else { panic!("{sup:?}") };
+        assert_eq!(s.by, "alice");
+        assert!(s.at_ms > 0);
+        assert_eq!(s.organization, "alpha");
+        assert_eq!(s.space_id, "proj-a");
+        assert_eq!(s.quality.build_id, "bld-l1");
+        assert_eq!(s.quality.report_ids.len(), 4);
+        assert_eq!(s.license.license_id, "apache-2.0");
+        assert_eq!(s.source.source_commit, "c0");
+
+        // 晋升走同一报告闸门 → shared_verified = true
+        let promoted = env.svc.handle_uds(alice, FactoryRequest::AssetPromote { id: "comp-legacy".into() });
+        assert!(matches!(&promoted, FactoryResponse::Asset(r) if r.shared_verified), "{promoted:?}");
+
+        // 旧 ID 查询入口不回归（verified_only 命中）
+        let found = env.svc.handle_uds(root, FactoryRequest::AssetSearch { kind: None, keyword: None, verified_only: true });
+        assert!(
+            matches!(&found, FactoryResponse::Assets(v) if v.iter().any(|a| a.id == "comp-legacy" && a.shared_verified)),
+            "{found:?}"
+        );
+
+        // 重启 WAL 重放一致
+        let recovered = restart_governed(&env);
+        assert!(recovered.assets.assets["comp-legacy"].shared_verified);
+        assert!(recovered.market.legacy_supplements.contains_key("comp-legacy"));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 / 7.02 / 4.06 / 9.12：六类分登记可查；数据集/解决方案不带入口可登记、带入口即拒；
+    /// 一键封装须显式声明（业务类缺声明拒；解决方案类可封装并记来源项目/空间/提交/摘要）。
+    #[test]
+    fn market_six_categories_and_encapsulation_and_dataset_non_executable() {
+        let mut env = governed_env("market-categories");
+        let alice = scoped_caller(1001);
+
+        // 数据集携带行为入口 → 登记即拒（non-executable），否认审计指向登记目标
+        let mut bad = market_register_req("alpha", "proj-a", "comp-ds-bad", "1.0.0", ComponentCategory::Dataset, "art-ds-bad");
+        if let FactoryRequest::MarketVersionRegister { entrypoint, .. } = &mut bad {
+            *entrypoint = Some("hook.sh".into());
+        }
+        let refused = env.svc.handle_uds(alice, bad);
+        assert!(
+            matches!(&refused, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("non-executable")
+                    && message.contains("comp-ds-bad@1.0.0") && message.contains("数据集")),
+            "{refused:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-version:alpha:comp-ds-bad@1.0.0"
+            && a.reason.contains(AUDIT_LABEL_MARKET_NON_EXECUTABLE)));
+
+        // 六类各自登记、各自可查（只有本类别命中）
+        for (id, cat, digest) in [
+            ("comp-biz", ComponentCategory::Business, "art-biz"),
+            ("comp-int", ComponentCategory::Integration, "art-int"),
+            ("comp-alg", ComponentCategory::Algorithm, "art-alg"),
+            ("comp-rule", ComponentCategory::Rule, "art-rule"),
+            ("comp-ds", ComponentCategory::Dataset, "art-ds"),
+            ("comp-sol", ComponentCategory::Solution, "art-sol"),
+        ] {
+            let reg = env.svc.handle_uds(alice, market_register_req("alpha", "proj-a", id, "1.0.0", cat, digest));
+            assert!(matches!(reg, FactoryResponse::MarketVersion(_)), "{id}: {reg:?}");
+        }
+        for cat in ComponentCategory::ALL {
+            let q = env.svc.handle_uds(alice, FactoryRequest::MarketCategoryQuery { category: cat });
+            let FactoryResponse::MarketVersions(vs) = q else { panic!("{q:?}") };
+            assert_eq!(vs.len(), 1, "类别 {} 应恰好命中一条: {vs:?}", cat.as_label());
+            assert_eq!(vs[0].category, cat);
+            assert_eq!(vs[0].entrypoint.is_some(), cat.executable(), "{}", cat.as_label());
+        }
+
+        // 一键封装：业务类缺声明拒（须显式声明）；解决方案类可封装（来源项目/空间/提交/摘要记录）
+        let enc_bad = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketEncapsulate {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                component_id: "comp-enc-bad".into(),
+                version: "1.0.0".into(),
+                name: "业务封装".into(),
+                source_project_id: "srcproj".into(),
+                source_commit: "abc123".into(),
+                artifact_digest: "art-enc-bad".into(),
+                category: ComponentCategory::Business,
+                declaration: None,
+                dependencies: vec![],
+            },
+        );
+        assert!(
+            matches!(&enc_bad, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("须携带构件声明")
+                    && message.contains("comp-enc-bad@1.0.0")),
+            "{enc_bad:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-encapsulation:alpha:comp-enc-bad@1.0.0"));
+        let enc_ok = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketEncapsulate {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                component_id: "comp-sol-enc".into(),
+                version: "1.0.0".into(),
+                name: "解决方案封装".into(),
+                source_project_id: "srcproj".into(),
+                source_commit: "abc123".into(),
+                artifact_digest: "art-sol-enc".into(),
+                category: ComponentCategory::Solution,
+                declaration: None,
+                dependencies: vec![],
+            },
+        );
+        let FactoryResponse::MarketEncapsulation(out) = enc_ok else { panic!("{enc_ok:?}") };
+        assert_eq!(out.version.status, VersionStatus::Draft);
+        assert_eq!(out.version.category, ComponentCategory::Solution);
+        assert!(out.version.entrypoint.is_none(), "解决方案不带行为入口");
+        assert_eq!(out.record.source_project_id, "srcproj");
+        assert_eq!(out.record.source_commit, "abc123");
+        assert_eq!(out.record.artifact_digest, "art-sol-enc");
+        assert_eq!(out.record.by, "alice");
+        assert!(out.record.at_ms > 0);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 / 7.03 / 5.3：查询按 `list_scope` 过滤（不可见时为空或被成员拦截）；角色闸门；
+    /// 带组织的写变体组织↔空间一致性（Admin 不豁免）；跨空间无授权、跨组织拒绝。
+    #[test]
+    fn market_queries_follow_list_scope_and_role_gates_and_org_space_consistency() {
+        let mut env = governed_env("market-scope");
+        add_second_alpha_project(&mut env);
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let carol = scoped_caller(1003);
+        let erin = scoped_caller(1005);
+        let gina = scoped_caller(1007);
+        let root = UdsCaller::root(None);
+        let digest = "art-scope-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "s1");
+        let reports = market_reports("s1");
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                market_register_req("alpha", "proj-a", "comp-a", "1.0.0", ComponentCategory::Business, digest),
+            ),
+            FactoryResponse::MarketVersion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, market_supplement_req("comp-a", "1.0.0", "bld-s1", &reports)),
+            FactoryResponse::MarketVersion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::MarketVersionPromote { component_id: "comp-a".into(), version: "1.0.0".into() },
+            ),
+            FactoryResponse::MarketPromotion(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                market_grant_req("g-a", "alpha", "proj-a", &["proj-a2"], Some(("comp-a", "1.0.0")), None, now_ms() + 3_600_000),
+            ),
+            FactoryResponse::MarketGrantStatus(_)
+        ));
+
+        // list_scope：beta 的 bob 看不到 alpha 的版本（摘要/清单/类别为空，使用记录为空）
+        let by_digest = env.svc.handle_uds(bob, FactoryRequest::MarketDigestQuery { artifact_digest: digest.into() });
+        assert!(matches!(&by_digest, FactoryResponse::MarketVersions(vs) if vs.is_empty()), "{by_digest:?}");
+        let listing = env.svc.handle_uds(bob, FactoryRequest::MarketListing);
+        assert!(matches!(&listing, FactoryResponse::MarketListing(e) if e.is_empty()), "{listing:?}");
+        let by_cat = env.svc.handle_uds(bob, FactoryRequest::MarketCategoryQuery { category: ComponentCategory::Business });
+        assert!(matches!(&by_cat, FactoryResponse::MarketVersions(vs) if vs.is_empty()), "{by_cat:?}");
+        let usages = env.svc.handle_uds(
+            bob,
+            FactoryRequest::MarketUsageQuery { component_id: "comp-a".into(), version: "1.0.0".into() },
+        );
+        assert!(matches!(&usages, FactoryResponse::MarketUsages(v) if v.is_empty()), "{usages:?}");
+
+        // 不可见且无使用方可见：版本查询 / 受影响清单 / 授权查询 → 成员拦截（EPERM）并落否认审计
+        let crossed = env.svc.handle_uds(
+            bob,
+            FactoryRequest::MarketVersionQuery { component_id: "comp-a".into(), version: "1.0.0".into() },
+        );
+        assert!(
+            matches!(&crossed, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains(AUDIT_LABEL_SELF_OR_FOREIGN)),
+            "{crossed:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-version-query:comp-a@1.0.0"
+            && a.reason.contains(AUDIT_LABEL_SELF_OR_FOREIGN)));
+        let aff = env.svc.handle_uds(
+            bob,
+            FactoryRequest::MarketAffectedQuery { component_id: "comp-a".into(), version: "1.0.0".into(), grant_id: None },
+        );
+        assert!(matches!(&aff, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{aff:?}");
+        let grant_q = env.svc.handle_uds(bob, FactoryRequest::MarketGrantQuery { grant_id: "g-a".into() });
+        assert!(matches!(&grant_q, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{grant_q:?}");
+        let aff_g = env.svc.handle_uds(
+            bob,
+            FactoryRequest::MarketAffectedQuery { component_id: String::new(), version: String::new(), grant_id: Some("g-a".into()) },
+        );
+        assert!(matches!(&aff_g, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{aff_g:?}");
+
+        // 角色闸门：终端用户不可登记；开发无授权/晋升/撤回/验收权（规制拦截）
+        let gina_reg = env.svc.handle_uds(
+            gina,
+            market_register_req("alpha", "proj-a", "comp-g", "1.0.0", ComponentCategory::Business, "art-g"),
+        );
+        assert!(
+            matches!(&gina_reg, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("规制拦截")),
+            "{gina_reg:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-version:alpha:comp-g@1.0.0"
+            && a.reason.contains("规制拦截")));
+        let gina_q = env.svc.handle_uds(
+            gina,
+            FactoryRequest::MarketVersionQuery { component_id: "comp-a".into(), version: "1.0.0".into() },
+        );
+        assert!(matches!(&gina_q, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{gina_q:?}");
+        let erin_grant = env.svc.handle_uds(
+            erin,
+            market_grant_req("g-erin", "alpha", "proj-a", &["proj-a2"], Some(("comp-a", "1.0.0")), None, now_ms() + 3_600_000),
+        );
+        assert!(
+            matches!(&erin_grant, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("规制拦截")),
+            "{erin_grant:?}"
+        );
+        let erin_promote = env.svc.handle_uds(
+            erin,
+            FactoryRequest::MarketVersionPromote { component_id: "comp-a".into(), version: "1.0.0".into() },
+        );
+        assert!(matches!(&erin_promote, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{erin_promote:?}");
+        let erin_revoke = env.svc.handle_uds(
+            erin,
+            FactoryRequest::MarketVersionRevoke { component_id: "comp-a".into(), version: "1.0.0".into(), reason: "x".into() },
+        );
+        assert!(matches!(&erin_revoke, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{erin_revoke:?}");
+        let erin_acc = env.svc.handle_uds(
+            erin,
+            FactoryRequest::MarketAcceptanceRegister {
+                acceptance_id: "acc-erin".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                component_id: "comp-a".into(),
+                version: "1.0.0".into(),
+                artifact_digest: digest.into(),
+                evidence_ref: "evidence/x.json".into(),
+            },
+        );
+        assert!(matches!(&erin_acc, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{erin_acc:?}");
+
+        // 组织↔空间一致性：Admin 也不豁免（请求组织 ≠ 空间所属组织 → EINVAL，落否认审计）
+        let admin_reg = env.svc.handle_uds(
+            root,
+            market_register_req("beta", "proj-a", "comp-org", "1.0.0", ComponentCategory::Business, "art-org"),
+        );
+        assert!(
+            matches!(&admin_reg, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不一致") && message.contains("beta") && message.contains("alpha")),
+            "{admin_reg:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.target == "market-version:beta:comp-org@1.0.0"));
+        let admin_grant = env.svc.handle_uds(
+            root,
+            market_grant_req("g-bad", "beta", "proj-a", &["proj-a2"], Some(("comp-a", "1.0.0")), None, now_ms() + 3_600_000),
+        );
+        assert!(matches!(&admin_grant, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{admin_grant:?}");
+        let admin_consume = env.svc.handle_uds(
+            root,
+            market_consume_req("u-bad", "beta", "proj-a", "app-bad", "", "", "comp-a", "1.0.0", digest, None, true),
+        );
+        assert!(matches!(&admin_consume, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{admin_consume:?}");
+        let admin_legacy = env.svc.handle_uds(
+            root,
+            market_legacy_supplement_req("beta", "proj-a", "comp-none", "art-x", "bld-s1", &reports),
+        );
+        assert!(matches!(&admin_legacy, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{admin_legacy:?}");
+
+        // 跨空间无授权 → market-grant 点名空间与构件；跨组织消费 → 构件不属于组织 + 组织↔空间不一致
+        let no_grant = env.svc.handle_uds(
+            carol,
+            market_consume_req("u-nogrant", "alpha", "proj-a2", "app-a2", "bp-a2", "rel-a2", "comp-a", "1.0.0", digest, None, true),
+        );
+        assert!(
+            matches!(&no_grant, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("market-grant")
+                    && message.contains("proj-a2") && message.contains("comp-a@1.0.0")),
+            "{no_grant:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-consume:alpha:comp-a@1.0.0:u-nogrant"
+            && a.reason.contains(AUDIT_LABEL_MARKET_GRANT)));
+        let bob_consume = env.svc.handle_uds(
+            bob,
+            market_consume_req("u-bob", "beta", "proj-b", "app-b", "", "", "comp-a", "1.0.0", digest, None, true),
+        );
+        assert!(
+            matches!(&bob_consume, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不属于组织 beta") && message.contains("alpha")),
+            "{bob_consume:?}"
+        );
+        let bob_cross_org = env.svc.handle_uds(
+            bob,
+            market_consume_req("u-bob2", "alpha", "proj-b", "app-b", "", "", "comp-a", "1.0.0", digest, None, true),
+        );
+        assert!(
+            matches!(&bob_cross_org, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不一致")),
+            "{bob_cross_org:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "market-consume:alpha:comp-a@1.0.0:u-bob2"));
+
+        // 授权目标两种形态：摘要授权同一摘要可覆盖；多目标或空目标拒绝
+        let empty_target = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketGrantRegister {
+                grant_id: "g-empty".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                grantee_spaces: vec!["proj-a2".into()],
+                target_component_id: None,
+                target_version: None,
+                target_digest: None,
+                valid_until_ms: now_ms() + 3_600_000,
+            },
+        );
+        assert!(matches!(&empty_target, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{empty_target:?}");
+        let digest_grant = env.svc.handle_uds(
+            alice,
+            market_grant_req("g-digest", "alpha", "proj-a", &["proj-a2"], None, Some(digest), now_ms() + 3_600_000),
+        );
+        assert!(matches!(digest_grant, FactoryResponse::MarketGrantStatus(_)), "{digest_grant:?}");
+        let used = env.svc.handle_uds(
+            carol,
+            market_consume_req("u-digest", "alpha", "proj-a2", "app-a2", "bp-a2", "rel-a2", "comp-a", "1.0.0", digest, Some("g-digest"), true),
+        );
+        assert!(matches!(used, FactoryResponse::MarketUsage(_)), "{used:?}");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

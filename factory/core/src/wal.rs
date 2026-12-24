@@ -3,6 +3,10 @@
 //! 容忍崩溃截断尾行，与 `gateway/src/ledger.rs` 保持一致的零外部 C 依赖高可靠纪律。
 
 use crate::assets::{AssetCatalog, AssetRecord};
+use crate::market::{
+    AcceptanceRecord, ComponentVersion, ConsumptionInput, EncapsulationInput, GrantRecord,
+    LegacySupplement, LicenseRef, MarketStore, QualityRef, SourceRef,
+};
 use crate::build::{
     BuildContext, BuildStore, CaseInput, CodeChange, ContextSource, IsolatedBuildInput, LowCodePreview,
     ProjectRecord, RegressionDirection, RunInput, StateAction,
@@ -146,6 +150,9 @@ pub struct FactoryStateSnapshot {
     /// 08.3 流水线故障与运维工单转交、发布记录与报告闸门晋升落账；旧快照没有这个字段。
     #[serde(default)]
     pub releases: ReleaseStore,
+    /// 10.1 构件市场：版本 / 授权 / 使用 / 验收 / 旧资产补录 / 封装记录；旧快照没有这个字段。
+    #[serde(default)]
+    pub market: MarketStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -172,7 +179,16 @@ pub enum FactoryWalOp {
         exit: Option<AgentExit>,
     },
     AssetRegister(AssetRecord),
-    AssetPromote { id: String },
+    /// 10.1 遗留资产晋升：唯一路径是 `MarketStore::promote_legacy_asset`（须先补录质量/许可证/
+    /// 来源 + 报告闸门）。`by` / `at_ms` 对 10.1 之前的旧记录缺省为空 → 重放时被当前校验收拒
+    /// （旧的无闸门晋升不得复活）。
+    AssetPromote {
+        id: String,
+        #[serde(default)]
+        by: String,
+        #[serde(default)]
+        at_ms: u64,
+    },
     TicketOpen(Ticket),
     TicketTriage { id: String, ops_owner: String },
     TicketEscalate { id: String, workflow_id: String },
@@ -800,6 +816,44 @@ pub enum FactoryWalOp {
         by: String,
         at_ms: u64,
     },
+    /// 10.1 构件市场：版本登记（重放走 `MarketStore::register_version` 同一校验）
+    MarketVersionRegister(ComponentVersion),
+    /// 10.1 构件市场：市场版本补录（重放走 `MarketStore::supplement_version`：质量证据须真实）
+    MarketVersionSupplement {
+        component_id: String,
+        version: String,
+        license: LicenseRef,
+        source: SourceRef,
+        quality: QualityRef,
+        by: String,
+        at_ms: u64,
+    },
+    /// 10.1 构件市场：旧资产补录（重放走 `MarketStore::supplement_legacy`：质量证据须真实）
+    MarketLegacySupplement(LegacySupplement),
+    /// 10.1 构件市场：一键封装（重放走 `MarketStore::encapsulate`）
+    MarketEncapsulate(EncapsulationInput),
+    /// 10.1 构件市场：授权登记（重放走 `MarketStore::register_grant`）
+    MarketGrantRegister(GrantRecord),
+    /// 10.1 构件市场：消费锁定（重放走 `MarketStore::consume`：只受控未撤回、摘要一致、授权有效）
+    MarketConsume(ConsumptionInput),
+    /// 10.1 构件市场：验收登记（重放走 `MarketStore::register_acceptance`）
+    MarketAcceptanceRegister(AcceptanceRecord),
+    /// 10.1 构件市场：版本晋升（重放走 `MarketStore::promote_version`：补录三要件 +
+    /// `release::report_gate`）
+    MarketVersionPromote {
+        component_id: String,
+        version: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 10.1 构件市场：版本撤回（重放走 `MarketStore::revoke_version`）
+    MarketVersionRevoke {
+        component_id: String,
+        version: String,
+        reason: String,
+        by: String,
+        at_ms: u64,
+    },
 }
 
 impl FactoryStateSnapshot {
@@ -847,8 +901,16 @@ impl FactoryStateSnapshot {
             FactoryWalOp::AssetRegister(a) => {
                 self.assets.register(a.clone())?;
             }
-            FactoryWalOp::AssetPromote { id } => {
-                self.assets.promote(id)?;
+            FactoryWalOp::AssetPromote { id, by, at_ms } => {
+                self.market.promote_legacy_asset(
+                    &mut self.assets,
+                    &self.builds,
+                    &self.designs,
+                    &self.requirements,
+                    id,
+                    by,
+                    *at_ms,
+                )?;
             }
             FactoryWalOp::TicketOpen(t) => {
                 self.tickets.open(t.clone())?;
@@ -1616,6 +1678,58 @@ impl FactoryStateSnapshot {
             FactoryWalOp::PipelineFailureTicketHandoff { failure_id, ticket_id, by, at_ms } => {
                 self.releases
                     .hand_off_failure(&mut self.tickets, failure_id, ticket_id, by, *at_ms)?;
+            }
+            FactoryWalOp::MarketVersionRegister(record) => {
+                self.market.register_version(record.clone())?;
+            }
+            FactoryWalOp::MarketVersionSupplement {
+                component_id,
+                version,
+                license,
+                source,
+                quality,
+                by,
+                at_ms,
+            } => {
+                self.market.supplement_version(
+                    &self.builds,
+                    component_id,
+                    version,
+                    license.clone(),
+                    source.clone(),
+                    quality.clone(),
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::MarketLegacySupplement(record) => {
+                self.market.supplement_legacy(&self.builds, record.clone())?;
+            }
+            FactoryWalOp::MarketEncapsulate(input) => {
+                self.market.encapsulate(input.clone())?;
+            }
+            FactoryWalOp::MarketGrantRegister(record) => {
+                self.market.register_grant(record.clone())?;
+            }
+            FactoryWalOp::MarketConsume(input) => {
+                self.market.consume(input.clone())?;
+            }
+            FactoryWalOp::MarketAcceptanceRegister(record) => {
+                self.market.register_acceptance(record.clone())?;
+            }
+            FactoryWalOp::MarketVersionPromote { component_id, version, by, at_ms } => {
+                self.market.promote_version(
+                    &self.builds,
+                    &self.designs,
+                    &self.requirements,
+                    component_id,
+                    version,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::MarketVersionRevoke { component_id, version, reason, by, at_ms } => {
+                self.market.revoke_version(component_id, version, reason, by, *at_ms)?;
             }
         }
         Ok(())

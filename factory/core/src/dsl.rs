@@ -64,7 +64,8 @@ pub struct DslDependencies {
 }
 
 /// 接口标识格式：`<name>@<major>`（如 `sensor.read@1`），仅限安全字符。
-fn is_valid_interface(s: &str) -> bool {
+/// 10.1 构件市场复用同一校验（加性暴露，不改判定）。
+pub fn is_valid_interface(s: &str) -> bool {
     let Some((name, ver)) = s.split_once('@') else {
         return false;
     };

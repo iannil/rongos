@@ -30,6 +30,7 @@ pub mod ids;
 pub mod line_access;
 pub mod lines;
 pub mod lock_order;
+pub mod market;
 pub mod membership;
 pub mod metrics;
 pub mod ontology;

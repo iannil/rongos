@@ -11,6 +11,8 @@ use factoryd::cred::UdsCaller;
 use factoryd::{FactoryRequest, FactoryResponse, FactoryService};
 use std::path::{Path, PathBuf};
 
+mod common;
+
 /// 派发时不真的拉起 Agent，直接返回 aid=1。
 struct FakeRuntime;
 
@@ -150,6 +152,27 @@ fn self_verified_registration_cannot_assemble_until_promoted_and_host_runs_nothi
         "被拒的组装不得创建 dist 目录"
     );
 
+    // 10.1 夹具：旧资产晋升须先补录质量/许可证/来源，且质量证据引用真实构建与四类通过报告
+    // （报告闸门）——只补前置数据，不改下面的晋升与组装断言
+    let (build_id, reports) = {
+        let mut chain = |role: common::Role, req: FactoryRequest| match role {
+            common::Role::Author => call(&mut svc, ARCH, req),
+            common::Role::Reviewer => call(&mut svc, 0, req),
+        };
+        common::seed_build_chain(&mut chain, "dept-a", common::FIXTURE_DIGEST, "fx")
+    };
+    let supplement = common::legacy_supplement_request(
+        "dept-a",
+        "biz-sensor",
+        common::FIXTURE_DIGEST,
+        &build_id,
+        &reports,
+    );
+    match call(&mut svc, ARCH, supplement) {
+        FactoryResponse::MarketLegacySupplement(_) => {}
+        other => panic!("旧资产补录应成功: {other:?}"),
+    }
+
     // 只有 Architect 能晋升
     let resp = call(&mut svc, DEV, FactoryRequest::AssetPromote { id: "biz-sensor".into() });
     assert_eq!(err_code(&resp), Some(abi::EPERM), "{resp:?}");
@@ -178,6 +201,18 @@ fn self_verified_registration_cannot_assemble_until_promoted_and_host_runs_nothi
 fn unsafe_identifiers_are_rejected_and_unknown_space_is_not_found() {
     let dir = tmp("ids");
     let mut svc = new_service(&dir);
+    // 10.1 夹具：合法构件晋升须有补录三要件 + 报告闸门；先建空间并灌入现行构建与四类通过报告
+    assert!(matches!(
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(space("dept-a"))),
+        FactoryResponse::Ok
+    ));
+    let (build_id, reports) = {
+        let mut chain = |role: common::Role, req: FactoryRequest| match role {
+            common::Role::Author => call(&mut svc, ARCH, req),
+            common::Role::Reviewer => call(&mut svc, 0, req),
+        };
+        common::seed_build_chain(&mut chain, "dept-a", common::FIXTURE_DIGEST, "fx")
+    };
     for (id, version, rel) in [
         ("x\"; touch pwned; echo \"", "1.0.0", "components/x"),
         ("../evil", "1.0.0", "components/biz-sensor"),
@@ -203,6 +238,17 @@ fn unsafe_identifiers_are_rejected_and_unknown_space_is_not_found() {
         call(&mut svc, DEV, FactoryRequest::AssetRegister(asset("biz-sensor", "1.0.0", "components/biz-sensor", false))),
         FactoryResponse::Asset(_)
     ));
+    let supplement = common::legacy_supplement_request(
+        "dept-a",
+        "biz-sensor",
+        common::FIXTURE_DIGEST,
+        &build_id,
+        &reports,
+    );
+    match call(&mut svc, ARCH, supplement) {
+        FactoryResponse::MarketLegacySupplement(_) => {}
+        other => panic!("旧资产补录应成功: {other:?}"),
+    }
     assert!(matches!(
         call(&mut svc, ARCH, FactoryRequest::AssetPromote { id: "biz-sensor".into() }),
         FactoryResponse::Asset(_)

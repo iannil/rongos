@@ -3,10 +3,12 @@
 use abi::{AgentInfo, AgentState, ExitReason, ExitStatus, Request, Response};
 use factory_core::assets::{AssetKind, AssetRecord};
 use factory_core::governance::ActorRole;
+use factory_core::runtime::RuntimeClient;
 use factory_core::tickets::{TicketParty, TicketStatus};
 use factory_core::workflow::WorkItemStatus;
-use factoryd::auth::TokenStore;
-use factoryd::{FactoryRequest, FactoryResponse};
+use factoryd::auth::{ActorDirectory, TokenStore};
+use factoryd::cred::UdsCaller;
+use factoryd::{FactoryRequest, FactoryResponse, FactoryService};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,6 +18,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+mod common;
 
 fn tmp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rongos-h1-proc-{name}-{}", std::process::id()));
@@ -162,6 +166,64 @@ fn err_code(resp: &FactoryResponse) -> u16 {
         FactoryResponse::Err { code, .. } => *code,
         other => panic!("预期 Err，得到 {other:?}"),
     }
+}
+
+/// 10.1 夹具运行时不真的拉起 Agent。
+struct FixtureRuntime;
+
+impl RuntimeClient for FixtureRuntime {
+    fn spawn(&self, _spec: &abi::AgentSpec) -> Result<abi::Aid, String> {
+        Ok(1)
+    }
+    fn suspend(&self, _aid: abi::Aid, _deep: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn resume(&self, _aid: abi::Aid) -> Result<(), String> {
+        Ok(())
+    }
+    fn kill_tree(&self, _aid: abi::Aid) -> Result<(), String> {
+        Ok(())
+    }
+    fn info(&self, _aid: abi::Aid) -> Result<abi::AgentInfo, String> {
+        Err("n/a".into())
+    }
+    fn list(&self) -> Result<Vec<abi::AgentInfo>, String> {
+        Ok(vec![])
+    }
+    fn logs(&self, _aid: abi::Aid, _tail_lines: usize) -> Result<String, String> {
+        Ok(String::new())
+    }
+    fn wait(&self, _aid: abi::Aid) -> Result<abi::ExitStatus, String> {
+        Err("n/a".into())
+    }
+}
+
+/// 10.1 夹具：真实 factoryd 启动前，在同一状态目录预置空间 `seed-space` 与一条现行构建链
+/// （四类通过报告 + `BuildPass`），使随后的「旧资产补录 + `AssetPromote`」能过报告闸门。
+/// 只补前置数据，不改晋升与恢复断言。
+fn seed_build_fixture(dir: &Path) -> (String, Vec<String>) {
+    let mut svc = FactoryService::new(
+        FixtureRuntime,
+        dir.join("factory.state.json"),
+        dir.join("tools.d"),
+        dir.join("shared"),
+        dir.join("workspaces"),
+    )
+    .expect("夹具状态目录可加载");
+    svc.actors = ActorDirectory::from_entries(vec![
+        (1001, "fx-author".into(), ActorRole::Architect),
+        (1003, "fx-reviewer".into(), ActorRole::Architect),
+    ])
+    .unwrap();
+    assert!(matches!(
+        svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(space("seed-space"))),
+        FactoryResponse::Ok
+    ));
+    let mut chain = |role: common::Role, req: FactoryRequest| match role {
+        common::Role::Author => svc.handle_uds(UdsCaller { uid: 1001, gid: 1001, pid: None }, req),
+        common::Role::Reviewer => svc.handle_uds(UdsCaller { uid: 1003, gid: 1003, pid: None }, req),
+    };
+    common::seed_build_chain(&mut chain, "seed-space", common::FIXTURE_DIGEST, "h1")
 }
 
 #[test]
@@ -353,6 +415,8 @@ fn state_grants_audits_and_watchers_survive_sigkill() {
     let ws = dir.join("workspaces").join("wf");
     std::fs::write(dir.join("tools.d").join("kb-docs.toml"), PLUGIN_TOML).unwrap();
     let stub = StubAgentd::start(&dir.join("agentd.sock"));
+    // 10.1 夹具：旧资产晋升须补录三要件并过报告闸门（构建 + 四类通过报告）——先预置构建链
+    let (build_id, reports) = seed_build_fixture(&dir);
 
     let mut child = spawn_factoryd(&dir);
     wait_ready(&dir);
@@ -370,6 +434,14 @@ fn state_grants_audits_and_watchers_survive_sigkill() {
         tags: vec![],
     };
     assert!(matches!(call(&dir, FactoryRequest::AssetRegister(asset)), FactoryResponse::Asset(_)));
+    let supplement = common::legacy_supplement_request(
+        "seed-space",
+        "comp-a",
+        common::FIXTURE_DIGEST,
+        &build_id,
+        &reports,
+    );
+    assert!(matches!(call(&dir, supplement), FactoryResponse::MarketLegacySupplement(_)));
     assert!(matches!(call(&dir, FactoryRequest::AssetPromote { id: "comp-a".into() }), FactoryResponse::Asset(_)));
     assert!(matches!(
         call(
