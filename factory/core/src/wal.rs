@@ -23,6 +23,7 @@ use crate::design::{
 use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::compliance::ReqSpecialist;
 use crate::planning::{DispatchAction, DraftSection, PlanStore};
+use crate::preview::{PreviewStore, PreviewWalOp, RevocationNotice};
 use crate::promotion::{
     ApprovalBinding, ApprovalRequest, AssessmentRecord, AssuranceMaterials, AssuranceScopeConfirmation,
     ClassificationMark, CrossDomainApproval, PolicyVersionRecord, PromotionRequest, PromotionStore,
@@ -157,6 +158,9 @@ pub struct FactoryStateSnapshot {
     /// 10.2 蓝图：草稿 / 撤销栈 / 修订 / 验证戳 / 物化记录与候选推荐提案；旧快照没有这个字段。
     #[serde(default)]
     pub blueprints: BlueprintStore,
+    /// 10.3 沙箱预览与发布：预览记录 / 发布记录 / 撤回通知；旧快照没有这个字段。
+    #[serde(default)]
+    pub previews: PreviewStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -862,6 +866,9 @@ pub enum FactoryWalOp {
         reason: String,
         by: String,
         at_ms: u64,
+        /// 10.3：与撤回同一条 WAL 事务落账的撤回通知；旧行没有该字段，重放时通知为空。
+        #[serde(default)]
+        notices: Vec<RevocationNotice>,
     },
     /// 10.2 蓝图：单一变体，内层枚举镜像 store 方法；重放走
     /// `BlueprintStore::apply_op`（与写路径同一实现）。
@@ -870,6 +877,11 @@ pub enum FactoryWalOp {
         op: BlueprintWalOp,
         by: String,
         at_ms: u64,
+    },
+    /// 10.3 沙箱预览与发布：单一变体，内层枚举镜像 store 方法；重放走
+    /// `PreviewStore::apply_op`（与写路径同一实现）。
+    PreviewApply {
+        op: PreviewWalOp,
     },
 }
 
@@ -1753,11 +1765,23 @@ impl FactoryStateSnapshot {
                     *at_ms,
                 )?;
             }
-            FactoryWalOp::MarketVersionRevoke { component_id, version, reason, by, at_ms } => {
+            FactoryWalOp::MarketVersionRevoke {
+                component_id,
+                version,
+                reason,
+                by,
+                at_ms,
+                notices,
+            } => {
                 self.market.revoke_version(component_id, version, reason, by, *at_ms)?;
+                // 10.3：撤回与通知同一条 WAL 事务；旧行没有 notices 字段，重放时通知为空。
+                self.previews.append_notices(notices.clone())?;
             }
             FactoryWalOp::BlueprintApply { blueprint_id, op, by, at_ms } => {
                 self.blueprints.apply_op(blueprint_id, op, by, *at_ms)?;
+            }
+            FactoryWalOp::PreviewApply { op } => {
+                self.previews.apply_op(op)?;
             }
         }
         Ok(())

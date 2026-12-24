@@ -3342,6 +3342,7 @@ assets = ["integ-mqtt"]
                 reason: "发现缺陷".into(),
                 by: "alice".into(),
                 at_ms: 11_000,
+                notices: Vec::new(),
             },
         ];
 

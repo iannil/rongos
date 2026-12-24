@@ -270,11 +270,20 @@ fn assemble_with_manifest(
                         ))
                     },
                 )?;
+                // 10.3：逐节点开始标记（故障定位用）。既有行一个字符都不改，标记只加在它之前。
+                run_script.push_str(&format!(
+                    "echo \"node_start={} version={}\"\n",
+                    src.id, src.version
+                ));
                 run_script.push_str(&format!(
                     "sh \"$DIR/components/{}/{rel}\" \"$MODE\"\n",
                     src.id
                 ));
             } else {
+                run_script.push_str(&format!(
+                    "echo \"node_start={} version={}\"\n",
+                    src.id, src.version
+                ));
                 run_script.push_str(&format!(
                     "echo \"component_loaded={} version={}\"\n",
                     src.id, src.version

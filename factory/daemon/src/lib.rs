@@ -31,6 +31,12 @@ use factory_core::market::{
     AUDIT_LABEL_MARKET_UNSUPPLEMENTED, AUDIT_LABEL_MARKET_UNVERIFIED,
     AUDIT_LABEL_MARKET_VERSION,
 };
+use factory_core::preview::{
+    bytes_digest, localize, log_digest_and_tail, preview_quota, run_preview_agent,
+    PreviewIsolation, PreviewNodeEvidence, PreviewNodeRef, PreviewRecord, PreviewReleaseRecord,
+    PreviewStore, PreviewWalOp, RevocationNotice, AUDIT_LABEL_PREVIEW, AUDIT_LABEL_PREVIEW_STALE,
+    AUDIT_LABEL_PREVIEW_UNHEALTHY, PREVIEW_REAP_GRACE_MS,
+};
 use factory_core::audit::{RotatingAuditLog, DEFAULT_AUDIT_MAX_BYTES};
 use factory_core::countersign::{CountersignLedger, CountersignRecord};
 use factory_core::design::{
@@ -1755,6 +1761,40 @@ pub enum FactoryRequest {
         rev: Option<u64>,
         index: usize,
     },
+    // —— 10.3 沙箱预览与发布 ——
+    /// 沙箱预览：按锁物化 → 组装到 `<空间>/preview/<预览 ID>`（不进生产 dist）→ 受管 Agent
+    /// 试跑 `--healthcheck` → 故障定位到节点与规则。预览跑完就是跑完：失败记在记录里
+    /// （`healthy = false` + `fault`），不是 `Err`。
+    PreviewRun {
+        organization: String,
+        space_id: String,
+        blueprint_id: String,
+        preview_id: String,
+    },
+    /// 预览通过后提交发布（审批人 = 认证调用方；发布仍经过岗位审批）
+    PreviewReleaseSubmit {
+        organization: String,
+        space_id: String,
+        preview_id: String,
+        release_id: String,
+    },
+    /// 按蓝图列出预览记录
+    PreviewList {
+        blueprint_id: String,
+    },
+    /// 按预览 ID 查询单条预览记录
+    PreviewGet {
+        preview_id: String,
+    },
+    /// 按蓝图列出发布记录
+    PreviewReleaseList {
+        blueprint_id: String,
+    },
+    /// 消费方空间可见的撤回通知
+    PreviewNoticeList {
+        organization: String,
+        space_id: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -2494,6 +2534,26 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::MetricsRead,
             format!("blueprint-list:{organization}:{space_id}"),
         )),
+        // —— 10.3 沙箱预览与发布（穷举，无兜底臂）：预览按推进动作、发布提交按运维审批动作
+        // （发布仍经过岗位审批），查询按只读动作（可见域在处理器里按 `list_scope` 过滤）——
+        FactoryRequest::PreviewRun { blueprint_id, .. } => {
+            Some((Action::WorkflowAdvance, format!("blueprint:{blueprint_id}")))
+        }
+        FactoryRequest::PreviewReleaseSubmit { preview_id, .. } => Some((
+            Action::ApproveOpsGate,
+            format!("blueprint-preview:{preview_id}"),
+        )),
+        FactoryRequest::PreviewList { blueprint_id }
+        | FactoryRequest::PreviewReleaseList { blueprint_id } => {
+            Some((Action::MetricsRead, format!("blueprint:{blueprint_id}")))
+        }
+        FactoryRequest::PreviewGet { preview_id } => {
+            Some((Action::MetricsRead, format!("blueprint-preview:{preview_id}")))
+        }
+        FactoryRequest::PreviewNoticeList { organization, space_id } => Some((
+            Action::MetricsRead,
+            format!("preview-notice-list:{organization}:{space_id}"),
+        )),
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -2778,6 +2838,15 @@ pub enum FactoryResponse {
     BlueprintDiff(BlueprintDiff),
     /// 运行输入比较
     BlueprintComparison(MaterializationComparison),
+    // —— 10.3 沙箱预览与发布回执 ——
+    /// 单条预览记录（含故障定位、资源回收与日志尾部）
+    Preview(PreviewRecord),
+    /// 预览记录列表（按蓝图）或单条发布记录（提交发布时）
+    Previews(Vec<PreviewRecord>),
+    /// 发布记录列表（按蓝图）
+    PreviewReleases(Vec<PreviewReleaseRecord>),
+    /// 消费方空间可见的撤回通知
+    PreviewNotices(Vec<RevocationNotice>),
 }
 
 /// 10.1 按（构件 ID, 版本）的查询回执：版本记录 + 使用记录 + 验收记录
@@ -2877,6 +2946,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub market: MarketStore,
     /// 10.2 蓝图：草稿 / 撤销栈 / 修订 / 验证戳 / 物化记录与候选推荐提案（WAL/快照侧）
     pub blueprints: BlueprintStore,
+    /// 10.3 沙箱预览与发布：预览记录 / 发布记录 / 撤回通知（WAL/快照侧）
+    pub previews: PreviewStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -3130,6 +3201,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             releases: recovered.releases,
             market: recovered.market,
             blueprints: recovered.blueprints,
+            previews: recovered.previews,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -3551,6 +3623,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             releases: self.releases.clone(),
             market: self.market.clone(),
             blueprints: self.blueprints.clone(),
+            previews: self.previews.clone(),
         }
     }
 
@@ -4788,7 +4861,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             | FactoryRequest::BlueprintUndo { blueprint_id }
             | FactoryRequest::BlueprintReopen { blueprint_id, .. }
             | FactoryRequest::BlueprintValidate { blueprint_id }
-            | FactoryRequest::BlueprintMaterialize { blueprint_id } => {
+            | FactoryRequest::BlueprintMaterialize { blueprint_id }
+            | FactoryRequest::PreviewRun { blueprint_id, .. } => {
                 let target = format!("blueprint:{blueprint_id}");
                 match self.blueprints.blueprints.get(blueprint_id.as_str()) {
                     Some(blueprint) => self
@@ -4798,6 +4872,23 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     None => Some((abi::ESRCH, format!("蓝图不存在: {blueprint_id}"), target)),
                 }
             }
+            // —— 10.3 沙箱预览与发布 ——
+            // 发布提交：按预览记录所属空间校验成员可见性；记录不存在显式 ESRCH（fail-closed）
+            FactoryRequest::PreviewReleaseSubmit { preview_id, .. } => {
+                let target = format!("blueprint-preview:{preview_id}");
+                match self.previews.previews.get(preview_id.as_str()) {
+                    Some(record) => self
+                        .scope_check_space(actor, &record.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => Some((abi::ESRCH, format!("预览记录不存在: {preview_id}"), target)),
+                }
+            }
+            // 预览 / 发布 / 通知查询面：可见性由处理器按 `list_scope` 过滤并决定（不在此处拦截）
+            FactoryRequest::PreviewList { .. }
+            | FactoryRequest::PreviewGet { .. }
+            | FactoryRequest::PreviewReleaseList { .. }
+            | FactoryRequest::PreviewNoticeList { .. } => None,
             // 蓝图查询面：可见性由处理器按 `list_scope` 过滤并决定（不在此处拦截）
             FactoryRequest::BlueprintGet { .. }
             | FactoryRequest::BlueprintList { .. }
@@ -5670,7 +5761,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 Some(proposal.space_id.clone())
             }
-            "blueprint-proposal-request" | "blueprint-list" => {
+            "blueprint-proposal-request" | "blueprint-list" | "preview-notice-list" => {
                 // 形如 <kind>:<org>:<空间>：空间须真实存在且属于该组织（fail-closed）
                 let (organization, space_id) = id.split_once(':')?;
                 if organization.is_empty() || space_id.is_empty() || self.spaces.get(space_id).is_none() {
@@ -5680,6 +5771,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     Ok(Some(space_org)) if space_org == organization => Some(space_id.to_string()),
                     _ => None,
                 }
+            }
+            "blueprint-preview" => {
+                // 10.3 形如 blueprint-preview:<预览 ID>：空间一律取自预览记录，记录不存在即 None
+                if id.is_empty() {
+                    return None;
+                }
+                let record = self.previews.previews.get(id)?;
+                (!record.space_id.is_empty()).then(|| record.space_id.clone())
             }
             "blueprint-materialization" => {
                 // 形如 blueprint-materialization:<org>:<蓝图 ID>:<序号>
@@ -8158,6 +8257,45 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             FactoryRequest::BlueprintCompareMaterialization { blueprint_id, rev, index } => {
                 self.blueprint_compare_materialization(&blueprint_id, rev, index, actor, role)
+            }
+            // —— 10.3 沙箱预览与发布：预览与发布提交 WAL-first，查询按 list_scope 过滤 ——
+            FactoryRequest::PreviewRun {
+                organization,
+                space_id,
+                blueprint_id,
+                preview_id,
+            } => self.preview_run(
+                &organization,
+                &space_id,
+                &blueprint_id,
+                &preview_id,
+                actor,
+                role,
+            ),
+            FactoryRequest::PreviewReleaseSubmit {
+                organization,
+                space_id,
+                preview_id,
+                release_id,
+            } => self.preview_release_submit(
+                &organization,
+                &space_id,
+                &preview_id,
+                &release_id,
+                actor,
+                role,
+            ),
+            FactoryRequest::PreviewList { blueprint_id } => {
+                self.preview_list(&blueprint_id, actor, role)
+            }
+            FactoryRequest::PreviewGet { preview_id } => {
+                self.preview_get(&preview_id, actor, role)
+            }
+            FactoryRequest::PreviewReleaseList { blueprint_id } => {
+                self.preview_release_list(&blueprint_id, actor, role)
+            }
+            FactoryRequest::PreviewNoticeList { organization, space_id } => {
+                self.preview_notice_list(&organization, &space_id, actor, role)
             }
         }
     }
@@ -16359,12 +16497,30 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return denied;
         }
         let at_ms = now_ms();
+        // 10.3：撤回与受影响通知同一条 WAL 事务。提交前先取受影响清单，逐条派生通知；
+        // 单条构造失败只记日志并计数——**不得让撤回被通知格式问题挡住**。
+        let affected_before = self.market.affected(component_id, version);
+        let mut notices: Vec<RevocationNotice> = Vec::with_capacity(affected_before.usages.len());
+        let mut skipped_notices = 0usize;
+        for usage in &affected_before.usages {
+            match RevocationNotice::from_usage(usage, &current.organization, reason, actor, at_ms) {
+                Ok(notice) => notices.push(notice),
+                Err(msg) => {
+                    skipped_notices += 1;
+                    eprintln!(
+                        "factoryd: 撤回 {component_id}@{version} 时使用记录 {} 未能派生撤回通知（已跳过，不影响撤回）: {msg}",
+                        usage.usage_id
+                    );
+                }
+            }
+        }
         let op = FactoryWalOp::MarketVersionRevoke {
             component_id: component_id.into(),
             version: version.into(),
             reason: reason.into(),
             by: actor.into(),
             at_ms,
+            notices: notices.clone(),
         };
         if let Err(resp) = self.market_commit(
             &op,
@@ -16379,6 +16535,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
         match self.market.revoke_version(component_id, version, reason, actor, at_ms) {
             Ok(stored) => {
+                let existing: BTreeSet<String> = self.previews.notices.keys().cloned().collect();
+                if let Err(msg) = self.previews.append_notices(notices.clone()) {
+                    return self.preview_in_memory_failed(msg);
+                }
+                let issued: Vec<&RevocationNotice> = notices
+                    .iter()
+                    .filter(|notice| !existing.contains(&notice.notice_id))
+                    .collect();
+                let consumer_spaces: BTreeSet<String> = issued
+                    .iter()
+                    .map(|notice| notice.consumer_space_id.clone())
+                    .collect();
                 let affected = self.market.affected(component_id, version);
                 if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: actor.into(),
@@ -16387,8 +16555,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     target,
                     allowed: true,
                     reason: format!(
-                        "{AUDIT_LABEL_MARKET_REVOCATION}: 版本撤回（10.1 / 1.20）：{actor} 撤回构件 {component_id}@{version}（原因 {reason}）——受影响项目 {:?}、蓝图 {:?}、发布 {:?}；历史使用记录与构建证据保留",
-                        affected.projects, affected.blueprints, affected.releases
+                        "{AUDIT_LABEL_MARKET_REVOCATION}: 版本撤回（10.1 / 1.20）：{actor} 撤回构件 {component_id}@{version}（原因 {reason}）——受影响项目 {:?}、蓝图 {:?}、发布 {:?}；历史使用记录与构建证据保留；已发出 {} 条撤回通知（消费方空间 {:?}，跳过 {} 条）",
+                        affected.projects,
+                        affected.blueprints,
+                        affected.releases,
+                        issued.len(),
+                        consumer_spaces,
+                        skipped_notices
                     ),
                 }) {
                     return FactoryResponse::Err { code: abi::EIO, message: e };
@@ -18075,6 +18248,815 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return resp;
         }
         FactoryResponse::BlueprintComparison(comparison)
+    }
+
+    // —— 10.3 沙箱预览与发布：受管 Agent 沙箱试跑、故障定位到节点与规则、按预览闸门发布、
+    // 撤回后的受影响通知 ——
+
+    /// 10.3 预览 / 发布写路径统一提交（与 10.1 `market_commit` / 10.2 `blueprint_commit` 同构）：
+    /// 先在快照副本上 `apply`（落盘前校验，失败只拒本次请求并落否认审计、不落盘）→
+    /// `wal_append`（失败停机，EIO）。core 以归档标签前缀给出的拒绝原因原样保留。
+    #[allow(clippy::too_many_arguments)]
+    fn preview_commit(
+        &mut self,
+        op: &FactoryWalOp,
+        action: Action,
+        target: String,
+        label: &str,
+        marker: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> Result<(), FactoryResponse> {
+        const PRESERVED: [&str; 3] = [
+            AUDIT_LABEL_PREVIEW,
+            AUDIT_LABEL_PREVIEW_UNHEALTHY,
+            AUDIT_LABEL_PREVIEW_STALE,
+        ];
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(op) {
+            let reason = if PRESERVED.iter().any(|prefix| msg.starts_with(prefix)) {
+                format!("{msg}（{marker}：未落盘）")
+            } else {
+                format!("{label}: {marker} 未通过校验，未落盘: {msg}")
+            };
+            return Err(self.reject_with_audit(actor, role, action, target, reason));
+        }
+        if let Err(msg) = self.wal_append(snap, op) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: msg });
+        }
+        Ok(())
+    }
+
+    /// 10.3 落盘后内存写入失败：显式 EINVAL 点名内部不一致（状态已持久化，不回滚）
+    fn preview_in_memory_failed(&self, msg: String) -> FactoryResponse {
+        FactoryResponse::Err {
+            code: abi::EINVAL,
+            message: format!("预览落盘后内存写入失败（内部不一致）: {msg}"),
+        }
+    }
+
+    /// 10.3 指定错误码的拒绝：落 `allowed:false` 审计后按该错误码返回
+    fn reject_code_with_audit(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        action: Action,
+        target: String,
+        code: u16,
+        reason: String,
+    ) -> FactoryResponse {
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: false,
+            reason: reason.clone(),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Err { code, message: reason }
+    }
+
+    /// 10.3 成功审计（审计写失败沿用 if-let-Err 停机语义）
+    fn preview_ok_audit(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        action: Action,
+        target: String,
+        reason: String,
+    ) -> Result<(), FactoryResponse> {
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: true,
+            reason,
+        }) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: e });
+        }
+        Ok(())
+    }
+
+    /// 10.3 沙箱预览（写路径，**顺序即语义**）：
+    /// 1 取蓝图范围 → 2 预览 ID 合法且未占用 → 3 拓扑验证（不改状态）→ 4 按锁物化（纯）→
+    /// 5 预览目录（`<空间>/preview/<预览 ID>`，不碰生产 dist）→ 6 组装（失败删目录）→
+    /// 7 预览配额封顶 + 预算（失败删目录）→ 8 使用记录落账（预览也是消费）→ 9 入口脚本摘要 →
+    /// 10 `AgentSpec`（非生产凭据：无 Tool Proxy 槽位、无只读挂载、不继承）→ 11 沙箱试跑 +
+    /// 故障定位 → 12 WAL-first 提交 + 审计 → 13 返回记录（失败记在记录里，不是 `Err`）。
+    #[allow(clippy::too_many_arguments)]
+    fn preview_run(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        blueprint_id: &str,
+        preview_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        // 1. 蓝图所属（组织, 空间）；请求里的组织 / 空间与蓝图不一致即拒绝（落 allowed:false 审计）
+        let (bp_organization, bp_space, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint-preview:{preview_id}");
+        if organization != bp_organization || space_id != bp_space {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!(
+                    "{AUDIT_LABEL_PREVIEW}: 请求组织 / 空间（{organization} / {space_id}）与蓝图 {blueprint_id} 的组织 / 空间（{bp_organization} / {bp_space}）不一致，未预览"
+                ),
+            );
+        }
+        // 2. 预览 ID 须合法且未被占用
+        if !is_safe_id(preview_id, 48) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("{AUDIT_LABEL_PREVIEW}: 预览 ID 非法: {preview_id:?}"),
+            );
+        }
+        if self.previews.previews.contains_key(preview_id) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("{AUDIT_LABEL_PREVIEW}: 预览 ID 已存在，拒绝覆盖: {preview_id}"),
+            );
+        }
+        // 3. 拓扑验证：不通过即拒，审计 reason 以 `report.label()` 开头（循环即 `cycle: …`），不改任何状态
+        let report = match self.blueprints.validation_report(blueprint_id) {
+            Ok(report) => report,
+            Err(msg) => return self.reject_with_audit(actor, role, ACTION, target, msg),
+        };
+        if !report.ok {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!(
+                    "{}: 蓝图 {blueprint_id} 未通过拓扑验证，不得预览（未锁定 {:?}，冲突 {:?}，缺失 {:?}，多候选 {:?}，循环 {}）",
+                    report.label(),
+                    report.unlocked,
+                    report.conflicts,
+                    report.missing,
+                    report.ambiguous,
+                    report.cycle
+                ),
+            );
+        }
+        // 4. 按锁物化（纯计算；core 给的标签前缀原样保留）
+        let at_ms = now_ms();
+        let record = match self
+            .blueprints
+            .materialize(blueprint_id, &self.assets, &self.market, actor, at_ms)
+        {
+            Ok(record) => record,
+            Err(msg) => return self.reject_with_audit(actor, role, ACTION, target, msg),
+        };
+        // 5. 预览目录：`<空间>/preview/<预览 ID>`；须是真实目录而非符号链接，canonical 后仍在空间目录内
+        let space_dir = match self.ensure_space_dir(space_id) {
+            Ok(dir) => dir,
+            Err(msg) => {
+                return self.reject_code_with_audit(actor, role, ACTION, target, abi::EINVAL, msg)
+            }
+        };
+        let preview_root = space_dir.join("preview");
+        if std::fs::symlink_metadata(&preview_root).is_err() {
+            if let Err(e) = std::fs::DirBuilder::new().mode(0o750).create(&preview_root) {
+                return self.reject_code_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    abi::EINVAL,
+                    format!("创建预览根目录失败 ({}): {e}", preview_root.display()),
+                );
+            }
+        }
+        match std::fs::symlink_metadata(&preview_root) {
+            Ok(md) if md.file_type().is_dir() => {}
+            Ok(_) => {
+                return self.reject_code_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    abi::EINVAL,
+                    format!("预览根目录不是真实目录或是符号链接: {}", preview_root.display()),
+                )
+            }
+            Err(e) => {
+                return self.reject_code_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    abi::EINVAL,
+                    format!("预览根目录不可访问 ({}): {e}", preview_root.display()),
+                )
+            }
+        }
+        let preview_root = match preview_root.canonicalize() {
+            Ok(dir) if dir.is_dir() && dir != space_dir && dir.starts_with(&space_dir) => dir,
+            Ok(dir) => {
+                return self.reject_code_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    abi::EINVAL,
+                    format!("预览根目录越出空间目录: {}", dir.display()),
+                )
+            }
+            Err(e) => {
+                return self.reject_code_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    abi::EINVAL,
+                    format!("预览根目录不可访问 ({}): {e}", preview_root.display()),
+                )
+            }
+        };
+        let preview_dir = preview_root.join(preview_id);
+        if std::fs::symlink_metadata(&preview_dir).is_err() {
+            if let Err(e) = std::fs::DirBuilder::new().mode(0o750).create(&preview_dir) {
+                return self.reject_code_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    abi::EINVAL,
+                    format!("创建预览目录失败 ({}): {e}", preview_dir.display()),
+                );
+            }
+        }
+        match std::fs::symlink_metadata(&preview_dir) {
+            Ok(md) if md.file_type().is_dir() => {}
+            _ => {
+                return self.reject_code_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    abi::EINVAL,
+                    format!("预览目录不是真实目录或是符号链接: {}", preview_dir.display()),
+                )
+            }
+        }
+        // 6. 组装到预览目录（不碰生产 `<空间>/dist`）；失败删除预览目录——此时还没有任何状态写入
+        let assembled = match assemble_in_market(
+            &record.plan,
+            &self.assets,
+            &self.market,
+            at_ms,
+            &self.shared_root,
+            &preview_dir,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&preview_dir);
+                let (code, message) = match err {
+                    AssemblyError::NotFound(msg) => (abi::ESRCH, msg),
+                    AssemblyError::Invalid(msg) => (abi::EINVAL, msg),
+                };
+                return self.reject_code_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    code,
+                    format!("{AUDIT_LABEL_PREVIEW}: 预览组装失败（{blueprint_id}）: {message}"),
+                );
+            }
+        };
+        // 7. 预览配额封顶（永不「不限」）+ 预算；失败删除预览目录
+        let space_quota = match self.spaces.effective_quota(space_id) {
+            Ok(quota) => quota,
+            Err(msg) => {
+                let _ = std::fs::remove_dir_all(&preview_dir);
+                return self.reject_code_with_audit(actor, role, ACTION, target, abi::ESRCH, msg);
+            }
+        };
+        let quota = preview_quota(&space_quota);
+        if let Err(resp) = self.check_budget(space_id, quota.tokens) {
+            let _ = std::fs::remove_dir_all(&preview_dir);
+            if let FactoryResponse::Err { message, .. } = &resp {
+                if let Err(e) = self.record_audit(GovernanceAudit {
+                    actor: actor.into(),
+                    actor_role: Some(role),
+                    action: ACTION,
+                    target: target.clone(),
+                    allowed: false,
+                    reason: message.clone(),
+                }) {
+                    return FactoryResponse::Err { code: abi::EIO, message: e };
+                }
+            }
+            return resp;
+        }
+        // 8. 使用记录（预览也是消费：撤回后的受影响清单必须包含预览过的蓝图）
+        let mut usages = match self.market.assembly_consumption(
+            &self.assets,
+            space_id,
+            &record.plan.app_id,
+            &record.plan.component_asset_ids,
+            actor,
+            at_ms,
+        ) {
+            Ok(usages) => usages,
+            Err(msg) => {
+                let _ = std::fs::remove_dir_all(&preview_dir);
+                return self.reject_code_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    abi::EINVAL,
+                    format!("{AUDIT_LABEL_PREVIEW}: 预览使用记录未通过市场闸门: {msg}"),
+                );
+            }
+        };
+        for usage in &mut usages {
+            usage.blueprint_id = blueprint_id.to_string();
+        }
+        let usage_target = format!("market-assembly-consume:{space_id}:{}", record.plan.app_id);
+        if let Err(resp) = self.market_commit(
+            &FactoryWalOp::MarketAssemblyConsume { usages: usages.clone() },
+            Action::ApproveOpsGate,
+            usage_target.clone(),
+            AUDIT_LABEL_MARKET_CONSUMPTION,
+            "预览使用记录",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.market.append_usages(usages.clone()) {
+            return self.market_in_memory_failed(msg);
+        }
+        if let Err(resp) = self.preview_ok_audit(
+            actor,
+            role,
+            Action::ApproveOpsGate,
+            usage_target,
+            format!(
+                "{AUDIT_LABEL_MARKET_CONSUMPTION}: 预览使用记录（10.3）：{actor} 为蓝图 {blueprint_id} 的预览 {preview_id} 锁定 {} 个构件的版本与摘要（使用记录 {:?}）",
+                usages.len(),
+                usages.iter().map(|u| u.usage_id.as_str()).collect::<Vec<_>>()
+            ),
+        ) {
+            return resp;
+        }
+        // 9. 入口脚本摘要
+        let run_script = PathBuf::from(&assembled.output_dir).join("run.sh");
+        let run_script_bytes = match std::fs::read(&run_script) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return self.reject_code_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    abi::EINVAL,
+                    format!("读取预览入口脚本失败 ({}): {e}", run_script.display()),
+                )
+            }
+        };
+        let run_script_digest = bytes_digest(&run_script_bytes);
+        // 10. AgentSpec：非生产凭据——不调 `grant_tools`、不传 `--tool-proxy`、不带 `--allow-exec`、
+        // 无只读挂载、不继承父配额
+        let mut labels = BTreeMap::new();
+        labels.insert("rongos.space".into(), space_id.to_string());
+        labels.insert("rongos.stage".into(), "qa".to_string());
+        labels.insert("rongos.role".into(), "ai-test".to_string());
+        labels.insert("rongos.line".into(), "preview".to_string());
+        labels.insert("rongos.preview".into(), preview_id.to_string());
+        if let Err(msg) = abi::validate_labels(&labels) {
+            return self.reject_code_with_audit(actor, role, ACTION, target, abi::EINVAL, msg);
+        }
+        let spec = AgentSpec {
+            bundle_path: self
+                .worker_bundle_override
+                .clone()
+                .unwrap_or_else(|| profile_for(RoleKind::AiTest).bundle_path),
+            parent: 0,
+            quota,
+            inherit: false,
+            priority: 0,
+            args: vec![
+                run_script.to_string_lossy().into_owned(),
+                "--healthcheck".into(),
+            ],
+            labels: labels.clone(),
+            ro_mounts: Vec::new(),
+        };
+        // 11. 沙箱试跑 + 故障定位
+        let exec = run_preview_agent(
+            self.runtime.as_ref(),
+            &spec,
+            quota.wall_ms + PREVIEW_REAP_GRACE_MS,
+        );
+        let refs: Vec<PreviewNodeRef> = record
+            .nodes
+            .iter()
+            .map(|node| PreviewNodeRef {
+                node_id: node.node_id.clone(),
+                component_id: node.component_id.clone(),
+                version: node.version.clone(),
+            })
+            .collect();
+        let verdict = localize(&record.plan.app_id, &refs, &exec);
+        let (log_digest, log_tail) = log_digest_and_tail(&exec.log);
+        let exit = exec.exit;
+        let preview_record = PreviewRecord {
+            preview_id: preview_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            blueprint_id: blueprint_id.into(),
+            rev: record.rev,
+            normalized_digest: record.normalized_digest.clone(),
+            lock_digest: record.lock_digest.clone(),
+            order: record.nodes.iter().map(|node| node.node_id.clone()).collect(),
+            nodes: record
+                .nodes
+                .iter()
+                .zip(verdict.started.iter())
+                .map(|(node, started)| PreviewNodeEvidence {
+                    node_id: node.node_id.clone(),
+                    component_id: node.component_id.clone(),
+                    version: node.version.clone(),
+                    artifact_digest: node.artifact_digest.clone(),
+                    grant_id: node.grant_id.clone(),
+                    started: *started,
+                })
+                .collect(),
+            run_script_digest,
+            output_dir: assembled.output_dir.clone(),
+            quota,
+            isolation: PreviewIsolation {
+                inherit: spec.inherit,
+                ro_mounts: spec.ro_mounts.len(),
+                labels: spec.labels.clone(),
+            },
+            exit_code: exit.and_then(|status| status.code),
+            signal: exit.and_then(|status| status.signal),
+            exit_reason: exit
+                .map(|status| format!("{:?}", status.reason))
+                .unwrap_or_default(),
+            timed_out: exec.timed_out,
+            healthy: verdict.healthy,
+            fault: verdict.fault.clone(),
+            reclaimed: exec.reclaimed,
+            log_digest,
+            log_tail,
+            log_error: exec.log_error.clone(),
+            usage_ids: usages.iter().map(|usage| usage.usage_id.clone()).collect(),
+            by: actor.into(),
+            at_ms,
+        };
+        // 12. WAL-first 提交（快照副本 apply → wal_append 失败停机 → 内存写入 → 审计）
+        let inner = PreviewWalOp::RecordPreview(preview_record.clone());
+        let op = FactoryWalOp::PreviewApply { op: inner.clone() };
+        if let Err(resp) = self.preview_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_PREVIEW,
+            "预览记录",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.previews.apply_op(&inner) {
+            return self.preview_in_memory_failed(msg);
+        }
+        let fault_text = match &preview_record.fault {
+            Some(fault) => format!(
+                "规则 {}，节点 {}，构件 {}@{}，{}",
+                fault.rule.as_label(),
+                if fault.node_id.is_empty() { "（应用级）" } else { &fault.node_id },
+                fault.component_id,
+                fault.version,
+                fault.detail
+            ),
+            None => "无".to_string(),
+        };
+        if let Err(resp) = self.preview_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_PREVIEW}: 沙箱预览（10.3 / 1.27 / 7.07 / 9.07）：{actor} 预览蓝图 {blueprint_id}（预览 {preview_id}，{} 个节点，顺序 {}）——退出码 {:?}，信号 {:?}，退出原因 {}，超时 {}，健康 {}，故障 {}，资源回收 {}（Agent 级；cgroup 由 agentd 负责），使用记录 {:?}",
+                preview_record.nodes.len(),
+                preview_record.order.join(","),
+                preview_record.exit_code,
+                preview_record.signal,
+                preview_record.exit_reason,
+                preview_record.timed_out,
+                preview_record.healthy,
+                fault_text,
+                preview_record.reclaimed,
+                preview_record.usage_ids
+            ),
+        ) {
+            return resp;
+        }
+        // 13. 预览跑完就是跑完：失败是记录里的 `healthy=false` + `fault`，不是 `Err`
+        FactoryResponse::Preview(preview_record)
+    }
+
+    /// 10.3 预览通过后提交发布：预览须健康、蓝图与摘要仍与预览一致、重新按锁物化成功。
+    /// WAL-first（`RecordRelease`）。审批人 = 认证调用方（`ApproveOpsGate`）。
+    fn preview_release_submit(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        preview_id: &str,
+        release_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveOpsGate;
+        let target = format!("blueprint-preview:{preview_id}");
+        let Some(record) = self.previews.previews.get(preview_id).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("预览记录不存在: {preview_id}"),
+            );
+        };
+        if organization != record.organization || space_id != record.space_id {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!(
+                    "{AUDIT_LABEL_PREVIEW}: 请求组织 / 空间（{organization} / {space_id}）与预览 {preview_id} 的组织 / 空间（{} / {}）不一致，未发布",
+                    record.organization, record.space_id
+                ),
+            );
+        }
+        if let Some(denied) = self.provenance_scope_denial(
+            &record.organization,
+            &record.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at_ms = now_ms();
+        let release = match self.previews.check_release(
+            &self.blueprints,
+            &self.assets,
+            &self.market,
+            preview_id,
+            release_id,
+            actor,
+            at_ms,
+        ) {
+            Ok(release) => release,
+            Err(msg) => return self.reject_with_audit(actor, role, ACTION, target, msg),
+        };
+        let inner = PreviewWalOp::RecordRelease(release.clone());
+        let op = FactoryWalOp::PreviewApply { op: inner.clone() };
+        if let Err(resp) = self.preview_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_PREVIEW,
+            "发布记录",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.previews.apply_op(&inner) {
+            return self.preview_in_memory_failed(msg);
+        }
+        if let Err(resp) = self.preview_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_PREVIEW}: 预览通过后提交发布（10.3 / 7.08）：{actor} 批准发布 {release_id}（预览 {preview_id}，蓝图 {}，修订 {}，{} 个构件 {:?}；预览人 {}，审批人 {actor}）——预览产物与生产 dist 分离，发布仍经过岗位审批",
+                release.blueprint_id,
+                release.rev,
+                release.components.len(),
+                release
+                    .components
+                    .iter()
+                    .map(|c| format!("{}@{}", c.component_id, c.version))
+                    .collect::<Vec<_>>(),
+                release.previewed_by
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::PreviewReleases(vec![release])
+    }
+
+    /// 10.3 按蓝图列出预览记录（可见性按 `blueprint_visibility_denial`）
+    fn preview_list(&mut self, blueprint_id: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let Some(blueprint) = self.blueprints.blueprints.get(blueprint_id).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                action,
+                format!("blueprint:{blueprint_id}"),
+                format!("蓝图不存在: {blueprint_id}"),
+            );
+        };
+        let target = format!("blueprint:{}:{blueprint_id}", blueprint.organization);
+        if let Some(denied) =
+            self.blueprint_visibility_denial(&blueprint, action, &target, actor, role)
+        {
+            return denied;
+        }
+        let records: Vec<PreviewRecord> = self
+            .previews
+            .previews_of(blueprint_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        if let Err(resp) = self.preview_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "{AUDIT_LABEL_PREVIEW}: 预览列表（10.3）：{actor} 列出蓝图 {blueprint_id} 的 {} 条预览记录",
+                records.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::Previews(records)
+    }
+
+    /// 10.3 按蓝图列出发布记录（可见性按 `blueprint_visibility_denial`）
+    fn preview_release_list(
+        &mut self,
+        blueprint_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let Some(blueprint) = self.blueprints.blueprints.get(blueprint_id).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                action,
+                format!("blueprint:{blueprint_id}"),
+                format!("蓝图不存在: {blueprint_id}"),
+            );
+        };
+        let target = format!("blueprint:{}:{blueprint_id}", blueprint.organization);
+        if let Some(denied) =
+            self.blueprint_visibility_denial(&blueprint, action, &target, actor, role)
+        {
+            return denied;
+        }
+        let records: Vec<PreviewReleaseRecord> = self
+            .previews
+            .releases_of(blueprint_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        if let Err(resp) = self.preview_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "{AUDIT_LABEL_PREVIEW}: 发布列表（10.3）：{actor} 列出蓝图 {blueprint_id} 的 {} 条发布记录",
+                records.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::PreviewReleases(records)
+    }
+
+    /// 10.3 按预览 ID 查询单条预览记录（可见性按 `list_scope` 过滤记录所属空间）
+    fn preview_get(&mut self, preview_id: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("blueprint-preview:{preview_id}");
+        let Some(record) = self.previews.previews.get(preview_id).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                action,
+                target,
+                format!("预览记录不存在: {preview_id}"),
+            );
+        };
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = &visible {
+            if record.space_id.is_empty() || !visible.contains(&record.space_id) {
+                return self.deny_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含预览 {preview_id} 的所属空间 {}",
+                        record.space_id
+                    ),
+                );
+            }
+        }
+        if let Err(resp) = self.preview_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "{AUDIT_LABEL_PREVIEW}: 预览查询（10.3）：{actor} 查询预览 {preview_id}（蓝图 {}，健康 {}，回收 {}）",
+                record.blueprint_id, record.healthy, record.reclaimed
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::Preview(record)
+    }
+
+    /// 10.3 消费方空间可见的撤回通知：空间须存在且属于该组织；非 Admin 须在 `list_scope` 可见域内
+    fn preview_notice_list(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("preview-notice-list:{organization}:{space_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, action, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = &visible {
+            if !visible.contains(space_id) {
+                return self.deny_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含空间 {space_id}"
+                    ),
+                );
+            }
+        }
+        let notices: Vec<RevocationNotice> = self
+            .previews
+            .notices_of_space(organization, space_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        if let Err(resp) = self.preview_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "{AUDIT_LABEL_PREVIEW}: 撤回通知查询（10.3 / 7.04）：{actor} 列出组织 {organization} 空间 {space_id} 的 {} 条撤回通知",
+                notices.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::PreviewNotices(notices)
     }
 
     // —— 08.3 覆盖缺口、报告闸门晋升、运维工单与发布反查 ——
@@ -40610,5 +41592,660 @@ role = "end_user"
             "proj-a 的蓝图审计不得外泄给 beta 成员"
         );
         let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 10.3 沙箱预览与发布：daemon 接入端到端与治理测试 ——
+
+    /// 10.3 夹具：为下一次 `spawn` 预置 Mock 运行时——`infos` 里先放 Running（否则 `info`
+    /// 的「查无此人」是非暂时性错误）、`log_texts` 放好日志，再起线程在 60ms 后以 `code`
+    /// 退出。`run_preview_agent` 轮询到僵尸态后先取日志、再 `wait`。
+    fn preview_seed(svc: &FactoryService<MockRuntimeClient, MockExec>, log: &str, code: i32) -> Aid {
+        let rt = svc.runtime.clone();
+        let aid = rt.spawned.lock().unwrap().len() as Aid + 1;
+        rt.set_state(aid, abi::AgentState::Running);
+        rt.log_texts.lock().unwrap().insert(aid, log.to_string());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            rt.exit(aid, code);
+        });
+        aid
+    }
+
+    /// 10.3 夹具：构件物理目录（组装只复制 `<shared>/components/<id>`，不改共享库内容）
+    fn preview_component_dir(env: &GovEnv, id: &str) {
+        let dir = env.dir.join("shared").join("components").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hook.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    }
+
+    /// 10.3 夹具：建蓝图 → 加节点（节点 ID = 构件 ID）→ 显式连线 → 锁定 → 验证；
+    /// 返回物化顺序里的节点 ID（`component@version` 去掉版本）。
+    fn preview_blueprint(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        blueprint_id: &str,
+        app_id: &str,
+        nodes: &[&str],
+        edges: &[(&str, &str, &str)],
+    ) -> Vec<String> {
+        let created =
+            svc.handle_uds(caller, bp_create_req("alpha", "proj-a", blueprint_id, app_id, BlueprintSource::Cli));
+        assert!(matches!(created, FactoryResponse::Blueprint(_)), "{created:?}");
+        for node in nodes {
+            let r = svc.handle_uds(
+                caller,
+                FactoryRequest::BlueprintNodeAdd {
+                    blueprint_id: blueprint_id.into(),
+                    node_id: (*node).into(),
+                    component_id: (*node).into(),
+                    version: "1.0.0".into(),
+                    layout: String::new(),
+                    source: BlueprintSource::Cli,
+                },
+            );
+            assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+        }
+        for (from, to, interface) in edges {
+            let r = svc.handle_uds(
+                caller,
+                FactoryRequest::BlueprintEdgeConnect {
+                    blueprint_id: blueprint_id.into(),
+                    from_node_id: (*from).into(),
+                    to_node_id: (*to).into(),
+                    interface: (*interface).into(),
+                    source: BlueprintSource::Cli,
+                },
+            );
+            assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+        }
+        for node in nodes {
+            let r = svc.handle_uds(
+                caller,
+                FactoryRequest::BlueprintLock { blueprint_id: blueprint_id.into(), node_id: (*node).into() },
+            );
+            assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+        }
+        let validated = svc.handle_uds(caller, FactoryRequest::BlueprintValidate { blueprint_id: blueprint_id.into() });
+        let FactoryResponse::BlueprintValidation(report) = validated else { panic!("{validated:?}") };
+        assert!(report.ok, "{report:?}");
+        report
+            .order
+            .iter()
+            .map(|key| key.split('@').next().unwrap_or(key).to_string())
+            .collect()
+    }
+
+    /// 10.3 夹具：按物化顺序产出 `node_start` 标记 + 应用健康标记的日志
+    fn preview_log(order: &[String], app_id: &str) -> String {
+        let mut log = String::new();
+        for node in order {
+            log.push_str(&format!("node_start={node} version=1.0.0\n"));
+        }
+        log.push_str(&format!("app_healthy={app_id} target=EdgeArm64 ab_rollback=false\n"));
+        log
+    }
+
+    fn preview_run_req(space: &str, blueprint_id: &str, preview_id: &str) -> FactoryRequest {
+        FactoryRequest::PreviewRun {
+            organization: "alpha".into(),
+            space_id: space.into(),
+            blueprint_id: blueprint_id.into(),
+            preview_id: preview_id.into(),
+        }
+    }
+
+    fn preview_release_req(space: &str, preview_id: &str, release_id: &str) -> FactoryRequest {
+        FactoryRequest::PreviewReleaseSubmit {
+            organization: "alpha".into(),
+            space_id: space.into(),
+            preview_id: preview_id.into(),
+            release_id: release_id.into(),
+        }
+    }
+
+    /// 10.3 / 1.27：受控构件 → 蓝图 → 验证 → 沙箱预览（健康）→ 发布闸门（Architect /
+    /// Developer 不得审批，Admin 通过）→ 生产组装；预览目录与生产 `dist` 是两棵树。
+    #[test]
+    fn preview_run_then_gated_release_and_separate_production_deploy_e2e() {
+        let mut env = governed_env("preview-e2e");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let erin = scoped_caller(1005);
+        let root = UdsCaller::root(None);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "app", "1.0.0", "art-pv-app", "pv1", &[BP_UI], &[BP_BUS]);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-pv-core", "pv2", &[BP_BUS], &[]);
+        for id in ["app", "core"] {
+            preview_component_dir(&env, id);
+        }
+        let order = preview_blueprint(
+            &mut env.svc,
+            alice,
+            "bp-pv",
+            "app-pv",
+            &["app", "core"],
+            &[("app", "core", BP_BUS)],
+        );
+        assert_eq!(order, vec!["core".to_string(), "app".to_string()]);
+
+        // 预览：Mock 运行时按物化顺序打两条 node_start + 一条 app_healthy，退出码 0
+        let log = preview_log(&order, "app-pv");
+        let aid = preview_seed(&env.svc, &log, 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-pv", "pv-1"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        assert!(record.healthy, "{record:?}");
+        assert!(record.fault.is_none(), "{record:?}");
+        assert_eq!(record.exit_code, Some(0));
+        assert!(record.reclaimed);
+        assert!(!record.timed_out);
+        assert_eq!(record.order, order);
+        assert_eq!(record.nodes.len(), 2);
+        assert!(record.nodes.iter().all(|node| node.started));
+        assert_eq!(record.usage_ids.len(), 2, "预览也是消费：两个构件各落一条使用记录");
+        assert!(record.output_dir.ends_with("preview/pv-1/app-pv"), "{}", record.output_dir);
+        assert!(record.log_tail.contains("node_start=core version=1.0.0"));
+        assert!(!record.log_digest.is_empty() && !record.run_script_digest.is_empty());
+        // 预览产物只在预览目录里，生产 dist 此刻还没有这个应用
+        let dist = env.dir.join("spaces").join("proj-a").join("dist");
+        assert!(!dist.join("app-pv").exists(), "预览不得写生产 dist");
+        assert!(std::path::Path::new(&record.output_dir).join("run.sh").is_file());
+        // 预览跑完就是跑完：成功审计 allowed:true，reason 以 preview: 开头
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| a.allowed && a.target == "blueprint-preview:pv-1" && a.reason.starts_with("preview: ")));
+
+        // 发布闸门：Architect / Developer 都没有 ApproveOpsGate
+        for (caller, who) in [(alice, "alice"), (erin, "erin")] {
+            let denied = env.svc.handle_uds(caller, preview_release_req("proj-a", "pv-1", "rel-1"));
+            assert!(
+                matches!(&denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+                "{who}: {denied:?}"
+            );
+        }
+        assert!(env.svc.previews.releases.is_empty(), "被拒的发布不得落账");
+
+        let released = env.svc.handle_uds(root, preview_release_req("proj-a", "pv-1", "rel-1"));
+        let FactoryResponse::PreviewReleases(releases) = released else { panic!("{released:?}") };
+        assert_eq!(releases.len(), 1);
+        let release = &releases[0];
+        assert_eq!(release.release_id, "rel-1");
+        assert_eq!(release.preview_id, "pv-1");
+        assert_eq!(release.blueprint_id, "bp-pv");
+        assert_eq!(release.previewed_by, "alice");
+        assert_eq!(release.approved_by, "root");
+        assert_eq!(release.run_script_digest, record.run_script_digest);
+        let released_components: Vec<(&str, &str)> = release
+            .components
+            .iter()
+            .map(|c| (c.component_id.as_str(), c.version.as_str()))
+            .collect();
+        assert_eq!(released_components, vec![("core", "1.0.0"), ("app", "1.0.0")]);
+
+        // 发布 ID 唯一：同 ID 再提交被拒
+        let dup = env.svc.handle_uds(root, preview_release_req("proj-a", "pv-1", "rel-1"));
+        assert!(matches!(&dup, FactoryResponse::Err { code, message }
+            if *code == abi::EINVAL && message.contains("rel-1")), "{dup:?}");
+
+        // 生产组装：部署清单的构件与发布记录一致；预览目录原样保留、互不干扰
+        let plan = AssemblyPlan {
+            app_id: "app-pv".into(),
+            space_id: "proj-a".into(),
+            line: LineKind::Component,
+            component_asset_ids: vec!["core".into(), "app".into()],
+            target: DeployTarget::EdgeArm64,
+        };
+        let assembled = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan });
+        let FactoryResponse::Assembled(result) = assembled else { panic!("{assembled:?}") };
+        let deployed: Vec<(&str, &str)> = result
+            .manifest
+            .components
+            .iter()
+            .map(|c| (c.id.as_str(), c.version.as_str()))
+            .collect();
+        assert_eq!(deployed, released_components);
+        assert!(dist.join("app-pv").join("run.sh").is_file());
+        assert!(std::path::Path::new(&record.output_dir).join("run.sh").is_file());
+        let production_run = std::fs::read_to_string(dist.join("app-pv").join("run.sh")).unwrap();
+        assert!(production_run.contains("node_start=core version=1.0.0"));
+        assert!(production_run.contains("sh \"$DIR/components/core/hook.sh\" \"$MODE\""));
+        assert!(production_run.contains("echo \"component_loaded=app version=1.0.0\"") || production_run.contains("sh \"$DIR/components/app/hook.sh\""));
+
+        // 查询面：按蓝图列预览 / 发布，按 ID 取单条
+        let listed = env.svc.handle_uds(alice, FactoryRequest::PreviewList { blueprint_id: "bp-pv".into() });
+        let FactoryResponse::Previews(previews) = listed else { panic!("{listed:?}") };
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].preview_id, "pv-1");
+        let releases = env.svc.handle_uds(alice, FactoryRequest::PreviewReleaseList { blueprint_id: "bp-pv".into() });
+        let FactoryResponse::PreviewReleases(releases) = releases else { panic!("{releases:?}") };
+        assert_eq!(releases.len(), 1);
+        let single = env.svc.handle_uds(alice, FactoryRequest::PreviewGet { preview_id: "pv-1".into() });
+        let FactoryResponse::Preview(single) = single else { panic!("{single:?}") };
+        assert_eq!(single.preview_id, "pv-1");
+        assert_eq!(single.usage_ids.len(), 2);
+        let _ = aid;
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.3 / 7.07 / 9.07：第二个构件失败（退出码 3，日志里两条 `node_start`）→ 定位到该节点
+    /// 与 `exit-nonzero` 规则；预览不通过时提交发布被 `preview-unhealthy` 拒。
+    #[test]
+    fn preview_localizes_the_failing_node_and_blocks_release() {
+        let mut env = governed_env("preview-fault");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "app", "1.0.0", "art-pf-app", "pf1", &[BP_UI], &[BP_BUS]);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-pf-core", "pf2", &[BP_BUS], &[]);
+        for id in ["app", "core"] {
+            preview_component_dir(&env, id);
+        }
+        let order = preview_blueprint(
+            &mut env.svc,
+            alice,
+            "bp-pf",
+            "app-pf",
+            &["app", "core"],
+            &[("app", "core", BP_BUS)],
+        );
+        assert_eq!(order, vec!["core".to_string(), "app".to_string()]);
+
+        // 两个节点都开始过（两条 node_start），第二个构件以退出码 3 结束，没有健康标记
+        let log = "node_start=core version=1.0.0\nnode_start=app version=1.0.0\n";
+        preview_seed(&env.svc, log, 3);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-pf", "pv-fail"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        assert!(!record.healthy, "{record:?}");
+        assert_eq!(record.exit_code, Some(3));
+        assert!(record.reclaimed);
+        assert!(record.nodes.iter().all(|node| node.started));
+        let fault = record.fault.clone().expect("必须定位到节点与规则");
+        assert_eq!(fault.node_id, "app");
+        assert_eq!(fault.component_id, "app");
+        assert_eq!(fault.version, "1.0.0");
+        assert_eq!(fault.rule, factory_core::preview::PreviewRule::ExitNonzero);
+        assert_eq!(fault.rule.as_label(), "exit-nonzero");
+        // 失败记在记录里，不是 Err；审计如实写不健康
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.target == "blueprint-preview:pv-fail"
+            && a.reason.starts_with("preview: ")
+            && a.reason.contains("exit-nonzero")));
+
+        // 未通过健康检查不得发布
+        let blocked = env.svc.handle_uds(root, preview_release_req("proj-a", "pv-fail", "rel-fail"));
+        assert!(
+            matches!(&blocked, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("preview-unhealthy") && message.contains("app")),
+            "{blocked:?}"
+        );
+        assert!(env.svc.previews.releases.is_empty());
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "blueprint-preview:pv-fail" && a.reason.starts_with("preview-unhealthy")));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.3 非生产凭据与资源限制：交给 `spawn` 的 `AgentSpec` 不继承、无只读挂载、配额逐字段
+    /// 非零且不超过硬顶、labels 齐全、args 只有 run.sh 与 `--healthcheck`（无 `--tool-proxy` /
+    /// `--allow-exec`）；Tool Proxy 里没有这个 aid 的授权。
+    #[test]
+    fn preview_agent_gets_no_production_credentials_and_a_capped_quota() {
+        let mut env = governed_env("preview-cred");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-pc-core", "pc1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        let order = preview_blueprint(&mut env.svc, alice, "bp-pc", "app-pc", &["core"], &[]);
+        let log = preview_log(&order, "app-pc");
+        let aid = preview_seed(&env.svc, &log, 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-pc", "pv-cred"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        assert!(record.healthy, "{record:?}");
+
+        let spec = env.svc.runtime.spawned.lock().unwrap()[aid as usize - 1].clone();
+        assert!(!spec.inherit, "预览不得继承父配额");
+        assert!(spec.ro_mounts.is_empty(), "预览不得挂载共享资产");
+        assert_eq!(spec.parent, 0);
+        assert_eq!(spec.args.len(), 2, "{:?}", spec.args);
+        assert!(spec.args[0].ends_with("/app-pc/run.sh"), "{:?}", spec.args);
+        assert_eq!(spec.args[1], "--healthcheck");
+        assert!(!spec.args.iter().any(|a| a == "--tool-proxy" || a == "--allow-exec"));
+        for (key, value) in [
+            ("rongos.space", "proj-a"),
+            ("rongos.stage", "qa"),
+            ("rongos.role", "ai-test"),
+            ("rongos.line", "preview"),
+            ("rongos.preview", "pv-cred"),
+        ] {
+            assert_eq!(spec.labels.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        let cap = factory_core::preview::PREVIEW_HARD_CAP;
+        let quota = spec.quota;
+        assert!(quota.cpu_ms > 0 && quota.cpu_ms <= cap.cpu_ms, "cpu_ms: {}", quota.cpu_ms);
+        assert!(quota.mem_bytes > 0 && quota.mem_bytes <= cap.mem_bytes, "mem_bytes: {}", quota.mem_bytes);
+        assert!(quota.wall_ms > 0 && quota.wall_ms <= cap.wall_ms, "wall_ms: {}", quota.wall_ms);
+        assert!(quota.tokens > 0 && quota.tokens <= cap.tokens, "tokens: {}", quota.tokens);
+        assert!(quota.pids_max > 0 && quota.pids_max <= cap.pids_max, "pids_max: {}", quota.pids_max);
+        assert!(quota.disk_bytes > 0 && quota.disk_bytes <= cap.disk_bytes, "disk_bytes: {}", quota.disk_bytes);
+        // 记录里的隔离面与实际下发的 spec 一致
+        assert!(!record.isolation.inherit);
+        assert_eq!(record.isolation.ro_mounts, 0);
+        assert_eq!(record.isolation.labels, spec.labels);
+        assert_eq!(record.quota, spec.quota);
+        // 没有任何 Tool Proxy 槽位授权
+        assert!(!env.svc.proxy.grants.contains_key(&aid), "预览 Agent 不得有工具授权");
+        assert!(env.svc.proxy.grants.is_empty());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.3 / 7.04：预览 + 组装后撤回版本 → 受影响清单含该蓝图；消费方空间成员看到通知，
+    /// 另一空间成员看不到，Admin 看得到；撤回后新的预览被 `version-revoked` 拒，历史记录仍在。
+    #[test]
+    fn revocation_notifies_the_consumer_space_and_blocks_new_previews() {
+        let mut env = governed_env("preview-revoke");
+        add_second_alpha_project(&mut env);
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let bob = scoped_caller(1002);
+        let dave = scoped_caller(1004);
+        let root = UdsCaller::root(None);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-rv-core", "rv1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        let order = preview_blueprint(&mut env.svc, alice, "bp-rv", "app-rv", &["core"], &[]);
+        let log = preview_log(&order, "app-rv");
+        preview_seed(&env.svc, &log, 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-rv", "pv-rv"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        assert!(record.healthy, "{record:?}");
+
+        // 生产组装再落一条使用记录（预览 + 组装都算消费）
+        let plan = AssemblyPlan {
+            app_id: "app-rv".into(),
+            space_id: "proj-a".into(),
+            line: LineKind::Component,
+            component_asset_ids: vec!["core".into()],
+            target: DeployTarget::EdgeArm64,
+        };
+        let assembled = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan });
+        assert!(matches!(assembled, FactoryResponse::Assembled(_)), "{assembled:?}");
+        let usages_before = env.svc.market.usages_of("core", "1.0.0").len();
+        assert_eq!(usages_before, 2, "预览与组装各一条使用记录");
+
+        let revoked = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketVersionRevoke {
+                component_id: "core".into(),
+                version: "1.0.0".into(),
+                reason: "发现安全缺陷".into(),
+            },
+        );
+        assert!(matches!(revoked, FactoryResponse::MarketVersion(_)), "{revoked:?}");
+        let affected = env.svc.market.affected("core", "1.0.0");
+        assert!(affected.blueprints.contains(&"bp-rv".to_string()), "{affected:?}");
+        assert_eq!(env.svc.previews.notices.len(), usages_before, "每条使用记录一条通知");
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.target == "market-revocation:core@1.0.0"
+            && a.reason.contains("已发出 2 条撤回通知")));
+
+        // 消费方空间成员看得到
+        let seen = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PreviewNoticeList { organization: "alpha".into(), space_id: "proj-a".into() },
+        );
+        let FactoryResponse::PreviewNotices(notices) = seen else { panic!("{seen:?}") };
+        assert_eq!(notices.len(), usages_before);
+        assert!(notices.iter().all(|n| n.component_id == "core" && n.version == "1.0.0"));
+        assert!(notices.iter().any(|n| n.blueprint_id == "bp-rv"), "{notices:?}");
+        assert!(notices.iter().all(|n| n.reason == "发现安全缺陷" && n.revoked_by == "alice"));
+
+        // 另一空间成员看不到（dave 改为只在 proj-a2 在岗）
+        let mut members: Vec<MemberSpec> = standard_members().into_iter().filter(|m| m.2 != "dave").collect();
+        members.push(("alpha", "proj-a2", "dave", "qa", 1, None));
+        write_memberships_file(&env.memberships_path, &members);
+        let hidden = env.svc.handle_uds(
+            dave,
+            FactoryRequest::PreviewNoticeList { organization: "alpha".into(), space_id: "proj-a".into() },
+        );
+        assert!(matches!(&hidden, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{hidden:?}");
+        let own = env.svc.handle_uds(
+            dave,
+            FactoryRequest::PreviewNoticeList { organization: "alpha".into(), space_id: "proj-a2".into() },
+        );
+        let FactoryResponse::PreviewNotices(empty) = own else { panic!("{own:?}") };
+        assert!(empty.is_empty(), "另一空间没有通知");
+        // 外组织成员同样看不到
+        let foreign = env.svc.handle_uds(
+            bob,
+            FactoryRequest::PreviewNoticeList { organization: "alpha".into(), space_id: "proj-a".into() },
+        );
+        assert!(matches!(&foreign, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{foreign:?}");
+        // Admin 看得到
+        let admin = env.svc.handle_uds(
+            root,
+            FactoryRequest::PreviewNoticeList { organization: "alpha".into(), space_id: "proj-a".into() },
+        );
+        let FactoryResponse::PreviewNotices(admin_notices) = admin else { panic!("{admin:?}") };
+        assert_eq!(admin_notices.len(), usages_before);
+
+        // 撤回后新的预览被 version-revoked 拒；历史预览记录与使用记录都还在
+        let blocked = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-rv", "pv-after"));
+        assert!(
+            matches!(&blocked, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("version-revoked")),
+            "{blocked:?}"
+        );
+        assert!(!env.svc.previews.previews.contains_key("pv-after"));
+        assert!(env.svc.previews.previews.contains_key("pv-rv"));
+        assert_eq!(env.svc.market.usages_of("core", "1.0.0").len(), usages_before);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.3 归档：预览通过 → 把蓝图改成循环 → 新的预览被拒且审计 reason 以 `cycle` 开头 →
+    /// `BlueprintReopen` 回到已保存修订 → 锁摘要与原件一致 → 重新验证后预览再次通过。
+    #[test]
+    fn preview_is_rejected_on_a_cycled_draft_and_passes_again_after_reopen() {
+        let mut env = governed_env("preview-archive");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "app", "1.0.0", "art-ar-app", "ar1", &[BP_UI], &[BP_BUS]);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-ar-core", "ar2", &[BP_BUS], &[BP_UI]);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "ui2", "1.0.0", "art-ar-ui2", "ar3", &[BP_UI], &[]);
+        for id in ["app", "core", "ui2"] {
+            preview_component_dir(&env, id);
+        }
+        let order = preview_blueprint(
+            &mut env.svc,
+            alice,
+            "bp-ar",
+            "app-ar",
+            &["app", "core", "ui2"],
+            &[("app", "core", BP_BUS), ("core", "ui2", BP_UI)],
+        );
+        assert_eq!(order, vec!["ui2".to_string(), "core".to_string(), "app".to_string()]);
+        let saved = env.svc.handle_uds(alice, FactoryRequest::BlueprintSave { blueprint_id: "bp-ar".into() });
+        let FactoryResponse::BlueprintSaved { rev, blueprint } = saved else { panic!("{saved:?}") };
+        assert_eq!(rev, 1);
+        let lock_digest = blueprint.lock_digest();
+
+        let log = preview_log(&order, "app-ar");
+        preview_seed(&env.svc, &log, 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-ar", "pv-ar-1"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        assert!(record.healthy, "{record:?}");
+        assert_eq!(record.lock_digest, lock_digest);
+
+        // 改成循环：把 core 的 UI 提供者从 ui2 改选成 app（core -> app -> core）
+        let removed = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BlueprintEdgeRemove {
+                blueprint_id: "bp-ar".into(),
+                from_node_id: "core".into(),
+                to_node_id: "ui2".into(),
+                interface: BP_UI.into(),
+                source: BlueprintSource::Canvas,
+            },
+        );
+        assert!(matches!(removed, FactoryResponse::Blueprint(_)), "{removed:?}");
+        let cycled = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BlueprintEdgeConnect {
+                blueprint_id: "bp-ar".into(),
+                from_node_id: "core".into(),
+                to_node_id: "app".into(),
+                interface: BP_UI.into(),
+                source: BlueprintSource::Canvas,
+            },
+        );
+        assert!(matches!(cycled, FactoryResponse::Blueprint(_)), "{cycled:?}");
+        let rejected = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-ar", "pv-ar-2"));
+        assert!(matches!(&rejected, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{rejected:?}");
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "blueprint-preview:pv-ar-2" && a.reason.starts_with("cycle")));
+        assert!(!env.svc.previews.previews.contains_key("pv-ar-2"), "被拒的预览不得落账");
+
+        // 重开修订 1：锁摘要与原件一致；重开后需重新验证（重开会清戳）
+        let reopened = env.svc.handle_uds(carol, FactoryRequest::BlueprintReopen { blueprint_id: "bp-ar".into(), rev: 1 });
+        let FactoryResponse::Blueprint(reopened) = reopened else { panic!("{reopened:?}") };
+        assert_eq!(reopened.lock_digest(), lock_digest);
+        let validated = env.svc.handle_uds(carol, FactoryRequest::BlueprintValidate { blueprint_id: "bp-ar".into() });
+        let FactoryResponse::BlueprintValidation(report) = validated else { panic!("{validated:?}") };
+        assert!(report.ok, "{report:?}");
+
+        preview_seed(&env.svc, &log, 0);
+        let again = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-ar", "pv-ar-3"));
+        let FactoryResponse::Preview(again) = again else { panic!("{again:?}") };
+        assert!(again.healthy, "{again:?}");
+        assert_eq!(again.lock_digest, lock_digest);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.3 跨空间 / 角色 / 组织↔空间一致性：别的空间成员对蓝图预览与查询被拒；请求组织 /
+    /// 空间与蓝图不一致被拒；EndUser 无权推进；不存在的预览与空间按 ESRCH 拒。
+    #[test]
+    fn preview_is_denied_across_spaces_roles_and_mismatched_scopes() {
+        let mut env = governed_env("preview-scope");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let bob = scoped_caller(1002);
+        let frank = scoped_caller(1006);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-sc-core", "sc1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        let order = preview_blueprint(&mut env.svc, alice, "bp-sc", "app-sc", &["core"], &[]);
+        let log = preview_log(&order, "app-sc");
+        preview_seed(&env.svc, &log, 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-sc", "pv-sc"));
+        assert!(matches!(ran, FactoryResponse::Preview(_)), "{ran:?}");
+
+        // 另一组织成员：写被成员层拦（EPERM + allowed:false 审计）
+        let cross = env.svc.handle_uds(bob, preview_run_req("proj-a", "bp-sc", "pv-bob"));
+        assert!(matches!(&cross, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{cross:?}");
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.actor == "bob" && a.target == "blueprint:bp-sc"));
+        // 另一组织成员：查询按可见域过滤
+        let cross_list = env.svc.handle_uds(bob, FactoryRequest::PreviewList { blueprint_id: "bp-sc".into() });
+        assert!(matches!(&cross_list, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{cross_list:?}");
+        let cross_get = env.svc.handle_uds(bob, FactoryRequest::PreviewGet { preview_id: "pv-sc".into() });
+        assert!(matches!(&cross_get, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{cross_get:?}");
+        let cross_releases =
+            env.svc.handle_uds(bob, FactoryRequest::PreviewReleaseList { blueprint_id: "bp-sc".into() });
+        assert!(matches!(&cross_releases, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{cross_releases:?}");
+
+        // 组织↔空间不一致：请求里的空间不是蓝图所属空间
+        let mismatch = env.svc.handle_uds(alice, preview_run_req("proj-b", "bp-sc", "pv-mismatch"));
+        assert!(
+            matches!(&mismatch, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不一致")),
+            "{mismatch:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.target == "blueprint-preview:pv-mismatch"));
+
+        // 角色闸门：EndUser 不能推进预览
+        let role_denied = env.svc.handle_uds(frank, preview_run_req("proj-a", "bp-sc", "pv-frank"));
+        assert!(matches!(&role_denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM), "{role_denied:?}");
+
+        // 不存在的预览 / 蓝图 / 空间：ESRCH
+        let ghost_preview = env.svc.handle_uds(alice, FactoryRequest::PreviewGet { preview_id: "pv-ghost".into() });
+        assert!(matches!(&ghost_preview, FactoryResponse::Err { code, .. } if *code == abi::ESRCH), "{ghost_preview:?}");
+        let ghost_release = env.svc.handle_uds(root_caller(), preview_release_req("proj-a", "pv-ghost", "rel-ghost"));
+        assert!(matches!(&ghost_release, FactoryResponse::Err { code, .. } if *code == abi::ESRCH), "{ghost_release:?}");
+        let ghost_blueprint = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-ghost", "pv-x"));
+        assert!(matches!(&ghost_blueprint, FactoryResponse::Err { code, .. } if *code == abi::ESRCH), "{ghost_blueprint:?}");
+        let ghost_space = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PreviewNoticeList { organization: "alpha".into(), space_id: "no-such-space".into() },
+        );
+        assert!(matches!(&ghost_space, FactoryResponse::Err { code, .. } if *code == abi::ESRCH), "{ghost_space:?}");
+
+        // 预览 ID 已被占用：拒绝覆盖
+        let taken = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-sc", "pv-sc"));
+        assert!(
+            matches!(&taken, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("已存在")),
+            "{taken:?}"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.3 重启（WAL 重放）：预览记录、发布记录与撤回通知在重启后一致。
+    #[test]
+    fn previews_releases_and_notices_survive_a_restart() {
+        let mut env = governed_env("preview-restart");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-rs-core", "rs1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        let order = preview_blueprint(&mut env.svc, alice, "bp-rs", "app-rs", &["core"], &[]);
+        let log = preview_log(&order, "app-rs");
+        preview_seed(&env.svc, &log, 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-rs", "pv-rs"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        assert!(record.healthy, "{record:?}");
+        let released = env.svc.handle_uds(root, preview_release_req("proj-a", "pv-rs", "rel-rs"));
+        let FactoryResponse::PreviewReleases(releases) = released else { panic!("{released:?}") };
+        let release = releases[0].clone();
+        let revoked = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketVersionRevoke {
+                component_id: "core".into(),
+                version: "1.0.0".into(),
+                reason: "撤回演练".into(),
+            },
+        );
+        assert!(matches!(revoked, FactoryResponse::MarketVersion(_)), "{revoked:?}");
+        let notices = env.svc.previews.notices.clone();
+        assert_eq!(notices.len(), 1);
+
+        let mut recovered = restart_governed(&env);
+        assert_eq!(recovered.previews.previews.len(), 1);
+        assert_eq!(recovered.previews.previews.get("pv-rs"), Some(&record));
+        assert_eq!(recovered.previews.releases.len(), 1);
+        assert_eq!(recovered.previews.releases.get("rel-rs"), Some(&release));
+        assert_eq!(recovered.previews.notices, notices);
+        // 重启后查询面仍可用，通知按空间过滤
+        let listed = recovered.handle_uds(alice, FactoryRequest::PreviewList { blueprint_id: "bp-rs".into() });
+        let FactoryResponse::Previews(previews) = listed else { panic!("{listed:?}") };
+        assert_eq!(previews.len(), 1);
+        let seen = recovered.handle_uds(
+            alice,
+            FactoryRequest::PreviewNoticeList { organization: "alpha".into(), space_id: "proj-a".into() },
+        );
+        let FactoryResponse::PreviewNotices(seen) = seen else { panic!("{seen:?}") };
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].notice_id, notices.keys().next().unwrap().clone());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.3 测试用：root（uid 0 → Admin）调用方
+    fn root_caller() -> UdsCaller {
+        UdsCaller::root(None)
     }
 }
