@@ -163,6 +163,12 @@ impl AssemblyPlan {
     /// 受控（已验证）要求、跨空间有效授权；资产版本串在市场里没有对应版本记录时**拒绝并点名**
     /// （不得静默跳过）；纯遗留资产须有补录，跨空间须有覆盖补录摘要的未过期授权。
     ///
+    /// F-1：「已验证」只由 `MarketStore::resolve_component` 一处判定——版本分支看版本是否受控，
+    /// 遗留分支看资产记录是否已晋升。蓝图前置（至少一个构件 / 资产存在 / 不重复引用 / 是构件）
+    /// 仍走 `precheck_components` 这一份实现，但固定传 `require_verified = false`（资产记录的
+    /// `shared_verified` 全仓只有 `promote_legacy_asset` 置真，而 daemon 又拒绝为已有市场版本的
+    /// ID 做旧资产补录；再要求它就等于任何有市场版本的构件 ID 都无法正式组装）。
+    ///
     /// 判定只有一处实现：`MarketStore::resolve_component`（组装使用记录 `assembly_consumption`
     /// 也只调它）。
     pub fn build_deployment_in_market(
@@ -172,7 +178,9 @@ impl AssemblyPlan {
         require_verified: bool,
         now_ms: u64,
     ) -> Result<DeploymentManifest, AssemblyError> {
-        let manifest = self.build_deployment(catalog, require_verified)?;
+        // 蓝图自身校验（标识 / 资产存在 / 不重复 / 是构件）：`require_verified` 固定为 false，
+        // 「已验证」交由下面的 `resolve_component` 判定。
+        let manifest = self.build_deployment(catalog, false)?;
         for id in &self.component_asset_ids {
             market
                 .resolve_component(catalog, id, &self.space_id, require_verified, now_ms)

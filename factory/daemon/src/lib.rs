@@ -6816,9 +6816,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 // 宁可多记一次「已按有效授权锁定该版本+摘要」，也不漏记（撤回 / 过期后的受影响清单）。
                 let target = format!("deploy:{}", plan.app_id);
                 let at_ms = now_ms();
-                // 先校验蓝图本身（不碰磁盘）：非法或未晋升是 EINVAL，构件资产不存在是 ESRCH；
-                // 空间不存在沿用既有顺序（ESRCH）——市场闸门在空间存在之后判定。
-                if let Err(err) = plan.build_deployment(&self.assets, true) {
+                // 先校验蓝图本身（不碰磁盘）：非法标识 / 非构件 / 重复引用是 EINVAL，构件资产不存在是
+                // ESRCH；空间不存在沿用既有顺序（ESRCH）——市场闸门在空间存在之后判定。
+                // F-1：这里固定 `require_verified = false`——「已验证」由市场闸门
+                // （`MarketStore::resolve_component`）单点判定：版本分支看版本是否受控，遗留分支看
+                // 资产记录是否已晋升。资产记录的 `shared_verified` 全仓只有旧资产晋升路径置真，而
+                // daemon 又拒绝为已有市场版本的 ID 做旧资产补录，再在这里要求它就等于任何有市场
+                // 版本的构件 ID 都无法正式组装。
+                if let Err(err) = plan.build_deployment(&self.assets, false) {
                     return self.assembly_reject_with_audit(actor, role, target, err);
                 }
                 if self.spaces.get(&plan.space_id).is_none() {
@@ -38278,6 +38283,152 @@ role = "end_user"
         let assembled = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan });
         assert!(matches!(assembled, FactoryResponse::Assembled(_)), "{assembled:?}");
         assert_eq!(env.svc.market.all_usages().len(), 1, "组装式复用必须落使用记录");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.1 修复轮 4（F-1）：已有市场版本的构件 ID 可经 `AssemblyExecute` 组装——属主空间登记
+    /// 资产记录（`space_id = proj-a`）→ 登记版本 → 版本补录 → 构建链 + 四类报告 → 版本晋升受控
+    /// → 属主空间组装成功并落使用记录（摘要 = 版本摘要，`grant_id` 为空）；签发授权后另一空间
+    /// 组装成功并落带 `grant_id` 的使用记录；授权过期 → `grant-expired`；撤回版本 → `version-revoked`；
+    /// 版本仍为草稿 → `unverified-version`。资产记录的 `shared_verified` 全程为假（无生产写入方）。
+    #[test]
+    fn controlled_market_version_assembles_end_to_end_without_asset_promotion() {
+        use factory_core::lines::{AssemblyPlan, DeployTarget, LineKind};
+
+        let mut env = governed_env("market-f1");
+        add_second_alpha_project(&mut env);
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        let digest = "art-f1-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "f1");
+        let reports = market_reports("f1");
+
+        // 属主空间登记资产记录（入库一律未晋升；该 ID 尚无市场版本，先到先得）
+        let record = AssetRecord {
+            id: "comp-f1".into(),
+            kind: AssetKind::Component,
+            name: "构件 comp-f1".into(),
+            version: "1.0.0".into(),
+            rel_path: "components/comp-f1".into(),
+            source_line: "component".into(),
+            space_id: "proj-a".into(),
+            shared_verified: false,
+            tags: vec![],
+        };
+        let reg = env.svc.handle_uds(alice, FactoryRequest::AssetRegister(record));
+        let FactoryResponse::Asset(stored) = reg else { panic!("{reg:?}") };
+        assert_eq!(stored.space_id, "proj-a");
+        assert!(!stored.shared_verified, "注册不得自封已晋升");
+
+        // 登记版本（草稿）→ 组装被 unverified-version 拒，不落使用记录
+        let reg = env.svc.handle_uds(
+            alice,
+            market_register_req("alpha", "proj-a", "comp-f1", "1.0.0", ComponentCategory::Business, digest),
+        );
+        assert!(matches!(reg, FactoryResponse::MarketVersion(_)), "{reg:?}");
+        let comp_dir = env.dir.join("shared").join("components").join("comp-f1");
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        std::fs::write(comp_dir.join("hook.sh"), "#!/bin/sh\n").unwrap();
+        let plan_a = AssemblyPlan {
+            app_id: "app-f1".into(),
+            space_id: "proj-a".into(),
+            line: LineKind::Component,
+            component_asset_ids: vec!["comp-f1".into()],
+            target: DeployTarget::EdgeArm64,
+        };
+        let draft_blocked =
+            env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan: plan_a.clone() });
+        assert!(
+            matches!(&draft_blocked, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL
+                    && message.contains("unverified-version")
+                    && message.contains("comp-f1@1.0.0")),
+            "{draft_blocked:?}"
+        );
+        assert!(env.svc.market.all_usages().is_empty(), "被拒的组装不得落使用记录");
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.target == "deploy:app-f1"));
+
+        // 版本补录 → 报告闸门晋升受控（不改资产记录的 shared_verified）
+        let sup = env.svc.handle_uds(alice, market_supplement_req("comp-f1", "1.0.0", "bld-f1", &reports));
+        assert!(matches!(sup, FactoryResponse::MarketVersion(_)), "{sup:?}");
+        let promoted = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketVersionPromote { component_id: "comp-f1".into(), version: "1.0.0".into() },
+        );
+        assert!(matches!(promoted, FactoryResponse::MarketPromotion(_)), "{promoted:?}");
+        assert!(
+            !env.svc.assets.assets["comp-f1"].shared_verified,
+            "版本晋升不得改写资产记录的 shared_verified"
+        );
+
+        // 属主空间组装成功：落使用记录（摘要 = 版本摘要，grant_id 为空）
+        let assembled = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan: plan_a.clone() });
+        assert!(matches!(assembled, FactoryResponse::Assembled(_)), "{assembled:?}");
+        let usages: Vec<UsageRecord> = env.svc.market.all_usages().into_iter().cloned().collect();
+        assert_eq!(usages.len(), 1, "组装式复用必须落使用记录");
+        assert_eq!(usages[0].component_id, "comp-f1");
+        assert_eq!(usages[0].version, "1.0.0");
+        assert_eq!(usages[0].artifact_digest, digest);
+        assert_eq!(usages[0].consumer_space_id, "proj-a");
+        assert_eq!(usages[0].grant_id, None);
+
+        // proj-a 签发授权给 proj-a2 → proj-a2 组装成功并落带 grant_id 的使用记录
+        let until = now_ms() + 1_500;
+        let grant = env.svc.handle_uds(
+            alice,
+            market_grant_req("g-f1", "alpha", "proj-a", &["proj-a2"], Some(("comp-f1", "1.0.0")), None, until),
+        );
+        assert!(matches!(grant, FactoryResponse::MarketGrantStatus(_)), "{grant:?}");
+        let plan_a2 = AssemblyPlan {
+            app_id: "app-f1-b".into(),
+            space_id: "proj-a2".into(),
+            ..plan_a.clone()
+        };
+        let assembled_b =
+            env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan: plan_a2.clone() });
+        assert!(matches!(assembled_b, FactoryResponse::Assembled(_)), "{assembled_b:?}");
+        let usages: Vec<UsageRecord> = env.svc.market.all_usages().into_iter().cloned().collect();
+        assert_eq!(usages.len(), 2, "跨空间组装必须再落一条使用记录");
+        let cross = usages
+            .iter()
+            .find(|u| u.consumer_space_id == "proj-a2")
+            .expect("跨空间使用记录");
+        assert_eq!(cross.grant_id.as_deref(), Some("g-f1"));
+        assert_eq!(cross.artifact_digest, digest);
+
+        // 授权过期 → 新跨空间组装被 grant-expired 拒（点名授权 ID 与过期时刻）
+        std::thread::sleep(std::time::Duration::from_millis(1_700));
+        let expired = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan: plan_a2 });
+        assert!(
+            matches!(&expired, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL
+                    && message.contains("grant-expired")
+                    && message.contains("g-f1")
+                    && message.contains(&until.to_string())),
+            "{expired:?}"
+        );
+        assert_eq!(env.svc.market.all_usages().len(), 2, "被拒的组装不得新增使用记录");
+
+        // 撤回版本 → 新组装被 version-revoked 拒
+        let revoked = env.svc.handle_uds(
+            alice,
+            FactoryRequest::MarketVersionRevoke {
+                component_id: "comp-f1".into(),
+                version: "1.0.0".into(),
+                reason: "缺陷".into(),
+            },
+        );
+        assert!(matches!(revoked, FactoryResponse::MarketVersion(_)), "{revoked:?}");
+        let blocked = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan: plan_a });
+        assert!(
+            matches!(&blocked, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL
+                    && message.contains("version-revoked")
+                    && message.contains("comp-f1@1.0.0")),
+            "{blocked:?}"
+        );
+        assert_eq!(env.svc.market.all_usages().len(), 2, "被拒的组装不得新增使用记录");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

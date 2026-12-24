@@ -1358,9 +1358,12 @@ impl MarketStore {
     ///    `require_verified` 时须受控 / 跨空间须有适用授权（`grant_applies` 口径）。
     /// 2. 该 ID 在市场有版本记录但没有一条匹配资产版本串 → 拒绝，点名 ID、资产版本串与市场已登记
     ///    的版本串列表（不得静默跳过闸门）。
-    /// 3. 该 ID 在市场没有任何版本记录（纯遗留资产）→ 须有补录（缺则 `unsupplemented`），资产
-    ///    归属空间须与补录属主空间一致，`require_verified` 时仍须已验证，跨空间须有覆盖补录摘要
-    ///    的未过期授权（无授权 `market-grant`、过期 `grant-expired`）。
+    /// 3. 该 ID 在市场没有任何版本记录（纯遗留资产）→ `require_verified` 时须已验证（文案沿用
+    ///    05 既有那条），须有补录（缺则 `unsupplemented`），资产归属空间须与补录属主空间一致，
+    ///    跨空间须有覆盖补录摘要的未过期授权（无授权 `market-grant`、过期 `grant-expired`）。
+    ///
+    /// F-1：「已验证」只在这里判定（版本分支看版本状态，遗留分支看资产记录 `shared_verified`）；
+    /// 两条市场感知路径的蓝图前置不再要求资产记录已晋升。
     pub(crate) fn resolve_component(
         &self,
         assets: &AssetCatalog,
@@ -1451,6 +1454,14 @@ impl MarketStore {
             });
         }
 
+        // F-1：遗留分支的「已验证」判定——放在补录 / 影子 / 归属判定之前，与 05 既有路径
+        // （`precheck_components` 的 `require_verified`）的拒绝顺序与文案保持一致；判定本身不变
+        // （放行集合不变，只是未晋升资产的拒绝文案不被补录缺失等后续判定抢先）。
+        if require_verified && !asset.shared_verified {
+            return Err(format!(
+                "构件资产 {asset_id} 尚未通过总厂「组件集成及共享」验证，禁止用于正式组装发布"
+            ));
+        }
         let Some(supplement) = self.legacy_supplements.get(asset_id) else {
             return Err(format!(
                 "{AUDIT_LABEL_MARKET_UNSUPPLEMENTED}: 旧资产 {asset_id} 未补录，缺质量、许可证、来源——须先补质量、许可证和来源后才允许组装"
@@ -1467,11 +1478,6 @@ impl MarketStore {
             return Err(format!(
                 "旧资产 {asset_id} 归属空间 {} 与补录属主空间 {} 不一致",
                 asset.space_id, supplement.space_id
-            ));
-        }
-        if require_verified && !asset.shared_verified {
-            return Err(format!(
-                "构件资产 {asset_id} 尚未通过总厂「组件集成及共享」验证，禁止用于正式组装发布"
             ));
         }
         let mut grant_id = None;
@@ -1499,8 +1505,9 @@ impl MarketStore {
 
     /// M-6：组装式复用的使用记录（**纯校验、不写**）。逐构件调 `resolve_component`
     /// （`require_verified = true`），产出使用记录（可执行、蓝图 / 发布为空、授权为判定选中的那条）。
-    /// 蓝图前置（构件类别 / 已验证 / 重复引用 / 资产存在）与 `AssemblyPlan::build_deployment`
-    /// 共用同一实现（m-7），使本方法单独使用时也不漏判。
+    /// 蓝图前置（构件类别 / 资产存在 / 重复引用）与 `AssemblyPlan::build_deployment` 共用同一实现
+    /// （m-7），使本方法单独使用时也不漏判；F-1 起这份前置固定传 `require_verified = false`——
+    /// 「已验证」只由 `resolve_component` 判定（版本受控 / 遗留资产已晋升）。
     pub fn assembly_consumption(
         &self,
         assets: &AssetCatalog,
@@ -1513,7 +1520,7 @@ impl MarketStore {
         check_id("组装消费方空间", consumer_space_id, MAX_MARKET_SCOPE_BYTES)?;
         check_id("组装消费方项目", consumer_project_id, MAX_MARKET_SCOPE_BYTES)?;
         check_text("组装锁定人", by, MAX_MARKET_TEXT_BYTES)?;
-        crate::lines::AssemblyPlan::precheck_components(assets, component_asset_ids, true)
+        crate::lines::AssemblyPlan::precheck_components(assets, component_asset_ids, false)
             .map_err(|e| e.to_string())?;
         let mut usages = Vec::with_capacity(component_asset_ids.len());
         for id in component_asset_ids {
@@ -3870,11 +3877,21 @@ assets = ["integ-mqtt"]
         broken.artifact_digest = String::new();
         assert!(market.append_usages(vec![broken]).is_err());
 
-        // 闸门：跨空间无授权 / 资产未验证 / 已撤回 → 拒绝
+        // 闸门：跨空间无授权 / 草稿版本 / 已撤回 → 拒绝
         assert!(market.assembly_consumption(&catalog, "proj-c", "app-3", &ids, "bob", 9_200).is_err());
+        // F-1：版本分支的「已验证」由版本状态判定——受控版本不再要求资产记录已晋升（否则任何
+        // 有市场版本的构件 ID 都无法正式组装）；草稿版本仍被 unverified-version 拒。
         let mut unverified = catalog.clone();
         unverified.assets.get_mut("comp-a").unwrap().shared_verified = false;
-        assert!(market.assembly_consumption(&unverified, SPACE, "app-4", &ids, "alice", 9_200).is_err());
+        assert!(market
+            .assembly_consumption(&unverified, SPACE, "app-4", &ids, "alice", 9_200)
+            .is_ok());
+        let mut draft = market.clone();
+        draft.versions.get_mut(&version_key("comp-a", "1.0.0")).unwrap().status = VersionStatus::Draft;
+        let err = draft
+            .assembly_consumption(&unverified, SPACE, "app-4", &ids, "alice", 9_200)
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_MARKET_UNVERIFIED), "{err}");
         market.revoke_version("comp-a", "1.0.0", "缺陷", "alice", 9_300).unwrap();
         assert!(market.assembly_consumption(&catalog, SPACE, "app-5", &ids, "alice", 9_400).is_err());
     }
@@ -4246,12 +4263,17 @@ assets = ["integ-mqtt"]
     }
 
     /// m-7：蓝图前置检查只有一份实现——`assembly_consumption` 与 `build_deployment` 对同一批
-    /// 前置失败给出同样的拒绝（资产不存在 / 非构件 / 重复引用 / 未验证，含判定顺序）。
+    /// 前置失败给出同样的拒绝（资产不存在 / 非构件 / 重复引用，含判定顺序）。
+    /// F-1：市场感知路径的蓝图前置不再要求资产记录已晋升（`require_verified = false`），
+    /// 「未验证」改由 `resolve_component` 遗留分支判定——两条路径对未晋升遗留资产的拒绝文案仍逐字相同。
     #[test]
     fn assembly_consumption_shares_the_blueprint_precheck_with_build_deployment() {
         let market = MarketStore::default();
         let mut catalog = AssetCatalog::default();
         catalog.register(legacy_asset("comp-a", "1.0.0")).unwrap();
+        // F-1 夹具：让循环里的前置失败只来自前置本身（未晋升资产在 `build_deployment(true)` 下
+        // 会被「未验证」抢先，判定顺序与市场路径不再可比）
+        catalog.promote("comp-a").unwrap();
         let mut dataset = legacy_asset("ds-1", "1.0.0");
         dataset.kind = AssetKind::Dataset;
         catalog.register(dataset).unwrap();
@@ -4261,7 +4283,6 @@ assets = ["integ-mqtt"]
             vec!["nope", "nope"],
             vec!["ds-1"],
             vec!["comp-a", "comp-a"],
-            vec!["comp-a"],
         ] {
             let owned: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
             let from_plan = assembly_plan(SPACE, &ids)
@@ -4273,6 +4294,19 @@ assets = ["integ-mqtt"]
                 .unwrap_err();
             assert_eq!(from_market, from_plan, "{ids:?}");
         }
+
+        // 未晋升的遗留资产：市场路径由 `resolve_component` 遗留分支拒，文案与 05 既有路径逐字相同
+        let mut unverified = catalog.clone();
+        unverified.assets.get_mut("comp-a").unwrap().shared_verified = false;
+        let from_plan = assembly_plan(SPACE, &["comp-a"])
+            .build_deployment(&unverified, true)
+            .unwrap_err()
+            .to_string();
+        let from_market = market
+            .assembly_consumption(&unverified, SPACE, "app-1", &["comp-a".to_string()], "alice", 9_000)
+            .unwrap_err();
+        assert_eq!(from_market, from_plan);
+        assert!(from_market.contains("尚未通过总厂「组件集成及共享」验证"), "{from_market}");
     }
 
     /// I-2：资产记录登记（`AssetRegister` 这第三条写路径）也受「构件 ID 属主唯一」约束——
@@ -4380,5 +4414,98 @@ assets = ["integ-mqtt"]
             .check_asset_registration(&catalog, &legacy_asset("comp-victim", "1.0.0"))
             .is_ok());
         assert_eq!(catalog.assets.len(), 1, "校验不得写目录");
+    }
+
+    /// F-1（修复轮 4）：市场感知路径的「已验证」由 `resolve_component` 单点判定——受控市场版本
+    /// 满足正式产线的验证要求（资产记录的 `shared_verified` 全仓只有 `promote_legacy_asset`
+    /// 置真，而 daemon 又拒绝为已有市场版本的 ID 做旧资产补录）；草稿版本仍被 `unverified-version`
+    /// 拒、已撤回仍被 `version-revoked` 拒、遗留资产未晋升仍被既有文案拒；`require_verified = false`
+    /// 的预览行为不变（只产清单、不落使用记录）。
+    #[test]
+    fn controlled_market_version_satisfies_assembly_verification() {
+        let fx = fixture();
+        let mut market = MarketStore::default();
+        let mut catalog = AssetCatalog::default();
+        // 属主空间登记的资产记录（入库一律未晋升）
+        let mut asset = legacy_asset("comp-f1", "1.0.0");
+        asset.space_id = SPACE.into();
+        catalog.register(asset).unwrap();
+        market
+            .register_version(&catalog, version("comp-f1", "1.0.0", ComponentCategory::Business, D))
+            .unwrap();
+        market
+            .supplement_version(&fx.builds, "comp-f1", "1.0.0", license(), source(), quality_of("bld-1"), "alice", 6_000)
+            .unwrap();
+        let ids = vec!["comp-f1".to_string()];
+
+        // 草稿版本：正式产线被 unverified-version 拒（两条市场感知路径同口径）
+        let err = assembly_plan(SPACE, &["comp-f1"])
+            .build_deployment_in_market(&catalog, &market, true, 8_000)
+            .unwrap_err();
+        assert!(err.to_string().starts_with(AUDIT_LABEL_MARKET_UNVERIFIED), "{err}");
+        assert!(err.to_string().contains("comp-f1@1.0.0"), "{err}");
+        let err = market
+            .assembly_consumption(&catalog, SPACE, "app-1", &ids, "alice", 8_000)
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_MARKET_UNVERIFIED), "{err}");
+
+        // 预览（require_verified = false）：行为不变——只产清单、不落使用记录
+        assert!(assembly_plan(SPACE, &["comp-f1"])
+            .build_deployment_in_market(&catalog, &market, false, 8_000)
+            .is_ok());
+        assert!(market.usages.is_empty(), "预览不得落使用记录");
+
+        // 晋升为受控：正式产线放行（资产记录仍非 shared_verified），使用记录摘要 = 版本摘要、无授权
+        market
+            .promote_version(&fx.builds, &fx.designs, &fx.reqs, "comp-f1", "1.0.0", "alice", 6_500)
+            .unwrap();
+        assert!(!catalog.assets["comp-f1"].shared_verified, "F-1 不得改 shared_verified 的写入点");
+        let manifest = assembly_plan(SPACE, &["comp-f1"])
+            .build_deployment_in_market(&catalog, &market, true, 9_000)
+            .unwrap();
+        assert_eq!(manifest.resolved_assets.len(), 1);
+        let usages = market
+            .assembly_consumption(&catalog, SPACE, "app-1", &ids, "alice", 9_000)
+            .unwrap();
+        assert_eq!(usages.len(), 1);
+        assert_eq!(usages[0].component_id, "comp-f1");
+        assert_eq!(usages[0].version, "1.0.0");
+        assert_eq!(usages[0].artifact_digest, D);
+        assert_eq!(usages[0].grant_id, None);
+        assert!(market.usages.is_empty(), "assembly_consumption 是纯校验，不得写");
+
+        // 已撤回版本：阻止新组装
+        market.revoke_version("comp-f1", "1.0.0", "缺陷", "alice", 9_500).unwrap();
+        let err = assembly_plan(SPACE, &["comp-f1"])
+            .build_deployment_in_market(&catalog, &market, true, 9_600)
+            .unwrap_err();
+        assert!(err.to_string().starts_with(AUDIT_LABEL_MARKET_REVOKED), "{err}");
+        assert!(market
+            .assembly_consumption(&catalog, SPACE, "app-2", &ids, "alice", 9_600)
+            .is_err());
+
+        // 遗留资产未晋升：仍被既有文案拒（resolve_component 遗留分支，AssemblyError::Invalid）
+        let mut catalog2 = AssetCatalog::default();
+        catalog2.register(legacy_asset("legacy-f1", "1.0.0")).unwrap();
+        market
+            .supplement_legacy(&fx.builds, &catalog2, legacy_supplement("legacy-f1", D, "bld-1"))
+            .unwrap();
+        let err = assembly_plan(SPACE, &["legacy-f1"])
+            .build_deployment_in_market(&catalog2, &market, true, 9_000)
+            .unwrap_err();
+        assert!(matches!(err, crate::lines::AssemblyError::Invalid(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("构件资产 legacy-f1 尚未通过总厂「组件集成及共享」验证，禁止用于正式组装发布"),
+            "{err}"
+        );
+        let err = market
+            .assembly_consumption(&catalog2, SPACE, "app-3", &["legacy-f1".to_string()], "alice", 9_000)
+            .unwrap_err();
+        assert!(err.contains("尚未通过总厂「组件集成及共享」验证"), "{err}");
+        // 预览口径不变：遗留资产未晋升时预览仍放行（补录已在）
+        assert!(assembly_plan(SPACE, &["legacy-f1"])
+            .build_deployment_in_market(&catalog2, &market, false, 9_000)
+            .is_ok());
     }
 }
