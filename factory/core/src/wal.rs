@@ -1608,7 +1608,7 @@ impl FactoryStateSnapshot {
                 )?;
             }
             FactoryWalOp::ReleaseRegister(record) => {
-                self.releases.register_release(&self.promotions, record.clone())?;
+                self.releases.register_release(&self.promotions, &self.builds, &self.designs, record.clone())?;
             }
             FactoryWalOp::PipelineFailureRegister(record) => {
                 self.releases.register_failure(&self.builds, record.clone())?;

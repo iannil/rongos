@@ -103,7 +103,7 @@ use factory_core::promotion::{
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
 use factory_core::release::{
     check_report_resubmission, promote_with_report_gate, report_gate, requirement_coverage,
-    requirement_coverage_for_items, GatedPromotionRecord, PipelineFailure, PipelineFailureKind,
+    requirement_coverage_for_items, GatedPromotion, GatedPromotionRecord, PipelineFailure, PipelineFailureKind,
     ReleaseRecord, ReleaseStore, ReleaseTrace, RequirementCoverageReport, ReportGateReport,
     TicketHandoff, AUDIT_LABEL_PIPELINE_FAILURE, AUDIT_LABEL_PIPELINE_HANDOFF,
     AUDIT_LABEL_RELEASE_COVERAGE, AUDIT_LABEL_RELEASE_GATE, AUDIT_LABEL_RELEASE_PROMOTION,
@@ -13745,11 +13745,46 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         FactoryResponse::StageEntry(entry)
     }
 
-    /// 09.3 逐级晋升（1.14 + 09.3）：制品必须在当前阶段、同一摘要逐级晋升（越级/回退/
-    /// 重复显式拒绝），五项重核 + 测评结论维度在**决策时刻**重算（不缓存），产品库发布
-    /// 前须有达标评价（1.06：只看测试结果记录推导，不看进程退出码）。任一失效 → 拒绝并
+    /// 08.3 报告闸门晋升（09.3 两个晋升入口共用同一前置闸门）：同一份 `PromotionRequest`
+    /// → 同一 WAL op（`PromotionReportGatedCreate`，重放同源）→ 同一 `promote_with_report_gate`
+    /// （09.3 既有拒绝先行原样保留 + 报告前置闸门 + 送产品库独立 QA 签署闸门）。校验失败只拒
+    /// 本次请求并落否认审计（归档标签原样保留），落盘失败停机。
+    fn promotion_gated_commit(
+        &mut self,
+        request: PromotionRequest,
+        fallback_label: &'static str,
+        marker: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> Result<GatedPromotion, FactoryResponse> {
+        let target = format!("promotion:{}", request.promotion_id);
+        let op = FactoryWalOp::PromotionReportGatedCreate(request.clone());
+        self.release_commit(&op, Action::AssetPromote, target, fallback_label, marker, actor, role)?;
+        match promote_with_report_gate(
+            &mut self.promotions,
+            &mut self.releases,
+            &self.builds,
+            &self.designs,
+            &self.requirements,
+            &self.standards,
+            &self.provenance,
+            &request,
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(msg) => Err(FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("晋升落盘后内存写入失败（内部不一致）: {msg}"),
+            }),
+        }
+    }
+
+    /// 09.3 逐级晋升（1.14 + 09.3 + 08.3 报告闸门）：制品必须在当前阶段、同一摘要逐级晋升
+    /// （越级/回退/重复显式拒绝），五项重核 + 测评结论维度在**决策时刻**重算（不缓存），产品库
+    /// 发布前须有达标评价（1.06：只看测试结果记录推导，不看进程退出码）。任一失效 → 拒绝并
     /// 列明失效项，审计 `expired`/`unassessed`/`promotion-rejected`/`test-gate-blocked`。
-    /// 晋升记录追加保留（旧版可追溯）。WAL-first（判定输入随 op 落盘，重放同源）。
+    /// **08.3**：本入口与 `PromotionReportGatedCreate` 走同一报告前置闸门（缺报告 / 摘要错配 /
+    /// 旧报告重投 / 覆盖缺口即拒，送产品库另须独立 QA 签署）；09.3 既有拒绝语义先行、原样保留，
+    /// 闸门不掩盖。晋升记录追加保留（旧版可追溯）。WAL-first（判定输入随 op 落盘，重放同源）。
     #[allow(clippy::too_many_arguments)]
     fn promotion_create(
         &mut self,
@@ -13802,33 +13837,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             qa: self.promotion_qa(space_id),
             at_ms: now_ms(),
         };
-        let op = FactoryWalOp::PromotionCreate(request.clone());
-        let mut snap = self.snapshot();
-        if let Err(msg) = snap.apply(&op) {
-            let audit_reason = if msg.starts_with(AUDIT_LABEL_QUALITY_EXPIRED)
-                || msg.starts_with(AUDIT_LABEL_UNASSESSED)
-                || msg.starts_with(AUDIT_LABEL_RECHECK_FAILED)
-                || msg.starts_with(AUDIT_LABEL_PROMOTION_REJECTED)
-                || msg.starts_with(AUDIT_LABEL_TEST_GATE_BLOCKED)
-            {
-                msg
-            } else {
-                format!("{AUDIT_LABEL_PROMOTION_REJECTED}: 晋升 {promotion_id} 被拒: {msg}")
+        let outcome =
+            match self.promotion_gated_commit(request, AUDIT_LABEL_PROMOTION_REJECTED, "逐级晋升", actor, role) {
+                Ok(outcome) => outcome,
+                Err(resp) => return resp,
             };
-            return self.reject_with_audit(actor, role, Action::AssetPromote, target, audit_reason);
-        }
-        if let Err(msg) = self.wal_append(snap, &op) {
-            return FactoryResponse::Err { code: abi::EIO, message: msg };
-        }
-        let (record, report) = match self.promotions.promote(&request, &self.standards, &self.provenance) {
-            Ok(outcome) => outcome,
-            Err(msg) => {
-                return FactoryResponse::Err {
-                    code: abi::EINVAL,
-                    message: format!("晋升落盘后内存写入失败（内部不一致）: {msg}"),
-                }
-            }
-        };
         if let Err(e) = self.record_audit(GovernanceAudit {
             actor: actor.into(),
             actor_role: Some(role),
@@ -13836,16 +13849,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             target,
             allowed: true,
             reason: format!(
-                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 逐级晋升（1.14）：{actor} 将制品 {artifact_digest} 从 {} 库晋升到 {} 库（组织 {organization}，空间 {space_id} → {}，晋升 ID {promotion_id}，签署人 {actor}）；晋升时刻重核五项 + 测评结论：{}",
-                record.from_stage.as_label(),
-                record.to_stage.as_label(),
-                record.target_space_id,
-                report.summary()
+                "{AUDIT_LABEL_QUALITY_EVIDENCE}: 逐级晋升（1.14）：{actor} 将制品 {artifact_digest} 从 {} 库晋升到 {} 库（组织 {organization}，空间 {space_id} → {}，晋升 ID {promotion_id}，签署人 {actor}）；报告闸门（构建 {}，闸门标签 {}，四类通过报告 + 需求覆盖无缺口）与晋升时刻重核五项 + 测评结论：{}",
+                outcome.record.from_stage.as_label(),
+                outcome.record.to_stage.as_label(),
+                outcome.record.target_space_id,
+                outcome.gate.build_id,
+                outcome.gate.label,
+                outcome.report.summary()
             ),
         }) {
             return FactoryResponse::Err { code: abi::EIO, message: e };
         }
-        FactoryResponse::Promotion { record, report }
+        FactoryResponse::Promotion { record: outcome.record, report: outcome.report }
     }
 
     /// 09.3 审批时刻重核（I-1）：05 工单门禁 / 07 模板审批节点若已绑定制品摘要
@@ -14361,35 +14376,15 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             qa: self.promotion_qa(space_id),
             at_ms: now_ms(),
         };
-        let op = FactoryWalOp::PromotionReportGatedCreate(request.clone());
-        if let Err(resp) = self.release_commit(
-            &op,
-            Action::AssetPromote,
-            target.clone(),
+        let outcome = match self.promotion_gated_commit(
+            request,
             AUDIT_LABEL_RELEASE_PROMOTION,
             "报告闸门晋升",
             actor,
             role,
         ) {
-            return resp;
-        }
-        let outcome = match promote_with_report_gate(
-            &mut self.promotions,
-            &mut self.releases,
-            &self.builds,
-            &self.designs,
-            &self.requirements,
-            &self.standards,
-            &self.provenance,
-            &request,
-        ) {
             Ok(outcome) => outcome,
-            Err(msg) => {
-                return FactoryResponse::Err {
-                    code: abi::EINVAL,
-                    message: format!("晋升落盘后内存写入失败（内部不一致）: {msg}"),
-                }
-            }
+            Err(resp) => return resp,
         };
         if let Err(e) = self.record_audit(GovernanceAudit {
             actor: actor.into(),
@@ -14450,7 +14445,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         {
             return resp;
         }
-        if let Err(msg) = self.releases.register_release(&self.promotions, record.clone()) {
+        if let Err(msg) = self.releases.register_release(&self.promotions, &self.builds, &self.designs, record.clone()) {
             return FactoryResponse::Err {
                 code: abi::EINVAL,
                 message: format!("发布登记落盘后内存写入失败（内部不一致）: {msg}"),
@@ -27174,6 +27169,9 @@ role = "end_user"
             Some(LibraryStage::Dev)
         );
 
+        // 08.3 报告闸门前置：补齐当前有效通过构建（四类通过报告 + 需求覆盖无缺口）
+        promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "proj-a", digest, "qa1");
+
         // dev → controlled：逐级晋升成功，晋升时刻重核五项 + 测评结论全通过
         let first = env.svc.handle_uds(alice, promotion("p-1", digest, LibraryStage::Controlled));
         let report1 = match &first {
@@ -27190,6 +27188,9 @@ role = "end_user"
         };
         assert_eq!(report1.outcome, RecheckOutcome::Passed, "{}", report1.summary());
         assert!(report1.entries.iter().all(|e| e.status == RecheckStatus::Passed), "{}", report1.summary());
+
+        // 08.3：送产品库另须同对象类型的独立 QA 签署（alice 为在岗 QA 且非作者 erin）
+        release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-q1", digest);
 
         // controlled → product：产品库发布前须有达标评价（ev-1 达标）
         let second = env.svc.handle_uds(alice, promotion("p-2", digest, LibraryStage::Product));
@@ -27407,6 +27408,9 @@ role = "end_user"
                 if *code == abi::EINVAL && message.starts_with("expired")),
             "{expired_approval:?}"
         );
+        // 08.3 报告闸门前置：补齐当前有效通过构建（四类通过报告 + 需求覆盖无缺口）
+        promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "proj-a", digest, "rc");
+
         // 有效期内的跨域授权 → dev → controlled 晋升通过
         let approval = env.svc.handle_uds(
             alice,
@@ -27481,6 +27485,9 @@ role = "end_user"
         assert_eq!(gate_good.process_exit_code, Some(1));
         assert!(gate_good.evaluation.met);
         assert_eq!(gate_good.evaluation.evidence_ref.as_str(), "tr-good");
+
+        // 08.3：送产品库另须同对象类型的独立 QA 签署
+        release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-rc", digest);
 
         // 最新评价达标 → 产品库晋升成功；评价记录追加保留（未达标与达标都在）
         let prod = env.svc.handle_uds(alice, promotion("p-prod", digest, LibraryStage::Product));
@@ -28294,7 +28301,9 @@ role = "end_user"
             mixed_recheck_audit.reason
         );
 
-        // ③ 补齐分级与测评结论，由独立 QA carol 晋升 → 显示面按已记录签署人 carol 判定
+        // ③ 补齐分级、测评结论与 08.3 报告闸门前置的当前有效通过构建，由独立 QA carol
+        // 晋升 → 显示面按已记录签署人 carol 判定
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest2, "dsp");
         quality_mark(&mut env.svc, alice, digest2, ClassificationLevel::Internal);
         quality_assessment(&mut env.svc, alice, "as-d2", digest2, AssessmentConclusion::Passed, future);
         let promoted = env.svc.handle_uds(carol, promotion("p-d2", digest2, LibraryStage::Controlled));
@@ -28353,6 +28362,8 @@ role = "end_user"
         quality_test_result(&mut env.svc, alice, "tr-1-pass", digest, 0, &[("t-1", true), ("t-2", true)]);
         let gate = quality_gate(&mut env.svc, alice, "ev-1-pass", digest);
         assert!(gate.met, "首次测试全过 → 评价达标：{gate:?}");
+        // 08.3 报告闸门前置：补齐当前有效通过构建（四类通过报告 + 需求覆盖无缺口）
+        promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "proj-a", digest, "st1");
         let first = env.svc.handle_uds(alice, promotion("p-c", digest, LibraryStage::Controlled));
         assert!(matches!(&first, FactoryResponse::Promotion { .. }), "{first:?}");
 
@@ -28394,6 +28405,8 @@ role = "end_user"
         quality_test_result(&mut env.svc, alice, "tr-3-pass", digest, 0, &[("t-1", true), ("t-2", true)]);
         let gate_pass = quality_gate(&mut env.svc, alice, "ev-3-pass", digest);
         assert!(gate_pass.met, "{gate_pass:?}");
+        // 08.3：送产品库另须同对象类型的独立 QA 签署
+        release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-st1", digest);
         let released = env.svc.handle_uds(alice, promotion("p-p3", digest, LibraryStage::Product));
         assert!(
             matches!(&released, FactoryResponse::Promotion { record, report }
@@ -28409,6 +28422,8 @@ role = "end_user"
         quality_test_result(&mut env.svc, alice, "tr-a1-pass", digest2, 0, &[("t-1", true)]);
         let gate_a1 = quality_gate(&mut env.svc, alice, "ev-a1-pass", digest2);
         assert!(gate_a1.met, "{gate_a1:?}");
+        // 08.3 报告闸门前置：第二个制品同样须有当前有效通过构建
+        promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "proj-a", digest2, "st2");
         let a_ctrl = env.svc.handle_uds(alice, promotion("p-a-c", digest2, LibraryStage::Controlled));
         assert!(matches!(&a_ctrl, FactoryResponse::Promotion { .. }), "{a_ctrl:?}");
         quality_test_result(&mut env.svc, alice, "tr-a2-pass", digest2, 0, &[("t-1", true)]);
@@ -28525,6 +28540,9 @@ role = "end_user"
         );
         assert!(env.svc.promotions.promotions.is_empty(), "自签拒绝不得落晋升台账");
 
+        // 08.3 报告闸门前置：补齐当前有效通过构建（四类通过报告 + 需求覆盖无缺口）
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "auth");
+
         // 独立 QA alice（在岗 QA，非作者）晋升 → 通过；记录的 author 仍是 carol（入库登记的作者）
         let ok = env.svc.handle_uds(alice, promotion("p-ok", digest, LibraryStage::Controlled));
         match &ok {
@@ -28602,11 +28620,15 @@ role = "end_user"
         quality_test_result_in(&mut env.svc, alice, "rel-a", "tr-rl1", demote, 0, &[("t-1", true)]);
         let gate_rl = quality_gate_in(&mut env.svc, alice, "rel-a", "ev-rl1", demote);
         assert!(gate_rl.met, "{gate_rl:?}");
+        // 08.3 报告闸门前置：rel-a 内为 demote 补当前有效通过构建
+        promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "rel-a", demote, "rl");
         let rl_c = env.svc.handle_uds(alice, promotion_in("p-rl-c", "rel-a", None, demote, LibraryStage::Controlled));
         assert!(
             matches!(&rl_c, FactoryResponse::Promotion { record, .. } if record.to_stage == LibraryStage::Controlled),
             "{rl_c:?}"
         );
+        // 08.3：送产品库另须 rel-a 内同对象类型的独立 QA 签署
+        release_qa_approve_in(&mut env.svc, alice, "rel-a", "ap-rl", demote);
         let rl_p = env.svc.handle_uds(alice, promotion_in("p-rl-p", "rel-a", None, demote, LibraryStage::Product));
         assert!(
             matches!(&rl_p, FactoryResponse::Promotion { record, .. } if record.to_stage == LibraryStage::Product),
@@ -28655,6 +28677,8 @@ role = "end_user"
         quality_test_result(&mut env.svc, alice, "tr-sk1", skip, 0, &[("t-1", true)]);
         let gate_sk = quality_gate(&mut env.svc, alice, "ev-sk1", skip);
         assert!(gate_sk.met, "{gate_sk:?}");
+        // 08.3 报告闸门前置：为 skip 补当前有效通过构建
+        promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "proj-a", skip, "sk");
         let sk_c = env.svc.handle_uds(alice, promotion("p-sk-c", skip, LibraryStage::Controlled));
         assert!(matches!(&sk_c, FactoryResponse::Promotion { .. }), "{sk_c:?}");
         let cd_y = env.svc.handle_uds(
@@ -28709,6 +28733,8 @@ role = "end_user"
             },
         );
         assert!(matches!(cd_z, FactoryResponse::CrossDomainApproval(_)), "{cd_z:?}");
+        // 08.3 报告闸门前置：为 stepwise 补当前有效通过构建（源库 proj-a）
+        promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "proj-a", stepwise, "sw");
         let stepped = env.svc.handle_uds(
             alice,
             promotion_in("p-step-c", "proj-a", Some("rel-a"), stepwise, LibraryStage::Controlled),
@@ -32459,6 +32485,195 @@ role = "end_user"
         }
     }
 
+    /// 08.3 晋升报告闸门前置链（09.3 既有端到端测试的夹具补齐，只补前置数据、不改断言）：
+    /// 在 `space` 内为制品摘要 `digest` 登记一条当前有效通过构建 `bld-{tag}`——需求条目
+    /// `set-{tag}-0001` → 候选/受控接口 `ifc-{tag}@v1` → 上下文/变更/差异/确认/项目/用例
+    /// → 隔离构建 → 四类通过运行 → `BuildPass`（`covered`）。`author`/`reviewer` 须为
+    /// `space` 的在岗成员且不同主体（人审确认不得自审）。
+    fn promotion_gate_build_in(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        author: UdsCaller,
+        reviewer: UdsCaller,
+        space: &str,
+        digest: &str,
+        tag: &str,
+    ) {
+        let item = format!("set-{tag}-0001");
+        let cand = format!("cand-{tag}");
+        let ifc = format!("ifc-{tag}");
+        let elem = format!("elem-{tag}");
+        let ctx = format!("ctx-{tag}");
+        let chg = format!("chg-{tag}");
+        let diff = format!("diff-{tag}");
+        let cfm = format!("cfm-{tag}");
+        let proj = format!("proj-{tag}");
+        let case = format!("case-{tag}");
+        let build = format!("bld-{tag}");
+
+        let r = svc.handle_uds(author, req_import(&format!("set-{tag}"), 1, "alpha", space));
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        let r = svc.handle_uds(author, design_candidate_req("alpha", space, &cand, &item));
+        assert!(matches!(r, FactoryResponse::DesignCandidate(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::DesignElementRegister {
+                organization: "alpha".into(),
+                space_id: space.into(),
+                element_id: elem.clone(),
+                view: ViewKind::Application,
+                element_type: "ApplicationComponent".into(),
+                anchor: format!("arch#{tag}"),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignElement(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: space.into(),
+                candidate_id: cand.clone(),
+                interface_id: ifc.clone(),
+                version: "v1".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "grpc".into(),
+                endpoint_element_id: elem,
+                contract_digest: format!("dg-{ifc}-v1"),
+                requires_external_receipt: false,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignInterface(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::DesignInterfaceControl {
+                organization: "alpha".into(),
+                candidate_id: cand.clone(),
+                interface_id: ifc.clone(),
+                version: "v1".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignInterfaceControl(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildContextRegister {
+                organization: "alpha".into(),
+                space_id: space.into(),
+                context_id: ctx.clone(),
+                work: WorkRef::RequirementItem { item_id: item.clone() },
+                source_commit: "c0".into(),
+                commit_digest: format!("dg-c0-{tag}"),
+                source: ContextSource::Ide,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildContext(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildChangeRegister {
+                organization: "alpha".into(),
+                space_id: space.into(),
+                change_id: chg.clone(),
+                context_id: ctx,
+                context_version: 1,
+                requirement_items: vec![item.clone()],
+                candidate_id: Some(cand.clone()),
+                baseline_commit: "b0".into(),
+                proposed_commit: "p0".into(),
+                commit_digest: format!("dg-p0-{tag}"),
+                patch_digest: format!("dg-patch-{tag}"),
+                patch: "diff --git a/x b/x".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildChange(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildDiffRegister {
+                organization: "alpha".into(),
+                diff_id: diff.clone(),
+                change_id: chg.clone(),
+                context_version: 1,
+                files: vec!["src/a.rs".into()],
+                summary: format!("首版差异 {tag}"),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildDiff(_)), "{r:?}");
+        let r = svc.handle_uds(
+            reviewer,
+            FactoryRequest::BuildConfirmationSubmit {
+                organization: "alpha".into(),
+                confirmation_id: cfm.clone(),
+                change_id: chg.clone(),
+                diff_id: diff.clone(),
+                context_version: 1,
+                accept: true,
+                reason: "人审通过".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildConfirmation(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildProjectRegister {
+                organization: "alpha".into(),
+                space_id: space.into(),
+                project_id: proj.clone(),
+                owner: "alice".into(),
+                name: format!("应用 {tag}"),
+                binding: format!("repo#{tag}"),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildProject(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildCaseRegister {
+                organization: "alpha".into(),
+                space_id: space.into(),
+                case_id: case.clone(),
+                project_id: Some(proj.clone()),
+                candidate_id: Some(cand.clone()),
+                requirement_item_id: item,
+                acceptance: Some("支持离线推理".into()),
+                expected: "冷启成功".into(),
+                steps: "启动后离线推理".into(),
+                interfaces: vec![ifref(&cand, &ifc, "v1")],
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildCase(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildIsolatedCreate {
+                organization: "alpha".into(),
+                build_id: build.clone(),
+                project_id: proj,
+                change_id: chg,
+                diff_id: diff,
+                confirmation_id: cfm,
+                context_version: 1,
+                isolation_id: format!("iso-{tag}"),
+                isolation_digest: format!("dg-iso-{tag}"),
+                commit_id: "p0".into(),
+                artifact_digest: digest.into(),
+                interfaces: vec![ifref(&cand, &ifc, "v1")],
+            },
+        );
+        assert!(matches!(r, FactoryResponse::BuildIsolated(_)), "{r:?}");
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: build.clone() },
+        );
+        assert!(matches!(r, FactoryResponse::BuildIsolated(_)), "{r:?}");
+        build_four_runs(
+            svc,
+            author,
+            &build,
+            tag,
+            vec![CaseResult { case_id: case, passed: true, reason: String::new() }],
+        );
+        let r = svc.handle_uds(
+            author,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: build },
+        );
+        let FactoryResponse::BuildGate(gate) = r else { panic!("{r:?}") };
+        assert_eq!(gate.label, AUDIT_LABEL_BUILD_COVERED);
+    }
+
     /// I-1（daemon）：合入须绑定变更现行版本、现行差异与有效接受确认的现行通过构建；
     /// I-2（daemon）：08.1 接口失效后该构建不得合入、不得预览、不得出覆盖率。
     #[test]
@@ -32806,20 +33021,52 @@ role = "end_user"
         assert_eq!(gate.label, AUDIT_LABEL_BUILD_COVERED);
     }
 
-    /// 08.3 09.3 基线：受控标准 + 条款签署 + 入库（作者 erin）+ 分级 + 测评结论
-    fn release_quality_setup(
+    /// 08.3 送产品库前的独立 QA 签署（09.3 `QualityApprove`；同对象类型 "software"，
+    /// 签署人须为在岗 QA 且非制品作者）。09.3 既有端到端测试的夹具补齐。
+    fn release_qa_approve_in(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        approver: UdsCaller,
+        space: &str,
+        approval_id: &str,
+        digest: &str,
+    ) {
+        let r = svc.handle_uds(
+            approver,
+            FactoryRequest::QualityApprove {
+                approval_id: approval_id.into(),
+                organization: "alpha".into(),
+                space_id: space.into(),
+                target_space_id: None,
+                artifact_digest: digest.into(),
+                object_type: "software".into(),
+                subject: "送产品库前独立 QA 签署".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::Approval { .. }), "{r:?}");
+    }
+
+    /// 08.3 09.3 制度侧基线：受控标准 `gjb-rel`/2024 + 条款 `c-rel`
+    fn release_quality_standard(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        registrar: UdsCaller,
+    ) {
+        quality_control_standard(svc, registrar, "gjb-rel", "2024");
+        quality_clause(svc, registrar, "c-rel", "gjb-rel", "2024");
+    }
+
+    /// 08.3 09.3 摘要侧基线：条款签署 + 入库（作者 `author`）+ 分级 + 测评通过结论
+    fn release_quality_digest(
         svc: &mut FactoryService<MockRuntimeClient, MockExec>,
         registrar: UdsCaller,
         author: UdsCaller,
         digest: &str,
+        assessment_id: &str,
     ) {
         let future = now_ms() + 3_600_000;
-        quality_control_standard(svc, registrar, "gjb-rel", "2024");
-        quality_clause(svc, registrar, "c-rel", "gjb-rel", "2024");
         quality_signoff(svc, registrar, "c-rel", digest, future);
         quality_stage(svc, author, digest);
         quality_mark(svc, registrar, digest, ClassificationLevel::Internal);
-        quality_assessment(svc, registrar, "as-rel", digest, AssessmentConclusion::Passed, future);
+        quality_assessment(svc, registrar, assessment_id, digest, AssessmentConclusion::Passed, future);
     }
 
     fn coverage_query(item_ids: Vec<String>) -> FactoryRequest {
@@ -32863,6 +33110,135 @@ role = "end_user"
             evidence_ref: "ci/logs/7781".into(),
             owner: "erin".into(),
         }
+    }
+
+    /// 08.3 I-1：遗留 09.3 `PromotionCreate` 入口与 `PromotionReportGatedCreate` 走同一
+    /// 报告闸门——无当前有效通过构建 → `missing-report`（点名摘要）并落否认审计，阶段
+    /// 停在开发库、不落晋升/闸门台账；09.3 既有拒绝语义（越级）先行、不被闸门掩盖；
+    /// 补齐构建后逐级晋升通过并写闸门落账记录；送产品库另须同对象类型的独立 QA 签署
+    /// （另一对象类型的签署不得复用——M-5），补齐后产品库晋升通过。
+    #[test]
+    fn release_legacy_promotion_create_is_report_gated() {
+        let mut env = governed_env("legacy-promote-gate");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let erin = scoped_caller(1005);
+        let digest = "sha256:legacy-art";
+        let future = now_ms() + 3_600_000;
+
+        // 09.3 基线齐备（制度/条款/签署/入库 erin/分级/测评通过），但没有任何 08.2 构建与报告
+        quality_control_standard(&mut env.svc, alice, "gjb-lg", "2024");
+        quality_clause(&mut env.svc, alice, "c-lg", "gjb-lg", "2024");
+        quality_signoff(&mut env.svc, alice, "c-lg", digest, future);
+        quality_stage(&mut env.svc, erin, digest);
+        quality_mark(&mut env.svc, alice, digest, ClassificationLevel::Internal);
+        quality_assessment(&mut env.svc, alice, "as-lg", digest, AssessmentConclusion::Passed, future);
+
+        // 遗留 PromotionCreate 无报告 → 报告闸门拒绝（missing-report 点名摘要）并落否认审计
+        let no_report = env.svc.handle_uds(alice, promotion("p-lg", digest, LibraryStage::Controlled));
+        assert!(
+            matches!(&no_report, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
+                    && message.contains(digest)),
+            "{no_report:?}"
+        );
+        let audit = env
+            .svc
+            .audits
+            .iter()
+            .rev()
+            .find(|a| !a.allowed && a.target == "promotion:p-lg")
+            .expect("闸门拒绝须落否认审计");
+        assert!(audit.reason.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT), "{}", audit.reason);
+        assert_eq!(
+            env.svc.promotions.stage_of("alpha", "proj-a", digest).map(|e| e.stage),
+            Some(LibraryStage::Dev),
+            "闸门拒绝不得改变当前阶段"
+        );
+        assert!(env.svc.promotions.promotions.is_empty(), "闸门拒绝不得落晋升台账");
+        assert!(env.svc.releases.gated_promotions.is_empty(), "闸门拒绝不得落闸门记录");
+
+        // 09.3 既有拒绝语义不被闸门掩盖：越级 dev→product（同样无构建）报“越级”而非缺报告
+        let skip = env.svc.handle_uds(alice, promotion("p-lg-skip", digest, LibraryStage::Product));
+        assert!(
+            matches!(&skip, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("越级")
+                    && !message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)),
+            "{skip:?}"
+        );
+
+        // 补齐当前有效通过构建（四类通过报告 + 需求覆盖无缺口）→ 遗留入口逐级晋升通过，
+        // 并写闸门落账记录（与闸门变体同源）
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "lg");
+        let ok = env.svc.handle_uds(alice, promotion("p-lg-ok", digest, LibraryStage::Controlled));
+        match &ok {
+            FactoryResponse::Promotion { record, report } => {
+                assert_eq!(
+                    (record.from_stage, record.to_stage),
+                    (LibraryStage::Dev, LibraryStage::Controlled)
+                );
+                assert_eq!(report.outcome, RecheckOutcome::Passed, "{}", report.summary());
+            }
+            other => panic!("预期 Promotion，得到 {other:?}"),
+        }
+        let gated = env.svc.releases.gated_promotions.get("p-lg-ok").expect("遗留入口晋升须写闸门记录");
+        assert_eq!((gated.build_id.as_str(), gated.to_stage), ("bld-lg", LibraryStage::Controlled));
+
+        // 送产品库前置：1.06 测试结果记录 + 达标评价（证据引用对齐最新结果）
+        quality_test_result(&mut env.svc, alice, "tr-lg", digest, 0, &[("t-1", true)]);
+        let gate = quality_gate(&mut env.svc, alice, "ev-lg", digest);
+        assert!(gate.met, "{gate:?}");
+
+        // 缺独立 QA 签署 → 闸门拒绝 approval-rejected，阶段停在受控库
+        let no_qa = env.svc.handle_uds(alice, promotion("p-lg-p", digest, LibraryStage::Product));
+        assert!(
+            matches!(&no_qa, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_APPROVAL_REJECTED)
+                    && message.contains("独立 QA")),
+            "{no_qa:?}"
+        );
+        assert_eq!(
+            env.svc.promotions.stage_of("alpha", "proj-a", digest).map(|e| e.stage),
+            Some(LibraryStage::Controlled),
+            "QA 签署闸门拒绝不得改变当前阶段"
+        );
+        assert!(!env.svc.releases.gated_promotions.contains_key("p-lg-p"), "闸门拒绝不得落闸门记录");
+
+        // 另一对象类型（model）的独立签署不得复用为 software 的 QA 签署（M-5）
+        let wrong_kind = env.svc.handle_uds(
+            alice,
+            FactoryRequest::QualityApprove {
+                approval_id: "ap-lg-model".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                target_space_id: None,
+                artifact_digest: digest.into(),
+                object_type: "model".into(),
+                subject: "对象类型不同的签署".into(),
+            },
+        );
+        assert!(matches!(wrong_kind, FactoryResponse::Approval { .. }), "{wrong_kind:?}");
+        let still_no_qa = env.svc.handle_uds(alice, promotion("p-lg-p", digest, LibraryStage::Product));
+        assert!(
+            matches!(&still_no_qa, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_APPROVAL_REJECTED)
+                    && message.contains("software") && message.contains("model")),
+            "{still_no_qa:?}"
+        );
+
+        // 同对象类型的独立 QA 签署（alice 为在岗 QA 且非作者 erin）→ 遗留入口送产品库通过
+        release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-lg-software", digest);
+        let prod = env.svc.handle_uds(alice, promotion("p-lg-p", digest, LibraryStage::Product));
+        match &prod {
+            FactoryResponse::Promotion { record, report } => {
+                assert_eq!(record.to_stage, LibraryStage::Product);
+                assert_eq!(report.outcome, RecheckOutcome::Passed, "{}", report.summary());
+            }
+            other => panic!("预期 Promotion，得到 {other:?}"),
+        }
+        let gated_prod = env.svc.releases.gated_promotions.get("p-lg-p").expect("送产品库须写闸门记录");
+        assert_eq!(gated_prod.to_stage, LibraryStage::Product);
+        let _ = std::fs::remove_dir_all(&env.dir);
     }
 
     /// 1/2/3/5/6/7：覆盖缺口端到端、报告闸门晋升与拒绝路径（标签与审计目标）、独立 QA
@@ -32920,7 +33296,11 @@ role = "end_user"
         assert_eq!(gate.build_id, "bld-rel");
 
         // ③ 缺报告晋升拒绝：`missing-report` 点名摘要 + allowed:false 审计（审计目标 promotion:{id}）
+        // 09.3 基线（制度/条款/签署/入库/分级/测评）齐备、仅缺 08.2 构建与报告——09.3 既有
+        // 拒绝先行不掩盖，闸门在此处以缺报告拒绝
         let ghost = "sha256:ghost";
+        release_quality_standard(&mut env.svc, alice);
+        release_quality_digest(&mut env.svc, alice, erin, ghost, "as-ghost");
         let r = env.svc.handle_uds(alice, gated_promotion("pr-ghost", ghost, LibraryStage::Controlled));
         assert!(
             matches!(&r, FactoryResponse::Err { code, message }
@@ -32936,8 +33316,8 @@ role = "end_user"
             "缺报告拒绝须落否认审计"
         );
 
-        // ④ 09.3 基线 + 闸门晋升 dev→controlled（QA alice 签署，covered）
-        release_quality_setup(&mut env.svc, alice, erin, digest);
+        // ④ 09.3 摘要基线（制度与条款已在 ③ 登记）+ 闸门晋升 dev→controlled（QA alice 签署，covered）
+        release_quality_digest(&mut env.svc, alice, erin, digest, "as-rel");
         let r = env.svc.handle_uds(alice, gated_promotion("pr-c", digest, LibraryStage::Controlled));
         let FactoryResponse::PromotionReportGated { record, report, gate, gate_record } = r else {
             panic!("{r:?}")
@@ -33111,7 +33491,12 @@ role = "end_user"
         assert!(matches!(&unknown, FactoryResponse::Err { code, .. } if *code == abi::ESRCH), "{unknown:?}");
 
         // ⑧-2 旧报告重投：08.1 接口升版使构建失效 → 重投校验、闸门校验与闸门晋升均拒绝
-        // （`missing-report` 点名旧报告、旧构建与版本），晋升拒绝落 allowed:false 审计
+        // （`missing-report` 点名旧报告、旧构建与版本），晋升拒绝落 allowed:false 审计。
+        // 另备一制品（开发库 + 通过构建 bld-stale）：升版前登记，升版后其构建失效，
+        // 逐级晋升（dev→controlled）在报告闸门处按旧报告重投拒绝
+        let stale_art = "sha256:rel-stale";
+        release_quality_digest(&mut env.svc, alice, erin, stale_art, "as-stale");
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", stale_art, "stale");
         let r = env.svc.handle_uds(
             alice,
             FactoryRequest::DesignInterfaceRegister {
@@ -33139,6 +33524,34 @@ role = "end_user"
         );
         let FactoryResponse::DesignInterfaceControl(outcome) = r else { panic!("{r:?}") };
         assert!(outcome.invalidated_dependents.contains(&"bld-rel".to_string()), "{outcome:?}");
+        // 另一条接口升版（ifc-stale v2）使 bld-stale 失效（与 bld-rel 互不影响）
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                candidate_id: "cand-stale".into(),
+                interface_id: "ifc-stale".into(),
+                version: "v2".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "grpc".into(),
+                endpoint_element_id: "elem-stale".into(),
+                contract_digest: "dg-ifc-stale-v2".into(),
+                requires_external_receipt: false,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignInterface(_)), "{r:?}");
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceControl {
+                organization: "alpha".into(),
+                candidate_id: "cand-stale".into(),
+                interface_id: "ifc-stale".into(),
+                version: "v2".into(),
+            },
+        );
+        let FactoryResponse::DesignInterfaceControl(outcome) = r else { panic!("{r:?}") };
+        assert!(outcome.invalidated_dependents.contains(&"bld-stale".to_string()), "{outcome:?}");
         let r = env.svc.handle_uds(
             alice,
             FactoryRequest::ReportResubmissionCheck {
@@ -33170,11 +33583,11 @@ role = "end_user"
                     && message.contains("旧报告重投")),
             "{r:?}"
         );
-        let stale = env.svc.handle_uds(alice, gated_promotion("pr-stale", digest, LibraryStage::Controlled));
+        let stale = env.svc.handle_uds(alice, gated_promotion("pr-stale", stale_art, LibraryStage::Controlled));
         assert!(
             matches!(&stale, FactoryResponse::Err { code, message }
                 if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
-                    && message.contains("旧报告重投")),
+                    && message.contains("旧报告重投") && message.contains("bld-stale")),
             "{stale:?}"
         );
         assert!(
