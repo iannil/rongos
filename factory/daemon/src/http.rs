@@ -212,6 +212,97 @@ fn parse_budget_request(body: &str, set: bool) -> Result<FactoryRequest, String>
     Ok(FactoryRequest::SpaceSetBudget { space_id, token_budget })
 }
 
+/// 09.1（6.12 P0）：`POST /api/v1/compliance/gjb5000b` 只接受登记证据定位符
+/// （organization/space_id/object_type/artifact_digest），转入 `Gjb5000bPackage`
+/// 派发（认证 + RBAC + 成员层 + 审计；六布尔由登记证据记录推导）。历史上接受调用方
+/// `Gjb5000bEvidence` 布尔直接算分的契约已废止——布尔体（或字段缺失）显式 400 并
+/// 指明替代契约，布尔→passed 的直通在 HTTP 上不可达。
+fn parse_gjb5000b_package_body(body: &str) -> Result<FactoryRequest, String> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("JSON 非法: {e}"))?;
+    // 布尔体显式拒绝：不解析、不评分、不下发任何 passed 判定
+    let forged: Vec<&str> = [
+        "req_reviewed",
+        "design_reviewed",
+        "tests_passed",
+        "secret_scan_clean",
+        "sbom_generated",
+        "rollback_verified",
+    ]
+    .into_iter()
+    .filter(|k| v.get(*k).is_some_and(|f| f.is_boolean()))
+    .collect();
+    if !forged.is_empty() {
+        return Err(format!(
+            "六布尔不能直接准出（GJB5000B 6.12）：提交的布尔字段 {forged:?} 已废止——准出判定只从登记证据记录推导。\
+             请改用证据包契约 Gjb5000bPackage：提交 organization/space_id/object_type/artifact_digest 定位符，\
+             证据须由真实工具经 EvidenceRegister 登记（工具身份/构建 ID/制品摘要/有效期/来源引用），\
+             核查结论为技术资料齐备性核查，不授予合规认证"
+        ));
+    }
+    let field = |k: &str| -> Result<String, String> {
+        v.get(k)
+            .and_then(|f| f.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "缺少字符串字段 {k}（证据包契约 Gjb5000bPackage：organization/space_id/object_type/artifact_digest\
+                     ——准出由登记证据推导，不接受布尔字段）"
+                )
+            })
+    };
+    Ok(FactoryRequest::Gjb5000bPackage {
+        organization: field("organization")?,
+        space_id: field("space_id")?,
+        object_type: field("object_type")?,
+        artifact_digest: field("artifact_digest")?,
+    })
+}
+
+/// 09.1（6.13）：`POST /api/v1/compliance/gjb438c` 须在受控（已授权）模板下导出——
+/// 转入 `Gjb438cExportCreate` 派发（认证 + RBAC + 成员层 + 审计；core 校验模板存在
+/// 且已授权，导出物带模板版本/正文/引用清单/可审计缺项清单）。历史上接受裸
+/// `SrsInput` 直接生成骨架的契约已废止——缺模板标识的旧体显式 400 并指明替代契约。
+fn parse_gjb438c_export_body(body: &str) -> Result<FactoryRequest, String> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("JSON 非法: {e}"))?;
+    let field = |k: &str| -> Result<String, String> {
+        v.get(k)
+            .and_then(|f| f.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "缺少字符串字段 {k}（受控导出契约 Gjb438cExportCreate：export_id/template_id/template_version\
+                     /organization/space_id/object_type/artifact_digest + input，可选 references——\
+                     裸 SrsInput 直接生成骨架的旧契约已废止，须在授权模板下导出）"
+                )
+            })
+    };
+    let input_value = v.get("input").ok_or_else(|| {
+        "缺少对象字段 input（SrsInput）——裸 SrsInput 顶层契约已废止：受控导出须指明 export_id/template_id/\
+         template_version 等字段并在授权模板下生成（doc438c 模板登记 + 授权）"
+            .to_string()
+    })?;
+    let input: factory_core::compliance::SrsInput = serde_json::from_value(input_value.clone())
+        .map_err(|e| format!("input（SrsInput）非法: {e}"))?;
+    let references: Vec<String> = match v.get("references") {
+        None => Vec::new(),
+        Some(arr) => serde_json::from_value(arr.clone())
+            .map_err(|e| format!("references 非法（字符串数组）: {e}"))?,
+    };
+    Ok(FactoryRequest::Gjb438cExportCreate {
+        export_id: field("export_id")?,
+        template_id: field("template_id")?,
+        template_version: field("template_version")?,
+        organization: field("organization")?,
+        space_id: field("space_id")?,
+        object_type: field("object_type")?,
+        artifact_digest: field("artifact_digest")?,
+        input,
+        references,
+    })
+}
+
 /// 停机后结束进程：HTTP 线程已经把 503 应答写回客户端。
 fn exit_if_halted<R: RuntimeClient + 'static, E: ToolExecutor + 'static>(
     svc: &Arc<Mutex<FactoryService<R, E>>>,
@@ -447,59 +538,10 @@ where
                         }
                         return;
                     }
-                    ("POST", "/api/v1/compliance/gjb438c") => {
-                        if let Err(msg) = svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
-                            let halted = svc.lock().unwrap().is_halted();
-                            let err_body = serde_json::json!({ "error": msg }).to_string();
-                            write_http(
-                                &mut s,
-                                if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
-                                "application/json",
-                                &err_body,
-                            );
-                            exit_if_halted(&svc);
-                            return;
-                        }
-                        match serde_json::from_str::<factory_core::compliance::SrsInput>(&body) {
-                            Ok(input) => {
-                                let markdown = factory_core::compliance::gjb438c_outline(&input);
-                                let payload = serde_json::to_string_pretty(&serde_json::json!({ "markdown": markdown }))
-                                    .unwrap_or_else(|_| "{}".into());
-                                write_http(&mut s, "200 OK", "application/json", &payload);
-                            }
-                            Err(e) => {
-                                let err_body = serde_json::json!({ "Err": { "code": abi::EINVAL, "message": format!("SrsInput JSON 非法: {e}") } }).to_string();
-                                write_http(&mut s, "400 Bad Request", "application/json", &err_body);
-                            }
-                        }
-                        return;
-                    }
-                    ("POST", "/api/v1/compliance/gjb5000b") => {
-                        if let Err(msg) = svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
-                            let halted = svc.lock().unwrap().is_halted();
-                            let err_body = serde_json::json!({ "error": msg }).to_string();
-                            write_http(
-                                &mut s,
-                                if halted { "503 Service Unavailable" } else { "401 Unauthorized" },
-                                "application/json",
-                                &err_body,
-                            );
-                            exit_if_halted(&svc);
-                            return;
-                        }
-                        match serde_json::from_str::<factory_core::compliance::Gjb5000bEvidence>(&body) {
-                            Ok(ev) => {
-                                let report = factory_core::compliance::gjb5000b_audit(&ev);
-                                let payload = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
-                                write_http(&mut s, "200 OK", "application/json", &payload);
-                            }
-                            Err(e) => {
-                                let err_body = serde_json::json!({ "Err": { "code": abi::EINVAL, "message": format!("Gjb5000bEvidence JSON 非法: {e}") } }).to_string();
-                                write_http(&mut s, "400 Bad Request", "application/json", &err_body);
-                            }
-                        }
-                        return;
-                    }
+                    // 09.1（6.12/6.13）：compliance/gjb438c 与 compliance/gjb5000b 不再
+                    // 各自裸处理——统一转入下方 `FactoryRequest` 派发（认证 + RBAC +
+                    // 成员层 + 审计），由 parse_gjb438c_export_body / parse_gjb5000b_package_body
+                    // 解析证据化契约（布尔体与裸 SrsInput 显式拒绝）。
                     ("GET", "/api/v1/models/status") => {
                         let auth_res = svc.lock().unwrap().authenticate_http(authorization.as_deref());
                         if let Err(msg) = auth_res {
@@ -739,6 +781,10 @@ where
                             .map(FactoryRequest::PriceEstimate)
                             .map_err(|e| format!("PricingRequest JSON 非法: {e}"))
                     }
+                    // 09.1（6.12 P0）：5000B 摘要走证据包派发——六布尔直通在 HTTP 不可达
+                    ("POST", "/api/v1/compliance/gjb5000b") => parse_gjb5000b_package_body(&body),
+                    // 09.1（6.13）：438C 须在受控（已授权）模板下导出，转 Gjb438cExportCreate
+                    ("POST", "/api/v1/compliance/gjb438c") => parse_gjb438c_export_body(&body),
                     _ => {
                         let halted = svc.lock().unwrap().is_halted();
                         if halted {
@@ -859,6 +905,109 @@ mod tests {
         assert_eq!(status_for_resp(&err(abi::EINVAL)), "400 Bad Request");
         assert_eq!(status_for_resp(&err(abi::EIO)), "503 Service Unavailable");
         assert_eq!(status_for_resp(&FactoryResponse::Ok), "200 OK");
+    }
+
+    /// 09.1（6.12 P0）：`POST /api/v1/compliance/gjb5000b` 请求体解析——布尔体（含
+    /// 混入单个布尔）显式拒绝并指明证据包契约；定位符缺失报缺字段；完整定位符转
+    /// `Gjb5000bPackage`。
+    #[test]
+    fn gjb5000b_body_rejects_booleans_and_accepts_evidence_locators() {
+        use crate::FactoryRequest;
+        let forged = super::parse_gjb5000b_package_body(
+            r#"{"req_reviewed":true,"design_reviewed":true,"tests_passed":true,"secret_scan_clean":true,"sbom_generated":true,"rollback_verified":true}"#,
+        );
+        let msg = forged.err().expect("布尔体必须被拒绝");
+        assert!(msg.contains("六布尔不能直接准出"), "{msg}");
+        assert!(msg.contains("Gjb5000bPackage") && msg.contains("EvidenceRegister"), "{msg}");
+        // 混入单个布尔同样拒绝（哪怕定位符齐全）
+        assert!(
+            super::parse_gjb5000b_package_body(r#"{"organization":"alpha","req_reviewed":true}"#).is_err(),
+            "混入布尔必须拒绝"
+        );
+        // 定位符缺失 → 显式缺字段错误（不默认、不静默）
+        let missing = super::parse_gjb5000b_package_body(r#"{"organization":"alpha"}"#)
+            .err()
+            .expect("缺字段必须报错");
+        assert!(missing.contains("space_id") && missing.contains("登记证据推导"), "{missing}");
+        // 完整定位符 → 证据包请求（布尔不出现在请求里）
+        match super::parse_gjb5000b_package_body(
+            r#"{"organization":"alpha","space_id":"proj-a","object_type":"srs","artifact_digest":"digest-A"}"#,
+        ) {
+            Ok(FactoryRequest::Gjb5000bPackage { organization, space_id, object_type, artifact_digest }) => {
+                assert_eq!(
+                    (
+                        organization.as_str(),
+                        space_id.as_str(),
+                        object_type.as_str(),
+                        artifact_digest.as_str()
+                    ),
+                    ("alpha", "proj-a", "srs", "digest-A")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// 09.1（6.13）：`POST /api/v1/compliance/gjb438c` 请求体解析——裸 `SrsInput`
+    /// （旧契约）与缺字段体显式拒绝并指明受控导出契约；完整契约转
+    /// `Gjb438cExportCreate`（references 缺省为空数组）。
+    #[test]
+    fn gjb438c_body_requires_authorized_template_contract() {
+        use crate::FactoryRequest;
+        let bare = super::parse_gjb438c_export_body(
+            r#"{"work_item_id":"req-a-0001","space_id":"proj-a","title":"边缘网关","description":"支持离线推理","interfaces":["sensor.read@1"],"acceptance_criteria":["断网冷启成功"]}"#,
+        )
+        .err()
+        .expect("裸 SrsInput 必须被拒绝");
+        assert!(bare.contains("授权模板") && bare.contains("export_id"), "{bare}");
+        assert!(bare.contains("template_id"), "{bare}");
+        let no_input = super::parse_gjb438c_export_body(
+            r#"{"export_id":"e","template_id":"tpl","template_version":"1","organization":"alpha","space_id":"proj-a","object_type":"srs","artifact_digest":"d"}"#,
+        )
+        .err()
+        .expect("缺 input 必须报错");
+        assert!(no_input.contains("input"), "{no_input}");
+        match super::parse_gjb438c_export_body(
+            r#"{"export_id":"exp-1","template_id":"tpl-srs","template_version":"2.0","organization":"alpha","space_id":"proj-a","object_type":"srs","artifact_digest":"digest-D","input":{"work_item_id":"req-a-0001","space_id":"proj-a","title":"边缘网关","description":"支持离线推理","interfaces":["sensor.read@1"],"acceptance_criteria":["断网冷启成功"]}}"#,
+        ) {
+            Ok(FactoryRequest::Gjb438cExportCreate {
+                export_id,
+                template_id,
+                template_version,
+                organization,
+                space_id,
+                object_type,
+                artifact_digest,
+                input,
+                references,
+            }) => {
+                assert_eq!(
+                    (
+                        export_id.as_str(),
+                        template_id.as_str(),
+                        template_version.as_str(),
+                        organization.as_str(),
+                        space_id.as_str(),
+                        object_type.as_str(),
+                        artifact_digest.as_str()
+                    ),
+                    ("exp-1", "tpl-srs", "2.0", "alpha", "proj-a", "srs", "digest-D")
+                );
+                assert_eq!(input.work_item_id, "req-a-0001");
+                assert_eq!(input.interfaces, vec!["sensor.read@1".to_string()]);
+                assert!(references.is_empty(), "references 缺省为空数组");
+            }
+            other => panic!("{other:?}"),
+        }
+        // references 显式给出时透传
+        match super::parse_gjb438c_export_body(
+            r#"{"export_id":"exp-2","template_id":"tpl-srs","template_version":"2.0","organization":"alpha","space_id":"proj-a","object_type":"srs","artifact_digest":"digest-D","references":["req-a-0002","ev-1"],"input":{"work_item_id":"req-a-0002","space_id":"proj-a","title":"t","description":"d"}}"#,
+        ) {
+            Ok(FactoryRequest::Gjb438cExportCreate { references, .. }) => {
+                assert_eq!(references, vec!["req-a-0002".to_string(), "ev-1".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

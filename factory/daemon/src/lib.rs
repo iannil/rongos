@@ -15380,4 +15380,289 @@ role = "end_user"
         assert_eq!(replayed_gaps.missing, gaps.missing, "重放重建缺项一致");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
+
+    /// 一发一收的裸 HTTP 交换：返回（状态行、响应头、响应体）。门户响应必带
+    /// Content-Length 且 Connection: close，读到 EOF 即完整。
+    fn http_exchange(
+        port: u16,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: &str,
+    ) -> (String, String, String) {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("连接 HTTP 门户");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let auth_line = auth.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).expect("写请求");
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).expect("读响应");
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, rest) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+        let status = head.lines().next().unwrap_or("").to_string();
+        (status, head.to_string(), rest.to_string())
+    }
+
+    /// 修复轮 I-1（6.12/6.13）：HTTP 合规端点必须走证据化闸门——
+    /// `POST /api/v1/compliance/gjb5000b` 不接受调用方六布尔（布尔→passed 直通在 HTTP
+    /// 不可达），改按登记证据定位符生成证据包（认证 + RBAC + 成员层 + 审计 +
+    /// READINESS_NOTE）；`POST /api/v1/compliance/gjb438c` 须在受控（已授权）模板下导出，
+    /// 裸 SrsInput 与未授权模板显式拒绝。
+    #[test]
+    fn compliance_http_endpoints_route_through_evidence_backed_gates() {
+        let mut env = governed_env("compliance-http");
+        let alice = scoped_caller(1001);
+
+        // 前置（UDS）：受控标准 + 条款 + digest-A 签署 + 六类登记证据
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsRegister {
+                    standard_id: "gjb-5000b".into(),
+                    category: StandardCategory::Gjb,
+                    version: "1".into(),
+                    organizations: vec!["alpha".into()],
+                    spaces: vec!["proj-a".into()],
+                    object_types: vec!["srs".into()],
+                    source: "src-formal".into(),
+                },
+            ),
+            FactoryResponse::Standard(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsControl { standard_id: "gjb-5000b".into(), version: "1".into() },
+            ),
+            FactoryResponse::Standard(s) if s.controlled()
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsClauseRegister {
+                    clause_id: "c-5000b-req".into(),
+                    standard_id: "gjb-5000b".into(),
+                    standard_version: "1".into(),
+                    topic: "requirements".into(),
+                    anchor: "a5#2".into(),
+                    rule_version: "r2".into(),
+                },
+            ),
+            FactoryResponse::Clause(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsClauseSignoff {
+                    clause_id: "c-5000b-req".into(),
+                    digest: "digest-A".into(),
+                    valid_until_ms: now_ms() + 3_600_000,
+                },
+            ),
+            FactoryResponse::StandardsSignoff(_)
+        ));
+        let expires = now_ms() + 3_600_000;
+        for (kind, id) in [
+            (EvidenceKind::ReqReview, "ev-req"),
+            (EvidenceKind::DesignReview, "ev-design"),
+            (EvidenceKind::TestsPassed, "ev-tests"),
+            (EvidenceKind::SecretScanClean, "ev-secret"),
+            (EvidenceKind::SbomGenerated, "ev-sbom"),
+            (EvidenceKind::RollbackVerified, "ev-rollback"),
+        ] {
+            assert!(
+                matches!(
+                    env.svc.handle_uds(
+                        alice,
+                        FactoryRequest::EvidenceRegister {
+                            organization: "alpha".into(),
+                            space_id: "proj-a".into(),
+                            record_id: id.into(),
+                            kind,
+                            tool_identity: "ci-tool".into(),
+                            build_id: "build-1".into(),
+                            artifact_digest: "digest-A".into(),
+                            expires_at_ms: expires,
+                            source_ref: "evt#1".into(),
+                        },
+                    ),
+                    FactoryResponse::Evidence(_)
+                ),
+                "证据 {id} 登记失败"
+            );
+        }
+
+        // 前置（UDS）：438C 模板——tpl-locked 登记但未授权；tpl-srs 登记并授权
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsTemplateRegister { template_id: "tpl-locked".into(), version: "1.0".into() },
+            ),
+            FactoryResponse::DocTemplate(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsTemplateRegister { template_id: "tpl-srs".into(), version: "2.0".into() },
+            ),
+            FactoryResponse::DocTemplate(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsTemplateAuthorize { template_id: "tpl-srs".into(), version: "2.0".into() },
+            ),
+            FactoryResponse::DocTemplate(t) if t.authorized.is_some()
+        ));
+
+        // 起 HTTP 门户（loopback；spawn_portal_server 同步完成绑定，返回即可连接）
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(env.svc));
+        crate::http::spawn_portal_server(format!("127.0.0.1:{port}"), shared.clone()).expect("起 HTTP 门户");
+        let mut ready = false;
+        for _ in 0..200 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ready, "HTTP 门户未就绪");
+
+        // 1) 六布尔直通已废止：全真布尔体 → 400 显式拒绝，不产出任何 passed 判定
+        let forged = r#"{"req_reviewed":true,"design_reviewed":true,"tests_passed":true,"secret_scan_clean":true,"sbom_generated":true,"rollback_verified":true}"#;
+        let (status, _, body) =
+            http_exchange(port, "POST", "/api/v1/compliance/gjb5000b", Some("Bearer alice-token"), forged);
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}\n{body}");
+        assert!(body.contains("六布尔不能直接准出"), "{body}");
+        assert!(
+            body.contains("Gjb5000bPackage") || body.contains("登记证据"),
+            "拒绝文案须指明证据包替代契约: {body}"
+        );
+        assert!(!body.contains("\"passed\""), "布尔体不得产出 passed 判定: {body}");
+
+        // 2) 证据包契约（登记证据定位符）端到端：真证据 → 200 + READINESS_NOTE + passed
+        let ids = r#"{"organization":"alpha","space_id":"proj-a","object_type":"srs","artifact_digest":"digest-A"}"#;
+        let (status, _, body) =
+            http_exchange(port, "POST", "/api/v1/compliance/gjb5000b", Some("Bearer alice-token"), ids);
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}\n{body}");
+        assert!(
+            body.contains("技术资料齐备性核查") && body.contains("不授予合规认证"),
+            "证据包输出须带口径说明: {body}"
+        );
+        assert!(body.contains("\"passed\": true"), "{body}");
+        assert!(
+            shared.lock().unwrap().audits.iter().any(|a| a.allowed
+                && a.actor == "alice"
+                && a.target == "readiness:alpha:proj-a:srs"
+                && a.reason.starts_with(AUDIT_LABEL_READINESS_CHECKED)),
+            "HTTP 证据包核查须入审计"
+        );
+
+        // 3) 推导而非提交：换摘要 → 六项证据不计数，passed=false（缺项回列）
+        let ids_b = r#"{"organization":"alpha","space_id":"proj-a","object_type":"srs","artifact_digest":"digest-B"}"#;
+        let (status, _, body) =
+            http_exchange(port, "POST", "/api/v1/compliance/gjb5000b", Some("Bearer alice-token"), ids_b);
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}\n{body}");
+        assert!(body.contains("\"passed\": false"), "{body}");
+        assert!(body.contains("missing_items"), "{body}");
+
+        // 4) 成员层与认证：无成员 EndUser 403；无凭据 401
+        let (status, _, body) =
+            http_exchange(port, "POST", "/api/v1/compliance/gjb5000b", Some("Bearer gina-token"), ids);
+        assert!(status.starts_with("HTTP/1.1 403"), "{status}\n{body}");
+        let (status, _, body) = http_exchange(port, "POST", "/api/v1/compliance/gjb5000b", None, ids);
+        assert!(status.starts_with("HTTP/1.1 401"), "{status}\n{body}");
+
+        // 5) 438C：裸 SrsInput（无模板标识）显式拒绝，指明受控导出契约
+        let bare = serde_json::json!({
+            "work_item_id": "req-a-0001",
+            "space_id": "proj-a",
+            "title": "边缘网关软件需求规格说明",
+            "description": "支持离线推理与断网冷启",
+            "interfaces": ["sensor.read@1"],
+            "acceptance_criteria": ["断网冷启 30 秒内完成"],
+        })
+        .to_string();
+        let (status, _, body) =
+            http_exchange(port, "POST", "/api/v1/compliance/gjb438c", Some("Bearer alice-token"), &bare);
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}\n{body}");
+        assert!(
+            body.contains("授权模板") && (body.contains("template_id") || body.contains("export_id")),
+            "裸 SrsInput 拒绝文案须指明受控导出契约: {body}"
+        );
+        assert!(!body.contains("GJB438C 骨架"), "未授权裸导出不得产出骨架正文: {body}");
+
+        // 6) 438C：未授权模板 → 400（core 校验：授权模板才可导出）
+        let unauth = serde_json::json!({
+            "export_id": "exp-http-unauth",
+            "template_id": "tpl-locked",
+            "template_version": "1.0",
+            "organization": "alpha",
+            "space_id": "proj-a",
+            "object_type": "srs",
+            "artifact_digest": "digest-D",
+            "input": {
+                "work_item_id": "req-a-0001",
+                "space_id": "proj-a",
+                "title": "边缘网关软件需求规格说明",
+                "description": "支持离线推理与断网冷启",
+                "interfaces": ["sensor.read@1"],
+                "acceptance_criteria": ["断网冷启 30 秒内完成"],
+            },
+        })
+        .to_string();
+        let (status, _, body) =
+            http_exchange(port, "POST", "/api/v1/compliance/gjb438c", Some("Bearer alice-token"), &unauth);
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}\n{body}");
+        assert!(body.contains("未授权"), "{body}");
+        assert!(
+            shared.lock().unwrap().standards.exports.get("exp-http-unauth").is_none(),
+            "未授权模板不得产生导出物"
+        );
+
+        // 7) 438C：授权模板 → 200 结构化导出物（正文 + 可审计缺项清单）+ 审计
+        let authorized = serde_json::json!({
+            "export_id": "exp-http-ok",
+            "template_id": "tpl-srs",
+            "template_version": "2.0",
+            "organization": "alpha",
+            "space_id": "proj-a",
+            "object_type": "srs",
+            "artifact_digest": "digest-D",
+            "input": {
+                "work_item_id": "req-a-0001",
+                "space_id": "proj-a",
+                "title": "边缘网关软件需求规格说明",
+                "description": "支持离线推理与断网冷启",
+                "interfaces": ["sensor.read@1"],
+                "acceptance_criteria": ["断网冷启 30 秒内完成"],
+            },
+            "references": ["req-a-0001"],
+        })
+        .to_string();
+        let (status, _, body) =
+            http_exchange(port, "POST", "/api/v1/compliance/gjb438c", Some("Bearer alice-token"), &authorized);
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}\n{body}");
+        assert!(body.contains("GJB438C 骨架"), "导出物正文复用 gjb438c_outline 语义: {body}");
+        assert!(body.contains("missing"), "导出物须带可审计缺项清单: {body}");
+        assert!(body.contains("技术资料齐备性"), "缺项明细须带口径词（完整口径在审计）: {body}");
+        assert!(
+            shared.lock().unwrap().audits.iter().any(|a| a.allowed
+                && a.actor == "alice"
+                && a.target == "export438c:exp-http-ok"
+                && a.reason.starts_with(AUDIT_LABEL_GJB438C_EXPORTED)
+                && a.reason.contains(READINESS_NOTE)),
+            "HTTP 受控导出须入审计（含完整口径说明）"
+        );
+
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
 }
