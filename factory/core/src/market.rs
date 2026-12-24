@@ -2665,13 +2665,28 @@ mod tests {
     // —— 测试 ——
 
     /// D-24：`blueprint_fixtures.rs`（被 blueprint.rs / preview.rs 的测试 `include!`）与本文件的
-    /// 夹具区今天逐字节相同，但此前没有钉住机制——改一处必须同步另一处，这里逐字节钉住。
+    /// 夹具区今天逐字节相同，但此前没有钉住机制——改一处必须同步另一处，这里按「从测试模块开头到
+    /// `// —— 测试 ——` 标记」的整段逐字节相等钉住（双向：任一处多、少、改一个字节都失败）。
     #[test]
     fn fixture_region_stays_byte_identical_with_blueprint_fixtures() {
         let fixtures = include_str!("blueprint_fixtures.rs");
         let market_source = include_str!("market.rs");
-        assert!(
-            market_source.contains(fixtures),
+        const START: &str = "#[cfg(test)]\nmod tests {\n";
+        const END: &str = "    // —— 测试 ——";
+        let start = market_source
+            .find(START)
+            .expect("market.rs 测试模块开头")
+            + START.len();
+        let end = market_source[start..]
+            .find(END)
+            .map(|i| start + i)
+            .expect("market.rs 夹具区结束标记");
+        // 夹具区在 `// —— 测试 ——` 标记前恰好比 `blueprint_fixtures.rs` 多一个换行（分隔空行）
+        let region = market_source[start..end]
+            .strip_suffix('\n')
+            .expect("market.rs 夹具区以换行结束");
+        assert_eq!(
+            region, fixtures,
             "market.rs 的夹具区与 blueprint_fixtures.rs 已漂移——改一处须同步另一处"
         );
     }
