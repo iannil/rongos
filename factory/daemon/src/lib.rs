@@ -53,6 +53,15 @@ use factory_core::standards::{
     AUDIT_LABEL_EVIDENCE_REGISTERED, AUDIT_LABEL_GJB438C_EXPORTED,
     AUDIT_LABEL_READINESS_CHECKED, AUDIT_LABEL_STANDARD_CONTROLLED, READINESS_NOTE,
 };
+use factory_core::provenance::{
+    BuildEnvironment, PolicyStatus, ProvenanceBinding, ProvenanceChangeRecord, ProvenanceDependency,
+    ProvenanceException, ProvenanceReadinessReport, ProvenanceStore, RulePack, RulePackStatus,
+    SignatureAlgorithm, SignaturePolicyRecord, SignatureSubmission, SignatureVerification,
+    SignerRevocationAction, SignerRevocationRecord, ToolIdentity, TrustRoot,
+    AUDIT_LABEL_PROVENANCE_EVIDENCE, AUDIT_LABEL_PROVENANCE_EXPIRED, AUDIT_LABEL_PROVENANCE_REVIEWED,
+    AUDIT_LABEL_SIGNATURE_REJECTED, AUDIT_LABEL_SIGNATURE_VERIFIED, AUDIT_LABEL_SIGPOLICY_CONTROLLED,
+    AUDIT_LABEL_SIGNER_REVOKED,
+};
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
 use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp, ToolGrantRecord};
 use factory_core::workflow::{
@@ -573,6 +582,95 @@ pub enum FactoryRequest {
         object_type: String,
         artifact_digest: String,
     },
+    /// 09.2 工具身份登记（2.08 P0）：工具身份是数据——替换供应商工具不改权限判定、
+    /// 审计形态、错误码与制品格式（判定路径不对任何 vendor 特判）
+    ProvenanceToolRegister {
+        vendor: String,
+        tool_id: String,
+        version: String,
+    },
+    /// 09.2 签名策略登记（草稿态；受控才生效——标准管理员/主管方显式批准）
+    ProvenancePolicyRegister {
+        policy_id: String,
+        version: String,
+        /// 算法标签（固定枚举，实现支持 ed25519；未知算法拒绝）
+        algorithm: String,
+        /// 信任根集合（主管方确认的数据面内容；代码不硬编码信任根）
+        trust_roots: Vec<TrustRoot>,
+        required_signers: Vec<String>,
+    },
+    /// 09.2 签名策略受控（批准人 = 认证调用方；受控策略才参与验签）
+    ProvenancePolicyControl {
+        policy_id: String,
+        version: String,
+    },
+    /// 09.2 制品来源绑定登记（6.15）：七项绑定齐全（制品摘要/源提交/依赖/构建环境/
+    /// 工具身份/签发者；撤销状态另行推导）；工具身份须已登记；同制品任一变更落
+    /// 变更记录并逐条入审计（4.03）
+    ProvenanceBindingRegister {
+        organization: String,
+        space_id: String,
+        binding_id: String,
+        artifact_id: String,
+        artifact_digest: String,
+        source_commit: String,
+        dependencies: Vec<ProvenanceDependency>,
+        build_env: BuildEnvironment,
+        tool: ToolIdentity,
+        signer: String,
+    },
+    /// 09.2 验签（ring Ed25519）：受控策略 + 策略内信任根 + 未撤销签发者 + 数学验签
+    /// 全过才入档；未经验证的签名保持拒绝（验签失败/未知算法/信任根未受控/策略未受控）
+    ProvenanceSignatureVerify {
+        organization: String,
+        space_id: String,
+        verification_id: String,
+        artifact_digest: String,
+        policy_id: String,
+        policy_version: String,
+        submission: SignatureSubmission,
+    },
+    /// 09.2 签发者撤销：历史签名与证据不再有效（撤销态参与准出与验签判定）
+    ProvenanceSignerRevoke {
+        organization: String,
+        signer: String,
+        reason: String,
+    },
+    /// 09.2 签发者恢复：撤销台账历史保留；旧验签不复活，须重新审签
+    ProvenanceSignerReinstate {
+        organization: String,
+        signer: String,
+        basis: String,
+    },
+    /// 09.2 离线规则库有效期设置（登记时已过期拒绝 `expired`；须先更新再准出）
+    ProvenanceRulePackSet {
+        pack_id: String,
+        version: String,
+        valid_until_ms: u64,
+    },
+    /// 09.2 离线规则库查询：过期标志可见
+    ProvenanceRulePackList,
+    /// 09.2 例外审批登记（带期限；只可豁免来源绑定类缺项；过期不豁免）
+    ProvenanceExceptionRegister {
+        organization: String,
+        space_id: String,
+        exception_id: String,
+        artifact_digest: String,
+        requirement: String,
+        reason: String,
+        valid_until_ms: u64,
+    },
+    /// 09.2 制品来源准出核查（证据缺失不准出）：规则库须未过期（过期 → `expired`
+    /// 拒绝，错误含规则库 ID 与过期时间）；七项绑定齐全、未撤销且签名已验证；缺项
+    /// 逐项列出，任一未豁免缺项阻断（passed=false）
+    ProvenanceReleaseGate {
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+        /// 本次准出所依据的离线规则库复合键（`规则库 ID@版本`）
+        #[serde(default)]
+        rule_packs: Vec<String>,
+    },
     // —— 共享资源库 ——
     AssetRegister(AssetRecord),
     AssetPromote { id: String },
@@ -880,6 +978,47 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::MetricsRead,
             format!("readiness:{organization}:{space_id}:{object_type}"),
         )),
+        // 09.2 制品来源与签名策略：工具/策略/绑定/规则库登记按创建类动作，策略受控、
+        // 签发者撤销/恢复与例外审批按批准类动作（标准管理员/主管方 = 认证调用方），
+        // 验签按推进类动作，规则库查询与准出核查按只读动作（带空间的请求在派发层
+        // 做成员层校验；规则库/策略/工具身份/签发者台账是工厂级对象，沿用既有 RBAC）
+        FactoryRequest::ProvenanceToolRegister { vendor, tool_id, version } => Some((
+            Action::WorkflowCreate,
+            format!("provenance-tool:{vendor}/{tool_id}@{version}"),
+        )),
+        FactoryRequest::ProvenancePolicyRegister { policy_id, version, .. } => {
+            Some((Action::WorkflowCreate, format!("sigpolicy:{policy_id}@{version}")))
+        }
+        FactoryRequest::ProvenancePolicyControl { policy_id, version } => {
+            Some((Action::ApproveDesignGate, format!("sigpolicy:{policy_id}@{version}")))
+        }
+        FactoryRequest::ProvenanceBindingRegister { binding_id, .. } => {
+            Some((Action::WorkflowCreate, format!("provenance:{binding_id}")))
+        }
+        FactoryRequest::ProvenanceSignatureVerify { verification_id, .. } => {
+            Some((Action::WorkflowAdvance, format!("signature:{verification_id}")))
+        }
+        FactoryRequest::ProvenanceSignerRevoke { organization, signer, .. }
+        | FactoryRequest::ProvenanceSignerReinstate { organization, signer, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("signer:{organization}:{signer}"),
+        )),
+        FactoryRequest::ProvenanceRulePackSet { pack_id, version, .. } => {
+            Some((Action::WorkflowCreate, format!("rulepack:{pack_id}@{version}")))
+        }
+        FactoryRequest::ProvenanceRulePackList => {
+            Some((Action::MetricsRead, "rulepack:list".into()))
+        }
+        FactoryRequest::ProvenanceExceptionRegister { exception_id, .. } => Some((
+            Action::ApproveDesignGate,
+            format!("provenance-exception:{exception_id}"),
+        )),
+        FactoryRequest::ProvenanceReleaseGate { organization, space_id, artifact_digest, .. } => {
+            Some((
+                Action::MetricsRead,
+                format!("release:{organization}:{space_id}:{artifact_digest}"),
+            ))
+        }
         FactoryRequest::AssetRegister(a) => {
             Some((Action::WorkflowAdvance, format!("asset:{}", a.id)))
         }
@@ -1023,6 +1162,27 @@ pub enum FactoryResponse {
         report: ReadinessReport,
         evidence: Vec<EvidenceRecord>,
     },
+    /// 09.2 工具身份登记回执
+    ProvenanceTool(ToolIdentity),
+    /// 09.2 签名策略（登记/受控后的最新记录）
+    SignaturePolicy(SignaturePolicyRecord),
+    /// 09.2 制品来源绑定回执 + 本次登记产生的变更记录（可按摘要复核）
+    ProvenanceBound {
+        binding: ProvenanceBinding,
+        changes: Vec<ProvenanceChangeRecord>,
+    },
+    /// 09.2 验签通过回执
+    SignatureVerification(SignatureVerification),
+    /// 09.2 签发者撤销/恢复台账回执
+    SignerRevocation(SignerRevocationRecord),
+    /// 09.2 离线规则库登记回执
+    RulePack(RulePack),
+    /// 09.2 离线规则库查询（过期标志可见）
+    RulePacks(Vec<RulePackStatus>),
+    /// 09.2 例外审批回执
+    ProvenanceException(ProvenanceException),
+    /// 09.2 制品来源准出核查报告（缺项逐项列出；passed 只由核查推导）
+    ProvenanceReport(ProvenanceReadinessReport),
     LineLoaded {
         kind: LineKind,
         loaded_plugins: usize,
@@ -1109,6 +1269,9 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     /// 09.1 质量证据中心（标准目录、冲突裁决、条款签署、438C 导出与 5000B 证据；
     /// WAL/快照侧）
     pub standards: StandardsStore,
+    /// 09.2 制品来源绑定、工具身份、签名策略、验签记录、签发者撤销台账、离线规则库、
+    /// 例外审批与变更记录（WAL/快照侧）
+    pub provenance: ProvenanceStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -1355,6 +1518,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             plans: recovered.plans,
             changes: recovered.changes,
             standards: recovered.standards,
+            provenance: recovered.provenance,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -1769,6 +1933,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             plans: self.plans.clone(),
             changes: self.changes.clone(),
             standards: self.standards.clone(),
+            provenance: self.provenance.clone(),
         }
     }
 
@@ -2264,6 +2429,32 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         format!("standards:applicability:{organization}:{space_id}:{object_type}"),
                     )
                 }),
+            // 09.2 制品来源：带空间的请求（绑定登记/验签/例外审批/准出核查）按空间做
+            // 成员层校验；工具身份、签名策略、签发者撤销台账与离线规则库是工厂级对象
+            // （同 ToolRegister / 438C 模板口径，仅 RBAC 约束）；规则库查询在派发层
+            // 走 list_scope
+            FactoryRequest::ProvenanceBindingRegister { binding_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("provenance:{binding_id}"))),
+            FactoryRequest::ProvenanceSignatureVerify { verification_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("signature:{verification_id}"))),
+            FactoryRequest::ProvenanceExceptionRegister { exception_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("provenance-exception:{exception_id}"))),
+            FactoryRequest::ProvenanceReleaseGate { organization, space_id, artifact_digest, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (
+                        code,
+                        message,
+                        format!("release:{organization}:{space_id}:{artifact_digest}"),
+                    )
+                }),
             FactoryRequest::StandardsRegister { spaces, .. } => {
                 self.scope_check_standard_spaces(actor, spaces, now)
             }
@@ -2574,6 +2765,28 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             "standards" => {
                 // 09.1 适用清单审计形如 standards:applicability:<org>:<space>:<对象类型>
                 id.split(':').nth(2).map(str::to_string).filter(|s| !s.is_empty())
+            }
+            "provenance" => {
+                // 09.2 来源绑定/变更审计形如 provenance:<绑定 ID>[#<字段>]：反查绑定所属空间
+                let key = id.split('#').next().unwrap_or(id);
+                self.provenance.bindings.get(key).map(|b| b.space_id.clone())
+            }
+            "signature" => {
+                // 09.2 验签审计形如 signature:<验签 ID>：反查验签记录所属空间
+                self.provenance
+                    .verifications
+                    .iter()
+                    .rev()
+                    .find(|v| v.verification_id == id)
+                    .map(|v| v.space_id.clone())
+            }
+            "provenance-exception" => {
+                // 09.2 例外审批审计形如 provenance-exception:<例外 ID>：反查例外所属空间
+                self.provenance.exceptions.get(id).map(|e| e.space_id.clone())
+            }
+            "release" => {
+                // 09.2 准出核查审计形如 release:<org>:<space>:<摘要>：直接给出空间
+                id.split(':').nth(1).map(str::to_string).filter(|s| !s.is_empty())
             }
             "clause" => {
                 // 09.1 条款审计形如 clause:<ID>[#signoff]：反查条款所属标准的首个适用空间
@@ -3395,6 +3608,115 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             ),
             FactoryRequest::Gjb5000bPackage { organization, space_id, object_type, artifact_digest } => {
                 self.gjb5000b_package(&organization, &space_id, &object_type, &artifact_digest, actor, role)
+            }
+            FactoryRequest::ProvenanceToolRegister { vendor, tool_id, version } => {
+                self.provenance_tool_register(&vendor, &tool_id, &version, actor, role)
+            }
+            FactoryRequest::ProvenancePolicyRegister {
+                policy_id,
+                version,
+                algorithm,
+                trust_roots,
+                required_signers,
+            } => self.provenance_policy_register(
+                &policy_id,
+                &version,
+                &algorithm,
+                trust_roots,
+                required_signers,
+                actor,
+                role,
+            ),
+            FactoryRequest::ProvenancePolicyControl { policy_id, version } => {
+                self.provenance_policy_control(&policy_id, &version, actor, role)
+            }
+            FactoryRequest::ProvenanceBindingRegister {
+                organization,
+                space_id,
+                binding_id,
+                artifact_id,
+                artifact_digest,
+                source_commit,
+                dependencies,
+                build_env,
+                tool,
+                signer,
+            } => self.provenance_binding_register(
+                &organization,
+                &space_id,
+                &binding_id,
+                &artifact_id,
+                &artifact_digest,
+                &source_commit,
+                dependencies,
+                build_env,
+                tool,
+                &signer,
+                actor,
+                role,
+            ),
+            FactoryRequest::ProvenanceSignatureVerify {
+                organization,
+                space_id,
+                verification_id,
+                artifact_digest,
+                policy_id,
+                policy_version,
+                submission,
+            } => self.provenance_signature_verify(
+                &organization,
+                &space_id,
+                &verification_id,
+                &artifact_digest,
+                &policy_id,
+                &policy_version,
+                submission,
+                actor,
+                role,
+            ),
+            FactoryRequest::ProvenanceSignerRevoke { organization, signer, reason } => self
+                .provenance_signer_revocation(
+                    &organization,
+                    &signer,
+                    &reason,
+                    SignerRevocationAction::Revoke,
+                    actor,
+                    role,
+                ),
+            FactoryRequest::ProvenanceSignerReinstate { organization, signer, basis } => self
+                .provenance_signer_revocation(
+                    &organization,
+                    &signer,
+                    &basis,
+                    SignerRevocationAction::Reinstate,
+                    actor,
+                    role,
+                ),
+            FactoryRequest::ProvenanceRulePackSet { pack_id, version, valid_until_ms } => {
+                self.provenance_rule_pack_set(&pack_id, &version, valid_until_ms, actor, role)
+            }
+            FactoryRequest::ProvenanceRulePackList => self.provenance_rule_pack_list(actor, role),
+            FactoryRequest::ProvenanceExceptionRegister {
+                organization,
+                space_id,
+                exception_id,
+                artifact_digest,
+                requirement,
+                reason,
+                valid_until_ms,
+            } => self.provenance_exception_register(
+                &organization,
+                &space_id,
+                &exception_id,
+                &artifact_digest,
+                &requirement,
+                &reason,
+                valid_until_ms,
+                actor,
+                role,
+            ),
+            FactoryRequest::ProvenanceReleaseGate { organization, space_id, artifact_digest, rule_packs } => {
+                self.provenance_release_gate(&organization, &space_id, &artifact_digest, &rule_packs, actor, role)
             }
             FactoryRequest::RequirementList { set_id } => match self.list_scope(actor, role) {
                 Ok(None) => FactoryResponse::Requirements(
@@ -6580,6 +6902,667 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return FactoryResponse::Err { code: abi::EIO, message: e };
         }
         FactoryResponse::EvidencePackage { report, evidence }
+    }
+
+    /// 09.2 拒绝落审计（`allowed: false`；审计失败沿用 if-let-Err 停机语义）。
+    fn reject_with_audit(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        action: Action,
+        target: String,
+        reason: String,
+    ) -> FactoryResponse {
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: false,
+            reason: reason.clone(),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Err { code: abi::EINVAL, message: reason }
+    }
+
+    /// 09.2 工具身份登记（2.08 P0）：工具身份是数据——替换供应商工具不改权限判定、
+    /// 审计形态、错误码与制品格式（判定路径不对任何 vendor 特判）。WAL-first。
+    fn provenance_tool_register(
+        &mut self,
+        vendor: &str,
+        tool_id: &str,
+        version: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let tool = ToolIdentity {
+            vendor: vendor.into(),
+            tool_id: tool_id.into(),
+            version: version.into(),
+        };
+        let target = format!("provenance-tool:{}", tool.key());
+        let op = FactoryWalOp::ProvenanceToolRegister(tool.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowCreate,
+                target,
+                format!("{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 工具身份登记未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.provenance.register_tool(tool.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("工具身份落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 工具身份登记（2.08）：{actor} 登记 {}——工具身份是数据，替换供应商工具不改权限判定、审计形态、错误码与制品格式",
+                tool.label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::ProvenanceTool(tool)
+    }
+
+    /// 09.2 签名策略登记（草稿态）：算法只接受固定枚举内的已知算法（未知算法显式
+    /// 拒绝并落 `signature-rejected` 审计）；登记态必为草稿，受控走显式批准。WAL-first。
+    fn provenance_policy_register(
+        &mut self,
+        policy_id: &str,
+        version: &str,
+        algorithm: &str,
+        trust_roots: Vec<TrustRoot>,
+        required_signers: Vec<String>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("sigpolicy:{policy_id}@{version}");
+        let algorithm = match SignatureAlgorithm::parse(algorithm) {
+            Ok(algorithm) => algorithm,
+            Err(msg) => {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    Action::WorkflowCreate,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_SIGNATURE_REJECTED}: 签名策略 {policy_id}@{version} 登记被拒——{msg}"
+                    ),
+                );
+            }
+        };
+        let record = SignaturePolicyRecord {
+            policy_id: policy_id.into(),
+            version: version.into(),
+            algorithm,
+            trust_roots,
+            required_signers,
+            status: PolicyStatus::Draft,
+            registered_by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::ProvenancePolicyRegister(record.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowCreate,
+                target,
+                format!("{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 签名策略登记未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.provenance.register_policy(record.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("签名策略落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 签名策略登记（9.02）：登记人 {actor} 把 {policy_id}@{version}（算法 {}，信任根 {} 个，必需签名者 {} 个）登记为草稿——受控才生效，须标准管理员/主管方显式批准",
+                record.algorithm.as_label(),
+                record.trust_roots.len(),
+                record.required_signers.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::SignaturePolicy(record)
+    }
+
+    /// 09.2 签名策略受控（主管方确认生效；受控策略才参与验签）。WAL-first。
+    fn provenance_policy_control(
+        &mut self,
+        policy_id: &str,
+        version: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("sigpolicy:{policy_id}@{version}");
+        let at = now_ms();
+        let op = FactoryWalOp::ProvenancePolicyControl {
+            policy_id: policy_id.into(),
+            version: version.into(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::ApproveDesignGate,
+                target,
+                format!("{AUDIT_LABEL_SIGNATURE_REJECTED}: 签名策略受控被拒，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let controlled = match self.provenance.control_policy(policy_id, version, actor, at) {
+            Ok(record) => record,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("签名策略落盘后内存写入失败（内部不一致）: {msg}"),
+                };
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveDesignGate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_SIGPOLICY_CONTROLLED}: 标准管理员/主管方 {actor} 批准签名策略 {policy_id}@{version}（算法 {}，信任根 {} 个，必需签名者 {} 个）生效为受控——受控策略才参与验签",
+                controlled.algorithm.as_label(),
+                controlled.trust_roots.len(),
+                controlled.required_signers.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::SignaturePolicy(controlled)
+    }
+
+    /// 09.2 制品来源绑定登记（6.15）：七项齐全、工具身份须已登记；与同制品上一条
+    /// 绑定的提交/依赖/环境/工具/签发者任一变化落变更记录并逐条入审计（4.03，可由
+    /// 来源摘要复核）。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn provenance_binding_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        binding_id: &str,
+        artifact_id: &str,
+        artifact_digest: &str,
+        source_commit: &str,
+        dependencies: Vec<ProvenanceDependency>,
+        build_env: BuildEnvironment,
+        tool: ToolIdentity,
+        signer: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("provenance:{binding_id}");
+        let binding = ProvenanceBinding {
+            binding_id: binding_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            artifact_id: artifact_id.into(),
+            artifact_digest: artifact_digest.into(),
+            source_commit: source_commit.into(),
+            dependencies,
+            build_env,
+            tool,
+            signer: signer.into(),
+            registered_by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::ProvenanceBindingRegister(binding.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowCreate,
+                target,
+                format!("{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 制品来源绑定未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let changes = match self.provenance.register_binding(binding.clone()) {
+            Ok(changes) => changes,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("制品来源绑定落盘后内存写入失败（内部不一致）: {msg}"),
+                };
+            }
+        };
+        // 4.03 变更可验审计：每次变更（提交/依赖/环境/工具/签发者任一变化）逐条入审计
+        for change in &changes {
+            let previous = if change.previous_digest.is_empty() {
+                "（首次绑定）".to_string()
+            } else {
+                change.previous_digest.clone()
+            };
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.into(),
+                actor_role: Some(role),
+                action: Action::WorkflowCreate,
+                target: format!("provenance:{}", change.change_id),
+                allowed: true,
+                reason: format!(
+                    "{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 来源变更（4.03）：制品 {} 的 {} 变更 {} → {}（变更 {}，字段 {}）；可由来源摘要 {} 在 provenance 上复核",
+                    change.artifact_id,
+                    change.field.as_label(),
+                    previous,
+                    change.artifact_digest,
+                    change.change_id,
+                    change.field.as_label(),
+                    change.artifact_digest
+                ),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 制品来源绑定登记（6.15）：{binding_id} 绑定制品 {artifact_id}（制品摘要 {artifact_digest}，源提交 {source_commit}，依赖 {} 项，构建环境 {}/{}/{}，工具身份 {}，签发者 {signer}，本次变更 {} 条）",
+                binding.dependencies.len(),
+                binding.build_env.toolchain,
+                binding.build_env.target,
+                binding.build_env.env_id,
+                binding.tool.label(),
+                changes.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::ProvenanceBound { binding, changes }
+    }
+
+    /// 09.2 验签（ring Ed25519）：受控策略 + 策略内信任根 + 必需签发者 + 未撤销 +
+    /// 数学验签全过才入档。未经验证的签名保持拒绝：任一不满足 → `signature-rejected`
+    /// 审计（allowed=false）+ EINVAL，且不落 WAL、不入内存、不占验签 ID。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn provenance_signature_verify(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        verification_id: &str,
+        artifact_digest: &str,
+        policy_id: &str,
+        policy_version: &str,
+        submission: SignatureSubmission,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("signature:{verification_id}");
+        let at = now_ms();
+        let op = FactoryWalOp::ProvenanceSignatureVerify {
+            verification_id: verification_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            artifact_digest: artifact_digest.into(),
+            policy_id: policy_id.into(),
+            policy_version: policy_version.into(),
+            submission: submission.clone(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowAdvance,
+                target,
+                format!(
+                    "{AUDIT_LABEL_SIGNATURE_REJECTED}: 验签 {verification_id} 被拒（未入档）——{msg}"
+                ),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let record = match self.provenance.verify_signature(
+            verification_id,
+            organization,
+            space_id,
+            artifact_digest,
+            policy_id,
+            policy_version,
+            &submission,
+            actor,
+            at,
+        ) {
+            Ok(record) => record,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("验签落盘后内存写入失败（内部不一致）: {msg}"),
+                };
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowAdvance,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_SIGNATURE_VERIFIED}: 验签通过（9.02）：{actor} 以受控策略 {}（算法 {}，信任根 {}）验证制品 {artifact_digest} 的签名——签发者 {}",
+                record.policy,
+                record.algorithm.as_label(),
+                record.trust_root,
+                record.signer
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::SignatureVerification(record)
+    }
+
+    /// 09.2 签发者撤销/恢复：撤销后其历史签名与证据不再有效（撤销态参与准出与验签
+    /// 判定）；恢复保留撤销历史，旧验签不复活（归档 `reviewed` 恢复语义），须重新审签。
+    /// WAL-first。
+    fn provenance_signer_revocation(
+        &mut self,
+        organization: &str,
+        signer: &str,
+        reason: &str,
+        action: SignerRevocationAction,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("signer:{organization}:{signer}");
+        let record = SignerRevocationRecord {
+            organization: organization.into(),
+            signer: signer.into(),
+            action,
+            reason: reason.into(),
+            by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::ProvenanceSignerRevocation(record.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::ApproveDesignGate,
+                target,
+                format!(
+                    "签发者{}被拒（未落盘）: {msg}",
+                    match action {
+                        SignerRevocationAction::Revoke => "撤销",
+                        SignerRevocationAction::Reinstate => "恢复",
+                    }
+                ),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.provenance.record_signer_revocation(record.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("签发者撤销台账落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let (label, text) = match action {
+            SignerRevocationAction::Revoke => (
+                AUDIT_LABEL_SIGNER_REVOKED,
+                format!(
+                    "签发者撤销（9.02）：{actor} 撤销组织 {organization} 的签发者 {signer}（原因 {reason}）——其历史签名与证据不再有效；恢复须显式操作并重新审签"
+                ),
+            ),
+            SignerRevocationAction::Reinstate => (
+                AUDIT_LABEL_PROVENANCE_REVIEWED,
+                format!(
+                    "签发者恢复（9.02）：{actor} 恢复组织 {organization} 的签发者 {signer}（依据 {reason}）——撤销历史保留，旧验签不复活，须重新审签"
+                ),
+            ),
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveDesignGate,
+            target,
+            allowed: true,
+            reason: format!("{label}: {text}"),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::SignerRevocation(record)
+    }
+
+    /// 09.2 离线规则库有效期设置：登记时已过期即拒（`expired` 审计，EINVAL）；
+    /// 过期规则库查询面可见（expired 标志），且阻止要求新鲜证据的准出。WAL-first。
+    fn provenance_rule_pack_set(
+        &mut self,
+        pack_id: &str,
+        version: &str,
+        valid_until_ms: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("rulepack:{pack_id}@{version}");
+        let at = now_ms();
+        if valid_until_ms <= at {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowCreate,
+                target,
+                format!(
+                    "{AUDIT_LABEL_PROVENANCE_EXPIRED}: 规则库 {pack_id}@{version} 登记时已过期（有效期至 {valid_until_ms} ≤ 登记 {at}），拒绝登记——过期规则库不得冒充在档"
+                ),
+            );
+        }
+        let pack = RulePack {
+            pack_id: pack_id.into(),
+            version: version.into(),
+            valid_until_ms,
+            registered_by: actor.into(),
+            at_ms: at,
+        };
+        let op = FactoryWalOp::ProvenanceRulePackSet(pack.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::WorkflowCreate,
+                target,
+                format!("{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 规则库登记未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.provenance.set_rule_pack(pack.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("规则库落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 离线规则库登记（9.02）：{actor} 登记规则库 {pack_id}@{version}，有效期至 {valid_until_ms}——过期将显示并阻止要求新鲜证据的准出"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::RulePack(pack)
+    }
+
+    /// 09.2 离线规则库查询：沿 `list_scope`（成员关系表漂移显式失败）；过期标志可见。
+    /// 规则库是工厂级对象（无空间归属），不按空间过滤。
+    fn provenance_rule_pack_list(&self, actor: &str, role: ActorRole) -> FactoryResponse {
+        match self.list_scope(actor, role) {
+            Ok(_) => FactoryResponse::RulePacks(self.provenance.rule_pack_listing(now_ms())),
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        }
+    }
+
+    /// 09.2 例外审批登记（带期限）：过期不豁免；只可豁免来源绑定类缺项（撤销状态与
+    /// 签名验证不可豁免）；登记时已过期拒绝（`expired`）。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn provenance_exception_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        exception_id: &str,
+        artifact_digest: &str,
+        requirement: &str,
+        reason: &str,
+        valid_until_ms: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("provenance-exception:{exception_id}");
+        let at = now_ms();
+        if valid_until_ms <= at {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::ApproveDesignGate,
+                target,
+                format!(
+                    "{AUDIT_LABEL_PROVENANCE_EXPIRED}: 例外 {exception_id} 登记时已过期（截止 {valid_until_ms} ≤ 登记 {at}），过期例外不豁免，拒绝登记"
+                ),
+            );
+        }
+        let exception = ProvenanceException {
+            exception_id: exception_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            artifact_digest: artifact_digest.into(),
+            requirement: requirement.into(),
+            reason: reason.into(),
+            approved_by: actor.into(),
+            valid_until_ms,
+            at_ms: at,
+        };
+        let op = FactoryWalOp::ProvenanceExceptionRegister(exception.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                Action::ApproveDesignGate,
+                target,
+                format!("{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 例外审批未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.provenance.register_exception(exception.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("例外审批落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveDesignGate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 例外审批（9.02）：{actor} 批准例外 {exception_id} 豁免制品 {artifact_digest} 的缺项 {requirement}（截止 {valid_until_ms}，理由 {reason}）——过期不豁免；撤销状态与签名验证不可豁免"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::ProvenanceException(exception)
+    }
+
+    /// 09.2 制品来源准出核查（6.15「证据缺失不准出」）：规则库须存在且未过期（已过期
+    /// → `expired` 审计 allowed=false + EINVAL，错误含规则库 ID 与有效期时间）；七项
+    /// 绑定齐全、未撤销且签名已验证（经受控策略验签）；缺项逐项列出，任一未豁免缺项
+    /// 阻断（passed=false）。恢复 `expired` 审计前不落任何状态（只读核查）。
+    fn provenance_release_gate(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        artifact_digest: &str,
+        rule_packs: &[String],
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let now = now_ms();
+        let target = format!("release:{organization}:{space_id}:{artifact_digest}");
+        let report = match self.provenance.release_gate(organization, space_id, artifact_digest, rule_packs, now) {
+            Ok(report) => report,
+            Err(msg) => {
+                let reason = if msg.starts_with(AUDIT_LABEL_PROVENANCE_EXPIRED) {
+                    msg
+                } else {
+                    format!("{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 准出核查被拒——{msg}")
+                };
+                return self.reject_with_audit(actor, role, Action::MetricsRead, target, reason);
+            }
+        };
+        let unwaived = report.gaps.iter().filter(|g| g.waived_by.is_none()).count();
+        let waived = report.gaps.len() - unwaived;
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::MetricsRead,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_PROVENANCE_EVIDENCE}: 制品来源准出核查（6.15）：{actor} 核查制品 {artifact_digest}（组织 {organization}，空间 {space_id}）——缺项 {unwaived} 项未豁免、{waived} 项经未过期例外豁免；签名已验证={}，签发者已撤销={}，规则库 {} 个未过期；结论 passed={}",
+                report.signature_verified,
+                report.signer_revoked,
+                report.rule_packs.len(),
+                report.passed
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::ProvenanceReport(report)
     }
 
     /// 07.2 事件投递/重投（6.02 核心）：幂等键 = 组织 + 工单 + 步骤 + 尝试号，
@@ -15663,6 +16646,1074 @@ role = "end_user"
             "HTTP 受控导出须入审计（含完整口径说明）"
         );
 
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 09.2 制品来源绑定、签名策略验签与离线规则库过期测试辅助 ——
+
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+    // 不透明测试标识：RFC 8032 测试向量的固定种子（仅测试用，不是生产密钥）。
+    const PROV_SEED_A: [u8; 32] = [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
+        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
+        0x7f, 0x60,
+    ];
+    fn prov_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn prov_key(seed: &[u8; 32]) -> (String, Ed25519KeyPair) {
+        let pair = Ed25519KeyPair::from_seed_unchecked(seed).unwrap();
+        (prov_hex(pair.public_key().as_ref()), pair)
+    }
+
+    fn prov_sign(pair: &Ed25519KeyPair, digest: &str) -> String {
+        prov_hex(pair.sign(digest.as_bytes()).as_ref())
+    }
+
+    fn prov_tool(vendor: &str) -> FactoryRequest {
+        FactoryRequest::ProvenanceToolRegister {
+            vendor: vendor.into(),
+            tool_id: "scanner".into(),
+            version: "1.0".into(),
+        }
+    }
+
+    fn prov_policy_register(policy_id: &str, algorithm: &str, public_key: &str) -> FactoryRequest {
+        FactoryRequest::ProvenancePolicyRegister {
+            policy_id: policy_id.into(),
+            version: "1.0".into(),
+            algorithm: algorithm.into(),
+            trust_roots: vec![TrustRoot {
+                root_id: "root-a".into(),
+                public_key: public_key.into(),
+            }],
+            required_signers: vec!["release-signer".into()],
+        }
+    }
+
+    fn prov_policy_control(policy_id: &str) -> FactoryRequest {
+        FactoryRequest::ProvenancePolicyControl {
+            policy_id: policy_id.into(),
+            version: "1.0".into(),
+        }
+    }
+
+    fn prov_binding(binding_id: &str, vendor: &str, signer: &str, digest: &str) -> FactoryRequest {
+        FactoryRequest::ProvenanceBindingRegister {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            binding_id: binding_id.into(),
+            artifact_id: "art-1".into(),
+            artifact_digest: digest.into(),
+            source_commit: "commit-abc123".into(),
+            dependencies: vec![ProvenanceDependency {
+                name: "libx".into(),
+                version: "1.0".into(),
+                digest: "sha256:dep-1".into(),
+            }],
+            build_env: BuildEnvironment {
+                toolchain: "rustc-1.80".into(),
+                target: "aarch64-unknown-linux-gnu".into(),
+                env_id: "builder-1".into(),
+            },
+            tool: ToolIdentity {
+                vendor: vendor.into(),
+                tool_id: "scanner".into(),
+                version: "1.0".into(),
+            },
+            signer: signer.into(),
+        }
+    }
+
+    fn prov_verify(
+        verification_id: &str,
+        digest: &str,
+        algorithm: &str,
+        root: &str,
+        signer: &str,
+        signature: &str,
+    ) -> FactoryRequest {
+        FactoryRequest::ProvenanceSignatureVerify {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            verification_id: verification_id.into(),
+            artifact_digest: digest.into(),
+            policy_id: "sigpol-01".into(),
+            policy_version: "1.0".into(),
+            submission: SignatureSubmission {
+                algorithm: algorithm.into(),
+                trust_root: root.into(),
+                signer: signer.into(),
+                signature: signature.into(),
+            },
+        }
+    }
+
+    fn prov_gate(digest: &str, rule_packs: &[&str]) -> FactoryRequest {
+        FactoryRequest::ProvenanceReleaseGate {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            artifact_digest: digest.into(),
+            rule_packs: rule_packs.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn prov_rule_pack(pack_id: &str, version: &str, valid_until_ms: u64) -> FactoryRequest {
+        FactoryRequest::ProvenanceRulePackSet {
+            pack_id: pack_id.into(),
+            version: version.into(),
+            valid_until_ms,
+        }
+    }
+
+    /// 09.2 端到端准备：alice（架构师，proj-a 成员）登记工具、签名策略草稿并受控。
+    fn prov_ready(name: &str, vendor: &str) -> (GovEnv, String, Ed25519KeyPair) {
+        let mut env = governed_env(name);
+        let (public_key, pair) = prov_key(&PROV_SEED_A);
+        let alice = scoped_caller(1001);
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_tool(vendor)),
+            FactoryResponse::ProvenanceTool(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_policy_register("sigpol-01", "ed25519", &public_key)),
+            FactoryResponse::SignaturePolicy(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_policy_control("sigpol-01")),
+            FactoryResponse::SignaturePolicy(p) if p.controlled()
+        ));
+        (env, public_key, pair)
+    }
+
+    /// 09.2 制品来源端到端：登记→验签→准出（缺证据拒绝、未受控策略/坏签名/错信任根/
+    /// 未知算法/未登记规则库拒绝、规则库过期显示并拒绝 `expired`、更新后恢复准出）。
+    #[test]
+    fn provenance_register_verify_and_release_gate_end_to_end() {
+        let mut env = governed_env("prov-e2e");
+        let (public_key, pair) = prov_key(&PROV_SEED_A);
+        let alice = scoped_caller(1001);
+        let digest = "sha256:art-1";
+        let signature = prov_sign(&pair, digest);
+
+        // 工具身份登记（2.08：工具身份是数据）；重复登记拒绝
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_tool("vendor-a")),
+            FactoryResponse::ProvenanceTool(t) if t.key() == "vendor-a/scanner@1.0"
+        ));
+        let dup_tool = env.svc.handle_uds(alice, prov_tool("vendor-a"));
+        assert!(
+            matches!(&dup_tool, FactoryResponse::Err { code, .. } if *code == abi::EINVAL),
+            "{dup_tool:?}"
+        );
+
+        // 未知算法登记签名策略 → 拒绝 + `signature-rejected` 否认审计
+        let bad_algo = env.svc.handle_uds(alice, prov_policy_register("sigpol-bad", "rsa-sha256", &public_key));
+        assert!(
+            matches!(&bad_algo, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("未知签名算法")),
+            "{bad_algo:?}"
+        );
+        assert!(env.svc.provenance.policies.get("sigpol-bad@1.0").is_none());
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.actor == "alice"
+            && a.target == "sigpolicy:sigpol-bad@1.0"
+            && a.reason.contains(AUDIT_LABEL_SIGNATURE_REJECTED)));
+
+        // 策略登记为草稿；草稿不生效——验签被拒（未受控策略不验签）
+        let registered = env.svc.handle_uds(alice, prov_policy_register("sigpol-01", "ed25519", &public_key));
+        assert!(
+            matches!(&registered, FactoryResponse::SignaturePolicy(p) if !p.controlled()),
+            "{registered:?}"
+        );
+        let draft_verify = env.svc.handle_uds(
+            alice,
+            prov_verify("ver-draft", digest, "ed25519", "root-a", "release-signer", &signature),
+        );
+        assert!(
+            matches!(&draft_verify, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("未受控")),
+            "{draft_verify:?}"
+        );
+        assert!(env.svc.provenance.verifications.is_empty(), "未受控策略不得入验签档");
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.actor == "alice"
+            && a.target == "signature:ver-draft"
+            && a.reason.starts_with(AUDIT_LABEL_SIGNATURE_REJECTED)));
+
+        // 受控（标准管理员/主管方确认）；重复批准拒绝
+        let controlled = env.svc.handle_uds(alice, prov_policy_control("sigpol-01"));
+        assert!(
+            matches!(&controlled, FactoryResponse::SignaturePolicy(p) if p.controlled()),
+            "{controlled:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.reason.starts_with(AUDIT_LABEL_SIGPOLICY_CONTROLLED)
+            && a.reason.contains("sigpol-01@1.0")));
+        let dup_control = env.svc.handle_uds(alice, prov_policy_control("sigpol-01"));
+        assert!(
+            matches!(&dup_control, FactoryResponse::Err { code, .. } if *code == abi::EINVAL),
+            "{dup_control:?}"
+        );
+
+        // 未经验证的签名保持拒绝：坏签名 / 未知算法 / 信任根未受控 / 签发者不在策略内
+        let bad_sig = "00".repeat(64);
+        for (verification_id, algorithm, root, signer, sig) in [
+            ("ver-bad", "ed25519", "root-a", "release-signer", bad_sig.clone()),
+            ("ver-algo", "rsa-sha256", "root-a", "release-signer", signature.clone()),
+            ("ver-root", "ed25519", "root-off-policy", "release-signer", signature.clone()),
+            ("ver-signer", "ed25519", "root-a", "mallory", signature.clone()),
+        ] {
+            let rejected = env.svc.handle_uds(
+                alice,
+                prov_verify(verification_id, digest, algorithm, root, signer, &sig),
+            );
+            assert!(
+                matches!(&rejected, FactoryResponse::Err { code, .. } if *code == abi::EINVAL),
+                "{verification_id}: {rejected:?}"
+            );
+            assert!(env.svc.audits.iter().any(|a| !a.allowed
+                && a.actor == "alice"
+                && a.target == format!("signature:{verification_id}")
+                && a.reason.starts_with(AUDIT_LABEL_SIGNATURE_REJECTED)));
+        }
+        assert!(
+            env.svc.provenance.verifications.is_empty(),
+            "任一验签不满足都不得入档（未经验证的签名保持拒绝）"
+        );
+
+        // 规则库：登记时已过期拒绝（`expired`）；有效登记可查、过期标志可见
+        let valid_until = now_ms() + 3_600_000;
+        let expired_register = env.svc.handle_uds(alice, prov_rule_pack("rp-old", "1", now_ms() - 1));
+        assert!(
+            matches!(&expired_register, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_PROVENANCE_EXPIRED)),
+            "{expired_register:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.reason.starts_with(AUDIT_LABEL_PROVENANCE_EXPIRED)
+            && a.target == "rulepack:rp-old@1"));
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_rule_pack("rp-offline", "1", valid_until)),
+            FactoryResponse::RulePack(_)
+        ));
+
+        // 来源绑定登记：七项齐全，首次绑定无变更记录
+        let bound = env.svc.handle_uds(alice, prov_binding("bind-1", "vendor-a", "release-signer", digest));
+        assert!(
+            matches!(&bound, FactoryResponse::ProvenanceBound { binding, changes }
+                if binding.artifact_digest == digest && changes.is_empty()),
+            "{bound:?}"
+        );
+        // 同一（组织/空间/摘要）重复绑定拒绝
+        let dup_bound = env.svc.handle_uds(alice, prov_binding("bind-2", "vendor-a", "release-signer", digest));
+        assert!(
+            matches!(&dup_bound, FactoryResponse::Err { code, .. } if *code == abi::EINVAL),
+            "{dup_bound:?}"
+        );
+        // 工具身份未登记拒绝（工具身份须先登记后引用）
+        let unregistered_tool = env.svc.handle_uds(
+            alice,
+            prov_binding("bind-x", "vendor-z", "release-signer", "sha256:art-x"),
+        );
+        assert!(
+            matches!(&unregistered_tool, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("未登记")),
+            "{unregistered_tool:?}"
+        );
+
+        // 已绑定但未验签：缺项逐项列出（仅 signature_verification），阻断
+        let unverified = match env.svc.handle_uds(alice, prov_gate(digest, &["rp-offline@1"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(!unverified.passed, "未验签不得准出");
+        assert!(unverified.binding.is_some());
+        assert!(!unverified.signature_verified);
+        assert_eq!(
+            unverified.gaps.iter().map(|g| g.requirement.as_str()).collect::<Vec<_>>(),
+            vec!["signature_verification"]
+        );
+
+        // 缺证据拒绝：未绑定制品 → 七项绑定缺项 + 签名缺项逐项列出，passed=false
+        let unbound = match env.svc.handle_uds(alice, prov_gate("sha256:unbound", &["rp-offline@1"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(!unbound.passed, "证据缺失不准出");
+        assert!(unbound.binding.is_none());
+        assert_eq!(
+            unbound.gaps.iter().map(|g| g.requirement.as_str()).collect::<Vec<_>>(),
+            vec![
+                "binding:artifact_digest",
+                "binding:source_commit",
+                "binding:dependencies",
+                "binding:build_env",
+                "binding:tool_identity",
+                "binding:signer",
+                "binding:revocation_status",
+                "signature_verification",
+            ]
+        );
+        assert!(unbound.gaps.iter().all(|g| g.waived_by.is_none()));
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.actor == "alice"
+            && a.target == "release:alpha:proj-a:sha256:unbound"
+            && a.reason.contains("passed=false")));
+
+        // 验签通过入档（策略签名者/算法/信任根回执）；准出随即通过
+        let verified = env.svc.handle_uds(
+            alice,
+            prov_verify("ver-1", digest, "ed25519", "root-a", "release-signer", &signature),
+        );
+        assert!(
+            matches!(&verified, FactoryResponse::SignatureVerification(v)
+                if v.policy == "sigpol-01@1.0" && v.algorithm == SignatureAlgorithm::Ed25519
+                    && v.trust_root == "root-a" && v.signer == "release-signer"),
+            "{verified:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.reason.starts_with(AUDIT_LABEL_SIGNATURE_VERIFIED)
+            && a.target == "signature:ver-1"));
+        let passed = match env.svc.handle_uds(alice, prov_gate(digest, &["rp-offline@1"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(passed.passed, "七项齐全+未撤销+签名已验证+规则库未过期 → 准出：{passed:?}");
+        assert!(passed.gaps.is_empty());
+        assert!(passed.signature_verified && !passed.signer_revoked);
+        assert_eq!(passed.rule_packs.len(), 1);
+        assert!(!passed.rule_packs[0].expired);
+
+        // 规则库不存在 → 准出被拒
+        let missing_pack = env.svc.handle_uds(alice, prov_gate(digest, &["rp-missing@1"]));
+        assert!(
+            matches!(&missing_pack, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("规则库不存在")),
+            "{missing_pack:?}"
+        );
+
+        // 离线规则库过期：查询面显示 expired，要求新鲜证据的准出被拒（`expired`），错误含
+        // 规则库 ID 与有效期时间
+        let short_until = now_ms() + 300;
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_rule_pack("rp-short", "1", short_until)),
+            FactoryResponse::RulePack(_)
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let listing = match env.svc.handle_uds(alice, FactoryRequest::ProvenanceRulePackList) {
+            FactoryResponse::RulePacks(v) => v,
+            other => panic!("预期 RulePacks，得到 {other:?}"),
+        };
+        let short_status = listing
+            .iter()
+            .find(|p| p.pack_id == "rp-short")
+            .expect("规则库查询面须列出");
+        assert!(short_status.expired, "过期规则库在查询面须显示 expired");
+        assert_eq!(short_status.valid_until_ms, short_until);
+        assert!(listing.iter().find(|p| p.pack_id == "rp-offline").is_some_and(|p| !p.expired));
+
+        let expired_gate = env.svc.handle_uds(alice, prov_gate(digest, &["rp-short@1"]));
+        let expired_reason = match &expired_gate {
+            FactoryResponse::Err { code, message } => {
+                assert_eq!(*code, abi::EINVAL, "{expired_gate:?}");
+                assert!(message.starts_with(AUDIT_LABEL_PROVENANCE_EXPIRED), "{message}");
+                assert!(message.contains("rp-short@1"), "错误须含规则库 ID: {message}");
+                assert!(
+                    message.contains(&short_until.to_string()),
+                    "错误须含过期时间: {message}"
+                );
+                message.clone()
+            }
+            other => panic!("预期 Err，得到 {other:?}"),
+        };
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.actor == "alice"
+            && a.target == format!("release:alpha:proj-a:{digest}")
+            && a.reason.starts_with(AUDIT_LABEL_PROVENANCE_EXPIRED)
+            && a.reason == expired_reason));
+
+        // 更新规则库后恢复准出（须先更新规则库再准出）
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_rule_pack("rp-short", "2", now_ms() + 3_600_000)),
+            FactoryResponse::RulePack(_)
+        ));
+        let renewed = match env.svc.handle_uds(alice, prov_gate(digest, &["rp-short@2"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(renewed.passed, "更新规则库后准出恢复：{renewed:?}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.2 新变体角色闸门：EndUser 全写变体 EPERM；Developer 不能受控/撤销/例外审批；
+    /// 外组织成员拦截（成员层）；读查询走只读可达性。
+    #[test]
+    fn provenance_variants_enforce_roles_and_membership_scope() {
+        let (mut env, public_key, pair) = prov_ready("prov-roles", "vendor-a");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let erin = scoped_caller(1005);
+        let gina = scoped_caller(1007);
+        let digest = "sha256:art-1";
+        let signature = prov_sign(&pair, digest);
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_binding("bind-1", "vendor-a", "release-signer", digest)),
+            FactoryResponse::ProvenanceBound { .. }
+        ));
+
+        // EndUser：全部写变体 EPERM 并入否认审计
+        let gina_writes = vec![
+            prov_tool("vendor-g"),
+            prov_policy_register("sigpol-g", "ed25519", &public_key),
+            prov_policy_control("sigpol-01"),
+            prov_binding("bind-g", "vendor-a", "release-signer", "sha256:art-g"),
+            prov_verify("ver-g", digest, "ed25519", "root-a", "release-signer", &signature),
+            FactoryRequest::ProvenanceSignerRevoke {
+                organization: "alpha".into(),
+                signer: "release-signer".into(),
+                reason: "x".into(),
+            },
+            FactoryRequest::ProvenanceSignerReinstate {
+                organization: "alpha".into(),
+                signer: "release-signer".into(),
+                basis: "x".into(),
+            },
+            prov_rule_pack("rp-g", "1", now_ms() + 3_600_000),
+            FactoryRequest::ProvenanceExceptionRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                exception_id: "exc-g".into(),
+                artifact_digest: digest.into(),
+                requirement: "binding:source_commit".into(),
+                reason: "x".into(),
+                valid_until_ms: now_ms() + 3_600_000,
+            },
+        ];
+        for request in gina_writes {
+            let before = env.svc.audits.len();
+            let denied = env.svc.handle_uds(gina, request);
+            assert!(
+                matches!(&denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+                "{denied:?}"
+            );
+            assert!(
+                env.svc.audits.len() > before
+                    && env.svc.audits.last().is_some_and(|a| !a.allowed && a.actor == "gina"),
+                "角色拒绝须入否认审计"
+            );
+        }
+        assert!(env.svc.provenance.tools.len() == 1, "角色拒绝不得落工具身份");
+        assert!(env.svc.provenance.verifications.is_empty());
+        // EndUser 只读可达：规则库查询可用；带空间的准出核查被成员层拦截（无可见域）
+        assert!(matches!(
+            env.svc.handle_uds(gina, FactoryRequest::ProvenanceRulePackList),
+            FactoryResponse::RulePacks(_)
+        ));
+        let gina_gate = env.svc.handle_uds(gina, prov_gate(digest, &[]));
+        assert!(
+            matches!(&gina_gate, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{gina_gate:?}"
+        );
+
+        // Developer（proj-a 成员 erin）：创建/推进/只读可达；批准类动作 EPERM
+        assert!(matches!(
+            env.svc.handle_uds(erin, prov_binding("bind-e", "vendor-a", "release-signer", "sha256:art-e")),
+            FactoryResponse::ProvenanceBound { .. }
+        ));
+        for request in [
+            prov_policy_control("sigpol-01"),
+            FactoryRequest::ProvenanceSignerRevoke {
+                organization: "alpha".into(),
+                signer: "release-signer".into(),
+                reason: "x".into(),
+            },
+            FactoryRequest::ProvenanceExceptionRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                exception_id: "exc-e".into(),
+                artifact_digest: "sha256:art-e".into(),
+                requirement: "binding:source_commit".into(),
+                reason: "x".into(),
+                valid_until_ms: now_ms() + 3_600_000,
+            },
+        ] {
+            let denied = env.svc.handle_uds(erin, request);
+            assert!(
+                matches!(&denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+                "{denied:?}"
+            );
+        }
+        // 推进类放行（验签走到校验层：坏签名 → EINVAL 而非 EPERM）
+        let erin_verify = env.svc.handle_uds(
+            erin,
+            prov_verify("ver-e", "sha256:art-e", "ed25519", "root-a", "release-signer", &"00".repeat(64)),
+        );
+        assert!(
+            matches!(&erin_verify, FactoryResponse::Err { code, .. } if *code == abi::EINVAL),
+            "Developer 有 WorkflowAdvance，应到校验层才拒: {erin_verify:?}"
+        );
+        assert!(matches!(
+            env.svc.handle_uds(erin, prov_rule_pack("rp-e", "1", now_ms() + 3_600_000)),
+            FactoryResponse::RulePack(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(erin, prov_gate("sha256:art-e", &["rp-e@1"])),
+            FactoryResponse::ProvenanceReport(_)
+        ));
+
+        // 外组织成员（bob ∈ beta/proj-b）：带空间变体被成员层拦截；本组织空间可读核查
+        let bob_bind = env.svc.handle_uds(
+            bob,
+            prov_binding("bind-b", "vendor-a", "release-signer", "sha256:art-b"),
+        );
+        assert!(
+            matches!(&bob_bind, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_bind:?}"
+        );
+        let bob_gate = env.svc.handle_uds(bob, prov_gate(digest, &[]));
+        assert!(
+            matches!(&bob_gate, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{bob_gate:?}"
+        );
+        let bob_own = env.svc.handle_uds(
+            bob,
+            FactoryRequest::ProvenanceReleaseGate {
+                organization: "beta".into(),
+                space_id: "proj-b".into(),
+                artifact_digest: "sha256:art-b".into(),
+                rule_packs: vec![],
+            },
+        );
+        assert!(
+            matches!(&bob_own, FactoryResponse::ProvenanceReport(r) if !r.passed && r.gaps.len() == 8),
+            "{bob_own:?}"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.2 签发者撤销：撤销后历史验签/证据失效（准出阻断、再验签拒绝）；恢复保留撤销
+    /// 历史，旧验签不复活，须重新审签（重新审签保留历史版本）。
+    #[test]
+    fn revoked_signer_invalidates_history_and_requires_fresh_verification() {
+        let (mut env, _public_key, pair) = prov_ready("prov-revoke", "vendor-a");
+        let alice = scoped_caller(1001);
+        let digest = "sha256:art-rev";
+        let signature = prov_sign(&pair, digest);
+        let valid_until = now_ms() + 3_600_000;
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_binding("bind-1", "vendor-a", "release-signer", digest)),
+            FactoryResponse::ProvenanceBound { .. }
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_rule_pack("rp-1", "1", valid_until)),
+            FactoryResponse::RulePack(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                prov_verify("ver-1", digest, "ed25519", "root-a", "release-signer", &signature),
+            ),
+            FactoryResponse::SignatureVerification(_)
+        ));
+        let passed_before = match env.svc.handle_uds(alice, prov_gate(digest, &["rp-1@1"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(passed_before.passed, "{passed_before:?}");
+
+        // 撤销签发者（批准类动作）：历史签名不再有效
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let revoked = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ProvenanceSignerRevoke {
+                organization: "alpha".into(),
+                signer: "release-signer".into(),
+                reason: "key-compromise".into(),
+            },
+        );
+        assert!(
+            matches!(&revoked, FactoryResponse::SignerRevocation(r)
+                if r.action == SignerRevocationAction::Revoke && r.by == "alice"),
+            "{revoked:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.actor == "alice"
+            && a.target == "signer:alpha:release-signer"
+            && a.reason.starts_with(AUDIT_LABEL_SIGNER_REVOKED)));
+        // 重复撤销拒绝
+        let dup_revoke = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ProvenanceSignerRevoke {
+                organization: "alpha".into(),
+                signer: "release-signer".into(),
+                reason: "again".into(),
+            },
+        );
+        assert!(
+            matches!(&dup_revoke, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("已处于撤销态")),
+            "{dup_revoke:?}"
+        );
+
+        // 撤销后：准出以撤销缺项阻断；再验签被拒（撤销态参与验签判定）
+        let after_revoke = match env.svc.handle_uds(alice, prov_gate(digest, &["rp-1@1"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(!after_revoke.passed, "撤销后不得准出");
+        assert!(after_revoke.signer_revoked);
+        assert!(!after_revoke.signature_verified, "撤销使历史验签失效");
+        assert_eq!(
+            after_revoke.gaps.iter().map(|g| g.requirement.as_str()).collect::<Vec<_>>(),
+            vec!["binding:revocation_status", "signature_verification"]
+        );
+        assert!(after_revoke.gaps.iter().all(|g| g.waived_by.is_none()));
+        let verify_after_revoke = env.svc.handle_uds(
+            alice,
+            prov_verify("ver-2", digest, "ed25519", "root-a", "release-signer", &signature),
+        );
+        assert!(
+            matches!(&verify_after_revoke, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("已撤销")),
+            "{verify_after_revoke:?}"
+        );
+
+        // 恢复签发者（归档 `reviewed` 语义的数据面）：撤销历史保留，旧验签不复活
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let reinstated = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ProvenanceSignerReinstate {
+                organization: "alpha".into(),
+                signer: "release-signer".into(),
+                basis: "re-reviewed".into(),
+            },
+        );
+        assert!(
+            matches!(&reinstated, FactoryResponse::SignerRevocation(r)
+                if r.action == SignerRevocationAction::Reinstate),
+            "{reinstated:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.target == "signer:alpha:release-signer"
+            && a.reason.starts_with(AUDIT_LABEL_PROVENANCE_REVIEWED)));
+        assert_eq!(env.svc.provenance.signer_revocations.len(), 2, "撤销台账历史保留");
+        assert!(env.svc.provenance.signer_revocations.iter().any(|r| r.action == SignerRevocationAction::Revoke));
+        let after_reinstate = match env.svc.handle_uds(alice, prov_gate(digest, &["rp-1@1"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(!after_reinstate.passed, "旧验签不因恢复而复活");
+        assert!(!after_reinstate.signer_revoked);
+        assert!(!after_reinstate.signature_verified);
+        assert_eq!(
+            after_reinstate.gaps.iter().map(|g| g.requirement.as_str()).collect::<Vec<_>>(),
+            vec!["signature_verification"]
+        );
+
+        // 重新审签：新验签记录入档，历史验签版本保留（两条并存，各带验证 ID）
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let fresh = env.svc.handle_uds(
+            alice,
+            prov_verify("ver-3", digest, "ed25519", "root-a", "release-signer", &signature),
+        );
+        assert!(
+            matches!(&fresh, FactoryResponse::SignatureVerification(v) if v.verification_id == "ver-3"),
+            "{fresh:?}"
+        );
+        let ids: Vec<&str> = env
+            .svc
+            .provenance
+            .verifications
+            .iter()
+            .map(|v| v.verification_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["ver-1", "ver-3"], "重新审签保留历史验签版本");
+        let passed_again = match env.svc.handle_uds(alice, prov_gate(digest, &["rp-1@1"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(passed_again.passed, "重新审签后准出恢复：{passed_again:?}");
+        assert!(passed_again.signature_verified && !passed_again.signer_revoked);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.2 例外期限：未过期例外豁免绑定期限类缺项（只豁免所报那一项，其余仍阻断），
+    /// 过期后不再豁免并注明；撤销状态与签名验证不可豁免。
+    #[test]
+    fn exception_waives_binding_gap_until_deadline_and_expired_does_not_waive() {
+        let mut env = governed_env("prov-exception");
+        let alice = scoped_caller(1001);
+        let digest = "sha256:art-exc";
+
+        // 未绑定 → 8 项缺项（7 绑定 + 签名）
+        let baseline = match env.svc.handle_uds(alice, prov_gate(digest, &[])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert_eq!(baseline.gaps.len(), 8);
+        assert!(!baseline.passed);
+
+        // 不可豁免项（撤销状态 / 签名验证）→ 登记拒绝
+        for requirement in ["signature_verification", "binding:revocation_status"] {
+            let denied = env.svc.handle_uds(
+                alice,
+                FactoryRequest::ProvenanceExceptionRegister {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    exception_id: format!("exc-{}", requirement.replace(':', "-")),
+                    artifact_digest: digest.into(),
+                    requirement: requirement.into(),
+                    reason: "try-waive".into(),
+                    valid_until_ms: now_ms() + 3_600_000,
+                },
+            );
+            assert!(
+                matches!(&denied, FactoryResponse::Err { code, message }
+                    if *code == abi::EINVAL && message.contains("不可豁免")),
+                "{requirement}: {denied:?}"
+            );
+        }
+        // 登记时已过期 → 拒绝（`expired`）
+        let born_expired = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ProvenanceExceptionRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                exception_id: "exc-old".into(),
+                artifact_digest: digest.into(),
+                requirement: "binding:source_commit".into(),
+                reason: "legacy".into(),
+                valid_until_ms: now_ms() - 1,
+            },
+        );
+        assert!(
+            matches!(&born_expired, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_PROVENANCE_EXPIRED)),
+            "{born_expired:?}"
+        );
+        assert!(env.svc.provenance.exceptions.is_empty());
+
+        // 未过期例外：只豁免 binding:source_commit，其余 7 项仍阻断
+        // （期限留足余量，避免并行测试调度抖动让未过期窗口在核查前就流逝）
+        let deadline = now_ms() + 600;
+        let approved = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ProvenanceExceptionRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                exception_id: "exc-1".into(),
+                artifact_digest: digest.into(),
+                requirement: "binding:source_commit".into(),
+                reason: "legacy-import".into(),
+                valid_until_ms: deadline,
+            },
+        );
+        assert!(
+            matches!(&approved, FactoryResponse::ProvenanceException(e)
+                if e.exception_id == "exc-1" && e.approved_by == "alice" && e.valid_until_ms == deadline),
+            "{approved:?}"
+        );
+        let waived = match env.svc.handle_uds(alice, prov_gate(digest, &[])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(!waived.passed, "其余缺项未豁免，仍阻断");
+        assert_eq!(waived.gaps.len(), 8);
+        let source_gap = waived
+            .gaps
+            .iter()
+            .find(|g| g.requirement == "binding:source_commit")
+            .unwrap();
+        assert_eq!(
+            source_gap.waived_by.as_ref().map(|w| (w.exception_id.as_str(), w.valid_until_ms)),
+            Some(("exc-1", deadline))
+        );
+        assert_eq!(
+            waived.gaps.iter().filter(|g| g.waived_by.is_none()).count(),
+            7
+        );
+
+        // 例外过期后不再豁免（过期不豁免），缺项详情注明已过期
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        let after_deadline = match env.svc.handle_uds(alice, prov_gate(digest, &[])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert!(!after_deadline.passed);
+        let expired_gap = after_deadline
+            .gaps
+            .iter()
+            .find(|g| g.requirement == "binding:source_commit")
+            .unwrap();
+        assert!(expired_gap.waived_by.is_none(), "过期例外不豁免");
+        assert!(expired_gap.detail.contains("已过期"), "{:?}", expired_gap.detail);
+        assert_eq!(
+            after_deadline.gaps.iter().filter(|g| g.waived_by.is_none()).count(),
+            8
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.2 工具替换一致性（2.08 P0）：同一请求序列在两种工具身份（不同 vendor）下
+    /// 响应同构、错误码相同、审计形态相同——判定路径不对任何 vendor 特判。
+    #[test]
+    fn tool_replacement_keeps_responses_error_codes_and_audit_shape_identical() {
+        let valid_until = now_ms() + 3_600_000;
+        let (responses_a, audits_a) = prov_parity_run("prov-parity-a", "vendor-a", valid_until);
+        let (responses_b, audits_b) = prov_parity_run("prov-parity-b", "vendor-b", valid_until);
+        assert_eq!(responses_a, responses_b, "两种工具身份下响应与错误码须同构");
+        assert_eq!(audits_a, audits_b, "两种工具身份下审计形态须一致");
+        // 固定格校验：角色拒绝 EPERM、成功登记、门禁 passed=true、撤销后 passed=false
+        assert!(responses_a[0].starts_with(&format!("err:{}:", abi::EPERM)), "{:?}", responses_a[0]);
+        assert!(responses_a[1].starts_with("tool:VENDOR/scanner@1.0"), "{:?}", responses_a[1]);
+        assert!(responses_a.iter().any(|r| r.starts_with("report:passed=true")), "{responses_a:?}");
+        assert!(
+            responses_a.last().is_some_and(|r| r.starts_with("report:passed=false") && r.contains("revoked=true")),
+            "{responses_a:?}"
+        );
+    }
+
+    /// 工具替换 parity 的单侧运行：同一请求序列，返回归一化响应与归一化审计。
+    fn prov_parity_run(name: &str, vendor: &str, valid_until: u64) -> (Vec<String>, Vec<String>) {
+        let mut env = governed_env(name);
+        let alice = scoped_caller(1001);
+        let gina = scoped_caller(1007);
+        let (_public_key, pair) = prov_key(&PROV_SEED_A);
+        let digest = "sha256:art-parity";
+        let signature = prov_sign(&pair, digest);
+        let normalize = |text: &str| text.replace(vendor, "VENDOR");
+        let shape = |resp: &FactoryResponse| -> String {
+            match resp {
+                FactoryResponse::ProvenanceTool(t) => format!("tool:{}", t.key()),
+                FactoryResponse::SignaturePolicy(p) => format!(
+                    "policy:{}@{}:{:?}:roots={}:signers={:?}:controlled={}",
+                    p.policy_id,
+                    p.version,
+                    p.algorithm,
+                    p.trust_roots.len(),
+                    p.required_signers,
+                    p.controlled()
+                ),
+                FactoryResponse::ProvenanceBound { binding, changes } => format!(
+                    "bound:{}:{}:{}:{}:{}:{}:changes={}",
+                    binding.binding_id,
+                    binding.artifact_digest,
+                    binding.source_commit,
+                    binding.tool.key(),
+                    binding.signer,
+                    binding.build_env.env_id,
+                    changes.len()
+                ),
+                FactoryResponse::SignatureVerification(v) => format!(
+                    "verify:{}:{}:{}:{}",
+                    v.verification_id,
+                    v.policy,
+                    v.algorithm.as_label(),
+                    v.signer
+                ),
+                FactoryResponse::SignerRevocation(r) => {
+                    format!("revocation:{}:{}:{}", r.organization, r.signer, r.action.as_label())
+                }
+                FactoryResponse::RulePack(p) => {
+                    format!("rulepack:{}@{}:{}", p.pack_id, p.version, p.valid_until_ms)
+                }
+                FactoryResponse::ProvenanceReport(report) => format!(
+                    "report:passed={}:verified={}:revoked={}:gaps={:?}:packs={:?}",
+                    report.passed,
+                    report.signature_verified,
+                    report.signer_revoked,
+                    report.gaps.iter().map(|g| g.requirement.clone()).collect::<Vec<_>>(),
+                    report.rule_packs.iter().map(|p| (p.pack_id.clone(), p.expired)).collect::<Vec<_>>()
+                ),
+                FactoryResponse::Err { code, message } => format!("err:{code}:{message}"),
+                other => format!("other:{other:?}"),
+            }
+        };
+        let mut steps: Vec<FactoryRequest> = vec![
+            prov_tool(vendor),
+            prov_tool(vendor),
+            prov_policy_register("sigpol-01", "ed25519", &_public_key),
+            prov_policy_control("sigpol-01"),
+            prov_binding("bind-1", vendor, "release-signer", digest),
+            prov_binding("bind-2", vendor, "release-signer", digest),
+            prov_verify("ver-1", digest, "ed25519", "root-a", "release-signer", &signature),
+            prov_rule_pack("rp-1", "1", valid_until),
+            prov_gate(digest, &["rp-1@1"]),
+            prov_gate("sha256:art-unbound", &["rp-1@1"]),
+            prov_gate(digest, &["rp-none@1"]),
+            FactoryRequest::ProvenanceSignerRevoke {
+                organization: "alpha".into(),
+                signer: "release-signer".into(),
+                reason: "parity".into(),
+            },
+            prov_gate(digest, &["rp-1@1"]),
+        ];
+        // 先以 EndUser 身份发同样的登记请求（角色闸门 EPERM），再以 alice 跑完整序列
+        let mut responses = Vec::new();
+        let mut requests = vec![prov_tool(vendor)];
+        requests.append(&mut steps);
+        for (index, request) in requests.into_iter().enumerate() {
+            let caller = if index == 0 { gina } else { alice };
+            let response = env.svc.handle_uds(caller, request);
+            responses.push(normalize(&shape(&response)));
+        }
+        let audits = env
+            .svc
+            .audits
+            .iter()
+            .map(|a| {
+                normalize(&format!(
+                    "{:?}|{}|{:?}|{}|{}|{}",
+                    a.actor_role, a.actor, a.action, a.target, a.allowed, a.reason
+                ))
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&env.dir);
+        (responses, audits)
+    }
+
+    /// 09.2 4.03 变更可验审计：同制品提交/依赖/环境/工具/签发者任一变化落变更记录并逐条
+    /// 入审计，可由来源摘要复核；且 WAL 重放后状态一致（重启后准出与变更轨迹不变）。
+    #[test]
+    fn provenance_changes_are_audited_reviewable_and_survive_restart() {
+        let (mut env, _public_key, pair) = prov_ready("prov-changes", "vendor-a");
+        let alice = scoped_caller(1001);
+        let digest_old = "sha256:art-v1";
+        let digest_new = "sha256:art-v2";
+        let valid_until = now_ms() + 3_600_000;
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_rule_pack("rp-1", "1", valid_until)),
+            FactoryResponse::RulePack(_)
+        ));
+        // 工具替换：先登记第二供应商工具身份（同 tool_id/版本，不同 vendor）
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_tool("vendor-b")),
+            FactoryResponse::ProvenanceTool(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(alice, prov_binding("bind-1", "vendor-a", "release-signer", digest_old)),
+            FactoryResponse::ProvenanceBound { changes, .. } if changes.is_empty()
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                prov_verify("ver-old", digest_old, "ed25519", "root-a", "release-signer", &prov_sign(&pair, digest_old)),
+            ),
+            FactoryResponse::SignatureVerification(_)
+        ));
+
+        // 同一制品的新绑定：工具身份替换 + 源提交 + 构建环境变化 → 逐面变更记录
+        let changed = FactoryRequest::ProvenanceBindingRegister {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            binding_id: "bind-2".into(),
+            artifact_id: "art-1".into(),
+            artifact_digest: digest_new.into(),
+            source_commit: "commit-def456".into(),
+            dependencies: vec![ProvenanceDependency {
+                name: "libx".into(),
+                version: "1.0".into(),
+                digest: "sha256:dep-1".into(),
+            }],
+            build_env: BuildEnvironment {
+                toolchain: "rustc-1.80".into(),
+                target: "aarch64-unknown-linux-gnu".into(),
+                env_id: "builder-2".into(),
+            },
+            tool: ToolIdentity {
+                vendor: "vendor-b".into(),
+                tool_id: "scanner".into(),
+                version: "1.0".into(),
+            },
+            signer: "release-signer".into(),
+        };
+        let bound = env.svc.handle_uds(alice, changed);
+        let changes = match bound {
+            FactoryResponse::ProvenanceBound { changes, .. } => changes,
+            other => panic!("预期 ProvenanceBound，得到 {other:?}"),
+        };
+        let fields: Vec<&str> = changes.iter().map(|c| c.field.as_label()).collect();
+        assert_eq!(fields, vec!["source_commit", "build_env", "tool"], "变更面逐项记录（依赖/签发者未变不落）");
+        assert!(changes.iter().all(|c| c.previous_digest == digest_old && c.artifact_digest == digest_new));
+        assert!(changes.iter().any(|c| c.change_id == "bind-2#tool" && c.detail.contains("vendor-b/scanner@1.0")));
+        // 逐条变更入审计（4.03），可由来源摘要复核
+        for change in &changes {
+            assert!(
+                env.svc.audits.iter().any(|a| a.allowed
+                    && a.actor == "alice"
+                    && a.target == format!("provenance:{}", change.change_id)
+                    && a.reason.starts_with(AUDIT_LABEL_PROVENANCE_EVIDENCE)
+                    && a.reason.contains(&digest_new)),
+                "变更 {} 须入审计",
+                change.change_id
+            );
+        }
+        // 在 provenance 上按摘要复核
+        let reviewed: Vec<&str> = env
+            .svc
+            .provenance
+            .changes_for_digest(digest_new)
+            .iter()
+            .map(|c| c.change_id.as_str())
+            .collect();
+        assert_eq!(reviewed, vec!["bind-2#source_commit", "bind-2#build_env", "bind-2#tool"]);
+
+        // 重启（WAL 重放）：provenance 状态逐字段一致；准出报告与变更轨迹不变
+        let state_before = env.svc.provenance.clone();
+        let report_before = match env.svc.handle_uds(alice, prov_gate(digest_old, &["rp-1@1"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.provenance, state_before, "WAL 重放后 provenance 状态须一致");
+        let report_after = match restarted.handle_uds(alice, prov_gate(digest_old, &["rp-1@1"])) {
+            FactoryResponse::ProvenanceReport(report) => report,
+            other => panic!("预期 ProvenanceReport，得到 {other:?}"),
+        };
+        assert_eq!(report_after, report_before, "重启后准出核查结论与变更轨迹一致");
+        assert!(report_after.passed);
+        assert_eq!(
+            report_after.changes.iter().map(|c| c.change_id.clone()).collect::<Vec<_>>(),
+            vec!["bind-2#source_commit", "bind-2#build_env", "bind-2#tool"]
+        );
+        // 重放路径同校验：重启后重复登记仍被拒（摘要重复绑定 / 重复受控）
+        let dup_bind = restarted.handle_uds(
+            alice,
+            prov_binding("bind-3", "vendor-a", "release-signer", digest_old),
+        );
+        assert!(
+            matches!(&dup_bind, FactoryResponse::Err { code, .. } if *code == abi::EINVAL),
+            "{dup_bind:?}"
+        );
+        let dup_control = restarted.handle_uds(alice, prov_policy_control("sigpol-01"));
+        assert!(
+            matches!(&dup_control, FactoryResponse::Err { code, .. } if *code == abi::EINVAL),
+            "{dup_control:?}"
+        );
+        // 重启后规则库过期仍可见、准出仍拒
+        let short_until = now_ms() + 300;
+        assert!(matches!(
+            restarted.handle_uds(alice, prov_rule_pack("rp-short", "1", short_until)),
+            FactoryResponse::RulePack(_)
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let listing = match restarted.handle_uds(alice, FactoryRequest::ProvenanceRulePackList) {
+            FactoryResponse::RulePacks(v) => v,
+            other => panic!("预期 RulePacks，得到 {other:?}"),
+        };
+        assert!(listing.iter().any(|p| p.pack_id == "rp-short" && p.expired));
+        let expired_gate = restarted.handle_uds(alice, prov_gate(digest_old, &["rp-short@1"]));
+        assert!(
+            matches!(&expired_gate, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL
+                    && message.starts_with(AUDIT_LABEL_PROVENANCE_EXPIRED)
+                    && message.contains("rp-short@1")),
+            "{expired_gate:?}"
+        );
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

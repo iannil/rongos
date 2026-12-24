@@ -14,3 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+# 09.2 测试签发：用成熟验签库 `ring` 的 Ed25519KeyPair 产生真实签名（不自研密码学）
+ring.workspace = true

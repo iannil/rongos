@@ -3561,7 +3561,7 @@ fn remove_path(path: &Path) -> Result<(), AppError> {
 }
 
 fn verified_signature_status(
-    signature: Option<&String>,
+    signature: Option<&crate::manifest::AppSignature>,
     executable: &Path,
 ) -> Result<String, AppError> {
     let _ = executable;

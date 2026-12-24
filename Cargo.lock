@@ -221,6 +221,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "librongos",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -250,6 +251,7 @@ dependencies = [
  "factory-core",
  "factory-toolbus",
  "libc",
+ "ring",
  "rongos-app",
  "serde",
  "serde_json",
@@ -465,6 +467,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "plist",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

@@ -26,7 +26,18 @@ pub struct AppManifest {
     pub health_check: Option<String>,
     pub default_quota: Option<Quota>,
     pub content_digest: Option<ContentDigest>,
-    pub signature: Option<String>,
+    pub signature: Option<AppSignature>,
+}
+
+/// Bundle 签名声明（09.2）。只承载数据；信任根与策略来自调用方给定的受控策略
+/// （数据面），本 crate 不内置任何信任根。签名覆盖 `Bundle::payload_digest()`
+/// 的载荷摘要串（不含内嵌本声明的 `Contents/Info.plist`，避免自指）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppSignature {
+    pub algorithm: String,
+    pub signer: String,
+    /// 签名串（hex）
+    pub signature: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -336,11 +347,27 @@ fn forbidden_hook_value(value: &Value) -> Option<String> {
     }
 }
 
-fn parse_signature(value: Option<&Value>) -> Result<Option<String>, AppError> {
-    if value.is_some() {
-        return Err(AppError::InvalidSignature);
-    }
-    Ok(None)
+fn parse_signature(value: Option<&Value>) -> Result<Option<AppSignature>, AppError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    // 签名声明必须是结构化字典（algorithm/signer/signature），裸字符串等形态一律拒绝；
+    // 字典本身只做结构解析，真伪由 Bundle 验签路径对照受控策略判定。
+    let dictionary = value.as_dictionary().ok_or(AppError::InvalidSignature)?;
+    let field = |name: &str| -> Result<String, AppError> {
+        dictionary
+            .get(name)
+            .and_then(Value::as_string)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or(AppError::InvalidSignature)
+    };
+    Ok(Some(AppSignature {
+        algorithm: field("algorithm")?,
+        signer: field("signer")?,
+        signature: field("signature")?,
+    }))
 }
 
 fn parse_health_check(value: Option<&Value>) -> Result<Option<String>, AppError> {

@@ -7,8 +7,9 @@ pub mod paths;
 pub mod registry;
 pub mod service;
 
-pub use bundle::{Bundle, VerifiedBundle};
+pub use bundle::{Bundle, BundleSignaturePolicy, VerifiedBundle};
 pub use error::AppError;
 pub use lifecycle::{Lifecycle, RollbackResult, UpgradeResult};
+pub use manifest::AppSignature;
 pub use paths::AppPaths;
 pub use registry::{AppRecord, AppRegistry};

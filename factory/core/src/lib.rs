@@ -30,6 +30,7 @@ pub mod membership;
 pub mod metrics;
 pub mod ontology;
 pub mod planning;
+pub mod provenance;
 pub mod roles;
 pub mod revocation;
 pub mod requirements;

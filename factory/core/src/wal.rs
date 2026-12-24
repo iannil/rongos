@@ -9,6 +9,10 @@ use crate::countersign::{CountersignLedger, CountersignRecord};
 use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::compliance::ReqSpecialist;
 use crate::planning::{DispatchAction, DraftSection, PlanStore};
+use crate::provenance::{
+    ProvenanceBinding, ProvenanceException, ProvenanceStore, RulePack, SignaturePolicyRecord,
+    SignatureSubmission, SignerRevocationRecord, ToolIdentity,
+};
 use crate::requirements::{
     AdjudicationOutcome, ItemPlan, ReportRecord, RequirementSetRecord, RequirementStore,
 };
@@ -109,6 +113,10 @@ pub struct FactoryStateSnapshot {
     /// 旧快照没有这个字段。
     #[serde(default)]
     pub standards: StandardsStore,
+    /// 09.2 制品来源绑定、签名策略与验签、签发者撤销、离线规则库与例外审批；
+    /// 旧快照没有这个字段。
+    #[serde(default)]
+    pub provenance: ProvenanceStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -379,6 +387,43 @@ pub enum FactoryWalOp {
     /// 09.1 5000B 证据记录登记（重放走 `StandardsStore::register_evidence` 同一校验：
     /// 记录 ID 唯一；登记时已过期拒绝 `expired`）
     EvidenceRegister(EvidenceRecord),
+    /// 09.2 工具身份登记（2.08 工具身份是数据；重放走 `ProvenanceStore::register_tool`
+    /// 同一校验：键已存在拒绝）
+    ProvenanceToolRegister(ToolIdentity),
+    /// 09.2 签名策略登记（草稿态；重放走 `ProvenanceStore::register_policy` 同一校验：
+    /// 键已存在拒绝、登记态必须是草稿——受控走显式批准 op）
+    ProvenancePolicyRegister(SignaturePolicyRecord),
+    /// 09.2 签名策略受控（主管方确认生效；重放同校验：已受控拒绝重复批准）
+    ProvenancePolicyControl {
+        policy_id: String,
+        version: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 09.2 制品来源绑定登记（重放走 `ProvenanceStore::register_binding` 同一校验：
+    /// 七项齐全、工具身份须已登记、同一（组织/空间/摘要）只绑一次；变更记录由登记
+    /// 确定性推导，不随 op 携带）
+    ProvenanceBindingRegister(ProvenanceBinding),
+    /// 09.2 制品验签（重放重跑同一验签：受控策略 + 受控信任根 + 已知算法 + 签发者在
+    /// 策略内且未撤销 + ring Ed25519；验签 ID 唯一）
+    ProvenanceSignatureVerify {
+        verification_id: String,
+        organization: String,
+        space_id: String,
+        artifact_digest: String,
+        policy_id: String,
+        policy_version: String,
+        submission: SignatureSubmission,
+        by: String,
+        at_ms: u64,
+    },
+    /// 09.2 签发者撤销/恢复（重放走 `ProvenanceStore::record_signer_revocation` 同一校验：
+    /// 历史保留、同态重复操作拒绝）
+    ProvenanceSignerRevocation(SignerRevocationRecord),
+    /// 09.2 离线规则库登记（带有效期；重放同校验：键唯一、登记时已过期拒绝 `expired`）
+    ProvenanceRulePackSet(RulePack),
+    /// 09.2 例外审批登记（带期限；重放同校验：例外 ID 唯一、登记时已过期拒绝）
+    ProvenanceExceptionRegister(ProvenanceException),
 }
 
 impl FactoryStateSnapshot {
@@ -753,6 +798,51 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::EvidenceRegister(record) => {
                 self.standards.register_evidence(record.clone())?;
+            }
+            FactoryWalOp::ProvenanceToolRegister(tool) => {
+                self.provenance.register_tool(tool.clone())?;
+            }
+            FactoryWalOp::ProvenancePolicyRegister(record) => {
+                self.provenance.register_policy(record.clone())?;
+            }
+            FactoryWalOp::ProvenancePolicyControl { policy_id, version, by, at_ms } => {
+                self.provenance.control_policy(policy_id, version, by, *at_ms)?;
+            }
+            FactoryWalOp::ProvenanceBindingRegister(binding) => {
+                // 变更记录由登记确定性推导（内容不随 op 携带，重放始终同源）
+                self.provenance.register_binding(binding.clone())?;
+            }
+            FactoryWalOp::ProvenanceSignatureVerify {
+                verification_id,
+                organization,
+                space_id,
+                artifact_digest,
+                policy_id,
+                policy_version,
+                submission,
+                by,
+                at_ms,
+            } => {
+                self.provenance.verify_signature(
+                    verification_id,
+                    organization,
+                    space_id,
+                    artifact_digest,
+                    policy_id,
+                    policy_version,
+                    submission,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::ProvenanceSignerRevocation(record) => {
+                self.provenance.record_signer_revocation(record.clone())?;
+            }
+            FactoryWalOp::ProvenanceRulePackSet(pack) => {
+                self.provenance.set_rule_pack(pack.clone())?;
+            }
+            FactoryWalOp::ProvenanceExceptionRegister(exception) => {
+                self.provenance.register_exception(exception.clone())?;
             }
         }
         Ok(())
@@ -2793,6 +2883,239 @@ mod tests {
         std::fs::write(&old_path, v.to_string()).unwrap();
         let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
         assert_eq!(old.standards, StandardsStore::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 09.2 制品来源绑定、签名策略与验签、签发者撤销与离线规则库：WAL 落盘与重放走
+    /// 同一套校验——工具登记/策略登记与受控、绑定登记（含确定性推导的变更记录）、验签、
+    /// 签发者撤销、规则库与例外审批重启后一致；被当前校验拒绝的记录（重复登记、登记时
+    /// 已过期的规则库与例外、未知算法、撤销签发者后的验签）不进状态；旧快照（没有
+    /// provenance）必须可读。
+    #[test]
+    fn provenance_records_replay_and_are_validated_on_the_wal_path() {
+        use crate::provenance::{
+            encode_hex, BuildEnvironment, PolicyStatus, ProvenanceBinding, ProvenanceDependency,
+            ProvenanceException, ProvenanceStore, RulePack, SignatureAlgorithm,
+            SignaturePolicyRecord, SignatureSubmission, SignerRevocationAction,
+            SignerRevocationRecord, ToolIdentity, TrustRoot, GAP_BUILD_ENV,
+        };
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+        // RFC 8032 测试向量种子（公开测试密钥，作不透明测试标识）
+        let seed: [u8; 32] = [
+            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
+            0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
+            0x1c, 0xae, 0x7f, 0x60,
+        ];
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let public = encode_hex(pair.public_key().as_ref());
+        let digest = "sha256:artifact-w";
+        let signature = encode_hex(pair.sign(digest.as_bytes()).as_ref());
+
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let tool = ToolIdentity { vendor: "acme".into(), tool_id: "builder".into(), version: "2.0".into() };
+        let ops = vec![
+            FactoryWalOp::ProvenanceToolRegister(tool.clone()),
+            FactoryWalOp::ProvenancePolicyRegister(SignaturePolicyRecord {
+                policy_id: "sig-pol".into(),
+                version: "1".into(),
+                algorithm: SignatureAlgorithm::Ed25519,
+                trust_roots: vec![TrustRoot { root_id: "root-a".into(), public_key: public.clone() }],
+                required_signers: vec!["signer-1".into()],
+                status: PolicyStatus::Draft,
+                registered_by: "alice".into(),
+                at_ms: 1_000,
+            }),
+            FactoryWalOp::ProvenancePolicyControl {
+                policy_id: "sig-pol".into(),
+                version: "1".into(),
+                by: "carol".into(),
+                at_ms: 1_100,
+            },
+            FactoryWalOp::ProvenanceBindingRegister(ProvenanceBinding {
+                binding_id: "bind-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_id: "app-edge".into(),
+                artifact_digest: digest.into(),
+                source_commit: "commit-aaa".into(),
+                dependencies: vec![ProvenanceDependency {
+                    name: "libcore".into(),
+                    version: "1.2.0".into(),
+                    digest: "dep-digest-1".into(),
+                }],
+                build_env: BuildEnvironment {
+                    toolchain: "rustc-1.83".into(),
+                    target: "aarch64-unknown-linux-gnu".into(),
+                    env_id: "ci-runner-7".into(),
+                },
+                tool: tool.clone(),
+                signer: "signer-1".into(),
+                registered_by: "alice".into(),
+                at_ms: 1_200,
+            }),
+            FactoryWalOp::ProvenanceSignatureVerify {
+                verification_id: "ver-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                policy_id: "sig-pol".into(),
+                policy_version: "1".into(),
+                submission: SignatureSubmission {
+                    algorithm: "ed25519".into(),
+                    trust_root: "root-a".into(),
+                    signer: "signer-1".into(),
+                    signature: signature.clone(),
+                },
+                by: "erin".into(),
+                at_ms: 1_300,
+            },
+            FactoryWalOp::ProvenanceRulePackSet(RulePack {
+                pack_id: "rules-gjb".into(),
+                version: "2024".into(),
+                valid_until_ms: 9_000,
+                registered_by: "alice".into(),
+                at_ms: 1_400,
+            }),
+            FactoryWalOp::ProvenanceExceptionRegister(ProvenanceException {
+                exception_id: "exc-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: "sha256:unbound".into(),
+                requirement: GAP_BUILD_ENV.into(),
+                reason: "构建环境记录待补".into(),
+                approved_by: "carol".into(),
+                valid_until_ms: 9_000,
+                at_ms: 1_500,
+            }),
+            // 第二轮构建：只变源提交 → 登记确定性推导出一条变更记录（不随 op 携带）
+            FactoryWalOp::ProvenanceBindingRegister(ProvenanceBinding {
+                binding_id: "bind-2".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_id: "app-edge".into(),
+                artifact_digest: "sha256:artifact-w2".into(),
+                source_commit: "commit-bbb".into(),
+                dependencies: vec![ProvenanceDependency {
+                    name: "libcore".into(),
+                    version: "1.2.0".into(),
+                    digest: "dep-digest-1".into(),
+                }],
+                build_env: BuildEnvironment {
+                    toolchain: "rustc-1.83".into(),
+                    target: "aarch64-unknown-linux-gnu".into(),
+                    env_id: "ci-runner-7".into(),
+                },
+                tool: tool.clone(),
+                signer: "signer-1".into(),
+                registered_by: "alice".into(),
+                at_ms: 1_600,
+            }),
+            FactoryWalOp::ProvenanceSignerRevocation(SignerRevocationRecord {
+                organization: "alpha".into(),
+                signer: "signer-1".into(),
+                action: SignerRevocationAction::Revoke,
+                reason: "密钥泄露".into(),
+                by: "carol".into(),
+                at_ms: 1_700,
+            }),
+        ];
+        for op in &ops {
+            state.apply(op).unwrap();
+            wal.append(&state, op).unwrap();
+        }
+        assert_eq!(state.provenance.changes.len(), 1, "变更记录由登记推导");
+        assert_eq!(state.provenance.changes[0].change_id, "bind-2#source_commit");
+
+        // 重放（重启）：09.2 整域一致（含推导的变更记录与验签结果）
+        let recovered = FactoryWal::new(snap_path.clone(), 100).load().expect("加载应成功");
+        assert_eq!(recovered.provenance, state.provenance, "WAL 重放后来源绑定状态一致");
+        assert!(recovered.provenance.signer_revoked("alpha", "signer-1"));
+        assert!(
+            recovered.provenance.effective_verification("alpha", "proj-a", digest).is_none(),
+            "撤销后历史验签不生效"
+        );
+
+        // 压缩后的快照同样带 09.2 状态
+        wal.compact(&state).unwrap();
+        let compacted = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(compacted.provenance, state.provenance);
+
+        // 被当前校验拒绝的记录不进状态
+        assert!(state.apply(&ops[0]).is_err(), "工具身份重复登记拒绝");
+        assert!(state.apply(&ops[1]).is_err(), "策略重复登记拒绝");
+        assert!(state.apply(&ops[2]).is_err(), "策略重复受控拒绝");
+        assert!(state.apply(&ops[3]).is_err(), "同一摘要重复绑定拒绝");
+        assert!(state.apply(&ops[7]).is_err(), "同态重复撤销拒绝");
+        let expired_pack = FactoryWalOp::ProvenanceRulePackSet(RulePack {
+            pack_id: "rules-dead".into(),
+            version: "1".into(),
+            valid_until_ms: 2_000,
+            registered_by: "alice".into(),
+            at_ms: 2_000,
+        });
+        assert!(state.apply(&expired_pack).is_err(), "登记时已过期的规则库拒绝");
+        let expired_exception = FactoryWalOp::ProvenanceExceptionRegister(ProvenanceException {
+            exception_id: "exc-dead".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            artifact_digest: "sha256:unbound".into(),
+            requirement: GAP_BUILD_ENV.into(),
+            reason: "x".into(),
+            approved_by: "carol".into(),
+            valid_until_ms: 2_000,
+            at_ms: 2_000,
+        });
+        assert!(state.apply(&expired_exception).is_err(), "登记时已过期的例外拒绝");
+        // 撤销态下新验签被拒（未经验证的签名保持拒绝）
+        let revoked_verify = FactoryWalOp::ProvenanceSignatureVerify {
+            verification_id: "ver-2".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            artifact_digest: digest.into(),
+            policy_id: "sig-pol".into(),
+            policy_version: "1".into(),
+            submission: SignatureSubmission {
+                algorithm: "ed25519".into(),
+                trust_root: "root-a".into(),
+                signer: "signer-1".into(),
+                signature: signature.clone(),
+            },
+            by: "erin".into(),
+            at_ms: 2_100,
+        };
+        assert!(state.apply(&revoked_verify).is_err(), "撤销签发者的验签拒绝");
+        // 未知算法同样被拒
+        let unknown_algo = FactoryWalOp::ProvenanceSignatureVerify {
+            verification_id: "ver-3".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            artifact_digest: digest.into(),
+            policy_id: "sig-pol".into(),
+            policy_version: "1".into(),
+            submission: SignatureSubmission {
+                algorithm: "rsa-pss".into(),
+                trust_root: "root-a".into(),
+                signer: "signer-1".into(),
+                signature,
+            },
+            by: "erin".into(),
+            at_ms: 2_200,
+        };
+        assert!(state.apply(&unknown_algo).is_err(), "未知算法拒绝");
+        assert_eq!(state.provenance, recovered.provenance, "被拒记录不得改状态");
+
+        // 旧快照（没有 provenance）必须可读
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        v.as_object_mut().unwrap().remove("provenance");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
+        assert_eq!(old.provenance, ProvenanceStore::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

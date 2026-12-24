@@ -23,5 +23,7 @@ ureq = "3"
 sha2 = "0.10"
 plist = "1"
 thiserror = "2"
+# 09.2 验签：成熟验签库（Ed25519）；已在 Cargo.lock 中（rustls 传递依赖），不加锁外 crate
+ring = "0.17"
 abi = { path = "abi" }
 librongos = { path = "librongos" }
