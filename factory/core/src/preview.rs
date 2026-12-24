@@ -19,6 +19,11 @@
 //! **资源回收的边界**：`reclaimed` 只验证 **Agent 级**回收（`info` 报无此 agent，或状态为
 //! Zombie / Dead）；cgroup 的销毁是 agentd 的职责，factoryd 看不到 cgroup，无法在此验证。
 //!
+//! **构件输出同信道会误伤**：构件自身 stdout 若打印 `node_start=` 开头的行，会被当作控制行，
+//! 导致整次预览 `marker-order` 不健康。方向 fail-closed（只会把健康判成不健康，不会放行）；
+//! 严格化只提高了伪造成本，不能根除「构件按序伪造全套标记 + 逐字健康行」，根治需运行时控制
+//! 信道分离（标记由 agentd 侧从进程树观测，不由构件 stdout 承载），属受限运行时范围。
+//!
 //! 边界：不做异步预览（预览运行期间服务锁被占用）、不做预览目录垃圾回收、不改 10.1 / 10.2 语义。
 
 use crate::assets::AssetCatalog;
@@ -926,7 +931,7 @@ pub fn localize(
                         *node_index,
                         PreviewRule::MarkerOrder,
                         format!(
-                            "节点标记乱序、重复或未知（转录不可信）: 日志行 {line:?} 不符合蓝图顺序 {expected:?}"
+                            "节点标记乱序、重复或未知（转录不可信）: 日志行 {line:?} 不符合蓝图顺序 {expected:?}（注意：日志只取尾部，构件输出超过日志读取上限被截断时靠前的节点标记会丢失并造成此判定，须区分截断与伪造成序）"
                         ),
                     ))
                 } else if status.reason == ExitReason::OomKilled {
@@ -1279,6 +1284,8 @@ mod tests {
         assert_eq!(fault.component_id, "comp-b");
         assert_eq!(fault.version, "2.0.0");
         assert!(fault.detail.contains("node_start=comp-b version=2.0.0"), "{fault:?}");
+        // F-2：诊断提示——尾部被截断也会造成同一判定，detail 须点名「截断」
+        assert!(fault.detail.contains("截断"), "{fault:?}");
 
         // 重复：同一节点标记出现两次
         let log = "node_start=comp-a version=1.0.0\nnode_start=comp-a version=1.0.0\nnode_start=comp-b version=2.0.0\n";
@@ -1337,6 +1344,7 @@ mod tests {
         let fault = verdict.fault.clone().expect("必须报故障");
         assert_eq!(fault.rule, PreviewRule::HealthMarkerMissing);
         assert!(fault.detail.contains("之前"), "{fault:?}");
+        assert!(fault.detail.contains(&expected), "{fault:?}");
 
         // 末尾逐字相等 → 健康
         let log = format!("{in_order}{expected}\n");

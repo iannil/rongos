@@ -1773,6 +1773,11 @@ impl FactoryStateSnapshot {
                 at_ms,
                 notices,
             } => {
+                // F-9：`load` 逐行就地 apply、失败只跳过该行——两步变更必须先做完全部纯校验，
+                // 再动版本状态（否则 `append_notices` 失败会留下「已撤回但通知不全」的半应用状态）。
+                for notice in notices {
+                    notice.validate()?;
+                }
                 self.market.revoke_version(component_id, version, reason, by, *at_ms)?;
                 // 10.3：撤回与通知同一条 WAL 事务；旧行没有 notices 字段，重放时通知为空。
                 self.previews.append_notices(notices.clone())?;
@@ -4582,5 +4587,102 @@ mod tests {
         let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
         assert_eq!(old.promotions, PromotionStore::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-9：`MarketVersionRevoke` 是两步变更的重放臂，而 `load` 逐行就地 apply、失败只跳过该行——
+    /// 通知的纯校验必须全部前移到 `revoke_version` 之前，否则一条非法通知会让该行「被拒」但版本
+    /// 已撤回、通知半入库。
+    #[test]
+    fn wal_replay_of_version_revoke_validates_every_notice_before_revoking() {
+        use crate::dsl::DslInterfaces;
+        use crate::market::{ComponentCategory, VersionStatus};
+
+        fn snapshot_with_version() -> FactoryStateSnapshot {
+            let mut snap = FactoryStateSnapshot::default();
+            snap.market
+                .register_version(
+                    &AssetCatalog::default(),
+                    ComponentVersion {
+                        component_id: "comp-rv".into(),
+                        version: "1.0.0".into(),
+                        organization: "alpha".into(),
+                        space_id: "proj-a".into(),
+                        category: ComponentCategory::Business,
+                        name: "comp-rv 构件".into(),
+                        artifact_digest: "sha256:rv".into(),
+                        interfaces: DslInterfaces { provides: vec![], requires: vec![] },
+                        inputs: vec![],
+                        outputs: vec![],
+                        properties: vec![],
+                        entrypoint: Some("hook.sh".into()),
+                        dependencies: vec![],
+                        license: None,
+                        source: None,
+                        quality: None,
+                        status: VersionStatus::Draft,
+                        registered_by: "alice".into(),
+                        at_ms: 1_000,
+                        history: vec![],
+                    },
+                )
+                .unwrap();
+            snap
+        }
+
+        fn notice(notice_id: &str) -> RevocationNotice {
+            RevocationNotice {
+                notice_id: notice_id.into(),
+                organization: "alpha".into(),
+                consumer_space_id: "proj-b".into(),
+                consumer_project_id: "proj-consumer".into(),
+                blueprint_id: String::new(),
+                release_id: String::new(),
+                usage_id: "asm-1".into(),
+                component_id: "comp-rv".into(),
+                version: "1.0.0".into(),
+                artifact_digest: "sha256:rv".into(),
+                reason: "发现安全缺陷".into(),
+                revoked_by: "alice".into(),
+                at_ms: 2_000,
+            }
+        }
+
+        let revoke = |notices: Vec<RevocationNotice>| FactoryWalOp::MarketVersionRevoke {
+            component_id: "comp-rv".into(),
+            version: "1.0.0".into(),
+            reason: "发现安全缺陷".into(),
+            by: "alice".into(),
+            at_ms: 2_000,
+            notices,
+        };
+
+        // 单条非法通知（notice_id 为空）：整行被拒，版本不得被撤回、通知不得入库
+        let mut snap = snapshot_with_version();
+        assert!(snap.apply(&revoke(vec![notice("")])).is_err());
+        assert_eq!(
+            snap.market.version("comp-rv", "1.0.0").unwrap().status,
+            VersionStatus::Draft,
+            "被拒的行不得留下已撤回的版本"
+        );
+        assert!(snap.previews.notices.is_empty());
+
+        // 合法 + 非法混排：同样整行被拒（不得半入库）
+        let mut snap = snapshot_with_version();
+        assert!(snap.apply(&revoke(vec![notice("rnotice-1"), notice("")])).is_err());
+        assert_eq!(
+            snap.market.version("comp-rv", "1.0.0").unwrap().status,
+            VersionStatus::Draft
+        );
+        assert!(snap.previews.notices.is_empty(), "部分通知不得入库");
+
+        // 全部合法：版本已撤回、通知已入库
+        let mut snap = snapshot_with_version();
+        snap.apply(&revoke(vec![notice("rnotice-1")])).unwrap();
+        assert_eq!(
+            snap.market.version("comp-rv", "1.0.0").unwrap().status,
+            VersionStatus::Revoked
+        );
+        assert_eq!(snap.previews.notices.len(), 1);
+        assert!(snap.previews.notices.contains_key("rnotice-1"));
     }
 }

@@ -1690,6 +1690,22 @@ impl BlueprintStore {
                     resolved.owner_space_id
                 ));
             }
+            // F-4：许可证也在锁内复核——10.1 允许对受控版本再次补录三项（许可证 / 来源 / 质量），
+            // 锁是当时的合规快照，市场当前许可证变了就必须重新锁定，不能静默通过。
+            if resolved.license.as_ref() != Some(&lock.license) {
+                return Err(format!(
+                    "{AUDIT_LABEL_BLUEPRINT_STALE_LOCK}: 节点 {}（构件 {}@{}）的锁已陈旧：锁文件许可证 {} 与市场版本当前许可证 {} 不一致——须重新锁定",
+                    node.node_id,
+                    node.component_id,
+                    node.version,
+                    lock.license.license_id,
+                    resolved
+                        .license
+                        .as_ref()
+                        .map(|l| l.license_id.as_str())
+                        .unwrap_or("（无")
+                ));
+            }
             for dep in &lock.dependencies {
                 let Some(grant_id) = dep.grant_id.as_deref() else {
                     continue;
@@ -1737,7 +1753,16 @@ impl BlueprintStore {
         let manifest = plan
             .build_deployment_in_market(assets, market, true, at_ms)
             .map_err(|e| e.to_string())?;
-        let rev = bp.revisions.last().map(|r| r.rev).unwrap_or(0);
+        // F-5：修订号只在最近一条修订的两个摘要与本次物化的摘要一致时才取该修订号——草稿在保存
+        // 之后又被编辑过（摘要已变）时记 0，避免 `record_rev` 指向内容不同的修订。
+        let rev = bp
+            .revisions
+            .last()
+            .filter(|r| {
+                r.normalized_digest == report.normalized_digest && r.lock_digest == report.lock_digest
+            })
+            .map(|r| r.rev)
+            .unwrap_or(0);
         Ok(MaterializationRecord {
             blueprint_id: blueprint_id.into(),
             rev,
@@ -3333,6 +3358,101 @@ mod tests {
             .unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_MARKET_REVOKED), "{err}");
         assert!(err.contains("app@1.0.0"), "{err}");
+    }
+
+    /// F-4：许可证也在锁内复核——10.1 允许对受控版本再次补录三项，市场当前许可证与锁里的
+    /// 许可证不一致时物化必须按 `stale-lock` 拒绝并点名两个许可证 ID；重新锁定后物化通过。
+    #[test]
+    fn materialize_rejects_a_lock_whose_license_was_supplemented_after_locking() {
+        let mut world = three_component_world();
+        let mut store = BlueprintStore::default();
+        create_bp(&mut store, "bp-1", SPACE, BlueprintSource::Cli);
+        for id in ["app", "core", "core2"] {
+            add_locked(&mut store, "bp-1", id, "1.0.0", &world, "alice", 2_000);
+        }
+        store
+            .connect("bp-1", edge("app", "core2", BUS), BlueprintSource::Cli, "alice", 2_100)
+            .unwrap();
+        assert!(store.validate("bp-1", "alice", 2_200).unwrap().ok);
+        // 锁里的许可证是登记补录时的那一份（L1）
+        let locked = store.blueprint("bp-1").unwrap().draft.nodes[0].lock.clone().unwrap();
+        assert_eq!(locked.license.license_id, "lic-apache-2");
+
+        // 市场把 core 的许可证改成 L2（受控版本仍可补录三项）
+        let l2 = LicenseRef { license_id: "lic-mit".into(), text_ref: "licenses/mit.txt".into() };
+        world
+            .market
+            .supplement_version(
+                &world.fx.builds,
+                "core",
+                "1.0.0",
+                l2,
+                source(),
+                quality_of("bld-core-1.0.0"),
+                "alice",
+                2_300,
+            )
+            .unwrap();
+
+        let err = store
+            .materialize("bp-1", &world.assets, &world.market, "alice", 2_400)
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_BLUEPRINT_STALE_LOCK), "{err}");
+        assert!(err.contains("core@1.0.0"), "{err}");
+        assert!(err.contains("lic-apache-2") && err.contains("lic-mit"), "{err}");
+        assert!(err.contains("须重新锁定"), "{err}");
+
+        // 重新锁定（锁里换成 L2）→ 重新验证 → 物化通过
+        let relocked = lock_from_market(&world.market, "core", "1.0.0", "alice", 2_500).unwrap();
+        assert_eq!(relocked.license.license_id, "lic-mit");
+        store
+            .lock_node("bp-1", "core", relocked, BlueprintSource::Cli, "alice", 2_500)
+            .unwrap();
+        assert!(store.validate("bp-1", "alice", 2_510).unwrap().ok);
+        let record = store
+            .materialize("bp-1", &world.assets, &world.market, "alice", 2_520)
+            .unwrap();
+        assert_eq!(record.order.len(), 3);
+    }
+
+    /// F-5：物化记录的 `rev` 只在草稿两个摘要与最近一条修订一致时取该修订号，否则记 0。
+    #[test]
+    fn materialization_rev_names_a_revision_only_when_the_draft_still_matches_it() {
+        let world = three_component_world();
+        let mut store = BlueprintStore::default();
+        create_bp(&mut store, "bp-1", SPACE, BlueprintSource::Cli);
+        for id in ["app", "core", "core2"] {
+            add_locked(&mut store, "bp-1", id, "1.0.0", &world, "alice", 2_000);
+        }
+        store
+            .connect("bp-1", edge("app", "core2", BUS), BlueprintSource::Cli, "alice", 2_100)
+            .unwrap();
+        assert!(store.validate("bp-1", "alice", 2_200).unwrap().ok);
+        assert_eq!(store.save("bp-1", "alice", 2_250).unwrap(), 1);
+
+        // 保存后不编辑：物化内容就是修订 1
+        let record = store
+            .materialize("bp-1", &world.assets, &world.market, "alice", 2_300)
+            .unwrap();
+        assert_eq!(record.rev, 1);
+
+        // 保存后编辑草稿（删一个节点）→ 重新验证 → 物化：摘要已变，修订号记 0
+        store
+            .remove_node("bp-1", "core", BlueprintSource::Cli, "alice", 2_400)
+            .unwrap();
+        assert!(store.validate("bp-1", "alice", 2_410).unwrap().ok);
+        let record = store
+            .materialize("bp-1", &world.assets, &world.market, "alice", 2_420)
+            .unwrap();
+        assert_eq!(record.rev, 0);
+
+        // 重开修订 1（清验证戳）→ 重验 → 物化：内容回到修订 1
+        store.reopen("bp-1", 1, "alice", 2_500).unwrap();
+        assert!(store.validate("bp-1", "alice", 2_510).unwrap().ok);
+        let record = store
+            .materialize("bp-1", &world.assets, &world.market, "alice", 2_520)
+            .unwrap();
+        assert_eq!(record.rev, 1);
     }
 
     #[test]

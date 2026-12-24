@@ -29,7 +29,7 @@ use factory_core::market::{
     AUDIT_LABEL_MARKET_NON_EXECUTABLE, AUDIT_LABEL_MARKET_PROMOTION,
     AUDIT_LABEL_MARKET_REVOCATION, AUDIT_LABEL_MARKET_REVOKED, AUDIT_LABEL_MARKET_SUPPLEMENT,
     AUDIT_LABEL_MARKET_UNSUPPLEMENTED, AUDIT_LABEL_MARKET_UNVERIFIED,
-    AUDIT_LABEL_MARKET_VERSION,
+    AUDIT_LABEL_MARKET_VERSION, AUDIT_LABEL_ASSET_REGISTER,
 };
 use factory_core::preview::{
     bytes_digest, localize, log_digest_and_tail, preview_quota, run_preview_agent,
@@ -6942,7 +6942,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         role,
                         ACTION,
                         target.clone(),
-                        format!("{AUDIT_LABEL_MARKET_CATALOG}: 资产登记 未通过校验，未落盘: {msg}"),
+                        format!("{AUDIT_LABEL_ASSET_REGISTER}: 资产登记 未通过校验，未落盘: {msg}"),
                     );
                 }
                 let op = FactoryWalOp::AssetRegister(stored_input.clone());
@@ -6950,7 +6950,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     &op,
                     ACTION,
                     target.clone(),
-                    AUDIT_LABEL_MARKET_CATALOG,
+                    AUDIT_LABEL_ASSET_REGISTER,
                     "资产登记",
                     actor,
                     role,
@@ -40779,6 +40779,95 @@ role = "end_user"
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 
+    /// 10.1 F-10：遗留资产登记的拒绝审计 reason 与成功路径同一标签 `asset-register`（不再借用
+    /// 市场清单标签 `market-catalog`）；属主不符 / 重复 / 非法三种拒绝都钉住。
+    #[test]
+    fn legacy_asset_registration_denials_are_audited_under_the_asset_register_label() {
+        let mut env = governed_env("asset-register-label");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let carol = scoped_caller(1003);
+        let digest = "art-ar-1";
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "ar1");
+        let record = |id: &str, space: &str, rel_path: &str| AssetRecord {
+            id: id.into(),
+            kind: AssetKind::Component,
+            name: format!("构件 {id}"),
+            version: "1.0.0".into(),
+            rel_path: rel_path.into(),
+            source_line: "component".into(),
+            space_id: space.into(),
+            shared_verified: false,
+            tags: vec![],
+        };
+        let denied_with_label = |svc: &FactoryService<MockRuntimeClient, MockExec>, target: &str| {
+            svc.audits.iter().any(|a| {
+                !a.allowed
+                    && a.target == target
+                    && a.reason.starts_with("asset-register: 资产登记 未通过校验，未落盘")
+            })
+        };
+
+        // proj-a 先登记市场版本（属主 = alpha / proj-a）
+        let reg = env.svc.handle_uds(
+            alice,
+            market_register_req("alpha", "proj-a", "comp-ar", "1.0.0", ComponentCategory::Business, digest),
+        );
+        assert!(matches!(reg, FactoryResponse::MarketVersion(_)), "{reg:?}");
+
+        // 属主不符：beta 的 proj-b 为同一 ID 登记资产记录
+        let refused = env.svc.handle_uds(
+            bob,
+            FactoryRequest::AssetRegister(record("comp-ar", "proj-b", "components/comp-ar")),
+        );
+        assert!(matches!(&refused, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{refused:?}");
+        assert!(denied_with_label(&env.svc, "asset:comp-ar"), "属主不符的拒绝审计标签");
+        assert!(env.svc.assets.assets.get("comp-ar").is_none());
+
+        // 属主空间自己登记成功一次
+        let own = env.svc.handle_uds(
+            alice,
+            FactoryRequest::AssetRegister(record("comp-ar", "proj-a", "components/comp-ar")),
+        );
+        assert!(matches!(own, FactoryResponse::Asset(_)), "{own:?}");
+
+        // 重复登记：同一 ID 再登记一次
+        let dup = env.svc.handle_uds(
+            alice,
+            FactoryRequest::AssetRegister(record("comp-ar", "proj-a", "components/comp-ar")),
+        );
+        assert!(
+            matches!(&dup, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("资产已存在")),
+            "{dup:?}"
+        );
+        assert!(denied_with_label(&env.svc, "asset:comp-ar"), "重复登记的拒绝审计标签");
+
+        // 非法 ID
+        let bad = env.svc.handle_uds(
+            alice,
+            FactoryRequest::AssetRegister(record("../evil", "proj-a", "components/evil")),
+        );
+        assert!(matches!(&bad, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{bad:?}");
+        assert!(denied_with_label(&env.svc, "asset:../evil"), "非法登记的拒绝审计标签");
+
+        // 成功路径的 reason 仍以 asset-register 开头（未被破坏）
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| a.allowed && a.target == "asset:comp-ar" && a.reason.starts_with("asset-register: 资产登记（10.1）")));
+        // 市场清单查询的标签不变
+        let listing = env.svc.handle_uds(alice, FactoryRequest::MarketListing);
+        assert!(matches!(listing, FactoryResponse::MarketListing(_)), "{listing:?}");
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| a.allowed && a.reason.starts_with("market-catalog: 市场清单")));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
     /// 10.1 修复轮 3（n-7）：登记时拒绝指向另一条资产记录共享目录的别名资产（Developer 与 Admin
     /// 都不豁免）并落 `allowed:false` 审计；被别名指向的遗留资产仍可正常补录 / 晋升 / 组装。
     #[test]
@@ -41494,6 +41583,137 @@ role = "end_user"
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 
+    /// 10.2 F-6：`BlueprintLock` 可见性闸门的反向测试——调用方只在 `proj-a2` 在岗、对属主空间为
+    /// `proj-a` 的市场版本发锁定：EPERM + `allowed:false` 审计，草稿里该节点的锁仍为 `None`、
+    /// 蓝图两个摘要不变。
+    #[test]
+    fn blueprint_lock_is_denied_when_the_caller_cannot_see_the_version_owner_space() {
+        let mut env = governed_env("blueprint-lock-visibility");
+        add_second_alpha_project(&mut env);
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let dave = scoped_caller(1004);
+        // 市场版本的属主空间是 proj-a
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-lk-core", "lk1", &[BP_BUS], &[]);
+
+        // dave 改为只在 proj-a2 在岗（proj-a 不再可见）
+        let mut members: Vec<MemberSpec> = standard_members().into_iter().filter(|m| m.2 != "dave").collect();
+        members.push(("alpha", "proj-a2", "dave", "qa", 1, None));
+        write_memberships_file(&env.memberships_path, &members);
+
+        // dave 在自己的空间建蓝图并加一个指向 proj-a 属主版本的节点（未锁定）
+        let created = env.svc.handle_uds(
+            dave,
+            bp_create_req("alpha", "proj-a2", "bp-lk", "app-lk", BlueprintSource::Cli),
+        );
+        assert!(matches!(created, FactoryResponse::Blueprint(_)), "{created:?}");
+        let added = env.svc.handle_uds(
+            dave,
+            FactoryRequest::BlueprintNodeAdd {
+                blueprint_id: "bp-lk".into(),
+                node_id: "core".into(),
+                component_id: "core".into(),
+                version: "1.0.0".into(),
+                layout: String::new(),
+                source: BlueprintSource::Cli,
+            },
+        );
+        assert!(matches!(added, FactoryResponse::Blueprint(_)), "{added:?}");
+        let before = env.svc.blueprints.blueprints["bp-lk"].clone();
+        let normalized_before = before.normalized_digest();
+        let lock_before = before.lock_digest();
+        assert!(before.draft.nodes[0].lock.is_none());
+
+        let denied = env.svc.handle_uds(
+            dave,
+            FactoryRequest::BlueprintLock { blueprint_id: "bp-lk".into(), node_id: "core".into() },
+        );
+        assert!(
+            matches!(&denied, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("proj-a") && message.contains("proj-a2")),
+            "{denied:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.actor == "dave"
+            && a.target == "blueprint:alpha:bp-lk"
+            && a.reason.contains("成员拦截")));
+        let after = &env.svc.blueprints.blueprints["bp-lk"];
+        assert!(after.draft.nodes[0].lock.is_none(), "被拒的锁定不得写锁");
+        assert_eq!(after.normalized_digest(), normalized_before);
+        assert_eq!(after.lock_digest(), lock_before);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.2 / 10.3 F-7：`audit_target_space` 的 `blueprint-preview` 与 `preview-notice-list` 两臂
+    /// 反向测试（直接调函数，不经请求）。
+    #[test]
+    fn audit_target_space_pins_the_preview_and_notice_list_arms() {
+        let mut env = governed_env("audit-target-space");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-at-core", "at1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        let order = preview_blueprint(&mut env.svc, alice, "bp-at", "app-at", &["core"], &[]);
+        let log = preview_log(&order, "app-at");
+        preview_seed(&env.svc, &log, 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-at", "pv-at"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        assert!(record.healthy, "{record:?}");
+
+        let audit = |target: &str| GovernanceAudit {
+            actor: "alice".into(),
+            actor_role: Some(ActorRole::Architect),
+            action: Action::MetricsRead,
+            target: target.into(),
+            allowed: true,
+            reason: "测试".into(),
+        };
+
+        // blueprint-preview：空间一律取自预览记录
+        assert_eq!(
+            env.svc.audit_target_space(&audit("blueprint-preview:pv-at")),
+            Some("proj-a".to_string())
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("blueprint-preview:pv-ghost")),
+            None,
+            "记录不存在即 None"
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("blueprint-preview:")),
+            None,
+            "空预览 ID 即 None"
+        );
+        // 记录的空间为空：不给空间（fail-closed）
+        let mut blank = env.svc.previews.previews["pv-at"].clone();
+        blank.preview_id = "pv-blank".into();
+        blank.space_id = String::new();
+        env.svc.previews.previews.insert("pv-blank".into(), blank);
+        assert_eq!(env.svc.audit_target_space(&audit("blueprint-preview:pv-blank")), None);
+
+        // preview-notice-list：空间须真实存在且属于该组织
+        assert_eq!(
+            env.svc.audit_target_space(&audit("preview-notice-list:alpha:proj-a")),
+            Some("proj-a".to_string())
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("preview-notice-list:alpha:proj-ghost")),
+            None,
+            "空间不存在即 None"
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("preview-notice-list:beta:proj-a")),
+            None,
+            "组织与空间所属组织不符即 None"
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("preview-notice-list:alpha")),
+            None,
+            "缺空间段即 None"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
     /// 10.2：查询按 `list_scope` 过滤；角色闸门；跨组织 / 跨空间 / 不存在对象拒绝并落
     /// `allowed:false` 审计；审计目标空间取自记录（记录不存在即不外泄）。
     #[test]
@@ -41794,6 +42014,19 @@ role = "end_user"
                 .any(|a| a.actor == "alice" && a.action == Action::ApproveOpsGate && a.allowed),
             "Architect 不得被记成执行过 ApproveOpsGate: {:?}",
             env.svc.audits[audits_before..]
+                .iter()
+                .filter(|a| a.actor == "alice" && a.action == Action::ApproveOpsGate)
+                .collect::<Vec<_>>()
+        );
+        // F-13：同一判定的全环境形式（此刻 alice 尚未调用过任何需要 ApproveOpsGate 的请求）
+        assert!(
+            env.svc
+                .audits
+                .iter()
+                .all(|a| !(a.actor == "alice" && a.action == Action::ApproveOpsGate && a.allowed)),
+            "全环境：Architect 不得被记成执行过 ApproveOpsGate: {:?}",
+            env.svc
+                .audits
                 .iter()
                 .filter(|a| a.actor == "alice" && a.action == Action::ApproveOpsGate)
                 .collect::<Vec<_>>()
@@ -42381,7 +42614,8 @@ role = "end_user"
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 
-    /// 10.3 F-5：预览目录已存在即拒绝复用（不删它）；不落预览记录、不新增使用记录。
+    /// 10.3 F-5 / F-12：预览目录已存在即拒绝复用（不删它）——目录 / 普通文件 / 符号链接（含悬空）
+    /// 三种预置物都算「已存在」；不落预览记录、不新增使用记录。
     #[test]
     fn preview_refuses_to_reuse_an_existing_preview_directory() {
         let mut env = governed_env("preview-reuse");
@@ -42392,29 +42626,54 @@ role = "end_user"
         let order = preview_blueprint(&mut env.svc, alice, "bp-du", "app-du", &["core"], &[]);
         let _ = order;
 
-        // 手工预置 `<空间>/preview/<预览 ID>`
-        let preview_dir = env.dir.join("spaces").join("proj-a").join("preview").join("pv-dup");
-        std::fs::create_dir_all(&preview_dir).unwrap();
-        std::fs::write(preview_dir.join("leftover.txt"), "残留").unwrap();
-        let usages_before = env.svc.market.usages_of("core", "1.0.0").len();
+        // 手工预置 `<空间>/preview/<预览 ID>`：三种预置物各用一个预览 ID
+        let preview_root = env.dir.join("spaces").join("proj-a").join("preview");
+        std::fs::create_dir_all(&preview_root).unwrap();
+        let kinds = ["目录", "普通文件", "符号链接"];
+        for (idx, preview_id) in ["pv-dup-dir", "pv-dup-file", "pv-dup-link"].into_iter().enumerate() {
+            let kind = kinds[idx];
+            let preview_dir = preview_root.join(preview_id);
+            match idx {
+                0 => {
+                    std::fs::create_dir_all(&preview_dir).unwrap();
+                    std::fs::write(preview_dir.join("leftover.txt"), "残留").unwrap();
+                }
+                1 => std::fs::write(&preview_dir, "残留").unwrap(),
+                _ => std::os::unix::fs::symlink("/nonexistent-target-xyz", &preview_dir).unwrap(),
+            }
+            let usages_before = env.svc.market.usages_of("core", "1.0.0").len();
 
-        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-du", "pv-dup"));
-        assert!(
-            matches!(&ran, FactoryResponse::Err { code, message }
-                if *code == abi::EINVAL && message.contains("预览目录已存在，拒绝复用")),
-            "{ran:?}"
-        );
-        assert!(env.svc.audits.iter().any(|a| !a.allowed
-            && a.target == "blueprint-preview:pv-dup"
-            && a.reason.starts_with("preview: 预览目录已存在，拒绝复用")));
-        assert!(!env.svc.previews.previews.contains_key("pv-dup"), "被拒的预览不得落账");
-        assert_eq!(
-            env.svc.market.usages_of("core", "1.0.0").len(),
-            usages_before,
-            "第 5 步被拒时还没走到使用记录"
-        );
-        // 预置目录原样保留（留给运维清理）
-        assert!(preview_dir.join("leftover.txt").is_file());
+            let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-du", preview_id));
+            assert!(
+                matches!(&ran, FactoryResponse::Err { code, message }
+                    if *code == abi::EINVAL && message.contains("预览目录已存在，拒绝复用")),
+                "{kind}: {ran:?}"
+            );
+            assert!(
+                env.svc.audits.iter().any(|a| !a.allowed
+                    && a.target == format!("blueprint-preview:{preview_id}")
+                    && a.reason.starts_with("preview: 预览目录已存在，拒绝复用")),
+                "{kind}"
+            );
+            assert!(
+                !env.svc.previews.previews.contains_key(preview_id),
+                "{kind}: 被拒的预览不得落账"
+            );
+            assert_eq!(
+                env.svc.market.usages_of("core", "1.0.0").len(),
+                usages_before,
+                "{kind}: 第 5 步被拒时还没走到使用记录"
+            );
+            // 预置物原样保留（留给运维清理）
+            match idx {
+                0 => assert!(preview_dir.join("leftover.txt").is_file(), "{kind}"),
+                1 => assert!(preview_dir.is_file(), "{kind}"),
+                _ => assert!(
+                    std::fs::symlink_metadata(&preview_dir).unwrap().file_type().is_symlink(),
+                    "{kind}: 符号链接必须仍是链接"
+                ),
+            }
+        }
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 

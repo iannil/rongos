@@ -50,6 +50,8 @@ pub const AUDIT_LABEL_MARKET_PROMOTION: &str = "market-promotion";
 pub const AUDIT_LABEL_MARKET_REVOCATION: &str = "market-revocation";
 /// 10.1 归档标签（查询路径）：目录清单。
 pub const AUDIT_LABEL_MARKET_CATALOG: &str = "market-catalog";
+/// 10.1 归档标签（写路径）：遗留资产登记（成功与拒绝同一标签，不再借用市场清单标签）。
+pub const AUDIT_LABEL_ASSET_REGISTER: &str = "asset-register";
 /// 10.1 拒绝标签：未补录（缺质量 / 许可证 / 来源）。
 pub const AUDIT_LABEL_MARKET_UNSUPPLEMENTED: &str = "unsupplemented";
 /// 10.1 拒绝标签：数据集 / 解决方案不得作为可执行构件。
@@ -363,6 +365,9 @@ pub struct ResolvedComponent {
     pub grant_id: Option<String>,
     /// 纯遗留资产（无市场版本记录）
     pub legacy: bool,
+    /// 判定时刻该构件的当前许可证（市场版本记录的 `license`，遗留分支取补录的许可证）；
+    /// 蓝图物化据此复核锁里的许可证是否已陈旧（F-4）。
+    pub license: Option<LicenseRef>,
 }
 
 /// 授权适用性判定的主体：市场版本记录，或旧资产补录记录。
@@ -1027,7 +1032,12 @@ impl MarketStore {
             ));
         }
         let Some((organization, space_id)) = owners.into_iter().next() else {
-            return Ok(());
+            // F-8：这条臂在当前前置下不可达（上面「无版本且无补录」已提前返回），但闸门里的
+            // fail-open 臂将来会被静默放行——改成显式失败，点名内部不一致。
+            return Err(format!(
+                "内部不一致：构件 ID {} 既无市场版本也无旧资产补录，却走到了属主判定——拒绝登记",
+                record.id
+            ));
         };
         let source = match (versions.first(), supplement) {
             (Some(v), _) => format!("市场版本 {}@{}（摘要 {}）", v.component_id, v.version, v.artifact_digest),
@@ -1451,6 +1461,7 @@ impl MarketStore {
                 owner_space_id: version.space_id.clone(),
                 grant_id,
                 legacy: false,
+                license: version.license.clone(),
             });
         }
 
@@ -1500,6 +1511,7 @@ impl MarketStore {
             owner_space_id: supplement.space_id.clone(),
             grant_id,
             legacy: true,
+            license: Some(supplement.license.clone()),
         })
     }
 
@@ -2651,6 +2663,18 @@ mod tests {
     }
 
     // —— 测试 ——
+
+    /// D-24：`blueprint_fixtures.rs`（被 blueprint.rs / preview.rs 的测试 `include!`）与本文件的
+    /// 夹具区今天逐字节相同，但此前没有钉住机制——改一处必须同步另一处，这里逐字节钉住。
+    #[test]
+    fn fixture_region_stays_byte_identical_with_blueprint_fixtures() {
+        let fixtures = include_str!("blueprint_fixtures.rs");
+        let market_source = include_str!("market.rs");
+        assert!(
+            market_source.contains(fixtures),
+            "market.rs 的夹具区与 blueprint_fixtures.rs 已漂移——改一处须同步另一处"
+        );
+    }
 
     #[test]
     fn versions_coexist_and_query_by_id_version_digest_and_category() {
