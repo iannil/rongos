@@ -36,6 +36,7 @@ pub mod requirements;
 pub mod review_scope;
 pub mod runtime;
 pub mod space;
+pub mod standards;
 pub mod tickets;
 pub mod usage_cursor;
 pub mod wal;

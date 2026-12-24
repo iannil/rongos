@@ -13,6 +13,11 @@ use crate::requirements::{
     AdjudicationOutcome, ItemPlan, ReportRecord, RequirementSetRecord, RequirementStore,
 };
 use crate::space::{Space, SpaceKind, SpaceStore};
+use crate::standards::{
+    Adjudication, Clause, ClauseSignoff, EvidenceRecord, ExportTemplate, StandardRecord,
+    StandardsStore,
+};
+use crate::compliance::SrsInput;
 use crate::tickets::{Ticket, TicketStore};
 use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
 use crate::workflow_event::{WorkflowEvent, WorkflowEventLog};
@@ -100,6 +105,10 @@ pub struct FactoryStateSnapshot {
     /// 06.3 变更域：变更记录与外部更新回执；旧快照没有这个字段。
     #[serde(default)]
     pub changes: ChangeStore,
+    /// 09.1 质量证据中心：标准目录、冲突裁决、条款签署、438C 导出与 5000B 证据；
+    /// 旧快照没有这个字段。
+    #[serde(default)]
+    pub standards: StandardsStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -318,6 +327,58 @@ pub enum FactoryWalOp {
         at_ms: u64,
         max_depth: usize,
     },
+    /// 09.1 标准登记（重放走 `StandardsStore::register_standard` 同一校验：键已存在
+    /// 拒绝；登记态必须是草稿——受控走显式批准 op）
+    StandardsRegister(StandardRecord),
+    /// 09.1 标准受控（标准管理员批准生效；重放同校验：已受控拒绝重复批准）
+    StandardsControl {
+        standard_id: String,
+        version: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 09.1 条款登记（重放同校验：标准存在、条款 ID 全局唯一）
+    StandardsClauseRegister(Clause),
+    /// 09.1 冲突裁决（重放走 `StandardsStore::adjudicate` 同一校验：对必须在冲突
+    /// 检测输出内且未裁决过）
+    StandardsAdjudicate {
+        left: String,
+        right: String,
+        outcome: Adjudication,
+        adjudicator: String,
+        basis: String,
+        at_ms: u64,
+    },
+    /// 09.1 条款签署登记（重放同校验：条款受控、截止晚于签署、完全重复拒绝）
+    StandardsClauseSignoff(ClauseSignoff),
+    /// 09.1 438C 导出模板登记（重放同校验：模板键已存在拒绝；登记态不得自带授权）
+    StandardsTemplateRegister(ExportTemplate),
+    /// 09.1 438C 导出模板授权（授权模板才可导出；重放同校验：已授权拒绝）
+    StandardsTemplateAuthorize {
+        template_id: String,
+        version: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 09.1 438C 受控导出（重放由输入确定性重建——导出内容不随 op 携带，重放始终
+    /// 同源；导出 ID 已存在拒绝；`at_ms` 兼作条款签署/豁免有效性的核查基准时刻）
+    #[allow(clippy::too_many_arguments)]
+    Gjb438cExportCreate {
+        export_id: String,
+        template_id: String,
+        template_version: String,
+        organization: String,
+        space_id: String,
+        object_type: String,
+        artifact_digest: String,
+        input: SrsInput,
+        references: Vec<String>,
+        by: String,
+        at_ms: u64,
+    },
+    /// 09.1 5000B 证据记录登记（重放走 `StandardsStore::register_evidence` 同一校验：
+    /// 记录 ID 唯一；登记时已过期拒绝 `expired`）
+    EvidenceRegister(EvidenceRecord),
 }
 
 impl FactoryStateSnapshot {
@@ -632,6 +693,66 @@ impl FactoryStateSnapshot {
                     *at_ms,
                     *max_depth,
                 )?;
+            }
+            FactoryWalOp::StandardsRegister(record) => {
+                self.standards.register_standard(record.clone())?;
+            }
+            FactoryWalOp::StandardsControl { standard_id, version, by, at_ms } => {
+                self.standards.control_standard(standard_id, version, by, *at_ms)?;
+            }
+            FactoryWalOp::StandardsClauseRegister(clause) => {
+                self.standards.register_clause(clause.clone())?;
+            }
+            FactoryWalOp::StandardsAdjudicate {
+                left,
+                right,
+                outcome,
+                adjudicator,
+                basis,
+                at_ms,
+            } => {
+                self.standards
+                    .adjudicate(left, right, outcome.clone(), adjudicator, basis, *at_ms)?;
+            }
+            FactoryWalOp::StandardsClauseSignoff(signoff) => {
+                self.standards.register_signoff(signoff.clone())?;
+            }
+            FactoryWalOp::StandardsTemplateRegister(template) => {
+                self.standards.register_template(template.clone())?;
+            }
+            FactoryWalOp::StandardsTemplateAuthorize { template_id, version, by, at_ms } => {
+                self.standards.authorize_template(template_id, version, by, *at_ms)?;
+            }
+            FactoryWalOp::Gjb438cExportCreate {
+                export_id,
+                template_id,
+                template_version,
+                organization,
+                space_id,
+                object_type,
+                artifact_digest,
+                input,
+                references,
+                by,
+                at_ms,
+            } => {
+                // 重放与写路径同源：由输入确定性重建导出物（内容不随 op 携带）
+                self.standards.create_export(
+                    export_id,
+                    template_id,
+                    template_version,
+                    organization,
+                    space_id,
+                    object_type,
+                    artifact_digest,
+                    input,
+                    references,
+                    by,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::EvidenceRegister(record) => {
+                self.standards.register_evidence(record.clone())?;
             }
         }
         Ok(())
@@ -2492,6 +2613,186 @@ mod tests {
         std::fs::write(&old_path, v.to_string()).unwrap();
         let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
         assert_eq!(old.plans, PlanStore::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 09.1 质量证据中心：WAL 落盘与重放走同一套校验——标准登记/受控、条款登记、
+    /// 冲突裁决、条款签署、模板授权、受控导出与证据登记重启后一致；被当前校验
+    /// 拒绝的记录（重复登记、重复裁决、登记时已过期的证据）不进状态；旧快照
+    /// （没有 standards）必须可读。
+    #[test]
+    fn standards_records_replay_and_are_validated_on_the_wal_path() {
+        use crate::compliance::SrsInput;
+        use crate::standards::{
+            Adjudication, Clause, ClauseSignoff, ConflictPair, EvidenceKind, EvidenceRecord,
+            ExportTemplate, StandardCategory, StandardRecord, StandardScope, StandardsStore,
+        };
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-std-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("factory.state.json");
+        let mut wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut state = FactoryStateSnapshot::default();
+
+        let standard = StandardRecord {
+            standard_id: "gjb-1".into(),
+            category: StandardCategory::Gjb,
+            version: "2024".into(),
+            status: Default::default(),
+            scope: StandardScope::default(),
+            source: "src-formal".into(),
+            registered_by: "alice".into(),
+            at_ms: 1_000,
+        };
+        let op = FactoryWalOp::StandardsRegister(standard);
+        state.apply(&op).unwrap();
+        wal.append(&state, &op).unwrap();
+        let control = FactoryWalOp::StandardsControl {
+            standard_id: "gjb-1".into(),
+            version: "2024".into(),
+            by: "carol".into(),
+            at_ms: 1_100,
+        };
+        state.apply(&control).unwrap();
+        wal.append(&state, &control).unwrap();
+        let clause = FactoryWalOp::StandardsClauseRegister(Clause {
+            clause_id: "gjb-1-c1".into(),
+            standard_id: "gjb-1".into(),
+            standard_version: "2024".into(),
+            topic: "crypto".into(),
+            anchor: "p3#7".into(),
+            rule_version: "r1".into(),
+        });
+        state.apply(&clause).unwrap();
+        wal.append(&state, &clause).unwrap();
+        let signoff = FactoryWalOp::StandardsClauseSignoff(ClauseSignoff {
+            clause_id: "gjb-1-c1".into(),
+            digest: "digest-a".into(),
+            valid_until_ms: 9_000,
+            signed_by: "carol".into(),
+            at_ms: 1_200,
+        });
+        state.apply(&signoff).unwrap();
+        wal.append(&state, &signoff).unwrap();
+        let evidence = FactoryWalOp::EvidenceRegister(EvidenceRecord {
+            record_id: "ev-1".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            kind: EvidenceKind::ReqReview,
+            tool_identity: "tool-ci".into(),
+            build_id: "build-7".into(),
+            artifact_digest: "digest-a".into(),
+            at_ms: 1_300,
+            expires_at_ms: 8_000,
+            source_ref: "wf-a".into(),
+        });
+        state.apply(&evidence).unwrap();
+        wal.append(&state, &evidence).unwrap();
+        let template = FactoryWalOp::StandardsTemplateRegister(ExportTemplate {
+            template_id: "srs-t".into(),
+            version: "1.0".into(),
+            authorized: None,
+        });
+        state.apply(&template).unwrap();
+        wal.append(&state, &template).unwrap();
+        let authorize = FactoryWalOp::StandardsTemplateAuthorize {
+            template_id: "srs-t".into(),
+            version: "1.0".into(),
+            by: "carol".into(),
+            at_ms: 1_400,
+        };
+        state.apply(&authorize).unwrap();
+        wal.append(&state, &authorize).unwrap();
+        let export = FactoryWalOp::Gjb438cExportCreate {
+            export_id: "exp-1".into(),
+            template_id: "srs-t".into(),
+            template_version: "1.0".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            object_type: "srs".into(),
+            artifact_digest: "digest-a".into(),
+            input: SrsInput {
+                work_item_id: "req-a-0001".into(),
+                space_id: "proj-a".into(),
+                title: "边缘网关".into(),
+                description: "支持离线推理".into(),
+                interfaces: vec!["sensor.read@1".into()],
+                acceptance_criteria: vec!["断网冷启成功".into()],
+            },
+            references: vec!["req-a-0001".into()],
+            by: "erin".into(),
+            at_ms: 1_500,
+        };
+        state.apply(&export).unwrap();
+        wal.append(&state, &export).unwrap();
+
+        // 重放（重启）：质量证据中心整域一致（含导出物由输入确定性重建）
+        let recovered = FactoryWal::new(snap_path.clone(), 100).load().expect("加载应成功");
+        assert_eq!(recovered.standards, state.standards, "WAL 重放后质量证据中心状态一致");
+        assert_eq!(recovered.standards.exports["exp-1"].body, state.standards.exports["exp-1"].body);
+
+        // 压缩后的快照同样带质量证据中心状态
+        wal.compact(&state).unwrap();
+        let compacted = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(compacted.standards, state.standards);
+
+        // 被当前校验拒绝的记录不进状态：重复登记、重复批准、登记时已过期的证据
+        assert!(state.apply(&op).is_err(), "重复登记拒绝");
+        assert!(state.apply(&control).is_err(), "重复批准拒绝");
+        let expired = FactoryWalOp::EvidenceRegister(EvidenceRecord {
+            record_id: "ev-2".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            kind: EvidenceKind::TestsPassed,
+            tool_identity: "tool-ci".into(),
+            build_id: "build-7".into(),
+            artifact_digest: "digest-a".into(),
+            at_ms: 2_000,
+            expires_at_ms: 2_000,
+            source_ref: "wf-a".into(),
+        });
+        assert!(state.apply(&expired).is_err(), "登记时已过期拒绝");
+        // 未受控标准的冲突对不予裁决（裁决 op 走同一校验）
+        let draft = FactoryWalOp::StandardsRegister(StandardRecord {
+            standard_id: "grp-1".into(),
+            category: StandardCategory::Group,
+            version: "v1".into(),
+            status: Default::default(),
+            scope: StandardScope::default(),
+            source: "src-formal".into(),
+            registered_by: "alice".into(),
+            at_ms: 1_600,
+        });
+        state.apply(&draft).unwrap();
+        assert_eq!(
+            state.standards.detect_conflicts(),
+            vec![],
+            "草稿标准不参与核查，无冲突对"
+        );
+        assert!(state
+            .apply(&FactoryWalOp::StandardsAdjudicate {
+                left: "gjb-1-c1".into(),
+                right: "grp-1-c1".into(),
+                outcome: Adjudication::Adopt { winner: "gjb-1-c1".into() },
+                adjudicator: "carol".into(),
+                basis: "国军标优先".into(),
+                at_ms: 1_700,
+            })
+            .is_err(),
+            "非冲突对（对方不存在/未受控）不予裁决"
+        );
+        assert_eq!(state.standards.open_conflicts(), Vec::<ConflictPair>::new());
+        assert_eq!(
+            recovered.standards.readiness("alpha", "proj-a", "srs", "digest-a", 2_000).missing_clause_proofs,
+            Vec::<String>::new(),
+            "已签署条款不进缺项"
+        );
+        // 旧快照（没有 standards）必须可读
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        v.as_object_mut().unwrap().remove("standards");
+        let old_path = dir.join("old.state.json");
+        std::fs::write(&old_path, v.to_string()).unwrap();
+        let old = FactoryWal::new(old_path, 100).load().expect("旧快照必须可读");
+        assert_eq!(old.standards, StandardsStore::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

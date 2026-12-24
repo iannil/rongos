@@ -30,7 +30,7 @@ use factory_core::change::{
     AUDIT_LABEL_REQ_APPROVAL_INVALIDATED, AUDIT_LABEL_REQ_CHANGE_ANALYZED, AUDIT_LABEL_REQ_REVISED,
     DEFAULT_IMPACT_MAX_DEPTH,
 };
-use factory_core::compliance::ReqSpecialist;
+use factory_core::compliance::{ReqSpecialist, SrsInput};
 use factory_core::membership::MembershipStore;
 use factory_core::planning::{
     DispatchAction, DraftSection, LinkedDraft, Milestone, PlanStore, PoolEntry, VersionPlan,
@@ -45,6 +45,14 @@ use factory_core::requirements::{
 use factory_core::revocation::{revoked_between, RevocationKey, RevocationWatermark};
 use factory_core::review_scope::may_sign;
 use factory_core::space::{cap_quota, Space, SpaceKind, SpaceStore};
+use factory_core::standards::{
+    derive_gjb5000b_evidence, Adjudication, Clause, ClauseApplicability, ClauseSignoff,
+    ConflictAdjudication, EvidenceKind, EvidenceRecord, ExportTemplate, Gjb438cExport,
+    ReadinessReport, StandardCategory, StandardRecord, StandardScope, StandardsStore,
+    AUDIT_LABEL_CLAUSE_EXEMPTED, AUDIT_LABEL_CONFLICT_ADJUDICATED, AUDIT_LABEL_EVIDENCE_EXPIRED,
+    AUDIT_LABEL_EVIDENCE_REGISTERED, AUDIT_LABEL_GJB438C_EXPORTED,
+    AUDIT_LABEL_READINESS_CHECKED, AUDIT_LABEL_STANDARD_CONTROLLED, READINESS_NOTE,
+};
 use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
 use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp, ToolGrantRecord};
 use factory_core::workflow::{
@@ -455,6 +463,116 @@ pub enum FactoryRequest {
     RequirementSourceQuery {
         source_id: String,
     },
+    // —— 09.1 质量证据中心：标准目录、冲突裁决、438C 受控导出与 5000B 证据化 ——
+    /// 标准登记（登记态 = 草稿，不参与核查；受控走显式批准）：类别覆盖
+    /// 国标/国军标/行标/集团/开发/岗位六类，同 ID 多版本共存
+    StandardsRegister {
+        standard_id: String,
+        category: StandardCategory,
+        version: String,
+        /// 适用范围：组织（空 = 该维不限，须按字典序升序去重）
+        #[serde(default)]
+        organizations: Vec<String>,
+        /// 适用范围：空间（空 = 该维不限）
+        #[serde(default)]
+        spaces: Vec<String>,
+        /// 适用范围：对象类型（空 = 该维不限）
+        #[serde(default)]
+        object_types: Vec<String>,
+        /// 来源（正式来源标识；示例用短串）
+        source: String,
+    },
+    /// 标准受控：标准管理员批准生效（受控标准才参与核查，草稿不参与）
+    StandardsControl {
+        standard_id: String,
+        version: String,
+    },
+    /// 条款登记：隶属（标准 × 版本），带主题标签（跨标准冲突检测键）与文本锚点
+    StandardsClauseRegister {
+        clause_id: String,
+        standard_id: String,
+        standard_version: String,
+        topic: String,
+        anchor: String,
+        rule_version: String,
+    },
+    /// 条款签署登记：技术核查的 proof（条款 × 制品摘要 × 截止时间，严格大于语义）
+    StandardsClauseSignoff {
+        clause_id: String,
+        digest: String,
+        valid_until_ms: u64,
+    },
+    /// 冲突裁决（9.02）：跨标准同主题且适用范围重叠的冲突对由认证调用方裁定，
+    /// 枚举钉死（采纳某条款/两者并存按优先序/豁免——豁免带例外期限，过期不豁免）；
+    /// 裁决后冲突对不再阻塞
+    StandardsAdjudicate {
+        left: String,
+        right: String,
+        outcome: Adjudication,
+        basis: String,
+    },
+    /// 标准查询：可按标准 ID 过滤；非 Admin 按适用范围（组织/空间）过滤到可见域
+    StandardsList {
+        #[serde(default)]
+        standard_id: Option<String>,
+    },
+    /// 逐条适用与豁免清单（出口）：按组织/空间/对象类型过滤，每条款带适用标准
+    /// 版本/豁免状态/依据（豁免过期恢复适用并注明）
+    StandardsApplicability {
+        organization: String,
+        space_id: String,
+        object_type: String,
+    },
+    /// 438C 导出模板登记（未授权态；授权模板才可导出）
+    StandardsTemplateRegister {
+        template_id: String,
+        version: String,
+    },
+    /// 438C 导出模板授权（授权人 = 认证调用方）
+    StandardsTemplateAuthorize {
+        template_id: String,
+        version: String,
+    },
+    /// 438C 受控导出（6.13）：授权模板下产出结构化导出物（模板版本/正文/引用清单/
+    /// 可审计缺项清单——输入缺失与适用条款缺签署逐项列出）；同输入同导出（确定性重建）
+    Gjb438cExportCreate {
+        export_id: String,
+        template_id: String,
+        template_version: String,
+        organization: String,
+        space_id: String,
+        object_type: String,
+        /// 本次导出所依据的制品/基线摘要（条款签署须与该摘要一致）
+        artifact_digest: String,
+        input: SrsInput,
+        /// 引用清单（来源条目/证据的回链 ID）
+        #[serde(default)]
+        references: Vec<String>,
+    },
+    /// 5000B 证据记录登记（6.12）：真实工具记录（工具身份/构建 ID/制品摘要/来源
+    /// 引用），登记时已过期拒绝（`expired`）。准出布尔只从登记记录推导——本接口
+    /// 家族不存在接受调用方布尔的入口
+    EvidenceRegister {
+        organization: String,
+        space_id: String,
+        record_id: String,
+        kind: EvidenceKind,
+        tool_identity: String,
+        build_id: String,
+        artifact_digest: String,
+        /// 有效期截止（严格大于语义：expires_at_ms > now 才计数）
+        expires_at_ms: u64,
+        source_ref: String,
+    },
+    /// 5000B 证据包生成与查询 + 技术资料齐备性核查：六布尔由登记证据推导（存在 +
+    /// 未过期 + 制品摘要匹配）、适用条款过 `clause_check::supported`、适用范围内
+    /// 未决冲突清零；输出与审计均注明不授予合规认证
+    Gjb5000bPackage {
+        organization: String,
+        space_id: String,
+        object_type: String,
+        artifact_digest: String,
+    },
     // —— 共享资源库 ——
     AssetRegister(AssetRecord),
     AssetPromote { id: String },
@@ -721,6 +839,47 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::RequirementSourceQuery { .. } => {
             Some((Action::MetricsRead, "requirement:source:query".into()))
         }
+        // 09.1 质量证据中心：标准/条款/模板登记按创建类动作，受控与模板授权按批准类
+        // 动作（标准管理员/授权人 = 认证调用方），裁决与条款签署按推进类动作，证据
+        // 登记按创建类动作，查询与证据包按只读动作（成员可见域在派发层过滤）
+        FactoryRequest::StandardsRegister { standard_id, version, .. } => {
+            Some((Action::WorkflowCreate, format!("standard:{standard_id}@{version}")))
+        }
+        FactoryRequest::StandardsControl { standard_id, version } => {
+            Some((Action::ApproveDesignGate, format!("standard:{standard_id}@{version}")))
+        }
+        FactoryRequest::StandardsClauseRegister { clause_id, .. } => {
+            Some((Action::WorkflowCreate, format!("clause:{clause_id}")))
+        }
+        FactoryRequest::StandardsClauseSignoff { clause_id, .. } => {
+            Some((Action::WorkflowAdvance, format!("clause:{clause_id}#signoff")))
+        }
+        FactoryRequest::StandardsAdjudicate { left, right, .. } => {
+            Some((Action::WorkflowAdvance, format!("standards-conflict:{left}|{right}")))
+        }
+        FactoryRequest::StandardsList { .. } => {
+            Some((Action::MetricsRead, "standards:list".into()))
+        }
+        FactoryRequest::StandardsApplicability { organization, space_id, object_type } => Some((
+            Action::MetricsRead,
+            format!("standards:applicability:{organization}:{space_id}:{object_type}"),
+        )),
+        FactoryRequest::StandardsTemplateRegister { template_id, version } => {
+            Some((Action::WorkflowCreate, format!("doc438c:{template_id}@{version}")))
+        }
+        FactoryRequest::StandardsTemplateAuthorize { template_id, version } => {
+            Some((Action::ApproveDesignGate, format!("doc438c:{template_id}@{version}")))
+        }
+        FactoryRequest::Gjb438cExportCreate { export_id, .. } => {
+            Some((Action::WorkflowAdvance, format!("export438c:{export_id}")))
+        }
+        FactoryRequest::EvidenceRegister { record_id, .. } => {
+            Some((Action::WorkflowCreate, format!("evidence:{record_id}")))
+        }
+        FactoryRequest::Gjb5000bPackage { organization, space_id, object_type, .. } => Some((
+            Action::MetricsRead,
+            format!("readiness:{organization}:{space_id}:{object_type}"),
+        )),
         FactoryRequest::AssetRegister(a) => {
             Some((Action::WorkflowAdvance, format!("asset:{}", a.id)))
         }
@@ -840,6 +999,30 @@ pub enum FactoryResponse {
     RequirementExternalUpdate(ExternalDelivery),
     /// 06.3 按来源定位查询（该来源的全部需求集/版本与变更状态）
     RequirementSource(Vec<SourceEntry>),
+    /// 09.1 标准（登记/受控后的最新记录）
+    Standard(StandardRecord),
+    /// 09.1 标准查询（非 Admin 按适用范围过滤）
+    Standards(Vec<StandardRecord>),
+    /// 09.1 条款登记回执
+    Clause(Clause),
+    /// 09.1 条款签署回执
+    StandardsSignoff(ClauseSignoff),
+    /// 09.1 冲突裁决记录
+    StandardsAdjudication(ConflictAdjudication),
+    /// 09.1 逐条适用与豁免清单（每条款：适用标准版本/豁免状态/依据）
+    StandardsApplicability(Vec<ClauseApplicability>),
+    /// 09.1 438C 导出模板（登记/授权后的最新形态）
+    DocTemplate(ExportTemplate),
+    /// 09.1 438C 导出物（结构化：模板版本/正文/引用清单/可审计缺项清单）
+    Export438c(Gjb438cExport),
+    /// 09.1 证据记录登记回执
+    Evidence(EvidenceRecord),
+    /// 09.1 5000B 证据包：技术资料齐备性报告（六布尔由登记证据推导）+ 参与核查的
+    /// 证据记录（登记过的；过期记录一并返回供核对但不计入推导）
+    EvidencePackage {
+        report: ReadinessReport,
+        evidence: Vec<EvidenceRecord>,
+    },
     LineLoaded {
         kind: LineKind,
         loaded_plugins: usize,
@@ -923,6 +1106,9 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub plans: PlanStore,
     /// 06.3 变更域（变更记录与外部更新回执；WAL/快照侧）
     pub changes: ChangeStore,
+    /// 09.1 质量证据中心（标准目录、冲突裁决、条款签署、438C 导出与 5000B 证据；
+    /// WAL/快照侧）
+    pub standards: StandardsStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -1168,6 +1354,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             requirements: recovered.requirements,
             plans: recovered.plans,
             changes: recovered.changes,
+            standards: recovered.standards,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -1581,6 +1768,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             requirements: self.requirements.clone(),
             plans: self.plans.clone(),
             changes: self.changes.clone(),
+            standards: self.standards.clone(),
         }
     }
 
@@ -2047,6 +2235,72 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     .err()
                     .map(|(code, message)| (code, message, format!("plan:{plan_id}")))
             }
+            // 09.1 质量证据中心：带空间的请求（证据登记/导出/证据包/适用清单）按空间
+            // 做成员层校验；标准/条款/裁决/签署按其引用标准的适用范围空间校验（范围
+            // 不含空间的组织级标准不在成员隔离模型内，沿用既有 RBAC——与无空间归属
+            // 的存量资产同口径）；438C 模板是工厂级对象（同 ToolRegister 口径，仅
+            // RBAC 约束）；查询类在派发层过滤
+            FactoryRequest::EvidenceRegister { record_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("evidence:{record_id}"))),
+            FactoryRequest::Gjb438cExportCreate { export_id, space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("export438c:{export_id}"))),
+            FactoryRequest::Gjb5000bPackage { organization, space_id, object_type, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (code, message, format!("readiness:{organization}:{space_id}:{object_type}"))
+                }),
+            FactoryRequest::StandardsApplicability { organization, space_id, object_type } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (
+                        code,
+                        message,
+                        format!("standards:applicability:{organization}:{space_id}:{object_type}"),
+                    )
+                }),
+            FactoryRequest::StandardsRegister { spaces, .. } => {
+                self.scope_check_standard_spaces(actor, spaces, now)
+            }
+            FactoryRequest::StandardsControl { standard_id, version } => {
+                let spaces = self
+                    .standards
+                    .standards
+                    .get(&StandardsStore::key(standard_id, version))
+                    .map(|s| s.scope.spaces.clone())
+                    .unwrap_or_default();
+                self.scope_check_standard_spaces(actor, &spaces, now)
+            }
+            FactoryRequest::StandardsClauseRegister { standard_id, standard_version, .. } => {
+                let spaces = self
+                    .standards
+                    .standards
+                    .get(&StandardsStore::key(standard_id, standard_version))
+                    .map(|s| s.scope.spaces.clone())
+                    .unwrap_or_default();
+                self.scope_check_standard_spaces(actor, &spaces, now)
+            }
+            FactoryRequest::StandardsClauseSignoff { clause_id, .. }
+            | FactoryRequest::StandardsAdjudicate { left: clause_id, .. } => {
+                // 裁决按左条款反查其标准适用范围（右条款同一冲突对，范围已重叠）
+                let spaces = self
+                    .standards
+                    .clauses
+                    .get(clause_id)
+                    .and_then(|c| {
+                        self.standards
+                            .standards
+                            .get(&StandardsStore::key(&c.standard_id, &c.standard_version))
+                    })
+                    .map(|s| s.scope.spaces.clone())
+                    .unwrap_or_default();
+                self.scope_check_standard_spaces(actor, &spaces, now)
+            }
             // 门禁审批：成员校验之后再做独立签署强制（9.01）
             FactoryRequest::WorkflowApproveGate { id } => {
                 let Some(w) = self.workflows.get(id) else {
@@ -2136,6 +2390,35 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 ),
             ))
         }
+    }
+
+    /// 09.1 标准域成员校验：标准适用范围含空间时，调用方须对其中至少一个空间可见；
+    /// 范围不含空间（组织级/全域标准）不在成员隔离模型内，沿用既有 RBAC（角色层
+    /// 已由 `required_action` + `authorize` 把关）。全部范围空间都不可见才拒绝，
+    /// 审计目标带首个范围空间。
+    fn scope_check_standard_spaces(
+        &self,
+        actor: &str,
+        spaces: &[String],
+        now: u64,
+    ) -> Option<(u16, String, String)> {
+        if spaces.is_empty() {
+            return None;
+        }
+        let mut denial = None;
+        for space in spaces {
+            match self.scope_check_space(actor, space, now) {
+                Ok(()) => return None,
+                Err((code, message)) => denial = Some((code, message)),
+            }
+        }
+        denial.map(|(code, message)| {
+            (
+                code,
+                message,
+                format!("standard-scope:{}", spaces.first().map(String::as_str).unwrap_or_default()),
+            )
+        })
     }
 
     /// 独立签署强制（9.01）：门禁审批人须为目标空间当前在岗的 QA 类岗位成员，
@@ -2279,6 +2562,60 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 // 先剥掉条目后缀再反查计划所属空间
                 let key = id.split('#').next().unwrap_or(id);
                 self.plans.plans.get(key).map(|p| p.space_id.clone())
+            }
+            "standard" | "doc438c" => {
+                // 09.1 标准/导出模板审计形如 standard:<ID>@<版本> / doc438c:<ID>@<版本>：
+                // 按标准适用范围的首个空间反查（范围不含空间或对象不存在则解析不出空间）
+                self.standards
+                    .standards
+                    .get(id)
+                    .and_then(|s| s.scope.spaces.first().cloned())
+            }
+            "standards" => {
+                // 09.1 适用清单审计形如 standards:applicability:<org>:<space>:<对象类型>
+                id.split(':').nth(2).map(str::to_string).filter(|s| !s.is_empty())
+            }
+            "clause" => {
+                // 09.1 条款审计形如 clause:<ID>[#signoff]：反查条款所属标准的首个适用空间
+                let key = id.split('#').next().unwrap_or(id);
+                self.standards
+                    .clauses
+                    .get(key)
+                    .and_then(|c| {
+                        self.standards
+                            .standards
+                            .get(&StandardsStore::key(&c.standard_id, &c.standard_version))
+                    })
+                    .and_then(|s| s.scope.spaces.first().cloned())
+            }
+            "standards-conflict" => {
+                // 09.1 冲突裁决审计形如 standards-conflict:<left>|<right>：按左条款反查
+                let left = id.split('|').next().unwrap_or(id);
+                self.standards
+                    .clauses
+                    .get(left)
+                    .and_then(|c| {
+                        self.standards
+                            .standards
+                            .get(&StandardsStore::key(&c.standard_id, &c.standard_version))
+                    })
+                    .and_then(|s| s.scope.spaces.first().cloned())
+            }
+            "evidence" => {
+                // 09.1 证据审计形如 evidence:<记录 ID>：反查证据登记的空间
+                self.standards.evidence.get(id).map(|e| e.space_id.clone())
+            }
+            "export438c" => {
+                // 09.1 导出审计形如 export438c:<导出 ID>：反查导出绑定的空间
+                self.standards.exports.get(id).map(|e| e.space_id.clone())
+            }
+            "readiness" => {
+                // 09.1 证据包审计形如 readiness:<org>:<space>:<对象类型>
+                id.split(':').nth(1).map(str::to_string).filter(|s| !s.is_empty())
+            }
+            "standard-scope" => {
+                // 09.1 标准域成员层拒绝审计形如 standard-scope:<空间>：直接给出空间
+                id.split(',').next().map(str::to_string).filter(|s| !s.is_empty())
             }
             _ => None,
         }
@@ -2910,6 +3247,154 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             ),
             FactoryRequest::RequirementSourceQuery { source_id } => {
                 self.requirement_source_query(&source_id, actor, role)
+            }
+            // —— 09.1 质量证据中心 ——
+            FactoryRequest::StandardsRegister {
+                standard_id,
+                category,
+                version,
+                organizations,
+                spaces,
+                object_types,
+                source,
+            } => self.standards_register(
+                &standard_id,
+                category,
+                &version,
+                organizations,
+                spaces,
+                object_types,
+                &source,
+                actor,
+                role,
+            ),
+            FactoryRequest::StandardsControl { standard_id, version } => {
+                self.standards_control(&standard_id, &version, actor, role)
+            }
+            FactoryRequest::StandardsClauseRegister {
+                clause_id,
+                standard_id,
+                standard_version,
+                topic,
+                anchor,
+                rule_version,
+            } => self.standards_clause_register(
+                Clause {
+                    clause_id,
+                    standard_id,
+                    standard_version,
+                    topic,
+                    anchor,
+                    rule_version,
+                },
+                actor,
+                role,
+            ),
+            FactoryRequest::StandardsClauseSignoff { clause_id, digest, valid_until_ms } => {
+                self.standards_clause_signoff(&clause_id, &digest, valid_until_ms, actor, role)
+            }
+            FactoryRequest::StandardsAdjudicate { left, right, outcome, basis } => {
+                self.standards_adjudicate(&left, &right, outcome, &basis, actor, role)
+            }
+            FactoryRequest::StandardsList { standard_id } => match self.list_scope(actor, role) {
+                Ok(None) => FactoryResponse::Standards(
+                    self.standards
+                        .standards
+                        .values()
+                        .filter(|s| standard_id.as_deref().is_none_or(|id| s.standard_id == id))
+                        .cloned()
+                        .collect(),
+                ),
+                // 非 Admin：按适用范围过滤——空间维须与可见域相交（空 = 不限），
+                // 组织维须与可见空间所属组织相交（空 = 不限）
+                Ok(Some(visible)) => {
+                    let mut orgs = BTreeSet::new();
+                    for space in &visible {
+                        if let Ok(Some(org)) = self.memberships.organization_of(&self.spaces, space) {
+                            orgs.insert(org);
+                        }
+                    }
+                    FactoryResponse::Standards(
+                        self.standards
+                            .standards
+                            .values()
+                            .filter(|s| {
+                                s.scope.spaces.is_empty()
+                                    || s.scope.spaces.iter().any(|sp| visible.contains(sp))
+                            })
+                            .filter(|s| {
+                                s.scope.organizations.is_empty()
+                                    || s.scope.organizations.iter().any(|o| orgs.contains(o))
+                            })
+                            .filter(|s| standard_id.as_deref().is_none_or(|id| s.standard_id == id))
+                            .cloned()
+                            .collect(),
+                    )
+                }
+                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            },
+            FactoryRequest::StandardsApplicability { organization, space_id, object_type } => {
+                FactoryResponse::StandardsApplicability(self.standards.applicability(
+                    &organization,
+                    &space_id,
+                    &object_type,
+                    now_ms(),
+                ))
+            }
+            FactoryRequest::StandardsTemplateRegister { template_id, version } => {
+                self.standards_template_register(&template_id, &version, actor, role)
+            }
+            FactoryRequest::StandardsTemplateAuthorize { template_id, version } => {
+                self.standards_template_authorize(&template_id, &version, actor, role)
+            }
+            FactoryRequest::Gjb438cExportCreate {
+                export_id,
+                template_id,
+                template_version,
+                organization,
+                space_id,
+                object_type,
+                artifact_digest,
+                input,
+                references,
+            } => self.gjb438c_export_create(
+                &export_id,
+                &template_id,
+                &template_version,
+                &organization,
+                &space_id,
+                &object_type,
+                &artifact_digest,
+                &input,
+                &references,
+                actor,
+                role,
+            ),
+            FactoryRequest::EvidenceRegister {
+                organization,
+                space_id,
+                record_id,
+                kind,
+                tool_identity,
+                build_id,
+                artifact_digest,
+                expires_at_ms,
+                source_ref,
+            } => self.evidence_register(
+                &organization,
+                &space_id,
+                &record_id,
+                kind,
+                &tool_identity,
+                &build_id,
+                &artifact_digest,
+                expires_at_ms,
+                &source_ref,
+                actor,
+                role,
+            ),
+            FactoryRequest::Gjb5000bPackage { organization, space_id, object_type, artifact_digest } => {
+                self.gjb5000b_package(&organization, &space_id, &object_type, &artifact_digest, actor, role)
             }
             FactoryRequest::RequirementList { set_id } => match self.list_scope(actor, role) {
                 Ok(None) => FactoryResponse::Requirements(
@@ -5506,6 +5991,597 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         FactoryResponse::RequirementSource(entries)
     }
 
+    // —— 09.1 质量证据中心：标准目录、冲突裁决、438C 受控导出与 5000B 证据化 ——
+
+    /// 09.1 标准登记（登记态 = 草稿，不参与核查；受控走显式批准）。WAL-first：快照
+    /// 副本重放同校验后落盘；校验失败只拒本次，落盘失败停机。
+    #[allow(clippy::too_many_arguments)]
+    fn standards_register(
+        &mut self,
+        standard_id: &str,
+        category: StandardCategory,
+        version: &str,
+        organizations: Vec<String>,
+        spaces: Vec<String>,
+        object_types: Vec<String>,
+        source: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let record = StandardRecord {
+            standard_id: standard_id.to_string(),
+            category,
+            version: version.to_string(),
+            status: Default::default(),
+            scope: StandardScope { organizations, spaces, object_types },
+            source: source.to_string(),
+            registered_by: actor.to_string(),
+            at_ms: now_ms(),
+        };
+        let target = format!("standard:{standard_id}@{version}");
+        let op = FactoryWalOp::StandardsRegister(record.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("标准登记未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
+        if let Err(msg) = self.standards.register_standard(record.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("标准落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "标准登记（9.02）：登记人 {actor} 把 {standard_id}@{version}（类别 {}，来源 {source}）登记为草稿——受控须标准管理员显式批准，草稿不参与核查",
+                category.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Standard(record)
+    }
+
+    /// 09.1 标准受控（9.02）：标准管理员（认证调用方）批准生效；受控标准才参与核查。
+    /// WAL-first。
+    fn standards_control(&mut self, standard_id: &str, version: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        let target = format!("standard:{standard_id}@{version}");
+        let at = now_ms();
+        let op = FactoryWalOp::StandardsControl {
+            standard_id: standard_id.into(),
+            version: version.into(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("标准受控未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let controlled = match self.standards.control_standard(standard_id, version, actor, at) {
+            Ok(record) => record,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("标准落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveDesignGate,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_STANDARD_CONTROLLED}: 标准管理员 {actor} 批准 {standard_id}@{version}（类别 {}）生效为受控——此后其条款参与核查与冲突检测",
+                controlled.category.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Standard(controlled)
+    }
+
+    /// 09.1 条款登记：隶属（标准 × 版本），带主题标签（跨标准冲突检测键）与文本
+    /// 锚点。WAL-first。
+    fn standards_clause_register(&mut self, clause: Clause, actor: &str, role: ActorRole) -> FactoryResponse {
+        let target = format!("clause:{}", clause.clause_id);
+        let op = FactoryWalOp::StandardsClauseRegister(clause.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("条款登记未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.standards.register_clause(clause.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("条款落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "条款登记（9.02）：登记人 {actor} 把条款 {}（{}@{}，主题 {}，规则版本 {}，锚点 {}）挂入标准目录",
+                clause.clause_id, clause.standard_id, clause.standard_version, clause.topic, clause.rule_version, clause.anchor
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Clause(clause)
+    }
+
+    /// 09.1 条款签署登记：技术核查的 proof（条款 × 制品摘要 × 截止时间，严格大于
+    /// 语义——对齐 Task 1 `clause_check::supported`）。WAL-first。
+    fn standards_clause_signoff(
+        &mut self,
+        clause_id: &str,
+        digest: &str,
+        valid_until_ms: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("clause:{clause_id}#signoff");
+        let signoff = ClauseSignoff {
+            clause_id: clause_id.into(),
+            digest: digest.into(),
+            valid_until_ms,
+            signed_by: actor.into(),
+            at_ms: now_ms(),
+        };
+        let op = FactoryWalOp::StandardsClauseSignoff(signoff.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("条款签署未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.standards.register_signoff(signoff.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("签署落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowAdvance,
+            target,
+            allowed: true,
+            reason: format!(
+                "条款签署（9.01/6.12）：签署人 {actor} 对条款 {clause_id} 就制品摘要 {digest} 签署，截止 {valid_until_ms}（严格大于语义，过期即失效）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::StandardsSignoff(signoff)
+    }
+
+    /// 09.1 冲突裁决（9.02）：冲突对（跨标准同主题且范围重叠）由认证调用方裁定；
+    /// 裁决后冲突对不再阻塞；豁免带例外期限（过期不豁免）。WAL-first。
+    fn standards_adjudicate(
+        &mut self,
+        left: &str,
+        right: &str,
+        outcome: Adjudication,
+        basis: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let target = format!("standards-conflict:{left}|{right}");
+        let at = now_ms();
+        let op = FactoryWalOp::StandardsAdjudicate {
+            left: left.into(),
+            right: right.into(),
+            outcome: outcome.clone(),
+            adjudicator: actor.into(),
+            basis: basis.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("冲突裁决未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let decided = match self.standards.adjudicate(left, right, outcome.clone(), actor, basis, at) {
+            Ok(record) => record,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("裁决落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        let outcome_label = match &decided.outcome {
+            Adjudication::Adopt { winner } => format!("采纳条款 {winner}"),
+            Adjudication::Coexist { first, second } => format!("两者并存（优先序 {first} > {second}）"),
+            Adjudication::Exempt { clause, valid_until_ms, .. } => {
+                format!("豁免条款 {clause}（例外期限至 {valid_until_ms}）")
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowAdvance,
+            target: target.clone(),
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_CONFLICT_ADJUDICATED}: 裁决人 {actor} 对冲突对 {left}/{right} 裁定：{outcome_label}；依据: {basis}；该对不再阻塞核查"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        // 豁免裁决另落一条豁免台账审计（含原因/批准人/例外期限——豁免依据可检索）
+        if let Adjudication::Exempt { clause, reason, valid_until_ms } = &decided.outcome {
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.into(),
+                actor_role: Some(role),
+                action: Action::WorkflowAdvance,
+                target: format!("clause:{clause}"),
+                allowed: true,
+                reason: format!(
+                    "{AUDIT_LABEL_CLAUSE_EXEMPTED}: 条款 {clause} 获豁免（批准人 {actor}，例外期限 {valid_until_ms}，过期不豁免）：{reason}"
+                ),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+        }
+        FactoryResponse::StandardsAdjudication(decided)
+    }
+
+    /// 09.1 438C 导出模板登记（未授权态；授权模板才可导出）。WAL-first。
+    fn standards_template_register(&mut self, template_id: &str, version: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        let template = ExportTemplate {
+            template_id: template_id.into(),
+            version: version.into(),
+            authorized: None,
+        };
+        let target = format!("doc438c:{template_id}@{version}");
+        let op = FactoryWalOp::StandardsTemplateRegister(template.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("导出模板登记未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.standards.register_template(template.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("模板落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target,
+            allowed: true,
+            reason: format!(
+                "438C 导出模板登记（6.13）：登记人 {actor} 登记 {template_id}@{version}（未授权态——授权模板才可导出）"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DocTemplate(template)
+    }
+
+    /// 09.1 438C 导出模板授权（授权人 = 认证调用方）。WAL-first。
+    fn standards_template_authorize(&mut self, template_id: &str, version: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        let target = format!("doc438c:{template_id}@{version}");
+        let at = now_ms();
+        let op = FactoryWalOp::StandardsTemplateAuthorize {
+            template_id: template_id.into(),
+            version: version.into(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("导出模板授权未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let authorized = match self.standards.authorize_template(template_id, version, actor, at) {
+            Ok(template) => template,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("模板授权落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::ApproveDesignGate,
+            target,
+            allowed: true,
+            reason: format!(
+                "438C 导出模板授权（6.13）：授权人 {actor} 批准 {template_id}@{version} 为受控模板——此后该模板可用于受控导出"
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::DocTemplate(authorized)
+    }
+
+    /// 09.1 438C 受控导出（6.13）：授权模板下产出结构化导出物——模板版本、正文
+    /// （`gjb438c_outline` 语义）、引用清单（回链 ID）与可审计缺项清单（输入缺失 +
+    /// 适用条款缺签署逐项列出）。WAL-first：导出内容不随 op 携带，重放由输入确定性
+    /// 重建（同源）；`at_ms` 兼作条款签署有效性的核查基准时刻。
+    #[allow(clippy::too_many_arguments)]
+    fn gjb438c_export_create(
+        &mut self,
+        export_id: &str,
+        template_id: &str,
+        template_version: &str,
+        organization: &str,
+        space_id: &str,
+        object_type: &str,
+        artifact_digest: &str,
+        input: &SrsInput,
+        references: &[String],
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let at = now_ms();
+        let op = FactoryWalOp::Gjb438cExportCreate {
+            export_id: export_id.into(),
+            template_id: template_id.into(),
+            template_version: template_version.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            object_type: object_type.into(),
+            artifact_digest: artifact_digest.into(),
+            input: input.clone(),
+            references: references.to_vec(),
+            by: actor.into(),
+            at_ms: at,
+        };
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("438C 导出未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        let export = match self.standards.create_export(
+            export_id,
+            template_id,
+            template_version,
+            organization,
+            space_id,
+            object_type,
+            artifact_digest,
+            input,
+            references,
+            actor,
+            at,
+        ) {
+            Ok(export) => export,
+            Err(msg) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("导出落盘后内存写入失败（内部不一致）: {msg}"),
+                }
+            }
+        };
+        let gap_detail = if export.missing.is_empty() {
+            "无缺项".to_string()
+        } else {
+            format!(
+                "缺项 {} 项: {}",
+                export.missing.len(),
+                export.missing.iter().map(|g| g.requirement.as_str()).collect::<Vec<_>>().join("、")
+            )
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowAdvance,
+            target: format!("export438c:{export_id}"),
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_GJB438C_EXPORTED}: 438C 受控导出 {export_id}（模板 {template_id}@{template_version}，生成人 {actor}，核查摘要 {artifact_digest}）：引用 {} 条；{gap_detail}（{READINESS_NOTE}）",
+                export.references.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Export438c(export)
+    }
+
+    /// 09.1 5000B 证据记录登记（6.12）：真实工具记录（工具身份/构建 ID/制品摘要/
+    /// 来源引用）；登记时已过期拒绝（`expired` 审计 + EINVAL）。WAL-first。准出布尔
+    /// 只从登记记录推导——本接口家族不存在接受调用方布尔的入口（伪造布尔不能放行）。
+    #[allow(clippy::too_many_arguments)]
+    fn evidence_register(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        record_id: &str,
+        kind: EvidenceKind,
+        tool_identity: &str,
+        build_id: &str,
+        artifact_digest: &str,
+        expires_at_ms: u64,
+        source_ref: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let at = now_ms();
+        let record = EvidenceRecord {
+            record_id: record_id.into(),
+            organization: organization.into(),
+            space_id: space_id.into(),
+            kind,
+            tool_identity: tool_identity.into(),
+            build_id: build_id.into(),
+            artifact_digest: artifact_digest.into(),
+            at_ms: at,
+            expires_at_ms,
+            source_ref: source_ref.into(),
+        };
+        // 过期拒绝前置（expired）：登记即死证据不允许进台账冒充在档
+        if expires_at_ms <= at {
+            let reason = format!(
+                "{AUDIT_LABEL_EVIDENCE_EXPIRED}: 证据 {record_id} 登记时已过期（截止 {expires_at_ms} ≤ 现在 {at}），拒绝登记——证据须在有效期内由真实工具登记"
+            );
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.into(),
+                actor_role: Some(role),
+                action: Action::WorkflowCreate,
+                target: format!("evidence:{record_id}"),
+                allowed: false,
+                reason: reason.clone(),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+            return FactoryResponse::Err { code: abi::EINVAL, message: reason };
+        }
+        let op = FactoryWalOp::EvidenceRegister(record.clone());
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(&op) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("证据登记未通过校验，未落盘: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap, &op) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.standards.register_evidence(record.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("证据落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::WorkflowCreate,
+            target: format!("evidence:{record_id}"),
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_EVIDENCE_REGISTERED}: 证据 {record_id} 登记（类别 {}，工具身份 {tool_identity}，构建 {build_id}，制品摘要 {artifact_digest}，截止 {expires_at_ms}，来源 {source_ref}）",
+                kind.as_label()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::Evidence(record)
+    }
+
+    /// 09.1 5000B 证据包生成与查询 + 技术资料齐备性核查（6.12 P0）：六布尔由登记
+    /// 证据推导（存在 + 未过期 + 制品摘要匹配——不接受调用方布尔）、适用条款过
+    /// `clause_check::supported`、适用范围内未裁决冲突清零。输出与审计均注明：
+    /// 技术资料齐备性核查，不授予合规认证。
+    fn gjb5000b_package(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        object_type: &str,
+        artifact_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let now = now_ms();
+        let report = self
+            .standards
+            .readiness(organization, space_id, object_type, artifact_digest, now);
+        // 参与核查的证据记录（同组织/空间/摘要；过期记录一并返回供核对，不计入推导）
+        let evidence: Vec<EvidenceRecord> = self
+            .standards
+            .evidence
+            .values()
+            .filter(|r| {
+                r.organization == organization && r.space_id == space_id && r.artifact_digest == artifact_digest
+            })
+            .cloned()
+            .collect();
+        let expired = evidence.iter().filter(|r| r.expires_at_ms <= now).count();
+        let derived = report.evidence;
+        let evidence_ok = usize::from(derived.req_reviewed)
+            + usize::from(derived.design_reviewed)
+            + usize::from(derived.tests_passed)
+            + usize::from(derived.secret_scan_clean)
+            + usize::from(derived.sbom_generated)
+            + usize::from(derived.rollback_verified);
+        // 交叉核对：报告六布尔必须与同口径推导一致（报告器不引入第二套判定）
+        debug_assert_eq!(derived, {
+            let scoped: Vec<EvidenceRecord> = self
+                .standards
+                .evidence
+                .values()
+                .filter(|r| r.organization == organization && r.space_id == space_id)
+                .cloned()
+                .collect();
+            derive_gjb5000b_evidence(&scoped, artifact_digest, now)
+        });
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: Action::MetricsRead,
+            target: format!("readiness:{organization}:{space_id}:{object_type}"),
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_READINESS_CHECKED}: 技术资料齐备性核查（{READINESS_NOTE}）：六项证据 {evidence_ok}/6、适用条款 {} 条（缺有效签署 {} 条）、未决冲突 {} 对、过期证据 {expired} 条未计入；结论 passed={}",
+                report.clauses.len(),
+                report.missing_clause_proofs.len(),
+                report.open_conflicts.len(),
+                report.passed
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::EvidencePackage { report, evidence }
+    }
+
     /// 07.2 事件投递/重投（6.02 核心）：幂等键 = 组织 + 工单 + 步骤 + 尝试号，
     /// 按 `event_receipt::apply_once` 判定——
     /// - 新键：与业务结果（实例状态变更）一次 WAL 事务落盘（成功路径沿用 07.1
@@ -6226,6 +7302,7 @@ mod tests {
     use crate::auth::{ActorDirectory, TokenStore};
     use factory_core::runtime::MockRuntimeClient;
     use factory_core::space::SpaceKind;
+    use factory_core::standards::{ClauseCompliance, StandardStatus};
     use factory_toolbus::sha256::sha256_hex;
     use factory_toolbus::{MethodKind, ToolMethod, ToolPolicy, ToolRoot, ToolTransport};
     use std::os::unix::fs::PermissionsExt;
@@ -13308,6 +14385,999 @@ role = "end_user"
         assert_eq!(returned[0].item_id, format!("{set}-0002"));
         assert_eq!(returned[0].reason, POOL_REASON_CAPACITY);
         assert_eq!(env.svc.plans.pool.len(), 1, "超量项显式回池");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 09.1 质量证据中心测试辅助 ——
+
+    fn standards_of(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        standard_id: Option<&str>,
+    ) -> Vec<StandardRecord> {
+        match svc.handle_uds(
+            caller,
+            FactoryRequest::StandardsList { standard_id: standard_id.map(String::from) },
+        ) {
+            FactoryResponse::Standards(v) => v,
+            other => panic!("预期 Standards，得到 {other:?}"),
+        }
+    }
+
+    fn applicability_of(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        organization: &str,
+        space_id: &str,
+        object_type: &str,
+    ) -> Vec<ClauseApplicability> {
+        match svc.handle_uds(
+            caller,
+            FactoryRequest::StandardsApplicability {
+                organization: organization.into(),
+                space_id: space_id.into(),
+                object_type: object_type.into(),
+            },
+        ) {
+            FactoryResponse::StandardsApplicability(v) => v,
+            other => panic!("预期 StandardsApplicability，得到 {other:?}"),
+        }
+    }
+
+    fn package_of(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        organization: &str,
+        space_id: &str,
+        object_type: &str,
+        artifact_digest: &str,
+    ) -> (ReadinessReport, Vec<EvidenceRecord>) {
+        match svc.handle_uds(
+            caller,
+            FactoryRequest::Gjb5000bPackage {
+                organization: organization.into(),
+                space_id: space_id.into(),
+                object_type: object_type.into(),
+                artifact_digest: artifact_digest.into(),
+            },
+        ) {
+            FactoryResponse::EvidencePackage { report, evidence } => (report, evidence),
+            other => panic!("预期 EvidencePackage，得到 {other:?}"),
+        }
+    }
+
+    fn export_438c(
+        export_id: &str,
+        template_id: &str,
+        template_version: &str,
+        digest: &str,
+        input: &SrsInput,
+        references: &[&str],
+    ) -> FactoryRequest {
+        FactoryRequest::Gjb438cExportCreate {
+            export_id: export_id.into(),
+            template_id: template_id.into(),
+            template_version: template_version.into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            object_type: "srs".into(),
+            artifact_digest: digest.into(),
+            input: input.clone(),
+            references: references.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 09.1 质量证据中心（9.02）：多标准并存（同 ID 多版本 + 草稿不参与）、确定性冲突检测、
+    /// 裁决后不阻塞、豁免带例外期限且过期不豁免、逐条适用与豁免依据清单、可见域过滤与
+    /// 角色闸门、重启（WAL 重放）一致。
+    #[test]
+    fn standards_catalog_conflicts_and_adjudication_flow() {
+        let mut env = governed_env("standards-flow");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let gina = scoped_caller(1007);
+
+        // 角色闸门（EndUser 无 WorkflowCreate）：登记标准 EPERM + 否认审计，不得落库
+        let denied = env.svc.handle_uds(
+            gina,
+            FactoryRequest::StandardsRegister {
+                standard_id: "gb-a".into(),
+                category: StandardCategory::National,
+                version: "1".into(),
+                organizations: vec!["alpha".into()],
+                spaces: vec![],
+                object_types: vec!["srs".into()],
+                source: "src-formal".into(),
+            },
+        );
+        assert!(
+            matches!(&denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{denied:?}"
+        );
+        assert!(env.svc.standards.standards.is_empty(), "角色拒绝不得落库");
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.actor == "gina"
+                && a.target == "standard:gb-a@1"),
+            "角色拒绝须入审计"
+        );
+
+        // 多标准并存：gb-a（国标，组织 alpha × 全域空间）、gb-a@2（同 ID 第二版本）、
+        // gjb-b（国军标，组织 alpha × proj-a，与 gb-a@1 范围重叠）、gb-draft（草稿不参与）
+        let register = |svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+                        caller: UdsCaller,
+                        id: &str,
+                        version: &str,
+                        category: StandardCategory,
+                        spaces: Vec<String>|
+         -> StandardRecord {
+            match svc.handle_uds(
+                caller,
+                FactoryRequest::StandardsRegister {
+                    standard_id: id.into(),
+                    category,
+                    version: version.into(),
+                    organizations: vec!["alpha".into()],
+                    spaces,
+                    object_types: vec!["srs".into()],
+                    source: "src-formal".into(),
+                },
+            ) {
+                FactoryResponse::Standard(rec) => rec,
+                other => panic!("预期 Standard，得到 {other:?}"),
+            }
+        };
+        let reg_gb_a = register(&mut env.svc, alice, "gb-a", "1", StandardCategory::National, vec![]);
+        assert_eq!((reg_gb_a.standard_id.as_str(), reg_gb_a.version.as_str()), ("gb-a", "1"));
+        assert!(matches!(reg_gb_a.status, StandardStatus::Draft), "登记为草稿（受控须显式批准）");
+        assert!(!reg_gb_a.controlled());
+        let _ = register(&mut env.svc, alice, "gb-a", "2", StandardCategory::National, vec![]);
+        let _ = register(
+            &mut env.svc,
+            alice,
+            "gjb-b",
+            "1",
+            StandardCategory::Gjb,
+            vec!["proj-a".into()],
+        );
+        let reg_draft = register(
+            &mut env.svc,
+            alice,
+            "gb-draft",
+            "1",
+            StandardCategory::National,
+            vec!["proj-a".into()],
+        );
+        assert!(!reg_draft.controlled());
+
+        // 幂等键（标准 ID × 版本）重复登记拒绝
+        let dup = env.svc.handle_uds(
+            alice,
+            FactoryRequest::StandardsRegister {
+                standard_id: "gb-a".into(),
+                category: StandardCategory::National,
+                version: "1".into(),
+                organizations: vec!["alpha".into()],
+                spaces: vec![],
+                object_types: vec!["srs".into()],
+                source: "src-formal".into(),
+            },
+        );
+        assert!(
+            matches!(&dup, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("已存在")),
+            "{dup:?}"
+        );
+
+        // 标准受控（标准管理员批准生效）：受控才参与核查与冲突检测
+        for (id, version) in [("gb-a", "1"), ("gjb-b", "1")] {
+            let controlled = match env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsControl { standard_id: id.into(), version: version.into() },
+            ) {
+                FactoryResponse::Standard(s) => s,
+                other => panic!("预期 Standard（受控），得到 {other:?}"),
+            };
+            assert!(controlled.controlled(), "{id}@{version} 受控");
+            assert!(
+                env.svc.audits.iter().any(|a| a.allowed
+                    && a.actor == "alice"
+                    && a.target == format!("standard:{id}@{version}")
+                    && a.reason.starts_with(AUDIT_LABEL_STANDARD_CONTROLLED)),
+                "标准受控须入台账审计"
+            );
+        }
+
+        // 条款登记：跨标准同主题（crypto/retention）+ 草稿标准条款（不参与）
+        for (clause_id, std, ver, topic) in [
+            ("c-gb-crypto", "gb-a", "1", "crypto"),
+            ("c-gjb-crypto", "gjb-b", "1", "crypto"),
+            ("c-gb-ret", "gb-a", "1", "retention"),
+            ("c-gjb-ret", "gjb-b", "1", "retention"),
+            ("c-draft-crypto", "gb-draft", "1", "crypto"),
+        ] {
+            assert!(
+                matches!(
+                    env.svc.handle_uds(
+                        alice,
+                        FactoryRequest::StandardsClauseRegister {
+                            clause_id: clause_id.into(),
+                            standard_id: std.into(),
+                            standard_version: ver.into(),
+                            topic: topic.into(),
+                            anchor: "a1#1".into(),
+                            rule_version: "r1".into(),
+                        },
+                    ),
+                    FactoryResponse::Clause(c) if c.clause_id == clause_id
+                ),
+                "条款 {clause_id} 登记失败"
+            );
+        }
+
+        // 逐条适用清单（按对象类型/空间过滤）：受控标准在范围内条款逐条适用，草稿条款不出现
+        let listing = applicability_of(&mut env.svc, alice, "alpha", "proj-a", "srs");
+        assert_eq!(
+            listing
+                .iter()
+                .map(|e| (e.clause_id.as_str(), e.standard.as_str(), e.topic.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("c-gb-crypto", "gb-a@1", "crypto"),
+                ("c-gb-ret", "gb-a@1", "retention"),
+                ("c-gjb-crypto", "gjb-b@1", "crypto"),
+                ("c-gjb-ret", "gjb-b@1", "retention"),
+            ],
+            "草稿标准条款 c-draft-crypto 不参与适用清单"
+        );
+        assert!(listing.iter().all(|e| matches!(e.status, ClauseCompliance::Applied)));
+        assert!(listing
+            .iter()
+            .all(|e| e.basis.contains("受控") && e.basis.contains("适用范围匹配")));
+
+        // 外组织成员（bob：beta → proj-b）读 alpha/proj-a 适用清单被成员层拦截 + 否认审计
+        let bob_applicability = env.svc.handle_uds(
+            bob,
+            FactoryRequest::StandardsApplicability {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                object_type: "srs".into(),
+            },
+        );
+        assert!(
+            matches!(&bob_applicability, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{bob_applicability:?}"
+        );
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.actor == "bob"
+                && a.target == "standards:applicability:alpha:proj-a:srs"),
+            "成员层拒绝须入审计"
+        );
+        let bob_package = env.svc.handle_uds(
+            bob,
+            FactoryRequest::Gjb5000bPackage {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                object_type: "srs".into(),
+                artifact_digest: "digest-0".into(),
+            },
+        );
+        assert!(
+            matches!(&bob_package, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{bob_package:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.actor == "bob"
+            && a.target == "readiness:alpha:proj-a:srs"));
+
+        // 新变体角色闸门：EndUser 不得签署/裁决/授权模板（EPERM）
+        for req in [
+            FactoryRequest::StandardsClauseSignoff {
+                clause_id: "c-gb-crypto".into(),
+                digest: "digest-0".into(),
+                valid_until_ms: now_ms() + 60_000,
+            },
+            FactoryRequest::StandardsAdjudicate {
+                left: "c-gb-crypto".into(),
+                right: "c-gjb-crypto".into(),
+                outcome: Adjudication::Adopt { winner: "c-gb-crypto".into() },
+                basis: "x".into(),
+            },
+            FactoryRequest::StandardsTemplateAuthorize { template_id: "tpl-x".into(), version: "1".into() },
+        ] {
+            assert!(
+                matches!(env.svc.handle_uds(gina, req), FactoryResponse::Err { code, .. } if code == abi::EPERM),
+                "EndUser 必须被角色闸门拦截"
+            );
+        }
+
+        // 冲突检测：跨标准同主题且范围重叠 → 2 对（确定性规则）；草稿条款不构成冲突对
+        let (report0, evidence0) = package_of(&mut env.svc, alice, "alpha", "proj-a", "srs", "digest-0");
+        assert!(evidence0.is_empty(), "尚无登记证据");
+        assert_eq!(
+            report0
+                .open_conflicts
+                .iter()
+                .map(|p| (p.left.as_str(), p.right.as_str(), p.topic.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("c-gb-crypto", "c-gjb-crypto", "crypto"),
+                ("c-gb-ret", "c-gjb-ret", "retention"),
+            ]
+        );
+        assert_eq!(report0.clauses, vec!["c-gb-crypto", "c-gb-ret", "c-gjb-crypto", "c-gjb-ret"]);
+        assert!(!report0.passed, "缺证据、缺签署且冲突未决 → 不通过");
+        assert_eq!(report0.report.missing_items.len(), 6);
+        assert_eq!(report0.note, READINESS_NOTE);
+
+        // 非冲突对（草稿标准条款）不可裁决
+        let not_conflict = env.svc.handle_uds(
+            alice,
+            FactoryRequest::StandardsAdjudicate {
+                left: "c-draft-crypto".into(),
+                right: "c-gb-crypto".into(),
+                outcome: Adjudication::Adopt { winner: "c-gb-crypto".into() },
+                basis: "依据说明".into(),
+            },
+        );
+        assert!(
+            matches!(&not_conflict, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("冲突")),
+            "{not_conflict:?}"
+        );
+
+        // 裁决（采纳某条款）：裁决后该对不再阻塞
+        let adjudicated = match env.svc.handle_uds(
+            alice,
+            FactoryRequest::StandardsAdjudicate {
+                left: "c-gb-crypto".into(),
+                right: "c-gjb-crypto".into(),
+                outcome: Adjudication::Adopt { winner: "c-gb-crypto".into() },
+                basis: "国标优先，国军标条款作参考".into(),
+            },
+        ) {
+            FactoryResponse::StandardsAdjudication(rec) => rec,
+            other => panic!("预期 StandardsAdjudication，得到 {other:?}"),
+        };
+        assert_eq!(
+            (
+                adjudicated.left.as_str(),
+                adjudicated.right.as_str(),
+                adjudicated.adjudicator.as_str()
+            ),
+            ("c-gb-crypto", "c-gjb-crypto", "alice")
+        );
+        assert_eq!(adjudicated.outcome, Adjudication::Adopt { winner: "c-gb-crypto".into() });
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.target == "standards-conflict:c-gb-crypto|c-gjb-crypto"
+            && a.reason.starts_with(AUDIT_LABEL_CONFLICT_ADJUDICATED)
+            && a.reason.contains("国标优先")));
+        // 重复裁决拒绝
+        let again = env.svc.handle_uds(
+            alice,
+            FactoryRequest::StandardsAdjudicate {
+                left: "c-gb-crypto".into(),
+                right: "c-gjb-crypto".into(),
+                outcome: Adjudication::Coexist {
+                    first: "c-gb-crypto".into(),
+                    second: "c-gjb-crypto".into(),
+                },
+                basis: "再裁".into(),
+            },
+        );
+        assert!(
+            matches!(&again, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("已裁决")),
+            "{again:?}"
+        );
+
+        // 豁免裁决：条款 + 原因 + 批准人 + 例外期限（时间戳；过期不豁免）
+        let deadline = now_ms() + 600;
+        let exempted = match env.svc.handle_uds(
+            alice,
+            FactoryRequest::StandardsAdjudicate {
+                left: "c-gb-ret".into(),
+                right: "c-gjb-ret".into(),
+                outcome: Adjudication::Exempt {
+                    clause: "c-gjb-ret".into(),
+                    reason: "过渡期沿用集团旧规".into(),
+                    valid_until_ms: deadline,
+                },
+                basis: "项目过渡期豁免，到期复核".into(),
+            },
+        ) {
+            FactoryResponse::StandardsAdjudication(rec) => rec,
+            other => panic!("预期 StandardsAdjudication（豁免），得到 {other:?}"),
+        };
+        assert_eq!(
+            exempted.outcome,
+            Adjudication::Exempt {
+                clause: "c-gjb-ret".into(),
+                reason: "过渡期沿用集团旧规".into(),
+                valid_until_ms: deadline,
+            }
+        );
+        assert!(
+            env.svc.audits.iter().any(|a| a.allowed
+                && a.target == "clause:c-gjb-ret"
+                && a.reason.starts_with(AUDIT_LABEL_CLAUSE_EXEMPTED)
+                && a.reason.contains("过渡期沿用集团旧规")
+                && a.reason.contains("alice")
+                && a.reason.contains(&deadline.to_string())),
+            "豁免依据（条款/原因/批准人/例外期限）须入审计"
+        );
+
+        // 豁免有效期内：c-gjb-ret 状态 = 豁免（带依据）；驳回后其余条款仍适用
+        let listing_active = applicability_of(&mut env.svc, alice, "alpha", "proj-a", "srs");
+        let ret = listing_active.iter().find(|e| e.clause_id == "c-gjb-ret").expect("c-gjb-ret 在清单内");
+        match &ret.status {
+            ClauseCompliance::Exempted { reason, approved_by, valid_until_ms } => {
+                assert_eq!(reason, "过渡期沿用集团旧规");
+                assert_eq!(approved_by, "alice");
+                assert_eq!(*valid_until_ms, deadline);
+            }
+            other => panic!("豁免有效期内应为 Exempted，得到 {other:?}"),
+        }
+        assert!(ret.basis.contains("豁免依据") && ret.basis.contains("项目过渡期豁免"));
+        assert_eq!(ret.standard, "gjb-b@1", "豁免依据须带适用标准版本");
+
+        // 裁决后冲突对不再阻塞（豁免期内 c-gjb-ret 不适用）
+        let (report1, _) = package_of(&mut env.svc, alice, "alpha", "proj-a", "srs", "digest-0");
+        assert!(report1.open_conflicts.is_empty(), "裁决后冲突对不再阻塞");
+        assert_eq!(report1.clauses, vec!["c-gb-crypto", "c-gb-ret", "c-gjb-crypto"]);
+        assert_eq!(report1.missing_clause_proofs.len(), 3);
+        assert!(!report1.passed);
+
+        // 例外期限过期：豁免不豁免，恢复适用并在依据中注明
+        std::thread::sleep(std::time::Duration::from_millis(750));
+        let listing_after = applicability_of(&mut env.svc, alice, "alpha", "proj-a", "srs");
+        let ret_after = listing_after
+            .iter()
+            .find(|e| e.clause_id == "c-gjb-ret")
+            .expect("c-gjb-ret 仍在清单内");
+        assert!(matches!(ret_after.status, ClauseCompliance::Applied), "过期豁免恢复适用: {ret_after:?}");
+        assert!(
+            ret_after.basis.contains("过期") && ret_after.basis.contains("恢复适用"),
+            "过期豁免恢复适用的依据须注明: {}",
+            ret_after.basis
+        );
+        assert!(listing_after.iter().all(|e| matches!(e.status, ClauseCompliance::Applied)));
+        let (report2, _) = package_of(&mut env.svc, alice, "alpha", "proj-a", "srs", "digest-0");
+        assert!(report2.open_conflicts.is_empty(), "已裁决的冲突对仍不阻塞");
+        assert_eq!(report2.clauses, vec!["c-gb-crypto", "c-gb-ret", "c-gjb-crypto", "c-gjb-ret"]);
+
+        // 多标准并存查询 + 可见域过滤：alice 见 4 个（gb-a 两版本 + gjb-b + gb-draft）；
+        // bob（beta）与无可见域 gina 都看不到 alpha 适用范围的标准
+        let all_alice = standards_of(&mut env.svc, alice, None);
+        assert_eq!(
+            all_alice
+                .iter()
+                .map(|s| (s.standard_id.as_str(), s.version.as_str(), s.category))
+                .collect::<Vec<_>>(),
+            vec![
+                ("gb-a", "1", StandardCategory::National),
+                ("gb-a", "2", StandardCategory::National),
+                ("gb-draft", "1", StandardCategory::National),
+                ("gjb-b", "1", StandardCategory::Gjb),
+            ],
+            "多标准并存 + 同 ID 多版本共存"
+        );
+        let only_gb_a = standards_of(&mut env.svc, alice, Some("gb-a"));
+        assert_eq!(only_gb_a.len(), 2, "按标准 ID 过滤出同 ID 两版本");
+        assert!(standards_of(&mut env.svc, bob, None).is_empty(), "beta 成员看不到 alpha 范围的标准");
+        assert!(standards_of(&mut env.svc, gina, None).is_empty(), "无可见域主体看不到任何标准");
+
+        // 重启（WAL 重放）一致：标准/条款/裁决逐字段一致，适用清单同口径
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.standards, env.svc.standards, "重启后标准目录/条款/裁决/签署逐字段一致");
+        let restarted_listing = applicability_of(&mut restarted, alice, "alpha", "proj-a", "srs");
+        let statuses = |v: &[ClauseApplicability]| {
+            v.iter()
+                .map(|e| (e.clause_id.clone(), matches!(e.status, ClauseCompliance::Applied)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(statuses(&restarted_listing), statuses(&listing_after), "重启后逐条适用清单一致");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.1 质量证据中心（6.12 P0）：证据登记 → 证据包端到端——六布尔只从登记证据推导
+    /// （存在 + 未过期 + 摘要匹配），缺失/过期/摘要不匹配各路径落缺项；过期证据登记被
+    /// `expired` 拒绝；条款签署过 `clause_check::supported`；输出注明不授予合规认证；重启一致。
+    #[test]
+    fn evidence_backed_5000b_package_end_to_end() {
+        let mut env = governed_env("evidence-5000b");
+        let alice = scoped_caller(1001);
+        let gina = scoped_caller(1007);
+
+        // 受控标准 + 条款 + 摘要 digest-A 的签署（未来截止）
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsRegister {
+                    standard_id: "gjb-5000b".into(),
+                    category: StandardCategory::Gjb,
+                    version: "1".into(),
+                    organizations: vec!["alpha".into()],
+                    spaces: vec!["proj-a".into()],
+                    object_types: vec!["srs".into()],
+                    source: "src-formal".into(),
+                },
+            ),
+            FactoryResponse::Standard(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsControl { standard_id: "gjb-5000b".into(), version: "1".into() },
+            ),
+            FactoryResponse::Standard(s) if s.controlled()
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsClauseRegister {
+                    clause_id: "c-5000b-req".into(),
+                    standard_id: "gjb-5000b".into(),
+                    standard_version: "1".into(),
+                    topic: "requirements".into(),
+                    anchor: "a5#2".into(),
+                    rule_version: "r2".into(),
+                },
+            ),
+            FactoryResponse::Clause(c) if c.clause_id == "c-5000b-req"
+        ));
+        let signed = env.svc.handle_uds(
+            alice,
+            FactoryRequest::StandardsClauseSignoff {
+                clause_id: "c-5000b-req".into(),
+                digest: "digest-A".into(),
+                valid_until_ms: now_ms() + 3_600_000,
+            },
+        );
+        assert!(
+            matches!(&signed, FactoryResponse::StandardsSignoff(s) if s.clause_id == "c-5000b-req" && s.digest == "digest-A" && s.signed_by == "alice"),
+            "{signed:?}"
+        );
+
+        // 六类真实工具记录（工具身份/构建 ID/制品摘要/时间戳/来源引用）逐条登记
+        let expires = now_ms() + 3_600_000;
+        let kinds = [
+            (EvidenceKind::ReqReview, "ev-req"),
+            (EvidenceKind::DesignReview, "ev-design"),
+            (EvidenceKind::TestsPassed, "ev-tests"),
+            (EvidenceKind::SecretScanClean, "ev-secret"),
+            (EvidenceKind::SbomGenerated, "ev-sbom"),
+            (EvidenceKind::RollbackVerified, "ev-rollback"),
+        ];
+        for (kind, id) in kinds {
+            let resp = env.svc.handle_uds(
+                alice,
+                FactoryRequest::EvidenceRegister {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    record_id: id.into(),
+                    kind,
+                    tool_identity: "ci-tool".into(),
+                    build_id: "build-1".into(),
+                    artifact_digest: "digest-A".into(),
+                    expires_at_ms: expires,
+                    source_ref: "evt#1".into(),
+                },
+            );
+            match resp {
+                FactoryResponse::Evidence(rec) => {
+                    assert_eq!(
+                        (
+                            rec.record_id.as_str(),
+                            rec.kind == kind,
+                            rec.tool_identity.as_str(),
+                            rec.build_id.as_str(),
+                            rec.artifact_digest.as_str(),
+                            rec.expires_at_ms,
+                            rec.source_ref.as_str(),
+                        ),
+                        (id, true, "ci-tool", "build-1", "digest-A", expires, "evt#1")
+                    );
+                    assert!(rec.at_ms > 0);
+                }
+                other => panic!("预期 Evidence，得到 {other:?}"),
+            }
+            assert!(env.svc.audits.iter().any(|a| a.allowed
+                && a.target == format!("evidence:{id}")
+                && a.reason.starts_with(AUDIT_LABEL_EVIDENCE_REGISTERED)));
+        }
+
+        // 真证据齐备：六布尔全真、条款签署齐备、无未决冲突 → passed；口径注明不授予合规认证
+        let (report_a, evidence_a) = package_of(&mut env.svc, alice, "alpha", "proj-a", "srs", "digest-A");
+        let ev = report_a.evidence;
+        assert!(
+            ev.req_reviewed
+                && ev.design_reviewed
+                && ev.tests_passed
+                && ev.secret_scan_clean
+                && ev.sbom_generated
+                && ev.rollback_verified,
+            "六项登记证据齐备 → 六布尔全真（推导，非提交）"
+        );
+        assert!(report_a.report.passed && report_a.report.score_pct == 100);
+        assert!(report_a.report.missing_items.is_empty());
+        assert_eq!(report_a.clauses, vec!["c-5000b-req"]);
+        assert!(report_a.missing_clause_proofs.is_empty(), "条款签署摘要匹配且未过期 → 无缺签署");
+        assert!(report_a.open_conflicts.is_empty());
+        assert!(report_a.passed, "证据齐备 + 条款签署齐备 + 无未决冲突 → 技术资料齐备");
+        assert_eq!(report_a.note, READINESS_NOTE);
+        assert!(report_a.note.contains("不授予合规认证"));
+        assert_eq!(evidence_a.len(), 6, "证据包回列参与核查的六条登记记录");
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.target == "readiness:alpha:proj-a:srs"
+            && a.reason.starts_with(AUDIT_LABEL_READINESS_CHECKED)
+            && a.reason.contains(READINESS_NOTE)
+            && a.reason.contains("passed=true")), "核查结果与口径须入审计");
+
+        // 摘要不匹配路径：换制品摘要后登记证据与签署都不计数 → 六布尔全假 + 条款缺签署
+        let (report_b, evidence_b) = package_of(&mut env.svc, alice, "alpha", "proj-a", "srs", "digest-B");
+        assert!(evidence_b.is_empty(), "摘要不匹配的登记证据不参与该摘要的核查");
+        let b = report_b.evidence;
+        assert!(
+            !b.req_reviewed && !b.design_reviewed && !b.tests_passed && !b.secret_scan_clean && !b.sbom_generated && !b.rollback_verified,
+            "摘要不匹配 → 六布尔全假（不因同空间有记录而计数）"
+        );
+        assert!(!report_b.passed);
+        assert_eq!(report_b.report.missing_items.len(), 6);
+        assert_eq!(report_b.missing_clause_proofs, vec!["c-5000b-req"], "签署摘要不匹配 → 条款缺有效签署");
+        assert_eq!(report_b.note, READINESS_NOTE);
+
+        // 过期证据登记拒绝（expired 审计 + EINVAL），不得入台账
+        let expired_resp = env.svc.handle_uds(
+            alice,
+            FactoryRequest::EvidenceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                record_id: "ev-expired".into(),
+                kind: EvidenceKind::ReqReview,
+                tool_identity: "ci-tool".into(),
+                build_id: "build-1".into(),
+                artifact_digest: "digest-A".into(),
+                expires_at_ms: 1,
+                source_ref: "evt#1".into(),
+            },
+        );
+        assert!(
+            matches!(&expired_resp, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_EVIDENCE_EXPIRED)),
+            "{expired_resp:?}"
+        );
+        assert!(env.svc.standards.evidence.get("ev-expired").is_none(), "过期证据不得入台账");
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.actor == "alice"
+                && a.target == "evidence:ev-expired"
+                && a.reason.starts_with(AUDIT_LABEL_EVIDENCE_EXPIRED)
+                && a.reason.contains("拒绝登记")),
+            "过期证据拒绝须以 expired 标签入审计"
+        );
+
+        // 角色闸门：EndUser 不得登记证据（WorkflowCreate）/ 签署（WorkflowAdvance）
+        assert!(matches!(
+            env.svc.handle_uds(
+                gina,
+                FactoryRequest::EvidenceRegister {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    record_id: "ev-gina".into(),
+                    kind: EvidenceKind::ReqReview,
+                    tool_identity: "ci-tool".into(),
+                    build_id: "build-1".into(),
+                    artifact_digest: "digest-A".into(),
+                    expires_at_ms: expires,
+                    source_ref: "evt#1".into(),
+                },
+            ),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                gina,
+                FactoryRequest::StandardsClauseSignoff {
+                    clause_id: "c-5000b-req".into(),
+                    digest: "digest-A".into(),
+                    valid_until_ms: expires,
+                },
+            ),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        // 无成员 EndUser 不得读别空间证据包（成员层拦截）
+        assert!(matches!(
+            env.svc.handle_uds(
+                gina,
+                FactoryRequest::Gjb5000bPackage {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    object_type: "srs".into(),
+                    artifact_digest: "digest-A".into(),
+                },
+            ),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+
+        // 证据过期路径：短有效期证据在登记时有效（计数），过期后不再计数并回到缺项
+        let short_expiry = now_ms() + 600;
+        let short = env.svc.handle_uds(
+            alice,
+            FactoryRequest::EvidenceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                record_id: "ev-short".into(),
+                kind: EvidenceKind::ReqReview,
+                tool_identity: "ci-tool".into(),
+                build_id: "build-1".into(),
+                artifact_digest: "digest-B".into(),
+                expires_at_ms: short_expiry,
+                source_ref: "evt#2".into(),
+            },
+        );
+        assert!(matches!(&short, FactoryResponse::Evidence(rec) if rec.record_id == "ev-short"), "{short:?}");
+        let (report_b1, _) = package_of(&mut env.svc, alice, "alpha", "proj-a", "srs", "digest-B");
+        assert!(report_b1.evidence.req_reviewed, "有效期内 ReqReview 证据计真");
+        assert!(!report_b1.evidence.tests_passed, "其余五类仍缺失");
+        assert!(!report_b1.passed);
+        std::thread::sleep(std::time::Duration::from_millis(750));
+        let (report_b2, evidence_b2) = package_of(&mut env.svc, alice, "alpha", "proj-a", "srs", "digest-B");
+        assert!(!report_b2.evidence.req_reviewed, "过期证据不再计真");
+        assert_eq!(report_b2.report.missing_items.len(), 6, "过期证据使该项回到缺项");
+        assert!(
+            evidence_b2.iter().any(|r| r.record_id == "ev-short"),
+            "过期记录仍回列供核对（不计入推导）"
+        );
+
+        // 重启（WAL 重放）一致：标准/条款/签署/证据逐字段一致，证据包口径一致
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.standards, env.svc.standards, "重启后标准/条款/签署/证据逐字段一致");
+        let (report_a_restarted, _) =
+            package_of(&mut restarted, alice, "alpha", "proj-a", "srs", "digest-A");
+        assert_eq!(report_a_restarted, report_a, "重启后证据包（digest-A）与重启前一致");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 09.1 质量证据中心（6.13）：438C 受控导出——授权模板才可导出、结构化导出物
+    /// （模板版本/正文/引用清单/可审计缺项清单）、缺项逐项入审计、同输入同导出确定性
+    /// 重建、重启（WAL 重放重建）一致。
+    #[test]
+    fn gjb438c_export_gaps_are_auditable() {
+        let mut env = governed_env("gjb438c-export");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let gina = scoped_caller(1007);
+
+        // 模板登记（未授权态）
+        let template = match env.svc.handle_uds(
+            alice,
+            FactoryRequest::StandardsTemplateRegister { template_id: "tpl-srs".into(), version: "2.0".into() },
+        ) {
+            FactoryResponse::DocTemplate(t) => t,
+            other => panic!("预期 DocTemplate，得到 {other:?}"),
+        };
+        assert_eq!((template.template_id.as_str(), template.version.as_str()), ("tpl-srs", "2.0"));
+        assert!(template.authorized.is_none(), "登记为未授权态");
+
+        let input_full = SrsInput {
+            work_item_id: "req-a-0001".into(),
+            space_id: "proj-a".into(),
+            title: "边缘网关软件需求规格说明".into(),
+            description: "支持离线推理与断网冷启".into(),
+            interfaces: vec!["sensor.read@1".into()],
+            acceptance_criteria: vec!["断网冷启 30 秒内完成".into()],
+        };
+
+        // 未授权模板拒绝导出（且不产生导出物）
+        let unauth = env.svc.handle_uds(
+            alice,
+            export_438c("exp-unauth", "tpl-srs", "2.0", "digest-D", &input_full, &["req-a-0001"]),
+        );
+        assert!(
+            matches!(&unauth, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("未授权")),
+            "{unauth:?}"
+        );
+        assert!(!env.svc.standards.exports.contains_key("exp-unauth"), "未授权模板不得产生导出物");
+
+        // 授权模板：EndUser 被角色闸门拦截；carol 授权（授权人 = 认证调用方）
+        assert!(matches!(
+            env.svc.handle_uds(
+                gina,
+                FactoryRequest::StandardsTemplateAuthorize { template_id: "tpl-srs".into(), version: "2.0".into() },
+            ),
+            FactoryResponse::Err { code, .. } if code == abi::EPERM
+        ));
+        let authorized = match env.svc.handle_uds(
+            carol,
+            FactoryRequest::StandardsTemplateAuthorize { template_id: "tpl-srs".into(), version: "2.0".into() },
+        ) {
+            FactoryResponse::DocTemplate(t) => t,
+            other => panic!("预期 DocTemplate，得到 {other:?}"),
+        };
+        let auth = authorized.authorized.expect("授权后必须带授权记录");
+        assert_eq!(auth.by, "carol");
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.actor == "carol"
+            && a.action == Action::ApproveDesignGate
+            && a.target == "doc438c:tpl-srs@2.0"));
+        // 重复授权拒绝
+        let reauth = env.svc.handle_uds(
+            carol,
+            FactoryRequest::StandardsTemplateAuthorize { template_id: "tpl-srs".into(), version: "2.0".into() },
+        );
+        assert!(
+            matches!(&reauth, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("已授权")),
+            "{reauth:?}"
+        );
+
+        // 受控标准 + 适用条款（导出缺项清单的条款面来源）
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsRegister {
+                    standard_id: "gjb-438c".into(),
+                    category: StandardCategory::Gjb,
+                    version: "1".into(),
+                    organizations: vec!["alpha".into()],
+                    spaces: vec!["proj-a".into()],
+                    object_types: vec!["srs".into()],
+                    source: "src-formal".into(),
+                },
+            ),
+            FactoryResponse::Standard(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsControl { standard_id: "gjb-438c".into(), version: "1".into() },
+            ),
+            FactoryResponse::Standard(s) if s.controlled()
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::StandardsClauseRegister {
+                    clause_id: "c-438c-1".into(),
+                    standard_id: "gjb-438c".into(),
+                    standard_version: "1".into(),
+                    topic: "doc-srs".into(),
+                    anchor: "a3#2".into(),
+                    rule_version: "r1".into(),
+                },
+            ),
+            FactoryResponse::Clause(_)
+        ));
+
+        // 输入齐备但适用条款缺有效签署 → 结构化导出物 + 缺项逐项列出 + 审计
+        let gapped = match env.svc.handle_uds(
+            alice,
+            export_438c("exp-full", "tpl-srs", "2.0", "digest-D", &input_full, &["req-a-0001", "ev-1"]),
+        ) {
+            FactoryResponse::Export438c(e) => e,
+            other => panic!("预期 Export438c，得到 {other:?}"),
+        };
+        assert_eq!(
+            (gapped.template_id.as_str(), gapped.template_version.as_str()),
+            ("tpl-srs", "2.0")
+        );
+        assert_eq!(gapped.body, factory_core::compliance::gjb438c_outline(&input_full), "正文复用 gjb438c_outline 语义");
+        assert_eq!(gapped.references, vec!["ev-1", "req-a-0001"], "引用清单按字典序升序去重");
+        assert_eq!(
+            gapped.missing.iter().map(|g| g.requirement.as_str()).collect::<Vec<_>>(),
+            vec!["clause:c-438c-1"],
+            "输入齐备但条款缺签署 → 缺项逐项列出"
+        );
+        assert!(
+            gapped.missing[0].detail.contains("c-438c-1") && gapped.missing[0].detail.contains("缺少有效签署"),
+            "{}",
+            gapped.missing[0].detail
+        );
+        assert!(
+            env.svc.audits.iter().any(|a| a.allowed
+                && a.target == "export438c:exp-full"
+                && a.reason.starts_with(AUDIT_LABEL_GJB438C_EXPORTED)
+                && a.reason.contains("c-438c-1")
+                && a.reason.contains(READINESS_NOTE)),
+            "缺项清单须入导出审计"
+        );
+        // 导出 ID 重复拒绝
+        let dup = env.svc.handle_uds(
+            alice,
+            export_438c("exp-full", "tpl-srs", "2.0", "digest-D", &input_full, &["req-a-0001", "ev-1"]),
+        );
+        assert!(
+            matches!(&dup, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("已存在")),
+            "{dup:?}"
+        );
+
+        // 条款签署（摘要 digest-D）后重新导出：缺项清零
+        let signed = env.svc.handle_uds(
+            alice,
+            FactoryRequest::StandardsClauseSignoff {
+                clause_id: "c-438c-1".into(),
+                digest: "digest-D".into(),
+                valid_until_ms: now_ms() + 3_600_000,
+            },
+        );
+        assert!(matches!(&signed, FactoryResponse::StandardsSignoff(s) if s.signed_by == "alice"), "{signed:?}");
+        let clean = match env.svc.handle_uds(
+            alice,
+            export_438c("exp-clean", "tpl-srs", "2.0", "digest-D", &input_full, &["ev-1", "req-a-0001"]),
+        ) {
+            FactoryResponse::Export438c(e) => e,
+            other => panic!("预期 Export438c，得到 {other:?}"),
+        };
+        assert!(clean.missing.is_empty(), "签署有效后无缺项: {:?}", clean.missing);
+        assert_eq!(clean.body, gapped.body);
+        assert_eq!(clean.references, gapped.references, "引用清单排序去重后与输入顺序无关");
+
+        // 输入缺项（接口/验收判据）+ 摘要无签署：缺项清单逐项列出，正文仍按 gjb438c_outline 占位
+        let input_gaps = SrsInput {
+            work_item_id: "req-a-0002".into(),
+            space_id: "proj-a".into(),
+            title: "离线打包工具".into(),
+            description: "支持断网打包".into(),
+            interfaces: vec![],
+            acceptance_criteria: vec![],
+        };
+        let gaps = match env.svc.handle_uds(
+            alice,
+            export_438c("exp-gaps", "tpl-srs", "2.0", "digest-unsigned", &input_gaps, &["req-a-0002"]),
+        ) {
+            FactoryResponse::Export438c(e) => e,
+            other => panic!("预期 Export438c，得到 {other:?}"),
+        };
+        assert_eq!(
+            gaps.missing.iter().map(|g| g.requirement.as_str()).collect::<Vec<_>>(),
+            vec!["acceptance_criteria", "clause:c-438c-1", "interfaces"],
+            "输入缺项与条款缺签署逐项列出（确定性排序）"
+        );
+        assert!(
+            gaps.body.contains("待补充外部与内部接口清单") && gaps.body.contains("待补充可量化合格性检验判据"),
+            "缺项正文仍按 gjb438c_outline 占位：{}",
+            gaps.body
+        );
+        assert!(
+            env.svc.audits.iter().any(|a| a.allowed
+                && a.target == "export438c:exp-gaps"
+                && a.reason.starts_with(AUDIT_LABEL_GJB438C_EXPORTED)
+                && a.reason.contains("acceptance_criteria")
+                && a.reason.contains("clause:c-438c-1")
+                && a.reason.contains("interfaces")
+                && a.reason.contains(READINESS_NOTE)),
+            "缺项逐项入审计"
+        );
+
+        // 同基线重建确定性：同输入同导出（正文/缺项/引用逐项一致）
+        let rebuilt = match env.svc.handle_uds(
+            alice,
+            export_438c("exp-gaps-rebuild", "tpl-srs", "2.0", "digest-unsigned", &input_gaps, &["req-a-0002"]),
+        ) {
+            FactoryResponse::Export438c(e) => e,
+            other => panic!("预期 Export438c，得到 {other:?}"),
+        };
+        assert_eq!(rebuilt.body, gaps.body, "同输入同导出（正文确定性重建）");
+        assert_eq!(rebuilt.missing, gaps.missing, "同输入同缺项清单");
+        assert_eq!(rebuilt.references, gaps.references);
+        assert_ne!(rebuilt.export_id, gaps.export_id);
+
+        // 导出绑定空间：输入空间与导出空间不一致拒绝
+        let mut wrong_space = input_full.clone();
+        wrong_space.space_id = "proj-b".into();
+        let mismatch = env.svc.handle_uds(
+            alice,
+            export_438c("exp-mismatch", "tpl-srs", "2.0", "digest-D", &wrong_space, &[]),
+        );
+        assert!(
+            matches!(&mismatch, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("空间")),
+            "{mismatch:?}"
+        );
+
+        // 重启（WAL 重放）一致：重放由输入确定性重建导出物（内容不随 op 携带），导出物一致
+        let restarted = restart_governed(&env);
+        assert_eq!(restarted.standards, env.svc.standards, "重启后模板/导出物/条款/签署逐字段一致");
+        let replayed_gaps = restarted.standards.exports.get("exp-gaps").expect("重放后导出物在档");
+        assert_eq!(replayed_gaps.body, gaps.body, "重放重建正文一致");
+        assert_eq!(replayed_gaps.missing, gaps.missing, "重放重建缺项一致");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }
