@@ -6,9 +6,12 @@
 //!   直接跑构件脚本；交给 `spawn` 的 `AgentSpec` 用 `preview_quota` 封顶（每个字段都非零且
 //!   ≤ 硬顶，预览永不「不限」），不带 Tool Proxy 槽位（非生产凭据）、不带只读挂载、不继承父配额。
 //! - **故障定位**：run.sh 逐节点打 `node_start=<构件 ID> version=<版本>` 标记，`localize` 按固定
-//!   顺序把失败归到具体节点与规则（退出码 / 信号 / OOM / 配额 / 超时 / 节点未运行 / 缺健康标记 /
-//!   资源未回收），节点取「日志里最后一个已开始节点」，无则应用级。
-//! - **发布闸门**：`check_release` 纯校验——预览必须健康、蓝图验证戳与两个摘要仍与预览一致、
+//!   顺序把失败归到具体节点与规则（退出码 / 信号 / OOM / 配额 / 超时 / 标记乱序 / 节点未运行 /
+//!   缺健康标记 / 资源未回收），节点取「按蓝图顺序最后一个已开始节点」，无则应用级；标记必须
+//!   严格按蓝图顺序出现（乱序 / 重复 / 未知一律 `marker-order`，转录不可信），健康标记只认
+//!   整行逐字相等且出现在全部已开始节点标记之后。
+//! - **发布闸门**：`check_release` 纯校验——预览必须健康、审批人不得与预览人为同一主体（职责
+//!   分离）、蓝图验证戳与两个摘要仍与预览一致、
 //!   重新按锁物化成功（撤回 / 授权过期等市场标签原样传播）、物化出的构件序列与预览一致。
 //! - **撤回通知**：撤回版本时为每条使用记录派生一条 `RevocationNotice`（与撤回同一条 WAL 事务
 //!   落账），消费方空间可查；不投递 07 事件 outbox（语义不匹配，见交付说明）。
@@ -39,6 +42,8 @@ pub const AUDIT_LABEL_PREVIEW: &str = "preview";
 pub const AUDIT_LABEL_PREVIEW_UNHEALTHY: &str = "preview-unhealthy";
 /// 拒绝标签：蓝图已变更（验证戳 / 摘要 / 构件序列与预览不一致），须重新预览。
 pub const AUDIT_LABEL_PREVIEW_STALE: &str = "preview-stale";
+/// 拒绝标签：发布审批人与预览人为同一主体（职责分离），发布须经独立岗位审批。
+pub const AUDIT_LABEL_PREVIEW_SELF_APPROVAL: &str = "preview-self-approval";
 
 /// 预览硬顶（全部字段非零）：预览永不「不限」，且永远不超过这里的每一项。
 pub const PREVIEW_HARD_CAP: Quota = Quota {
@@ -79,6 +84,8 @@ pub enum PreviewRule {
     ExitUnknown,
     /// 节点没有开始标记。
     NodeNotRun,
+    /// 节点标记乱序、重复或未知（转录不可信）
+    MarkerOrder,
     /// 缺应用健康标记。
     HealthMarkerMissing,
     /// 资源未回收。
@@ -96,6 +103,7 @@ impl PreviewRule {
             PreviewRule::ExitNonzero => "exit-nonzero",
             PreviewRule::ExitUnknown => "exit-unknown",
             PreviewRule::NodeNotRun => "node-not-run",
+            PreviewRule::MarkerOrder => "marker-order",
             PreviewRule::HealthMarkerMissing => "health-marker-missing",
             PreviewRule::ReclaimFailed => "reclaim-failed",
         }
@@ -521,7 +529,8 @@ impl PreviewStore {
         Ok(())
     }
 
-    /// 发布闸门（**纯校验、不写**）：预览存在且健康、蓝图与预览的组织 / 空间一致、验证报告通过且
+    /// 发布闸门（**纯校验、不写**）：预览存在且健康、审批人与预览人不是同一主体（职责分离）、
+    /// 蓝图与预览的组织 / 空间一致、验证报告通过且
     /// 两个摘要与预览一致、重新按锁物化成功（撤回 / 授权过期等市场标签原样传播）、物化出的
     /// （构件, 版本, 摘要）序列与预览一致。
     pub fn check_release(
@@ -544,6 +553,12 @@ impl PreviewStore {
         }
         if self.releases.contains_key(release_id) {
             return Err(format!("发布 ID 已存在，拒绝重复发布: {release_id}"));
+        }
+        if preview.by == by {
+            return Err(format!(
+                "{AUDIT_LABEL_PREVIEW_SELF_APPROVAL}: 发布审批人 {by} 与预览人 {} 为同一主体，不得自审自批——发布须经独立岗位审批",
+                preview.by
+            ));
         }
         if !preview.healthy {
             let fault = match &preview.fault {
@@ -748,18 +763,7 @@ pub fn run_preview_agent(
     exec
 }
 
-/// 日志里是否有整行（去掉首尾空白后）等于 `want` 的行。
-fn log_has_exact_line(log: &str, want: &str) -> bool {
-    log.lines().any(|line| line.trim() == want)
-}
-
-/// 日志里是否有以 `app_healthy=<应用 ID> ` 开头的行（去掉首尾空白后比较）。
-fn log_has_health_marker(log: &str, app_id: &str) -> bool {
-    let prefix = format!("app_healthy={app_id} ");
-    log.lines().any(|line| line.trim().starts_with(&prefix))
-}
-
-/// 故障归属节点：日志里最后一个已开始节点；没有则应用级（节点 ID 为空）。
+/// 故障归属节点：按蓝图顺序最后一个已开始节点；没有则应用级（节点 ID 为空）。
 fn fault_at_last_started(
     order: &[PreviewNodeRef],
     started: &[bool],
@@ -800,22 +804,86 @@ fn app_level_fault(rule: PreviewRule, detail: String) -> PreviewFault {
     }
 }
 
+/// 故障归属到蓝图里的第 `index` 个节点；`None`（未知构件 / 版本）归应用级。
+fn fault_at_index(
+    order: &[PreviewNodeRef],
+    index: Option<usize>,
+    rule: PreviewRule,
+    detail: String,
+) -> PreviewFault {
+    match index.and_then(|i| order.get(i)) {
+        Some(node) => PreviewFault {
+            node_id: node.node_id.clone(),
+            component_id: node.component_id.clone(),
+            version: node.version.clone(),
+            rule,
+            detail,
+        },
+        None => app_level_fault(rule, detail),
+    }
+}
+
 /// 故障定位：按固定顺序把一次执行归到具体节点与规则。
 ///
-/// 1. 拉起失败（应用级）→ 2. 超时 / 墙钟超限 → 3. 拿不到退出状态 → 4. OOM → 5. 配额耗尽
-/// → 6. 被信号终止 → 7. 退出码非零（2–7 归到日志里最后一个已开始节点，无则应用级）
-/// → 8. 退出码为 0 时：顺序里第一个没有开始标记的节点（`node-not-run`）→ 缺应用健康标记
-/// （应用级）→ 资源未回收（应用级）。`healthy = fault.is_none()`。
-pub fn localize(app_id: &str, order: &[PreviewNodeRef], exec: &PreviewExecution) -> PreviewVerdict {
-    let started: Vec<bool> = order
-        .iter()
-        .map(|node| {
-            log_has_exact_line(
-                &exec.log,
-                &format!("node_start={} version={}", node.component_id, node.version),
-            )
-        })
-        .collect();
+/// **转录解析（严格）**：逐行扫描 `exec.log`，`node_start=<构件 ID> version=<版本>` 是控制行——
+/// 必须严格按蓝图 `order` 依次出现；乱序、重复、未知构件 / 版本、行格式不全一律记违规
+/// （保留第一条）。健康标记只认**整行逐字等于** `expected_health_line`，且必须出现在全部
+/// 已开始节点标记之后。
+///
+/// 判定顺序：
+/// 1. 拉起失败（应用级）→ 2. 超时 / 墙钟超限 → 3. 拿不到退出状态（2–3 归到按序最后已开始的
+/// 节点，无则应用级）→ 4. 标记违规（`marker-order`，归到违规行对应的蓝图节点，未知则应用级）
+/// → 5. OOM / 配额耗尽 / 被信号终止 / 退出码非零（归到按序最后已开始的节点）
+/// → 6. 退出码为 0 时：日志不可用（应用级 `health-marker-missing`）→ 顺序里第一个没有开始
+/// 标记的节点（`node-not-run`）→ 缺健康标记（应用级）→ 资源未回收（应用级）。
+/// `healthy = fault.is_none()`。
+pub fn localize(
+    order: &[PreviewNodeRef],
+    exec: &PreviewExecution,
+    expected_health_line: &str,
+) -> PreviewVerdict {
+    let mut started = vec![false; order.len()];
+    let mut cursor = 0usize;
+    // 最后一条按序已开始节点标记所在行的下标
+    let mut last_node_idx: Option<usize> = None;
+    // 第一条违规控制行：（对应的蓝图下标，未知为 None；原始行）
+    let mut violation: Option<(Option<usize>, String)> = None;
+    // 逐字等于期望健康行的行下标（取最后一条）
+    let mut health_idx: Option<usize> = None;
+
+    for (idx, line) in exec.log.split('\n').enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("node_start=") {
+            if violation.is_some() {
+                continue;
+            }
+            let found = rest.split_once(" version=").and_then(|(component_id, version)| {
+                order
+                    .iter()
+                    .position(|node| node.component_id == component_id && node.version == version)
+            });
+            match found {
+                Some(i) if i == cursor && !started[i] => {
+                    started[i] = true;
+                    cursor += 1;
+                    last_node_idx = Some(idx);
+                }
+                Some(i) => violation = Some((Some(i), line.to_string())),
+                None => violation = Some((None, line.to_string())),
+            }
+        } else if trimmed == expected_health_line {
+            health_idx = Some(idx);
+        }
+    }
+
+    // 健康标记只认整行逐字相等，且必须出现在**全部**已开始节点标记之后（扫描结束后按最终
+    // 标记位置判定：只在标记之前出现过不算；标记之前与之后都有则以之后那条为准）。
+    let health_ok = match (health_idx, last_node_idx) {
+        (Some(h), Some(n)) => h > n,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let health_misplaced = health_idx.is_some() && !health_ok;
 
     let fault = if let Some(msg) = &exec.spawn_error {
         Some(app_level_fault(
@@ -848,7 +916,20 @@ pub fn localize(app_id: &str, order: &[PreviewNodeRef], exec: &PreviewExecution)
                 ),
             )),
             Some(status) => {
-                if status.reason == ExitReason::OomKilled {
+                if let Some((node_index, line)) = &violation {
+                    let expected: Vec<String> = order
+                        .iter()
+                        .map(|node| format!("node_start={} version={}", node.component_id, node.version))
+                        .collect();
+                    Some(fault_at_index(
+                        order,
+                        *node_index,
+                        PreviewRule::MarkerOrder,
+                        format!(
+                            "节点标记乱序、重复或未知（转录不可信）: 日志行 {line:?} 不符合蓝图顺序 {expected:?}"
+                        ),
+                    ))
+                } else if status.reason == ExitReason::OomKilled {
                     Some(fault_at_last_started(
                         order,
                         &started,
@@ -876,19 +957,17 @@ pub fn localize(app_id: &str, order: &[PreviewNodeRef], exec: &PreviewExecution)
                         PreviewRule::ExitNonzero,
                         format!("退出码非零: {:?}", status.code),
                     ))
-                } else if let Some((index, node)) = order
+                } else if let Some(msg) = &exec.log_error {
+                    Some(app_level_fault(
+                        PreviewRule::HealthMarkerMissing,
+                        format!("日志不可用（{msg}），无法确认健康标记"),
+                    ))
+                } else if let Some(node) = order
                     .iter()
                     .zip(started.iter())
                     .find(|(_, started)| !**started)
                     .map(|(node, _)| node)
-                    .and_then(|node| {
-                        order
-                            .iter()
-                            .position(|candidate| candidate.node_id == node.node_id)
-                            .map(|index| (index, node))
-                    })
                 {
-                    let _ = index;
                     Some(PreviewFault {
                         node_id: node.node_id.clone(),
                         component_id: node.component_id.clone(),
@@ -899,11 +978,15 @@ pub fn localize(app_id: &str, order: &[PreviewNodeRef], exec: &PreviewExecution)
                             node.component_id, node.version
                         ),
                     })
-                } else if !log_has_health_marker(&exec.log, app_id) {
-                    Some(app_level_fault(
-                        PreviewRule::HealthMarkerMissing,
-                        format!("日志里没有 app_healthy={app_id} 开头的健康标记"),
-                    ))
+                } else if !health_ok {
+                    let detail = if health_misplaced {
+                        format!(
+                            "健康标记行 {expected_health_line:?} 出现在节点标记之前（须在全部已开始节点标记之后），不认"
+                        )
+                    } else {
+                        format!("日志里没有整行逐字等于 {expected_health_line:?} 的健康标记")
+                    };
+                    Some(app_level_fault(PreviewRule::HealthMarkerMissing, detail))
                 } else if !exec.reclaimed {
                     Some(app_level_fault(
                         PreviewRule::ReclaimFailed,
@@ -980,9 +1063,15 @@ mod tests {
         ]
     }
 
+    /// 期望的应用健康行（与 assembler 生成 run.sh 末尾的 `echo` 同一格式）。
+    fn health_line(app_id: &str) -> String {
+        format!("app_healthy={app_id} target=EdgeArm64 ab_rollback=true")
+    }
+
     fn healthy_log(app_id: &str) -> String {
         format!(
-            "node_start=comp-a version=1.0.0\nA_OK\nnode_start=comp-b version=2.0.0\nB_OK\napp_healthy={app_id} target=EdgeArm64 ab_rollback=true\n"
+            "node_start=comp-a version=1.0.0\nA_OK\nnode_start=comp-b version=2.0.0\nB_OK\n{}\n",
+            health_line(app_id)
         )
     }
 
@@ -1037,7 +1126,11 @@ mod tests {
 
     #[test]
     fn localize_healthy_run_has_no_fault() {
-        let verdict = localize("app-1", &order_two(), &exec_with(&healthy_log("app-1"), Some(ok_status())));
+        let verdict = localize(
+            &order_two(),
+            &exec_with(&healthy_log("app-1"), Some(ok_status())),
+            &health_line("app-1"),
+        );
         assert!(verdict.healthy, "{verdict:?}");
         assert_eq!(verdict.started, vec![true, true]);
         assert!(verdict.fault.is_none());
@@ -1050,7 +1143,7 @@ mod tests {
             log,
             Some(ExitStatus { code: Some(3), signal: None, reason: ExitReason::Normal }),
         );
-        let verdict = localize("app-1", &order_two(), &exec);
+        let verdict = localize(&order_two(), &exec, &health_line("app-1"));
         assert!(!verdict.healthy);
         let fault = verdict.fault.expect("应有故障");
         assert_eq!(fault.rule, PreviewRule::ExitNonzero);
@@ -1065,19 +1158,22 @@ mod tests {
             "",
             Some(ExitStatus { code: Some(9), signal: None, reason: ExitReason::Normal }),
         );
-        let fault = localize("app-1", &order_two(), &exec).fault.expect("应有故障");
+        let fault = localize(&order_two(), &exec, &health_line("app-1"))
+            .fault
+            .expect("应有故障");
         assert_eq!(fault.rule, PreviewRule::ExitNonzero);
         assert!(fault.node_id.is_empty(), "{fault:?}");
     }
 
     #[test]
     fn localize_covers_signaled_oom_quota_timeout_unknown_and_spawn_failure() {
+        let expected = health_line("app-1");
         // 被信号终止
         let exec = exec_with(
             &healthy_log("app-1"),
             Some(ExitStatus { code: None, signal: Some(9), reason: ExitReason::Other }),
         );
-        let fault = localize("app-1", &order_two(), &exec).fault.unwrap();
+        let fault = localize(&order_two(), &exec, &expected).fault.unwrap();
         assert_eq!(fault.rule, PreviewRule::Signaled);
         assert_eq!(fault.node_id, "b");
 
@@ -1086,7 +1182,7 @@ mod tests {
             &healthy_log("app-1"),
             Some(ExitStatus { code: None, signal: Some(9), reason: ExitReason::OomKilled }),
         );
-        assert_eq!(localize("app-1", &order_two(), &exec).fault.unwrap().rule, PreviewRule::OomKilled);
+        assert_eq!(localize(&order_two(), &exec, &expected).fault.unwrap().rule, PreviewRule::OomKilled);
 
         // 配额耗尽
         let exec = exec_with(
@@ -1094,7 +1190,7 @@ mod tests {
             Some(ExitStatus { code: Some(3), signal: None, reason: ExitReason::QuotaExceeded }),
         );
         assert_eq!(
-            localize("app-1", &order_two(), &exec).fault.unwrap().rule,
+            localize(&order_two(), &exec, &expected).fault.unwrap().rule,
             PreviewRule::QuotaExceeded
         );
 
@@ -1103,22 +1199,22 @@ mod tests {
             &healthy_log("app-1"),
             Some(ExitStatus { code: None, signal: Some(9), reason: ExitReason::WallClockExceeded }),
         );
-        assert_eq!(localize("app-1", &order_two(), &exec).fault.unwrap().rule, PreviewRule::Timeout);
+        assert_eq!(localize(&order_two(), &exec, &expected).fault.unwrap().rule, PreviewRule::Timeout);
 
         // 超时（本模块杀树）
         let mut exec = exec_with("", None);
         exec.timed_out = true;
         exec.killed = true;
-        assert_eq!(localize("app-1", &order_two(), &exec).fault.unwrap().rule, PreviewRule::Timeout);
+        assert_eq!(localize(&order_two(), &exec, &expected).fault.unwrap().rule, PreviewRule::Timeout);
 
         // 拿不到退出状态
         let exec = exec_with(&healthy_log("app-1"), None);
-        assert_eq!(localize("app-1", &order_two(), &exec).fault.unwrap().rule, PreviewRule::ExitUnknown);
+        assert_eq!(localize(&order_two(), &exec, &expected).fault.unwrap().rule, PreviewRule::ExitUnknown);
 
         // 拉起失败（应用级）
         let mut exec = PreviewExecution::default();
         exec.spawn_error = Some("沙箱不可用".into());
-        let fault = localize("app-1", &order_two(), &exec).fault.unwrap();
+        let fault = localize(&order_two(), &exec, &expected).fault.unwrap();
         assert_eq!(fault.rule, PreviewRule::SpawnFailed);
         assert!(fault.node_id.is_empty());
         assert!(fault.detail.contains("沙箱不可用"));
@@ -1126,25 +1222,26 @@ mod tests {
 
     #[test]
     fn localize_node_not_run_health_marker_and_reclaim_rules() {
-        // 顺序里第一个没有开始标记的节点
-        let log = "node_start=comp-b version=2.0.0\napp_healthy=app-1 target=EdgeArm64 ab_rollback=true\n";
-        let verdict = localize("app-1", &order_two(), &exec_with(log, Some(ok_status())));
-        let fault = verdict.fault.unwrap();
+        let expected = health_line("app-1");
+        // 顺序里第一个没有开始标记的节点（已出现的标记严格按序）
+        let log = "node_start=comp-a version=1.0.0\nA_OK\napp_healthy=app-1 target=EdgeArm64 ab_rollback=true\n";
+        let verdict = localize(&order_two(), &exec_with(log, Some(ok_status())), &expected);
+        let fault = verdict.fault.clone().unwrap();
         assert_eq!(fault.rule, PreviewRule::NodeNotRun);
-        assert_eq!(fault.node_id, "a");
-        assert_eq!(verdict.started, vec![false, true]);
+        assert_eq!(fault.node_id, "b");
+        assert_eq!(verdict.started, vec![true, false]);
 
         // 缺应用健康标记（应用级）
         let log = "node_start=comp-a version=1.0.0\nnode_start=comp-b version=2.0.0\n";
-        let fault = localize("app-1", &order_two(), &exec_with(log, Some(ok_status())))
+        let fault = localize(&order_two(), &exec_with(log, Some(ok_status())), &expected)
             .fault
             .unwrap();
         assert_eq!(fault.rule, PreviewRule::HealthMarkerMissing);
         assert!(fault.node_id.is_empty());
 
         // 健康标记属于别的应用：同样缺标记
-        let log = format!("node_start=comp-a version=1.0.0\nnode_start=comp-b version=2.0.0\n{}\n", healthy_log("other").lines().last().unwrap());
-        let fault = localize("app-1", &order_two(), &exec_with(&log, Some(ok_status())))
+        let log = format!("node_start=comp-a version=1.0.0\nnode_start=comp-b version=2.0.0\n{}\n", health_line("other"));
+        let fault = localize(&order_two(), &exec_with(&log, Some(ok_status())), &expected)
             .fault
             .unwrap();
         assert_eq!(fault.rule, PreviewRule::HealthMarkerMissing);
@@ -1152,14 +1249,113 @@ mod tests {
         // 资源未回收（应用级）
         let mut exec = exec_with(&healthy_log("app-1"), Some(ok_status()));
         exec.reclaimed = false;
-        let fault = localize("app-1", &order_two(), &exec).fault.unwrap();
+        let fault = localize(&order_two(), &exec, &expected).fault.unwrap();
         assert_eq!(fault.rule, PreviewRule::ReclaimFailed);
         assert!(fault.node_id.is_empty());
 
-        // 整行相等才算「已开始」：带前后空白可以，带后缀不行
+        // 控制行整行才算：带前后空白可以（trim），带后缀是未知控制行（转录不可信）
         let log = "  node_start=comp-a version=1.0.0  \nnode_start=comp-b version=2.0.0 extra\napp_healthy=app-1 x\n";
-        let verdict = localize("app-1", &order_two(), &exec_with(log, Some(ok_status())));
+        let verdict = localize(&order_two(), &exec_with(log, Some(ok_status())), &expected);
         assert_eq!(verdict.started, vec![true, false]);
+        let fault = verdict.fault.clone().expect("未知控制行必须报故障");
+        assert_eq!(fault.rule, PreviewRule::MarkerOrder);
+        assert!(fault.node_id.is_empty(), "{fault:?}");
+    }
+
+    /// 10.3 F-3：标记必须严格按蓝图顺序、每个节点至多一次、且都是本蓝图里的（构件, 版本）。
+    #[test]
+    fn localize_rejects_out_of_order_repeated_and_unknown_markers() {
+        let expected = health_line("app-1");
+
+        // 乱序：B 的标记先于 A
+        let log = "node_start=comp-b version=2.0.0\nnode_start=comp-a version=1.0.0\napp_healthy=app-1 target=EdgeArm64 ab_rollback=true\n";
+        let verdict = localize(&order_two(), &exec_with(log, Some(ok_status())), &expected);
+        assert!(!verdict.healthy, "{verdict:?}");
+        assert_eq!(verdict.started, vec![false, false]);
+        let fault = verdict.fault.clone().expect("乱序必须报故障");
+        assert_eq!(fault.rule, PreviewRule::MarkerOrder);
+        assert_eq!(fault.rule.as_label(), "marker-order");
+        assert_eq!(fault.node_id, "b");
+        assert_eq!(fault.component_id, "comp-b");
+        assert_eq!(fault.version, "2.0.0");
+        assert!(fault.detail.contains("node_start=comp-b version=2.0.0"), "{fault:?}");
+
+        // 重复：同一节点标记出现两次
+        let log = "node_start=comp-a version=1.0.0\nnode_start=comp-a version=1.0.0\nnode_start=comp-b version=2.0.0\n";
+        let verdict = localize(&order_two(), &exec_with(log, Some(ok_status())), &expected);
+        assert!(!verdict.healthy, "{verdict:?}");
+        assert_eq!(verdict.started, vec![true, false]);
+        let fault = verdict.fault.clone().expect("重复标记必须报故障");
+        assert_eq!(fault.rule, PreviewRule::MarkerOrder);
+        assert_eq!(fault.node_id, "a");
+
+        // 未知构件 / 版本：应用级
+        let log = "node_start=comp-a version=1.0.0\nnode_start=x version=1.0.0\n";
+        let verdict = localize(&order_two(), &exec_with(log, Some(ok_status())), &expected);
+        assert!(!verdict.healthy, "{verdict:?}");
+        let fault = verdict.fault.clone().expect("未知标记必须报故障");
+        assert_eq!(fault.rule, PreviewRule::MarkerOrder);
+        assert!(fault.node_id.is_empty(), "{fault:?}");
+        assert!(fault.detail.contains("node_start=x version=1.0.0"), "{fault:?}");
+
+        // 标记违规优先于按退出原因归属：非零退出码也报 marker-order
+        let exec = exec_with(
+            "node_start=comp-b version=2.0.0\n",
+            Some(ExitStatus { code: Some(3), signal: None, reason: ExitReason::Normal }),
+        );
+        assert_eq!(
+            localize(&order_two(), &exec, &expected).fault.unwrap().rule,
+            PreviewRule::MarkerOrder
+        );
+    }
+
+    /// 10.3 F-3：健康标记只认整行逐字相等，且必须出现在全部已开始节点标记之后。
+    #[test]
+    fn localize_health_marker_must_be_verbatim_and_after_every_node_marker() {
+        let expected = health_line("app-1");
+        let in_order = "node_start=comp-a version=1.0.0\nnode_start=comp-b version=2.0.0\n";
+        // 多一个词 / target 不同 / 只有前缀
+        for tail in [
+            "app_healthy=app-1 target=EdgeArm64 ab_rollback=true extra",
+            "app_healthy=app-1 target=CloudLinux ab_rollback=true",
+            "app_healthy=app-1",
+            "app_healthy=app-10 target=EdgeArm64 ab_rollback=true",
+        ] {
+            let log = format!("{in_order}{tail}\n");
+            let verdict = localize(&order_two(), &exec_with(&log, Some(ok_status())), &expected);
+            assert!(!verdict.healthy, "{tail}: {verdict:?}");
+            let fault = verdict.fault.clone().expect("必须报故障");
+            assert_eq!(fault.rule, PreviewRule::HealthMarkerMissing, "{tail}");
+            assert!(fault.node_id.is_empty(), "{fault:?}");
+            assert!(fault.detail.contains(&expected), "{fault:?}");
+        }
+
+        // 逐字相等但只出现在节点标记之前：之后没有 → 不认
+        let log = format!("{expected}\n{in_order}");
+        let verdict = localize(&order_two(), &exec_with(&log, Some(ok_status())), &expected);
+        assert!(!verdict.healthy, "{verdict:?}");
+        let fault = verdict.fault.clone().expect("必须报故障");
+        assert_eq!(fault.rule, PreviewRule::HealthMarkerMissing);
+        assert!(fault.detail.contains("之前"), "{fault:?}");
+
+        // 末尾逐字相等 → 健康
+        let log = format!("{in_order}{expected}\n");
+        let verdict = localize(&order_two(), &exec_with(&log, Some(ok_status())), &expected);
+        assert!(verdict.healthy, "{verdict:?}");
+    }
+
+    /// 10.3 F-3 / M-3：取不到日志不能误报成「第一个节点没有开始标记」。
+    #[test]
+    fn localize_reports_unavailable_logs_instead_of_a_node_that_never_started() {
+        let mut exec = exec_with("", Some(ok_status()));
+        exec.log_error = Some("日志目录未配置".into());
+        let verdict = localize(&order_two(), &exec, &health_line("app-1"));
+        assert!(!verdict.healthy, "{verdict:?}");
+        let fault = verdict.fault.clone().expect("必须报故障");
+        assert_eq!(fault.rule, PreviewRule::HealthMarkerMissing);
+        assert!(fault.node_id.is_empty(), "{fault:?}");
+        assert!(fault.detail.contains("日志不可用"), "{fault:?}");
+        assert!(fault.detail.contains("日志目录未配置"), "{fault:?}");
     }
 
     // —— 执行 ——
@@ -1197,7 +1393,7 @@ mod tests {
         assert!(exec.log.contains("app_healthy=app-1"), "{exec:?}");
         assert!(exec.log_error.is_none());
         assert!(exec.reclaimed, "僵尸态视为已回收: {exec:?}");
-        let verdict = localize("app-1", &order_two(), &exec);
+        let verdict = localize(&order_two(), &exec, &health_line("app-1"));
         assert!(verdict.healthy, "{verdict:?}");
     }
 
@@ -1472,6 +1668,13 @@ mod tests {
         let mut previews = PreviewStore::default();
         previews.record_preview(preview_from(&record, true)).unwrap();
 
+        // 自审自批：预览人 alice 自己审批被拒（职责分离），换一个独立审批人才通过
+        let selfish = previews.check_release(&store, &world.assets, &world.market, "pv-1", "rel-self", "alice", 9_400);
+        let err = selfish.as_ref().unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_PREVIEW_SELF_APPROVAL), "{err}");
+        assert!(err.contains("alice"), "{err}");
+        assert!(previews.releases.is_empty(), "纯校验不写");
+
         // 通过：预览人 = alice，审批人 = bob
         let release = previews
             .check_release(&store, &world.assets, &world.market, "pv-1", "rel-1", "bob", 9_500)
@@ -1483,6 +1686,13 @@ mod tests {
         assert_eq!(release.normalized_digest, record.normalized_digest);
         // 纯校验：不写
         assert!(previews.releases.is_empty());
+
+        // 另一个独立审批人（ops）同样通过
+        let by_ops = previews
+            .check_release(&store, &world.assets, &world.market, "pv-1", "rel-ops", "ops", 9_550)
+            .unwrap();
+        assert_eq!(by_ops.previewed_by, "alice");
+        assert_eq!(by_ops.approved_by, "ops");
 
         // 发布 ID 重复
         previews.record_release(release.clone()).unwrap();
@@ -1685,7 +1895,7 @@ mod tests {
         ];
         let emitted = "node_start=with-hook version=1.0.0\nnode_start=plain version=2.0.0\napp_healthy=app-1 target=EdgeArm64 ab_rollback=true\n";
         let exec = exec_with(emitted, Some(ok_status()));
-        let verdict = localize("app-1", &refs, &exec);
+        let verdict = localize(&refs, &exec, &health_line("app-1"));
         assert!(verdict.healthy, "{verdict:?}");
         assert_eq!(verdict.started, vec![true, true]);
         let _ = std::fs::remove_dir_all(&dir);

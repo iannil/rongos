@@ -34,8 +34,9 @@ use factory_core::market::{
 use factory_core::preview::{
     bytes_digest, localize, log_digest_and_tail, preview_quota, run_preview_agent,
     PreviewIsolation, PreviewNodeEvidence, PreviewNodeRef, PreviewRecord, PreviewReleaseRecord,
-    PreviewStore, PreviewWalOp, RevocationNotice, AUDIT_LABEL_PREVIEW, AUDIT_LABEL_PREVIEW_STALE,
-    AUDIT_LABEL_PREVIEW_UNHEALTHY, PREVIEW_REAP_GRACE_MS,
+    PreviewStore, PreviewWalOp, RevocationNotice, AUDIT_LABEL_PREVIEW,
+    AUDIT_LABEL_PREVIEW_SELF_APPROVAL, AUDIT_LABEL_PREVIEW_STALE, AUDIT_LABEL_PREVIEW_UNHEALTHY,
+    PREVIEW_REAP_GRACE_MS,
 };
 use factory_core::audit::{RotatingAuditLog, DEFAULT_AUDIT_MAX_BYTES};
 use factory_core::countersign::{CountersignLedger, CountersignRecord};
@@ -18267,10 +18268,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         actor: &str,
         role: ActorRole,
     ) -> Result<(), FactoryResponse> {
-        const PRESERVED: [&str; 3] = [
+        const PRESERVED: [&str; 4] = [
             AUDIT_LABEL_PREVIEW,
             AUDIT_LABEL_PREVIEW_UNHEALTHY,
             AUDIT_LABEL_PREVIEW_STALE,
+            AUDIT_LABEL_PREVIEW_SELF_APPROVAL,
         ];
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(op) {
@@ -18342,7 +18344,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// 10.3 沙箱预览（写路径，**顺序即语义**）：
     /// 1 取蓝图范围 → 2 预览 ID 合法且未占用 → 3 拓扑验证（不改状态）→ 4 按锁物化（纯）→
-    /// 5 预览目录（`<空间>/preview/<预览 ID>`，不碰生产 dist）→ 6 组装（失败删目录）→
+    /// 5 预览目录（`<空间>/preview/<预览 ID>`，不碰生产 dist；已存在即拒绝复用）→ 6 组装（失败删目录）→
     /// 7 预览配额封顶 + 预算（失败删目录）→ 8 使用记录落账（预览也是消费）→ 9 入口脚本摘要 →
     /// 10 `AgentSpec`（非生产凭据：无 Tool Proxy 槽位、无只读挂载、不继承）→ 11 沙箱试跑 +
     /// 故障定位 → 12 WAL-first 提交 + 审计 → 13 返回记录（失败记在记录里，不是 `Err`）。
@@ -18492,17 +18494,30 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
         };
         let preview_dir = preview_root.join(preview_id);
-        if std::fs::symlink_metadata(&preview_dir).is_err() {
-            if let Err(e) = std::fs::DirBuilder::new().mode(0o750).create(&preview_dir) {
-                return self.reject_code_with_audit(
-                    actor,
-                    role,
-                    ACTION,
-                    target,
-                    abi::EINVAL,
-                    format!("创建预览目录失败 ({}): {e}", preview_dir.display()),
-                );
-            }
+        // 预览目录已存在即拒绝复用（目录 / 文件 / 符号链接都算）：可能是别人放的或上次崩溃残留，
+        // 留给运维清理——复用会让本次预览跑在不可信的内容上
+        if std::fs::symlink_metadata(&preview_dir).is_ok() {
+            return self.reject_code_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                abi::EINVAL,
+                format!(
+                    "{AUDIT_LABEL_PREVIEW}: 预览目录已存在，拒绝复用: {}",
+                    preview_dir.display()
+                ),
+            );
+        }
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o750).create(&preview_dir) {
+            return self.reject_code_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                abi::EINVAL,
+                format!("创建预览目录失败 ({}): {e}", preview_dir.display()),
+            );
         }
         match std::fs::symlink_metadata(&preview_dir) {
             Ok(md) if md.file_type().is_dir() => {}
@@ -18594,9 +18609,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             usage.blueprint_id = blueprint_id.to_string();
         }
         let usage_target = format!("market-assembly-consume:{space_id}:{}", record.plan.app_id);
+        // 审计动作必须是请求自己的动作（`WorkflowAdvance`）：`PreviewRun` 的 RBAC 动作是
+        // `WorkflowAdvance`（Admin / Architect / Developer），而 `ApproveOpsGate` 只有
+        // Admin / OpsEngineer。`AssemblyExecute` 用 `ApproveOpsGate` 是因为它自己的
+        // `required_action` 就是它；预览若沿用会把 Architect / Developer 记成「allowed:true
+        // 执行了 ApproveOpsGate」，破坏审计完整性。
         if let Err(resp) = self.market_commit(
             &FactoryWalOp::MarketAssemblyConsume { usages: usages.clone() },
-            Action::ApproveOpsGate,
+            ACTION,
             usage_target.clone(),
             AUDIT_LABEL_MARKET_CONSUMPTION,
             "预览使用记录",
@@ -18611,7 +18631,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Err(resp) = self.preview_ok_audit(
             actor,
             role,
-            Action::ApproveOpsGate,
+            ACTION,
             usage_target,
             format!(
                 "{AUDIT_LABEL_MARKET_CONSUMPTION}: 预览使用记录（10.3）：{actor} 为蓝图 {blueprint_id} 的预览 {preview_id} 锁定 {} 个构件的版本与摘要（使用记录 {:?}）",
@@ -18626,6 +18646,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let run_script_bytes = match std::fs::read(&run_script) {
             Ok(bytes) => bytes,
             Err(e) => {
+                let _ = std::fs::remove_dir_all(&preview_dir);
                 return self.reject_code_with_audit(
                     actor,
                     role,
@@ -18646,6 +18667,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         labels.insert("rongos.line".into(), "preview".to_string());
         labels.insert("rongos.preview".into(), preview_id.to_string());
         if let Err(msg) = abi::validate_labels(&labels) {
+            let _ = std::fs::remove_dir_all(&preview_dir);
             return self.reject_code_with_audit(actor, role, ACTION, target, abi::EINVAL, msg);
         }
         let spec = AgentSpec {
@@ -18679,7 +18701,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 version: node.version.clone(),
             })
             .collect();
-        let verdict = localize(&record.plan.app_id, &refs, &exec);
+        // 期望的应用健康行取自物化记录（不是请求），与 assembler 生成 run.sh 末尾的
+        // `echo "app_healthy={} target={:?} ab_rollback={}"` 同一格式
+        let expected_health_line = format!(
+            "app_healthy={} target={:?} ab_rollback={}",
+            record.plan.app_id, record.plan.target, record.manifest.ab_rollback
+        );
+        let verdict = localize(&refs, &exec, &expected_health_line);
         let (log_digest, log_tail) = log_digest_and_tail(&exec.log);
         let exit = exec.exit;
         let preview_record = PreviewRecord {
@@ -18781,8 +18809,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         FactoryResponse::Preview(preview_record)
     }
 
-    /// 10.3 预览通过后提交发布：预览须健康、蓝图与摘要仍与预览一致、重新按锁物化成功。
-    /// WAL-first（`RecordRelease`）。审批人 = 认证调用方（`ApproveOpsGate`）。
+    /// 10.3 预览通过后提交发布：预览须健康、审批人不得与预览人为同一主体、蓝图与摘要仍与预览
+    /// 一致、重新按锁物化成功。WAL-first（`RecordRelease`）。审批人 = 认证调用方（`ApproveOpsGate`）。
     fn preview_release_submit(
         &mut self,
         organization: &str,
@@ -41675,13 +41703,14 @@ role = "end_user"
             .collect()
     }
 
-    /// 10.3 夹具：按物化顺序产出 `node_start` 标记 + 应用健康标记的日志
+    /// 10.3 夹具：按物化顺序产出 `node_start` 标记 + 应用健康标记的日志。健康行与
+    /// `preview_run` 从物化记录算出的期望行逐字一致（EdgeArm64 → `ab_rollback=true`）
     fn preview_log(order: &[String], app_id: &str) -> String {
         let mut log = String::new();
         for node in order {
             log.push_str(&format!("node_start={node} version=1.0.0\n"));
         }
-        log.push_str(&format!("app_healthy={app_id} target=EdgeArm64 ab_rollback=false\n"));
+        log.push_str(&format!("app_healthy={app_id} target=EdgeArm64 ab_rollback=true\n"));
         log
     }
 
@@ -41730,6 +41759,7 @@ role = "end_user"
         // 预览：Mock 运行时按物化顺序打两条 node_start + 一条 app_healthy，退出码 0
         let log = preview_log(&order, "app-pv");
         let aid = preview_seed(&env.svc, &log, 0);
+        let audits_before = env.svc.audits.len();
         let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-pv", "pv-1"));
         let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
         assert!(record.healthy, "{record:?}");
@@ -41754,6 +41784,20 @@ role = "end_user"
             .audits
             .iter()
             .any(|a| a.allowed && a.target == "blueprint-preview:pv-1" && a.reason.starts_with("preview: ")));
+        // 10.3 F-2：使用记录的审计动作必须是请求自己的动作（WorkflowAdvance），不是 ApproveOpsGate
+        assert!(env.svc.audits.iter().any(|a| a.action == Action::WorkflowAdvance
+            && a.target == "market-assembly-consume:proj-a:app-pv"
+            && a.allowed));
+        assert!(
+            !env.svc.audits[audits_before..]
+                .iter()
+                .any(|a| a.actor == "alice" && a.action == Action::ApproveOpsGate && a.allowed),
+            "Architect 不得被记成执行过 ApproveOpsGate: {:?}",
+            env.svc.audits[audits_before..]
+                .iter()
+                .filter(|a| a.actor == "alice" && a.action == Action::ApproveOpsGate)
+                .collect::<Vec<_>>()
+        );
 
         // 发布闸门：Architect / Developer 都没有 ApproveOpsGate
         for (caller, who) in [(alice, "alice"), (erin, "erin")] {
@@ -42241,6 +42285,136 @@ role = "end_user"
         let FactoryResponse::PreviewNotices(seen) = seen else { panic!("{seen:?}") };
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].notice_id, notices.keys().next().unwrap().clone());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.3 F-1：发布审批不得自审自批——root（Admin，可预览）预览后自己提交发布被
+    /// `preview-self-approval` 拒（落 `allowed:false` 审计、不落发布记录）；换一个独立主体
+    /// （actors 文件追加第二个 Admin，每请求重读）审批才通过。
+    #[test]
+    fn preview_release_cannot_be_self_approved_and_needs_a_second_principal() {
+        let mut env = governed_env("preview-self");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-sa-core", "sa1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        let order = preview_blueprint(&mut env.svc, alice, "bp-sa", "app-sa", &["core"], &[]);
+        let log = preview_log(&order, "app-sa");
+        preview_seed(&env.svc, &log, 0);
+
+        // root（Admin）自己预览
+        let ran = env.svc.handle_uds(root, preview_run_req("proj-a", "bp-sa", "pv-sa"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        assert!(record.healthy, "{record:?}");
+        assert_eq!(record.by, "root");
+
+        // 自审自批：拒绝
+        let selfish = env.svc.handle_uds(root, preview_release_req("proj-a", "pv-sa", "rel-sa"));
+        assert!(
+            matches!(&selfish, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with("preview-self-approval")),
+            "{selfish:?}"
+        );
+        assert!(env.svc.previews.releases.is_empty(), "自审被拒的发布不得落账");
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.actor == "root"
+            && a.target == "blueprint-preview:pv-sa"
+            && a.reason.starts_with("preview-self-approval")));
+
+        // 换一个独立主体：actors 文件追加第二个 Admin（`reload_actors_for` 每请求重读）
+        let mut actors = std::fs::read_to_string(&env.actors_path).unwrap();
+        actors.push_str("[[actor]]\nuid = 1008\nname = \"root2\"\nrole = \"admin\"\n");
+        std::fs::write(&env.actors_path, actors).unwrap();
+        let released = env.svc.handle_uds(scoped_caller(1008), preview_release_req("proj-a", "pv-sa", "rel-sa"));
+        let FactoryResponse::PreviewReleases(releases) = released else { panic!("{released:?}") };
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].approved_by, "root2");
+        assert_eq!(releases[0].previewed_by, "root");
+        assert_eq!(env.svc.previews.releases.len(), 1);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.3 F-3：日志里节点标记乱序（把第二条 `node_start` 提前）→ 转录不可信，`marker-order`，
+    /// 归到被提前的那个节点；预览不健康，提交发布被 `preview-unhealthy` 拒。
+    #[test]
+    fn preview_rejects_out_of_order_node_markers_and_blocks_release() {
+        let mut env = governed_env("preview-order");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "app", "1.0.0", "art-mo-app", "mo1", &[BP_UI], &[BP_BUS]);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-mo-core", "mo2", &[BP_BUS], &[]);
+        for id in ["app", "core"] {
+            preview_component_dir(&env, id);
+        }
+        let order = preview_blueprint(
+            &mut env.svc,
+            alice,
+            "bp-mo",
+            "app-mo",
+            &["app", "core"],
+            &[("app", "core", BP_BUS)],
+        );
+        assert_eq!(order, vec!["core".to_string(), "app".to_string()]);
+
+        // 把第二条 node_start（app）提前到 core 之前；退出码 0、回收正常
+        let log = "node_start=app version=1.0.0\nnode_start=core version=1.0.0\napp_healthy=app-mo target=EdgeArm64 ab_rollback=true\n";
+        preview_seed(&env.svc, log, 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-mo", "pv-mo"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        assert!(!record.healthy, "{record:?}");
+        assert_eq!(record.exit_code, Some(0));
+        let fault = record.fault.clone().expect("乱序必须定位到节点与规则");
+        assert_eq!(fault.rule, factory_core::preview::PreviewRule::MarkerOrder);
+        assert_eq!(fault.rule.as_label(), "marker-order");
+        assert_eq!(fault.node_id, "app");
+        assert_eq!(fault.component_id, "app");
+
+        let blocked = env.svc.handle_uds(root, preview_release_req("proj-a", "pv-mo", "rel-mo"));
+        assert!(
+            matches!(&blocked, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("preview-unhealthy") && message.contains("marker-order")),
+            "{blocked:?}"
+        );
+        assert!(env.svc.previews.releases.is_empty());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.3 F-5：预览目录已存在即拒绝复用（不删它）；不落预览记录、不新增使用记录。
+    #[test]
+    fn preview_refuses_to_reuse_an_existing_preview_directory() {
+        let mut env = governed_env("preview-reuse");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-du-core", "du1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        let order = preview_blueprint(&mut env.svc, alice, "bp-du", "app-du", &["core"], &[]);
+        let _ = order;
+
+        // 手工预置 `<空间>/preview/<预览 ID>`
+        let preview_dir = env.dir.join("spaces").join("proj-a").join("preview").join("pv-dup");
+        std::fs::create_dir_all(&preview_dir).unwrap();
+        std::fs::write(preview_dir.join("leftover.txt"), "残留").unwrap();
+        let usages_before = env.svc.market.usages_of("core", "1.0.0").len();
+
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-du", "pv-dup"));
+        assert!(
+            matches!(&ran, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("预览目录已存在，拒绝复用")),
+            "{ran:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "blueprint-preview:pv-dup"
+            && a.reason.starts_with("preview: 预览目录已存在，拒绝复用")));
+        assert!(!env.svc.previews.previews.contains_key("pv-dup"), "被拒的预览不得落账");
+        assert_eq!(
+            env.svc.market.usages_of("core", "1.0.0").len(),
+            usages_before,
+            "第 5 步被拒时还没走到使用记录"
+        );
+        // 预置目录原样保留（留给运维清理）
+        assert!(preview_dir.join("leftover.txt").is_file());
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 
