@@ -29,6 +29,7 @@ pub mod governance;
 pub mod ids;
 pub mod line_access;
 pub mod lines;
+pub mod lock_order;
 pub mod membership;
 pub mod metrics;
 pub mod ontology;
