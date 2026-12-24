@@ -10,6 +10,15 @@ use crate::cred::UdsCaller;
 use factory_core::assembler::{assemble_in_market, AssemblyResult};
 use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
 use factory_core::dsl::{ComponentDsl, DslInterfaces};
+use factory_core::blueprint::{
+    lock_from_market, Blueprint, BlueprintDiff, BlueprintEdge, BlueprintNode, BlueprintSource,
+    BlueprintStore, BlueprintWalOp, MaterializationComparison, MaterializationRecord,
+    RecommendationProposal, ValidationReport, ValidationStamp, AUDIT_LABEL_BLUEPRINT_AMBIGUOUS,
+    AUDIT_LABEL_BLUEPRINT_CONFLICT, AUDIT_LABEL_BLUEPRINT_CYCLE, AUDIT_LABEL_BLUEPRINT_MISSING,
+    AUDIT_LABEL_BLUEPRINT_PROPOSAL, AUDIT_LABEL_BLUEPRINT_STALE_LOCK,
+    AUDIT_LABEL_BLUEPRINT_STALE_PROPOSAL, AUDIT_LABEL_BLUEPRINT_UNLOCKED,
+    AUDIT_LABEL_BLUEPRINT_UNVALIDATED,
+};
 use factory_core::market::{
     AcceptanceRecord, AffectedReport, AssetLineage, ComponentCategory, ComponentVersion,
     ConsumptionInput, DependencyRef, EncapsulationInput, EncapsulationOutcome, GrantRecord,
@@ -54,7 +63,7 @@ use factory_core::governance::{
     AUDIT_LABEL_REVOKED, AUDIT_LABEL_SELF_OR_FOREIGN,
 };
 use factory_core::ids::is_safe_id;
-use factory_core::lines::{AssemblyError, AssemblyPlan, DeploymentManifest, LineKind};
+use factory_core::lines::{AssemblyError, AssemblyPlan, DeploymentManifest, DeployTarget, LineKind};
 use factory_core::metrics::{
     compute_efficiency, estimate_pricing_calibrated, read_gateway_space_tokens, EfficiencySnapshot,
     PricingEstimate, PricingRequest,
@@ -1625,6 +1634,127 @@ pub enum FactoryRequest {
         version: String,
         reason: String,
     },
+    // —— 10.2 蓝图：候选推荐、画布连线与 CLI 共用同一蓝图，显式锁定、拓扑验证与按锁物化 ——
+    /// 新建蓝图（内容为空；来源只作 provenance 与历史，不进规范化）
+    BlueprintCreate {
+        organization: String,
+        space_id: String,
+        blueprint_id: String,
+        app_id: String,
+        line: LineKind,
+        target: DeployTarget,
+        #[serde(default)]
+        source: BlueprintSource,
+    },
+    /// 新增节点（未锁定；锁定是显式动作）
+    BlueprintNodeAdd {
+        blueprint_id: String,
+        node_id: String,
+        component_id: String,
+        version: String,
+        #[serde(default)]
+        layout: String,
+        #[serde(default)]
+        source: BlueprintSource,
+    },
+    /// 移动节点（只改画布位置，不进摘要）
+    BlueprintNodeMove {
+        blueprint_id: String,
+        node_id: String,
+        layout: String,
+        #[serde(default)]
+        source: BlueprintSource,
+    },
+    /// 移除节点（连带删除触及该节点的边）
+    BlueprintNodeRemove {
+        blueprint_id: String,
+        node_id: String,
+        #[serde(default)]
+        source: BlueprintSource,
+    },
+    /// 显式连线：`from` 的 `requires` 里的 `interface` 由 `to` 的 `provides` 满足
+    BlueprintEdgeConnect {
+        blueprint_id: String,
+        from_node_id: String,
+        to_node_id: String,
+        interface: String,
+        #[serde(default)]
+        source: BlueprintSource,
+    },
+    /// 断开连线
+    BlueprintEdgeRemove {
+        blueprint_id: String,
+        from_node_id: String,
+        to_node_id: String,
+        interface: String,
+        #[serde(default)]
+        source: BlueprintSource,
+    },
+    /// 显式锁定：从市场取该版本的契约快照建锁（须存在、受控、未撤回、可执行、调用方可见）
+    BlueprintLock {
+        blueprint_id: String,
+        node_id: String,
+    },
+    /// 保存修订（append-only）
+    BlueprintSave {
+        blueprint_id: String,
+    },
+    /// 撤销到上一版草稿
+    BlueprintUndo {
+        blueprint_id: String,
+    },
+    /// 重开指定修订（记 `reopened`）
+    BlueprintReopen {
+        blueprint_id: String,
+        rev: u64,
+    },
+    /// 拓扑验证（成功盖戳；失败不改草稿、不盖戳，返回结构化报告并落否认审计）
+    BlueprintValidate {
+        blueprint_id: String,
+    },
+    /// 按锁物化（只产计划与清单，不落盘组装、不写使用记录）
+    BlueprintMaterialize {
+        blueprint_id: String,
+    },
+    /// 候选推荐（确定性匹配；只在显式必需接口上进行）
+    BlueprintRecommend {
+        organization: String,
+        space_id: String,
+        intent: String,
+        required_interfaces: Vec<String>,
+    },
+    /// 经确认从提案生成蓝图（提案须新鲜且无未覆盖接口）
+    BlueprintFromProposal {
+        organization: String,
+        space_id: String,
+        proposal_id: String,
+        blueprint_id: String,
+        app_id: String,
+        line: LineKind,
+        target: DeployTarget,
+    },
+    /// 按 ID 查询蓝图
+    BlueprintGet {
+        blueprint_id: String,
+    },
+    /// 按（组织, 空间）列出蓝图
+    BlueprintList {
+        organization: String,
+        space_id: String,
+    },
+    /// 修订间差异（`rev = 0` 表示当前草稿）
+    BlueprintDiff {
+        blueprint_id: String,
+        from_rev: u64,
+        to_rev: u64,
+    },
+    /// 运行输入比较：某条物化记录 vs 当前草稿（或指定修订）
+    BlueprintCompareMaterialization {
+        blueprint_id: String,
+        #[serde(default)]
+        rev: Option<u64>,
+        index: usize,
+    },
 }
 
 fn default_true() -> bool {
@@ -2332,6 +2462,38 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::ApproveDesignGate,
             format!("market-revocation:{component_id}@{version}"),
         )),
+        // —— 10.2 蓝图（穷举，无兜底臂）：创建 / 从提案生成按创建动作，其余写按推进动作，
+        // 查询按只读动作（可见域在处理器里按 `list_scope` 过滤）——
+        FactoryRequest::BlueprintCreate { blueprint_id, .. }
+        | FactoryRequest::BlueprintFromProposal { blueprint_id, .. } => {
+            Some((Action::WorkflowCreate, format!("blueprint:{blueprint_id}")))
+        }
+        FactoryRequest::BlueprintNodeAdd { blueprint_id, .. }
+        | FactoryRequest::BlueprintNodeMove { blueprint_id, .. }
+        | FactoryRequest::BlueprintNodeRemove { blueprint_id, .. }
+        | FactoryRequest::BlueprintEdgeConnect { blueprint_id, .. }
+        | FactoryRequest::BlueprintEdgeRemove { blueprint_id, .. }
+        | FactoryRequest::BlueprintLock { blueprint_id, .. }
+        | FactoryRequest::BlueprintSave { blueprint_id }
+        | FactoryRequest::BlueprintUndo { blueprint_id }
+        | FactoryRequest::BlueprintReopen { blueprint_id, .. }
+        | FactoryRequest::BlueprintValidate { blueprint_id }
+        | FactoryRequest::BlueprintMaterialize { blueprint_id } => {
+            Some((Action::WorkflowAdvance, format!("blueprint:{blueprint_id}")))
+        }
+        FactoryRequest::BlueprintRecommend { organization, space_id, .. } => Some((
+            Action::WorkflowCreate,
+            format!("blueprint-proposal-request:{organization}:{space_id}"),
+        )),
+        FactoryRequest::BlueprintGet { blueprint_id }
+        | FactoryRequest::BlueprintDiff { blueprint_id, .. }
+        | FactoryRequest::BlueprintCompareMaterialization { blueprint_id, .. } => {
+            Some((Action::MetricsRead, format!("blueprint:{blueprint_id}")))
+        }
+        FactoryRequest::BlueprintList { organization, space_id } => Some((
+            Action::MetricsRead,
+            format!("blueprint-list:{organization}:{space_id}"),
+        )),
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -2594,6 +2756,28 @@ pub enum FactoryResponse {
     MarketAffected(AffectedReport),
     MarketPromotion(PromotionOutcome),
     MarketLegacyPromotion(LegacyPromotionOutcome),
+    // —— 10.2 蓝图回执 ——
+    /// 蓝图当前状态（草稿 / 撤销栈 / 修订 / 验证戳 / 物化记录 / 历史）
+    Blueprint(Blueprint),
+    Blueprints(Vec<Blueprint>),
+    /// 保存修订的结果：新修订号 + 蓝图当前状态
+    BlueprintSaved {
+        rev: u64,
+        blueprint: Blueprint,
+    },
+    /// 候选推荐提案
+    BlueprintProposal(RecommendationProposal),
+    /// 拓扑验证报告（`ok = false` 时同时落了 `allowed:false` 审计）
+    BlueprintValidation(ValidationReport),
+    /// 按锁物化结果：记录序号 + 物化记录（运行输入）
+    BlueprintMaterialization {
+        index: usize,
+        record: MaterializationRecord,
+    },
+    /// 修订间差异
+    BlueprintDiff(BlueprintDiff),
+    /// 运行输入比较
+    BlueprintComparison(MaterializationComparison),
 }
 
 /// 10.1 按（构件 ID, 版本）的查询回执：版本记录 + 使用记录 + 验收记录
@@ -2691,6 +2875,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub releases: ReleaseStore,
     /// 10.1 构件市场：版本 / 授权 / 使用 / 验收 / 旧资产补录 / 封装记录（WAL/快照侧）
     pub market: MarketStore,
+    /// 10.2 蓝图：草稿 / 撤销栈 / 修订 / 验证戳 / 物化记录与候选推荐提案（WAL/快照侧）
+    pub blueprints: BlueprintStore,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -2943,6 +3129,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             builds: recovered.builds,
             releases: recovered.releases,
             market: recovered.market,
+            blueprints: recovered.blueprints,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -3363,6 +3550,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             builds: self.builds.clone(),
             releases: self.releases.clone(),
             market: self.market.clone(),
+            blueprints: self.blueprints.clone(),
         }
     }
 
@@ -4582,6 +4770,39 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             | FactoryRequest::MarketGrantQuery { .. }
             | FactoryRequest::MarketUsageQuery { .. }
             | FactoryRequest::MarketAffectedQuery { .. } => None,
+            // —— 10.2 蓝图：显式点名空间的写入 ——
+            FactoryRequest::BlueprintCreate { space_id, .. }
+            | FactoryRequest::BlueprintFromProposal { space_id, .. }
+            | FactoryRequest::BlueprintRecommend { space_id, .. } => self
+                .scope_check_space(actor, space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("space:{space_id}"))),
+            // 按蓝图 ID 的写入：先反查蓝图所属空间；蓝图不存在显式 ESRCH（fail-closed）
+            FactoryRequest::BlueprintNodeAdd { blueprint_id, .. }
+            | FactoryRequest::BlueprintNodeMove { blueprint_id, .. }
+            | FactoryRequest::BlueprintNodeRemove { blueprint_id, .. }
+            | FactoryRequest::BlueprintEdgeConnect { blueprint_id, .. }
+            | FactoryRequest::BlueprintEdgeRemove { blueprint_id, .. }
+            | FactoryRequest::BlueprintLock { blueprint_id, .. }
+            | FactoryRequest::BlueprintSave { blueprint_id }
+            | FactoryRequest::BlueprintUndo { blueprint_id }
+            | FactoryRequest::BlueprintReopen { blueprint_id, .. }
+            | FactoryRequest::BlueprintValidate { blueprint_id }
+            | FactoryRequest::BlueprintMaterialize { blueprint_id } => {
+                let target = format!("blueprint:{blueprint_id}");
+                match self.blueprints.blueprints.get(blueprint_id.as_str()) {
+                    Some(blueprint) => self
+                        .scope_check_space(actor, &blueprint.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => Some((abi::ESRCH, format!("蓝图不存在: {blueprint_id}"), target)),
+                }
+            }
+            // 蓝图查询面：可见性由处理器按 `list_scope` 过滤并决定（不在此处拦截）
+            FactoryRequest::BlueprintGet { .. }
+            | FactoryRequest::BlueprintList { .. }
+            | FactoryRequest::BlueprintDiff { .. }
+            | FactoryRequest::BlueprintCompareMaterialization { .. } => None,
             _ => None,
         }
     }
@@ -5421,6 +5642,63 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             // 解析不出空间的审计目标一律 fail-closed
             "market-digest" | "market-category" | "market-listing" | "market-usage"
             | "market-affected" => None,
+            // —— 10.2 蓝图：空间一律取自记录（不是请求），记录不存在即 None（fail-closed）——
+            "blueprint" => {
+                // 形如 blueprint:<org>:<蓝图 ID>（处理器）或 blueprint:<蓝图 ID>（派发层）
+                let (organization, blueprint_id) = match id.split_once(':') {
+                    Some((org, rest)) => (Some(org), rest),
+                    None => (None, id),
+                };
+                if organization == Some("") || blueprint_id.is_empty() {
+                    return None;
+                }
+                let blueprint = self.blueprints.blueprints.get(blueprint_id)?;
+                if organization.is_some_and(|org| blueprint.organization != org) {
+                    return None;
+                }
+                (!blueprint.space_id.is_empty()).then(|| blueprint.space_id.clone())
+            }
+            "blueprint-proposal" => {
+                // 形如 blueprint-proposal:<org>:<提案 ID>
+                let (organization, proposal_id) = id.split_once(':')?;
+                if organization.is_empty() || proposal_id.is_empty() {
+                    return None;
+                }
+                let proposal = self.blueprints.proposals.get(proposal_id)?;
+                if proposal.organization != organization || proposal.space_id.is_empty() {
+                    return None;
+                }
+                Some(proposal.space_id.clone())
+            }
+            "blueprint-proposal-request" | "blueprint-list" => {
+                // 形如 <kind>:<org>:<空间>：空间须真实存在且属于该组织（fail-closed）
+                let (organization, space_id) = id.split_once(':')?;
+                if organization.is_empty() || space_id.is_empty() || self.spaces.get(space_id).is_none() {
+                    return None;
+                }
+                match self.memberships.organization_of(&self.spaces, space_id) {
+                    Ok(Some(space_org)) if space_org == organization => Some(space_id.to_string()),
+                    _ => None,
+                }
+            }
+            "blueprint-materialization" => {
+                // 形如 blueprint-materialization:<org>:<蓝图 ID>:<序号>
+                let mut parts = id.splitn(3, ':');
+                let organization = parts.next()?;
+                let blueprint_id = parts.next()?;
+                let index: usize = parts.next()?.parse().ok()?;
+                if organization.is_empty() || blueprint_id.is_empty() {
+                    return None;
+                }
+                let blueprint = self.blueprints.blueprints.get(blueprint_id)?;
+                if blueprint.organization != organization
+                    || blueprint.space_id.is_empty()
+                    || blueprint.materializations.get(index).is_none()
+                {
+                    return None;
+                }
+                Some(blueprint.space_id.clone())
+            }
             _ => None,
         }
     }
@@ -7745,6 +8023,141 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             FactoryRequest::MarketVersionRevoke { component_id, version, reason } => {
                 self.market_version_revoke(&component_id, &version, &reason, actor, role)
+            }
+            // —— 10.2 蓝图：写路径 WAL-first（单一 BlueprintApply 变体），查询按 list_scope 过滤 ——
+            FactoryRequest::BlueprintCreate {
+                organization,
+                space_id,
+                blueprint_id,
+                app_id,
+                line,
+                target,
+                source,
+            } => self.blueprint_create(
+                &organization,
+                &space_id,
+                &blueprint_id,
+                &app_id,
+                line,
+                target,
+                source,
+                actor,
+                role,
+            ),
+            FactoryRequest::BlueprintNodeAdd {
+                blueprint_id,
+                node_id,
+                component_id,
+                version,
+                layout,
+                source,
+            } => self.blueprint_node_add(
+                &blueprint_id,
+                &node_id,
+                &component_id,
+                &version,
+                &layout,
+                source,
+                actor,
+                role,
+            ),
+            FactoryRequest::BlueprintNodeMove { blueprint_id, node_id, layout, source } => {
+                self.blueprint_node_move(&blueprint_id, &node_id, &layout, source, actor, role)
+            }
+            FactoryRequest::BlueprintNodeRemove { blueprint_id, node_id, source } => {
+                self.blueprint_node_remove(&blueprint_id, &node_id, source, actor, role)
+            }
+            FactoryRequest::BlueprintEdgeConnect {
+                blueprint_id,
+                from_node_id,
+                to_node_id,
+                interface,
+                source,
+            } => self.blueprint_edge_connect(
+                &blueprint_id,
+                &from_node_id,
+                &to_node_id,
+                &interface,
+                source,
+                actor,
+                role,
+            ),
+            FactoryRequest::BlueprintEdgeRemove {
+                blueprint_id,
+                from_node_id,
+                to_node_id,
+                interface,
+                source,
+            } => self.blueprint_edge_remove(
+                &blueprint_id,
+                &from_node_id,
+                &to_node_id,
+                &interface,
+                source,
+                actor,
+                role,
+            ),
+            FactoryRequest::BlueprintLock { blueprint_id, node_id } => {
+                self.blueprint_lock(&blueprint_id, &node_id, actor, role)
+            }
+            FactoryRequest::BlueprintSave { blueprint_id } => {
+                self.blueprint_save(&blueprint_id, actor, role)
+            }
+            FactoryRequest::BlueprintUndo { blueprint_id } => {
+                self.blueprint_undo(&blueprint_id, actor, role)
+            }
+            FactoryRequest::BlueprintReopen { blueprint_id, rev } => {
+                self.blueprint_reopen(&blueprint_id, rev, actor, role)
+            }
+            FactoryRequest::BlueprintValidate { blueprint_id } => {
+                self.blueprint_validate(&blueprint_id, actor, role)
+            }
+            FactoryRequest::BlueprintMaterialize { blueprint_id } => {
+                self.blueprint_materialize(&blueprint_id, actor, role)
+            }
+            FactoryRequest::BlueprintRecommend {
+                organization,
+                space_id,
+                intent,
+                required_interfaces,
+            } => self.blueprint_recommend(
+                &organization,
+                &space_id,
+                &intent,
+                &required_interfaces,
+                actor,
+                role,
+            ),
+            FactoryRequest::BlueprintFromProposal {
+                organization,
+                space_id,
+                proposal_id,
+                blueprint_id,
+                app_id,
+                line,
+                target,
+            } => self.blueprint_from_proposal(
+                &organization,
+                &space_id,
+                &proposal_id,
+                &blueprint_id,
+                &app_id,
+                line,
+                target,
+                actor,
+                role,
+            ),
+            FactoryRequest::BlueprintGet { blueprint_id } => {
+                self.blueprint_get(&blueprint_id, actor, role)
+            }
+            FactoryRequest::BlueprintList { organization, space_id } => {
+                self.blueprint_list(&organization, &space_id, actor, role)
+            }
+            FactoryRequest::BlueprintDiff { blueprint_id, from_rev, to_rev } => {
+                self.blueprint_diff(&blueprint_id, from_rev, to_rev, actor, role)
+            }
+            FactoryRequest::BlueprintCompareMaterialization { blueprint_id, rev, index } => {
+                self.blueprint_compare_materialization(&blueprint_id, rev, index, actor, role)
             }
         }
     }
@@ -16505,6 +16918,1163 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return FactoryResponse::Err { code: abi::EIO, message: e };
         }
         FactoryResponse::MarketAffected(report)
+    }
+
+    // —— 10.2 蓝图：候选推荐、画布连线与 CLI 共用同一蓝图，显式锁定、拓扑验证与按锁物化 ——
+
+    /// 10.2 蓝图写路径统一提交（与 10.1 `market_commit` 同构）：先在快照副本上 `apply`
+    /// （落盘前校验，失败只拒本次请求并落否认审计、不落盘）→ `wal_append`（失败停机，EIO）。
+    /// core 以归档标签前缀给出的拒绝原因（本册标签与 10.1 市场标签）原样保留。
+    #[allow(clippy::too_many_arguments)]
+    fn blueprint_commit(
+        &mut self,
+        op: &FactoryWalOp,
+        action: Action,
+        target: String,
+        label: &str,
+        marker: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> Result<(), FactoryResponse> {
+        const PRESERVED: [&str; 17] = [
+            AUDIT_LABEL_BLUEPRINT_CYCLE,
+            AUDIT_LABEL_BLUEPRINT_MISSING,
+            AUDIT_LABEL_BLUEPRINT_AMBIGUOUS,
+            AUDIT_LABEL_BLUEPRINT_CONFLICT,
+            AUDIT_LABEL_BLUEPRINT_UNLOCKED,
+            AUDIT_LABEL_BLUEPRINT_UNVALIDATED,
+            AUDIT_LABEL_BLUEPRINT_STALE_LOCK,
+            AUDIT_LABEL_BLUEPRINT_STALE_PROPOSAL,
+            AUDIT_LABEL_BLUEPRINT_PROPOSAL,
+            AUDIT_LABEL_MARKET_VERSION,
+            AUDIT_LABEL_MARKET_UNSUPPLEMENTED,
+            AUDIT_LABEL_MARKET_NON_EXECUTABLE,
+            AUDIT_LABEL_MARKET_REVOKED,
+            AUDIT_LABEL_MARKET_GRANT_EXPIRED,
+            AUDIT_LABEL_MARKET_UNVERIFIED,
+            AUDIT_LABEL_MARKET_GRANT,
+            AUDIT_LABEL_MARKET_CATALOG,
+        ];
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(op) {
+            let reason = if PRESERVED.iter().any(|prefix| msg.starts_with(prefix)) {
+                format!("{msg}（{marker}：未落盘）")
+            } else {
+                format!("{label}: {marker} 未通过校验，未落盘: {msg}")
+            };
+            return Err(self.reject_with_audit(actor, role, action, target, reason));
+        }
+        if let Err(msg) = self.wal_append(snap, op) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: msg });
+        }
+        Ok(())
+    }
+
+    /// 10.2 落盘后内存写入失败：显式 EINVAL 点名内部不一致（状态已持久化，不回滚）
+    fn blueprint_in_memory_failed(&self, msg: String) -> FactoryResponse {
+        FactoryResponse::Err {
+            code: abi::EINVAL,
+            message: format!("蓝图落盘后内存写入失败（内部不一致）: {msg}"),
+        }
+    }
+
+    /// 10.2 统一写路径：WAL-first 提交 → 内存写入（与重放臂同一 `BlueprintStore::apply_op`）。
+    /// 提案落账不绑定蓝图，`blueprint_id` 传空串。
+    #[allow(clippy::too_many_arguments)]
+    fn blueprint_apply(
+        &mut self,
+        blueprint_id: &str,
+        inner: BlueprintWalOp,
+        action: Action,
+        target: String,
+        label: &str,
+        marker: &str,
+        actor: &str,
+        role: ActorRole,
+        at_ms: u64,
+    ) -> Result<(), FactoryResponse> {
+        let op = FactoryWalOp::BlueprintApply {
+            blueprint_id: blueprint_id.into(),
+            op: inner.clone(),
+            by: actor.into(),
+            at_ms,
+        };
+        if let Err(resp) = self.blueprint_commit(&op, action, target, label, marker, actor, role) {
+            return Err(resp);
+        }
+        if let Err(msg) = self.blueprints.apply_op(blueprint_id, &inner, actor, at_ms) {
+            return Err(self.blueprint_in_memory_failed(msg));
+        }
+        Ok(())
+    }
+
+    /// 10.2 成功审计（审计写失败沿用 if-let-Err 停机语义）
+    fn blueprint_ok_audit(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        action: Action,
+        target: String,
+        reason: String,
+    ) -> Result<(), FactoryResponse> {
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: true,
+            reason,
+        }) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: e });
+        }
+        Ok(())
+    }
+
+    /// 10.2 取蓝图的（组织, 空间, 来源）用于审计目标与写路径；不存在落 ESRCH 否认审计
+    fn blueprint_scope_or_reject(
+        &mut self,
+        blueprint_id: &str,
+        action: Action,
+        actor: &str,
+        role: ActorRole,
+    ) -> Result<(String, String, BlueprintSource), FactoryResponse> {
+        match self.blueprints.blueprints.get(blueprint_id) {
+            Some(bp) => Ok((bp.organization.clone(), bp.space_id.clone(), bp.provenance.source)),
+            None => Err(self.reject_not_found_with_audit(
+                actor,
+                role,
+                action,
+                format!("blueprint:{blueprint_id}"),
+                format!("蓝图不存在: {blueprint_id}"),
+            )),
+        }
+    }
+
+    /// 10.2 查询面可见性：非 Admin 须在 `list_scope` 可见域内含蓝图所属空间
+    fn blueprint_visibility_denial(
+        &mut self,
+        blueprint: &Blueprint,
+        action: Action,
+        target: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> Option<FactoryResponse> {
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return Some(FactoryResponse::Err { code: abi::EINVAL, message: msg }),
+        };
+        if let Some(visible) = &visible {
+            if blueprint.space_id.is_empty() || !visible.contains(&blueprint.space_id) {
+                return Some(self.deny_audit(
+                    actor,
+                    role,
+                    action,
+                    target.to_string(),
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含蓝图 {} 的所属空间 {}",
+                        blueprint.blueprint_id, blueprint.space_id
+                    ),
+                ));
+            }
+        }
+        None
+    }
+
+    /// 10.2 回显当前蓝图（写入后读取失败点名内部不一致）
+    fn blueprint_response(&mut self, blueprint_id: &str) -> FactoryResponse {
+        match self.blueprints.blueprints.get(blueprint_id).cloned() {
+            Some(blueprint) => FactoryResponse::Blueprint(blueprint),
+            None => self.blueprint_in_memory_failed(format!("写入后读取失败: {blueprint_id}")),
+        }
+    }
+
+    /// 10.2 新建蓝图：内容为空、无锁、无修订；来源只作 provenance 与首条历史。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn blueprint_create(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        blueprint_id: &str,
+        app_id: &str,
+        line: LineKind,
+        deploy_target: DeployTarget,
+        source: BlueprintSource,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at_ms = now_ms();
+        let inner = BlueprintWalOp::Create {
+            organization: organization.into(),
+            space_id: space_id.into(),
+            app_id: app_id.into(),
+            line,
+            target: deploy_target,
+            source,
+        };
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            inner,
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "蓝图创建",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint: 蓝图创建（10.2）：{actor} 创建蓝图 {blueprint_id}（组织 {organization}，空间 {space_id}，应用 {app_id}，来源 {}）——内容为空，须显式锁定并通过拓扑验证后才可物化",
+                source.as_label()
+            ),
+        ) {
+            return resp;
+        }
+        self.blueprint_response(blueprint_id)
+    }
+
+    /// 10.2 新增节点（未锁定）。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn blueprint_node_add(
+        &mut self,
+        blueprint_id: &str,
+        node_id: &str,
+        component_id: &str,
+        version: &str,
+        layout: &str,
+        source: BlueprintSource,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, _, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        let at_ms = now_ms();
+        let inner = BlueprintWalOp::NodeAdd {
+            node: BlueprintNode {
+                node_id: node_id.into(),
+                component_id: component_id.into(),
+                version: version.into(),
+                layout: layout.into(),
+                lock: None,
+            },
+            source,
+        };
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            inner,
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "新增节点",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint: 新增节点（10.2）：{actor} 在蓝图 {blueprint_id} 新增节点 {node_id}（构件 {component_id}@{version}，来源 {}）——未锁定，验证戳随之失效",
+                source.as_label()
+            ),
+        ) {
+            return resp;
+        }
+        self.blueprint_response(blueprint_id)
+    }
+
+    /// 10.2 移动节点（只改画布位置，不进摘要）。WAL-first。
+    fn blueprint_node_move(
+        &mut self,
+        blueprint_id: &str,
+        node_id: &str,
+        layout: &str,
+        source: BlueprintSource,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, _, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        let at_ms = now_ms();
+        let inner = BlueprintWalOp::NodeMove {
+            node_id: node_id.into(),
+            layout: layout.into(),
+            source,
+        };
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            inner,
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "移动节点",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint: 移动节点（10.2）：{actor} 在蓝图 {blueprint_id} 把节点 {node_id} 移到 {layout:?}（来源 {}）——layout 不进规范化摘要",
+                source.as_label()
+            ),
+        ) {
+            return resp;
+        }
+        self.blueprint_response(blueprint_id)
+    }
+
+    /// 10.2 移除节点（连带删除触及该节点的边）。WAL-first。
+    fn blueprint_node_remove(
+        &mut self,
+        blueprint_id: &str,
+        node_id: &str,
+        source: BlueprintSource,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, _, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        let at_ms = now_ms();
+        let inner = BlueprintWalOp::NodeRemove {
+            node_id: node_id.into(),
+            source,
+        };
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            inner,
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "移除节点",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint: 移除节点（10.2）：{actor} 从蓝图 {blueprint_id} 移除节点 {node_id}（连带删除触及该节点的边，来源 {}）",
+                source.as_label()
+            ),
+        ) {
+            return resp;
+        }
+        self.blueprint_response(blueprint_id)
+    }
+
+    /// 10.2 显式连线。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn blueprint_edge_connect(
+        &mut self,
+        blueprint_id: &str,
+        from_node_id: &str,
+        to_node_id: &str,
+        interface: &str,
+        source: BlueprintSource,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, _, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        let at_ms = now_ms();
+        let inner = BlueprintWalOp::EdgeConnect {
+            edge: BlueprintEdge {
+                from_node_id: from_node_id.into(),
+                to_node_id: to_node_id.into(),
+                interface: interface.into(),
+            },
+            source,
+        };
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            inner,
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "连线",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint: 连线（10.2）：{actor} 在蓝图 {blueprint_id} 显式连接 {from_node_id} -> {to_node_id}（接口 {interface}，来源 {}）",
+                source.as_label()
+            ),
+        ) {
+            return resp;
+        }
+        self.blueprint_response(blueprint_id)
+    }
+
+    /// 10.2 断开连线。WAL-first。
+    #[allow(clippy::too_many_arguments)]
+    fn blueprint_edge_remove(
+        &mut self,
+        blueprint_id: &str,
+        from_node_id: &str,
+        to_node_id: &str,
+        interface: &str,
+        source: BlueprintSource,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, _, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        let at_ms = now_ms();
+        let inner = BlueprintWalOp::EdgeRemove {
+            edge: BlueprintEdge {
+                from_node_id: from_node_id.into(),
+                to_node_id: to_node_id.into(),
+                interface: interface.into(),
+            },
+            source,
+        };
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            inner,
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "断开连线",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint: 断开连线（10.2）：{actor} 在蓝图 {blueprint_id} 断开 {from_node_id} -> {to_node_id}（接口 {interface}，来源 {}）",
+                source.as_label()
+            ),
+        ) {
+            return resp;
+        }
+        self.blueprint_response(blueprint_id)
+    }
+
+    /// 10.2 显式锁定：从市场取该版本的契约快照建锁（存在 / 受控 / 未撤回 / 可执行 / 已补录
+    /// 许可证，调用方可见）；锁作为显式输入进 WAL（重放按记录原样写入）。WAL-first。
+    fn blueprint_lock(
+        &mut self,
+        blueprint_id: &str,
+        node_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, space_id, source) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        let Some(node) = self
+            .blueprints
+            .blueprints
+            .get(blueprint_id)
+            .and_then(|bp| bp.draft.nodes.iter().find(|n| n.node_id == node_id))
+            .cloned()
+        else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("蓝图 {blueprint_id} 的节点不存在: {node_id}"),
+            );
+        };
+        let at_ms = now_ms();
+        let lock = match lock_from_market(&self.market, &node.component_id, &node.version, actor, at_ms) {
+            Ok(lock) => lock,
+            Err(msg) => return self.reject_with_audit(actor, role, ACTION, target, msg),
+        };
+        // 调用方可见：属主空间在可见域内，或等于蓝图所属空间
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = &visible {
+            if lock.owner_space_id != space_id && !visible.contains(&lock.owner_space_id) {
+                return self.deny_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含构件 {}@{} 的属主空间 {}，也不等于蓝图 {blueprint_id} 的空间 {space_id}",
+                        node.component_id, node.version, lock.owner_space_id
+                    ),
+                );
+            }
+        }
+        let inner = BlueprintWalOp::Lock {
+            node_id: node_id.into(),
+            lock,
+            source,
+        };
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            inner,
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "显式锁定",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint: 显式锁定（10.2）：{actor} 锁定蓝图 {blueprint_id} 的节点 {node_id}（构件 {}@{}）——锁是市场版本的契约快照，locked_by/locked_at_ms 不进摘要",
+                node.component_id, node.version
+            ),
+        ) {
+            return resp;
+        }
+        self.blueprint_response(blueprint_id)
+    }
+
+    /// 10.2 保存修订（append-only）。WAL-first。
+    fn blueprint_save(&mut self, blueprint_id: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, _, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        let at_ms = now_ms();
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            BlueprintWalOp::Save,
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "保存修订",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        let Some(blueprint) = self.blueprints.blueprints.get(blueprint_id).cloned() else {
+            return self.blueprint_in_memory_failed(format!("保存后读取失败: {blueprint_id}"));
+        };
+        let rev = blueprint.revisions.last().map(|r| r.rev).unwrap_or(0);
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint: 保存修订（10.2）：{actor} 保存蓝图 {blueprint_id} 的修订 {rev}（{} 个节点，{} 条边）",
+                blueprint.draft.nodes.len(),
+                blueprint.draft.edges.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::BlueprintSaved { rev, blueprint }
+    }
+
+    /// 10.2 撤销到上一版草稿（空栈拒绝）。WAL-first。
+    fn blueprint_undo(&mut self, blueprint_id: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, _, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        let at_ms = now_ms();
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            BlueprintWalOp::Undo,
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "撤销",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!("blueprint: 撤销（10.2）：{actor} 把蓝图 {blueprint_id} 撤销到上一版草稿——市场记录、资产目录与共享根不变"),
+        ) {
+            return resp;
+        }
+        self.blueprint_response(blueprint_id)
+    }
+
+    /// 10.2 重开指定修订（记 `reopened`）。WAL-first。
+    fn blueprint_reopen(
+        &mut self,
+        blueprint_id: &str,
+        rev: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, _, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        let at_ms = now_ms();
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            BlueprintWalOp::Reopen { rev },
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "重开修订",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!("reopened: 重开修订（10.2）：{actor} 把蓝图 {blueprint_id} 重开到修订 {rev}——锁与原件一致方可继续"),
+        ) {
+            return resp;
+        }
+        self.blueprint_response(blueprint_id)
+    }
+
+    /// 10.2 拓扑验证：成功盖 `ValidationStamp`（WAL-first）；失败不改变草稿、不盖戳、不落盘，
+    /// 返回结构化报告并落 `allowed:false` 审计（理由以归档标签开头）。
+    fn blueprint_validate(
+        &mut self,
+        blueprint_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, _, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        let report = match self.blueprints.validation_report(blueprint_id) {
+            Ok(report) => report,
+            Err(msg) => return self.reject_with_audit(actor, role, ACTION, target, msg),
+        };
+        if !report.ok {
+            let mut details: Vec<String> = Vec::new();
+            details.extend(report.unlocked.iter().map(|node| format!("未锁定: {node}")));
+            details.extend(report.conflicts.iter().cloned());
+            details.extend(report.missing.iter().cloned());
+            details.extend(report.ambiguous.iter().cloned());
+            if report.cycle {
+                details.push("依赖成环".into());
+            }
+            if let Err(e) = self.record_audit(GovernanceAudit {
+                actor: actor.into(),
+                actor_role: Some(role),
+                action: ACTION,
+                target,
+                allowed: false,
+                reason: format!(
+                    "{}: 蓝图 {blueprint_id} 拓扑验证未通过（10.2），草稿保持原样、未盖戳: {}",
+                    report.label(),
+                    details.join("；")
+                ),
+            }) {
+                return FactoryResponse::Err { code: abi::EIO, message: e };
+            }
+            return FactoryResponse::BlueprintValidation(report);
+        }
+        let at_ms = now_ms();
+        let stamp = ValidationStamp {
+            normalized_digest: report.normalized_digest.clone(),
+            lock_digest: report.lock_digest.clone(),
+            order: report.order.clone(),
+            by: actor.into(),
+            at_ms,
+        };
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            BlueprintWalOp::Validated { stamp },
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "拓扑验证",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "validated: 拓扑验证通过（10.2）：{actor} 验证蓝图 {blueprint_id}（规范化摘要 {}，锁摘要 {}，顺序 {}）",
+                report.normalized_digest,
+                report.lock_digest,
+                report.order.join(",")
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::BlueprintValidation(report)
+    }
+
+    /// 10.2 按锁物化：先纯计算（验证戳一致 + 逐节点四道市场闸门 + 锁陈旧 + 依赖授权），通过后
+    /// WAL-first 追加物化记录；不写使用记录、不落盘组装、不写市场 / 资产目录 / 共享根。
+    fn blueprint_materialize(
+        &mut self,
+        blueprint_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowAdvance;
+        let (organization, _, _) =
+            match self.blueprint_scope_or_reject(blueprint_id, ACTION, actor, role) {
+                Ok(scope) => scope,
+                Err(resp) => return resp,
+            };
+        let index = self
+            .blueprints
+            .blueprints
+            .get(blueprint_id)
+            .map(|bp| bp.materializations.len())
+            .unwrap_or(0);
+        let target = format!("blueprint-materialization:{organization}:{blueprint_id}:{index}");
+        let at_ms = now_ms();
+        let record =
+            match self.blueprints.materialize(blueprint_id, &self.assets, &self.market, actor, at_ms) {
+                Ok(record) => record,
+                Err(msg) => return self.reject_with_audit(actor, role, ACTION, target, msg),
+            };
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            BlueprintWalOp::Materialize {
+                record: record.clone(),
+            },
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "按锁物化",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint: 按锁物化（10.2）：{actor} 物化蓝图 {blueprint_id}（记录序号 {index}，{} 个节点，顺序 {}）——只产计划与清单，不写使用记录、不落盘组装",
+                record.nodes.len(),
+                record.order.join(",")
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::BlueprintMaterialization { index, record }
+    }
+
+    /// 10.2 候选推荐（确定性匹配，只在显式必需接口上进行；不做自然语言解析 / AI）。提案落账
+    /// WAL-first（`ProposalSave`）。
+    fn blueprint_recommend(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        intent: &str,
+        required_interfaces: &[String],
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let request_target = format!("blueprint-proposal-request:{organization}:{space_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, request_target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let at_ms = now_ms();
+        let proposal = match BlueprintStore::recommend(
+            &self.market,
+            organization,
+            space_id,
+            intent,
+            required_interfaces,
+            visible.as_ref(),
+            actor,
+            at_ms,
+        ) {
+            Ok(proposal) => proposal,
+            Err(msg) => return self.reject_with_audit(actor, role, ACTION, request_target, msg),
+        };
+        let target = format!("blueprint-proposal:{organization}:{}", proposal.proposal_id);
+        let inner = BlueprintWalOp::ProposalSave {
+            proposal: proposal.clone(),
+        };
+        if let Err(resp) = self.blueprint_apply(
+            "",
+            inner,
+            ACTION,
+            target.clone(),
+            "blueprint-proposal",
+            "候选推荐",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint-proposal: 候选推荐（10.2）：{actor} 在组织 {organization} 空间 {space_id} 按 {} 个必需接口推荐 {} 个候选（未覆盖 {:?}）——确定性匹配，不做自然语言解析",
+                proposal.required_interfaces.len(),
+                proposal.candidates.len(),
+                proposal.uncovered
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::BlueprintProposal(proposal)
+    }
+
+    /// 10.2 经确认从提案生成蓝图：落盘前按当前市场重核（候选仍受控且摘要未变、`uncovered`
+    /// 为空）；生成未锁定的普通可编辑蓝图。WAL-first（`FromProposal`）。
+    #[allow(clippy::too_many_arguments)]
+    fn blueprint_from_proposal(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        proposal_id: &str,
+        blueprint_id: &str,
+        app_id: &str,
+        line: LineKind,
+        deploy_target: DeployTarget,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("blueprint:{organization}:{blueprint_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let at_ms = now_ms();
+        // 落盘前在副本上跑同一 store 方法（提案存在、同组织同空间、无未覆盖接口、候选仍受控
+        // 且摘要未变、蓝图 ID 未占用）；失败只拒本次请求
+        let mut probe = self.blueprints.clone();
+        if let Err(msg) = probe.create_from_proposal(
+            proposal_id,
+            organization,
+            space_id,
+            blueprint_id,
+            app_id,
+            line,
+            deploy_target,
+            &self.market,
+            actor,
+            at_ms,
+        ) {
+            return self.reject_with_audit(actor, role, ACTION, target, msg);
+        }
+        let inner = BlueprintWalOp::FromProposal {
+            organization: organization.into(),
+            space_id: space_id.into(),
+            proposal_id: proposal_id.into(),
+            app_id: app_id.into(),
+            line,
+            target: deploy_target,
+        };
+        if let Err(resp) = self.blueprint_apply(
+            blueprint_id,
+            inner,
+            ACTION,
+            target.clone(),
+            "blueprint",
+            "经确认从提案生成蓝图",
+            actor,
+            role,
+            at_ms,
+        ) {
+            return resp;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "blueprint: 经确认生成（10.2）：{actor} 由提案 {proposal_id} 生成蓝图 {blueprint_id}（组织 {organization}，空间 {space_id}，应用 {app_id}）——节点未锁定，之后为普通可编辑蓝图"
+            ),
+        ) {
+            return resp;
+        }
+        self.blueprint_response(blueprint_id)
+    }
+
+    /// 10.2 按 ID 查询蓝图（可见性按 `list_scope`）
+    fn blueprint_get(&mut self, blueprint_id: &str, actor: &str, role: ActorRole) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let Some(blueprint) = self.blueprints.blueprints.get(blueprint_id).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                action,
+                format!("blueprint:{blueprint_id}"),
+                format!("蓝图不存在: {blueprint_id}"),
+            );
+        };
+        let target = format!("blueprint:{}:{blueprint_id}", blueprint.organization);
+        if let Some(denied) = self.blueprint_visibility_denial(&blueprint, action, &target, actor, role) {
+            return denied;
+        }
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "blueprint: 蓝图查询（10.2）：{actor} 查询蓝图 {blueprint_id}（{} 个节点，{} 条边，{} 个修订，{} 条物化记录）",
+                blueprint.draft.nodes.len(),
+                blueprint.draft.edges.len(),
+                blueprint.revisions.len(),
+                blueprint.materializations.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::Blueprint(blueprint)
+    }
+
+    /// 10.2 按（组织, 空间）列出蓝图（可见性按 `list_scope`；组织↔空间一致性 Admin 不豁免）
+    fn blueprint_list(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("blueprint-list:{organization}:{space_id}");
+        if let Some(denied) =
+            self.provenance_scope_denial(organization, space_id, action, target.clone(), actor, role)
+        {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        let blueprints: Vec<Blueprint> = self
+            .blueprints
+            .blueprints
+            .values()
+            .filter(|bp| bp.organization == organization && bp.space_id == space_id)
+            .filter(|bp| match &visible {
+                None => true,
+                Some(visible) => !bp.space_id.is_empty() && visible.contains(&bp.space_id),
+            })
+            .cloned()
+            .collect();
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "blueprint: 蓝图列表（10.2）：{actor} 列出组织 {organization} 空间 {space_id} 的 {} 份蓝图",
+                blueprints.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::Blueprints(blueprints)
+    }
+
+    /// 10.2 修订间差异（`rev = 0` 为当前草稿）
+    fn blueprint_diff(
+        &mut self,
+        blueprint_id: &str,
+        from_rev: u64,
+        to_rev: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let Some(blueprint) = self.blueprints.blueprints.get(blueprint_id).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                action,
+                format!("blueprint:{blueprint_id}"),
+                format!("蓝图不存在: {blueprint_id}"),
+            );
+        };
+        let target = format!("blueprint:{}:{blueprint_id}", blueprint.organization);
+        if let Some(denied) = self.blueprint_visibility_denial(&blueprint, action, &target, actor, role) {
+            return denied;
+        }
+        let diff = match self.blueprints.diff(blueprint_id, from_rev, to_rev) {
+            Ok(diff) => diff,
+            Err(msg) => return self.reject_not_found_with_audit(actor, role, action, target, msg),
+        };
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "blueprint: 修订差异（10.2）：{actor} 比较蓝图 {blueprint_id} 修订 {from_rev} → {to_rev}（规范化摘要{}，锁摘要{}）",
+                if diff.normalized_identical { "一致" } else { "不同" },
+                if diff.lock_identical { "一致" } else { "不同" }
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::BlueprintDiff(diff)
+    }
+
+    /// 10.2 运行输入比较：某条物化记录 vs 当前草稿（或指定修订）
+    fn blueprint_compare_materialization(
+        &mut self,
+        blueprint_id: &str,
+        rev: Option<u64>,
+        index: usize,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let Some(blueprint) = self.blueprints.blueprints.get(blueprint_id).cloned() else {
+            return self.reject_not_found_with_audit(
+                actor,
+                role,
+                action,
+                format!("blueprint:{blueprint_id}"),
+                format!("蓝图不存在: {blueprint_id}"),
+            );
+        };
+        let target = format!("blueprint-materialization:{}:{blueprint_id}:{index}", blueprint.organization);
+        if let Some(denied) = self.blueprint_visibility_denial(&blueprint, action, &target, actor, role) {
+            return denied;
+        }
+        let comparison = match self.blueprints.compare_materialization(blueprint_id, rev, index) {
+            Ok(comparison) => comparison,
+            Err(msg) => return self.reject_not_found_with_audit(actor, role, action, target, msg),
+        };
+        if let Err(resp) = self.blueprint_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "blueprint: 运行输入比较（10.2）：{actor} 比较蓝图 {blueprint_id} 的物化记录 {index} 与{}（{}）",
+                match rev {
+                    Some(rev) => format!("修订 {rev}"),
+                    None => "当前草稿".to_string(),
+                },
+                if comparison.identical { "一致" } else { "有差异" }
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::BlueprintComparison(comparison)
     }
 
     // —— 08.3 覆盖缺口、报告闸门晋升、运维工单与发布反查 ——
@@ -38429,6 +39999,616 @@ role = "end_user"
             "{blocked:?}"
         );
         assert_eq!(env.svc.market.all_usages().len(), 2, "被拒的组装不得新增使用记录");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 10.2 蓝图：daemon 接入端到端与治理测试 ——
+
+    const BP_BUS: &str = "core.bus@1";
+    const BP_UI: &str = "app.ui@1";
+
+    fn bp_register_req(
+        org: &str,
+        space: &str,
+        id: &str,
+        version: &str,
+        digest: &str,
+        provides: &[&str],
+        requires: &[&str],
+    ) -> FactoryRequest {
+        FactoryRequest::MarketVersionRegister {
+            organization: org.into(),
+            space_id: space.into(),
+            component_id: id.into(),
+            version: version.into(),
+            category: ComponentCategory::Business,
+            name: format!("构件 {id}"),
+            artifact_digest: digest.into(),
+            interfaces: DslInterfaces {
+                provides: provides.iter().map(|s| s.to_string()).collect(),
+                requires: requires.iter().map(|s| s.to_string()).collect(),
+            },
+            inputs: vec!["sensor.in@1".into()],
+            outputs: vec!["sensor.out@1".into()],
+            properties: vec!["props/config.toml".into()],
+            entrypoint: Some("hook.sh".into()),
+            dependencies: vec![],
+        }
+    }
+
+    fn bp_asset(id: &str, version: &str, space: &str) -> factory_core::assets::AssetRecord {
+        factory_core::assets::AssetRecord {
+            id: id.into(),
+            kind: factory_core::assets::AssetKind::Component,
+            name: id.into(),
+            version: version.into(),
+            rel_path: format!("components/{id}"),
+            source_line: "component".into(),
+            shared_verified: false,
+            tags: vec![],
+            space_id: space.into(),
+        }
+    }
+
+    /// 10.2 夹具：资产登记 + 市场版本登记 + 补录三要件 + 报告闸门晋升（受控）；每份摘要一条
+    /// 当前有效通过构建（`promotion_gate_build_in`）。
+    #[allow(clippy::too_many_arguments)]
+    fn bp_controlled(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        author: UdsCaller,
+        reviewer: UdsCaller,
+        space: &str,
+        id: &str,
+        version: &str,
+        digest: &str,
+        tag: &str,
+        provides: &[&str],
+        requires: &[&str],
+    ) {
+        promotion_gate_build_in(svc, author, reviewer, space, digest, tag);
+        let reports = market_reports(tag);
+        let asset = svc.handle_uds(author, FactoryRequest::AssetRegister(bp_asset(id, version, space)));
+        assert!(matches!(asset, FactoryResponse::Asset(_)), "{asset:?}");
+        let reg = svc.handle_uds(author, bp_register_req("alpha", space, id, version, digest, provides, requires));
+        assert!(matches!(reg, FactoryResponse::MarketVersion(_)), "{reg:?}");
+        let sup = svc.handle_uds(author, market_supplement_req(id, version, &format!("bld-{tag}"), &reports));
+        assert!(matches!(sup, FactoryResponse::MarketVersion(_)), "{sup:?}");
+        let promoted = svc.handle_uds(
+            author,
+            FactoryRequest::MarketVersionPromote { component_id: id.into(), version: version.into() },
+        );
+        assert!(matches!(promoted, FactoryResponse::MarketPromotion(_)), "{promoted:?}");
+    }
+
+    fn bp_create_req(
+        org: &str,
+        space: &str,
+        blueprint_id: &str,
+        app_id: &str,
+        source: BlueprintSource,
+    ) -> FactoryRequest {
+        FactoryRequest::BlueprintCreate {
+            organization: org.into(),
+            space_id: space.into(),
+            blueprint_id: blueprint_id.into(),
+            app_id: app_id.into(),
+            line: LineKind::Component,
+            target: DeployTarget::EdgeArm64,
+            source,
+        }
+    }
+
+    /// 10.2 / 4.05 / 7.05 / 7.06 / 8.04：推荐 → 经确认生成 → 画布编辑 → 锁定 → 验证被 `cycle`
+    /// 拒（草稿不变、不盖戳、落否认审计）→ 修好 → 验证 → 保存 → 按锁物化 → 运行输入比较 →
+    /// 重开（`reopened`，锁与原件一致）→ diff → 重启（WAL 重放）一致。
+    #[test]
+    fn blueprint_recommend_confirm_edit_lock_validate_materialize_reopen_e2e() {
+        let mut env = governed_env("blueprint-e2e");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "app", "1.0.0", "art-bp-app", "bp1", &[BP_UI], &[BP_BUS]);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-bp-core", "bp2", &[BP_BUS], &[BP_UI]);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "ui2", "1.0.0", "art-bp-ui2", "bp3", &[BP_UI], &[]);
+
+        // 候选推荐：确定性匹配；覆盖 / 缺失 / 替代 / 取舍逐项给出；意图原样记录
+        let proposed = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BlueprintRecommend {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                intent: "做一个带界面的采集应用".into(),
+                required_interfaces: vec![BP_UI.into(), BP_BUS.into()],
+            },
+        );
+        let FactoryResponse::BlueprintProposal(proposal) = proposed else { panic!("{proposed:?}") };
+        assert!(proposal.uncovered.is_empty(), "{proposal:?}");
+        let picked: Vec<&str> = proposal.candidates.iter().map(|c| c.component_id.as_str()).collect();
+        assert_eq!(picked, vec!["app", "core", "ui2"]);
+        assert!(proposal.rule.contains("覆盖必需接口数降序"));
+        assert!(proposal.candidates.iter().all(|c| !c.tradeoffs.is_empty()));
+        assert!(env.svc.audits.iter().any(|a| a.allowed
+            && a.target == format!("blueprint-proposal:alpha:{}", proposal.proposal_id)));
+
+        // 有未覆盖的必需接口：生成被拒（missing 点名接口）并落 allowed:false 审计
+        let partial = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BlueprintRecommend {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                intent: "意图".into(),
+                required_interfaces: vec![BP_UI.into(), "ghost.iface@1".into()],
+            },
+        );
+        let FactoryResponse::BlueprintProposal(partial) = partial else { panic!("{partial:?}") };
+        assert_eq!(partial.uncovered, vec!["ghost.iface@1"]);
+        let refused = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BlueprintFromProposal {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                proposal_id: partial.proposal_id.clone(),
+                blueprint_id: "bp-partial".into(),
+                app_id: "app-bp".into(),
+                line: LineKind::Component,
+                target: DeployTarget::EdgeArm64,
+            },
+        );
+        assert!(
+            matches!(&refused, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("missing") && message.contains("ghost.iface@1")),
+            "{refused:?}"
+        );
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "blueprint:alpha:bp-partial"));
+        assert!(env.svc.blueprints.blueprints.get("bp-partial").is_none());
+
+        // 经确认生成：未锁定、无显式边的普通可编辑蓝图
+        let created = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BlueprintFromProposal {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                proposal_id: proposal.proposal_id.clone(),
+                blueprint_id: "bp-1".into(),
+                app_id: "app-bp".into(),
+                line: LineKind::Component,
+                target: DeployTarget::EdgeArm64,
+            },
+        );
+        let FactoryResponse::Blueprint(bp) = created else { panic!("{created:?}") };
+        assert_eq!(bp.provenance.source, BlueprintSource::Recommendation);
+        assert_eq!(bp.provenance.proposal_id, proposal.proposal_id);
+        let ids: Vec<&str> = bp.draft.nodes.iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["app", "core", "ui2"]);
+        assert!(bp.draft.nodes.iter().all(|n| n.lock.is_none()));
+
+        // 画布编辑：显式连接 app -> core（BUS）与 core -> app（UI）——互为依赖
+        for (from, to, iface) in [("app", "core", BP_BUS), ("core", "app", BP_UI)] {
+            let r = env.svc.handle_uds(
+                carol,
+                FactoryRequest::BlueprintEdgeConnect {
+                    blueprint_id: "bp-1".into(),
+                    from_node_id: from.into(),
+                    to_node_id: to.into(),
+                    interface: iface.into(),
+                    source: BlueprintSource::Canvas,
+                },
+            );
+            assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+        }
+        // 显式锁定三个节点
+        for node in ["app", "core", "ui2"] {
+            let r = env.svc.handle_uds(
+                carol,
+                FactoryRequest::BlueprintLock { blueprint_id: "bp-1".into(), node_id: node.into() },
+            );
+            assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+        }
+
+        // 拓扑验证：循环被拒（cycle）——草稿保持原样、不盖戳、落 allowed:false 审计
+        let draft_before = env.svc.blueprints.blueprints["bp-1"].draft.clone();
+        let cycled = env.svc.handle_uds(carol, FactoryRequest::BlueprintValidate { blueprint_id: "bp-1".into() });
+        let FactoryResponse::BlueprintValidation(report) = cycled else { panic!("{cycled:?}") };
+        assert!(!report.ok);
+        assert!(report.cycle);
+        assert_eq!(report.label(), "cycle");
+        assert!(env.svc.blueprints.blueprints["bp-1"].validated.is_none());
+        assert_eq!(env.svc.blueprints.blueprints["bp-1"].draft, draft_before);
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "blueprint:alpha:bp-1" && a.reason.starts_with("cycle")));
+
+        // 未验证不得物化
+        let early = env.svc.handle_uds(carol, FactoryRequest::BlueprintMaterialize { blueprint_id: "bp-1".into() });
+        assert!(
+            matches!(&early, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("unvalidated")),
+            "{early:?}"
+        );
+
+        // 修好：断开 core -> app，改连 core -> ui2
+        let r = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BlueprintEdgeRemove {
+                blueprint_id: "bp-1".into(),
+                from_node_id: "core".into(),
+                to_node_id: "app".into(),
+                interface: BP_UI.into(),
+                source: BlueprintSource::Canvas,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+        let r = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BlueprintEdgeConnect {
+                blueprint_id: "bp-1".into(),
+                from_node_id: "core".into(),
+                to_node_id: "ui2".into(),
+                interface: BP_UI.into(),
+                source: BlueprintSource::Canvas,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+
+        // 验证通过（盖戳）→ 保存修订 → 按锁物化
+        let validated = env.svc.handle_uds(carol, FactoryRequest::BlueprintValidate { blueprint_id: "bp-1".into() });
+        let FactoryResponse::BlueprintValidation(report) = validated else { panic!("{validated:?}") };
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.order, vec!["ui2@1.0.0", "core@1.0.0", "app@1.0.0"]);
+        let saved = env.svc.handle_uds(alice, FactoryRequest::BlueprintSave { blueprint_id: "bp-1".into() });
+        let FactoryResponse::BlueprintSaved { rev, blueprint } = saved else { panic!("{saved:?}") };
+        assert_eq!(rev, 1);
+        assert!(blueprint.revisions[0].validated);
+        let lock_digest = blueprint.lock_digest();
+        let normalized = blueprint.normalized_digest();
+        let materialized =
+            env.svc.handle_uds(alice, FactoryRequest::BlueprintMaterialize { blueprint_id: "bp-1".into() });
+        let FactoryResponse::BlueprintMaterialization { index, record } = materialized else {
+            panic!("{materialized:?}")
+        };
+        assert_eq!(index, 0);
+        assert_eq!(record.nodes.len(), 3);
+        assert_eq!(record.plan.space_id, "proj-a");
+        assert_eq!(record.plan.component_asset_ids, vec!["ui2", "core", "app"]);
+        assert_eq!(record.manifest.resolved_assets.len(), 3);
+        assert_eq!(record.lock_digest, lock_digest);
+        assert_eq!(record.normalized_digest, normalized);
+        // 物化不写使用记录、不落盘组装
+        assert!(env.svc.market.all_usages().is_empty());
+
+        // 运行输入比较：与当前草稿一致
+        let same = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BlueprintCompareMaterialization {
+                blueprint_id: "bp-1".into(),
+                rev: None,
+                index: 0,
+            },
+        );
+        let FactoryResponse::BlueprintComparison(comparison) = same else { panic!("{same:?}") };
+        assert!(comparison.identical, "{comparison:?}");
+
+        // 改动草稿后重开修订 1：`reopened` 事件 + 锁摘要与原件一致
+        let r = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BlueprintNodeMove {
+                blueprint_id: "bp-1".into(),
+                node_id: "app".into(),
+                layout: "12,34".into(),
+                source: BlueprintSource::Canvas,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+        let reopened = env.svc.handle_uds(carol, FactoryRequest::BlueprintReopen { blueprint_id: "bp-1".into(), rev: 1 });
+        let FactoryResponse::Blueprint(bp) = reopened else { panic!("{reopened:?}") };
+        assert_eq!(bp.lock_digest(), lock_digest);
+        assert_eq!(bp.normalized_digest(), normalized);
+        assert!(bp.history.iter().any(|e| e.action == "reopened"));
+        assert!(env.svc.audits.iter().any(|a| a.allowed && a.reason.starts_with("reopened")));
+
+        // 修订差异：修订 1 与当前草稿一致（layout 不进摘要）
+        let diff = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BlueprintDiff { blueprint_id: "bp-1".into(), from_rev: 1, to_rev: 0 },
+        );
+        let FactoryResponse::BlueprintDiff(diff) = diff else { panic!("{diff:?}") };
+        assert!(diff.normalized_identical && diff.lock_identical, "{diff:?}");
+
+        // 重启（WAL 重放）一致
+        let recovered = restart_governed(&env);
+        let bp = recovered.blueprints.blueprints.get("bp-1").expect("蓝图应恢复");
+        assert_eq!(bp.revisions.len(), 1);
+        assert_eq!(bp.materializations.len(), 1);
+        assert_eq!(bp.materializations[0].nodes.len(), 3);
+        assert_eq!(bp.lock_digest(), lock_digest);
+        assert!(bp.history.iter().any(|e| e.action == "reopened"));
+        assert!(recovered.blueprints.proposals.contains_key(&proposal.proposal_id));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.2 / 7.05：同一操作序列经 `source = canvas` 与 `source = cli`（不同顺序、不同作者、
+    /// 不同 layout）得同一规范化摘要与锁摘要。
+    #[test]
+    fn canvas_and_cli_edits_yield_the_same_normalized_and_lock_digests() {
+        let mut env = governed_env("blueprint-digest");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "app", "1.0.0", "art-dg-app", "dg1", &[BP_UI], &[BP_BUS]);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-dg-core", "dg2", &[BP_BUS], &[]);
+
+        let created = env.svc.handle_uds(
+            carol,
+            bp_create_req("alpha", "proj-a", "bp-canvas", "app-dg", BlueprintSource::Canvas),
+        );
+        assert!(matches!(created, FactoryResponse::Blueprint(_)), "{created:?}");
+        let created = env.svc.handle_uds(
+            alice,
+            bp_create_req("alpha", "proj-a", "bp-cli", "app-dg", BlueprintSource::Cli),
+        );
+        assert!(matches!(created, FactoryResponse::Blueprint(_)), "{created:?}");
+
+        // 画布：先 app 后 core，带 layout；CLI：先 core 后 app，无 layout
+        for (blueprint_id, actor, source, order, layouts) in [
+            ("bp-canvas", carol, BlueprintSource::Canvas, ["app", "core"], ["10,20", "30,40"]),
+            ("bp-cli", alice, BlueprintSource::Cli, ["core", "app"], ["", ""]),
+        ] {
+            for (node_id, layout) in order.into_iter().zip(layouts) {
+                let r = env.svc.handle_uds(
+                    actor,
+                    FactoryRequest::BlueprintNodeAdd {
+                        blueprint_id: blueprint_id.into(),
+                        node_id: node_id.into(),
+                        component_id: node_id.into(),
+                        version: "1.0.0".into(),
+                        layout: layout.into(),
+                        source,
+                    },
+                );
+                assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+            }
+            for node_id in order {
+                let r = env.svc.handle_uds(
+                    actor,
+                    FactoryRequest::BlueprintLock { blueprint_id: blueprint_id.into(), node_id: node_id.into() },
+                );
+                assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+            }
+        }
+
+        let canvas = env.svc.blueprints.blueprints["bp-canvas"].clone();
+        let cli = env.svc.blueprints.blueprints["bp-cli"].clone();
+        assert_eq!(canvas.provenance.source, BlueprintSource::Canvas);
+        assert_eq!(cli.provenance.source, BlueprintSource::Cli);
+        assert_eq!(canvas.normalized_digest(), cli.normalized_digest());
+        assert_eq!(canvas.lock_digest(), cli.lock_digest());
+        // 节点序列一致（节点 ID / 构件 / 版本）；layout 与 locked_by / locked_at_ms 不进摘要
+        let node_keys = |bp: &Blueprint| -> Vec<(String, String, String)> {
+            bp.draft
+                .nodes
+                .iter()
+                .map(|n| (n.node_id.clone(), n.component_id.clone(), n.version.clone()))
+                .collect()
+        };
+        assert_eq!(node_keys(&canvas), node_keys(&cli));
+        assert_eq!(canvas.draft.nodes[0].layout, "10,20");
+        assert_eq!(cli.draft.nodes[0].layout, "");
+        // 两个来源都验证通过且顺序一致（app 依赖 core 的唯一提供者）
+        for blueprint_id in ["bp-canvas", "bp-cli"] {
+            let r = env.svc.handle_uds(alice, FactoryRequest::BlueprintValidate { blueprint_id: blueprint_id.into() });
+            let FactoryResponse::BlueprintValidation(report) = r else { panic!("{r:?}") };
+            assert!(report.ok, "{report:?}");
+            assert_eq!(report.order, vec!["core@1.0.0", "app@1.0.0"]);
+        }
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.2 / 1.26：另一项目按版本复用——无授权物化被拒（`market-grant`）→ 授权后通过 →
+    /// 过期后被拒（`grant-expired`）；物化不写使用记录。
+    #[test]
+    fn cross_space_blueprint_node_needs_a_valid_grant_at_materialization() {
+        let mut env = governed_env("blueprint-grant");
+        add_second_alpha_project(&mut env);
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-gr-core", "gr1", &[BP_BUS], &[]);
+
+        // carol 在 proj-a2 建蓝图并锁定 proj-a 的版本（属主空间在她的可见域内）
+        let created = env.svc.handle_uds(
+            carol,
+            bp_create_req("alpha", "proj-a2", "bp-x", "app-x", BlueprintSource::Cli),
+        );
+        assert!(matches!(created, FactoryResponse::Blueprint(_)), "{created:?}");
+        let r = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BlueprintNodeAdd {
+                blueprint_id: "bp-x".into(),
+                node_id: "core".into(),
+                component_id: "core".into(),
+                version: "1.0.0".into(),
+                layout: String::new(),
+                source: BlueprintSource::Cli,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+        let r = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BlueprintLock { blueprint_id: "bp-x".into(), node_id: "core".into() },
+        );
+        assert!(matches!(r, FactoryResponse::Blueprint(_)), "{r:?}");
+        let validated = env.svc.handle_uds(carol, FactoryRequest::BlueprintValidate { blueprint_id: "bp-x".into() });
+        let FactoryResponse::BlueprintValidation(report) = validated else { panic!("{validated:?}") };
+        assert!(report.ok, "{report:?}");
+
+        // 无授权：物化被拒（market-grant，点名构件与空间）并落 allowed:false 审计
+        let denied = env.svc.handle_uds(carol, FactoryRequest::BlueprintMaterialize { blueprint_id: "bp-x".into() });
+        assert!(
+            matches!(&denied, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL
+                    && message.contains("market-grant")
+                    && message.contains("core@1.0.0")
+                    && message.contains("proj-a2")),
+            "{denied:?}"
+        );
+        assert!(env.svc.audits.iter().any(|a| !a.allowed
+            && a.target == "blueprint-materialization:alpha:bp-x:0"
+            && a.reason.contains("market-grant")));
+
+        // 授权（alice 在属主空间签发，被授权空间 proj-a2）→ 物化通过并记下授权 ID
+        let valid_until = now_ms() + 3_000;
+        let grant = env.svc.handle_uds(
+            alice,
+            market_grant_req("g-bp", "alpha", "proj-a", &["proj-a2"], Some(("core", "1.0.0")), None, valid_until),
+        );
+        assert!(matches!(grant, FactoryResponse::MarketGrantStatus(_)), "{grant:?}");
+        let ok = env.svc.handle_uds(carol, FactoryRequest::BlueprintMaterialize { blueprint_id: "bp-x".into() });
+        let FactoryResponse::BlueprintMaterialization { index, record } = ok else { panic!("{ok:?}") };
+        assert_eq!(index, 0);
+        assert_eq!(record.nodes[0].grant_id.as_deref(), Some("g-bp"));
+        assert_eq!(record.plan.space_id, "proj-a2");
+
+        // 授权过期后：物化被拒（grant-expired，点名授权）
+        std::thread::sleep(std::time::Duration::from_millis(3_200));
+        let expired = env.svc.handle_uds(carol, FactoryRequest::BlueprintMaterialize { blueprint_id: "bp-x".into() });
+        assert!(
+            matches!(&expired, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("grant-expired") && message.contains("g-bp")),
+            "{expired:?}"
+        );
+        assert_eq!(env.svc.blueprints.blueprints["bp-x"].materializations.len(), 1);
+        assert!(env.svc.market.all_usages().is_empty(), "物化不写使用记录");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 10.2：查询按 `list_scope` 过滤；角色闸门；跨组织 / 跨空间 / 不存在对象拒绝并落
+    /// `allowed:false` 审计；审计目标空间取自记录（记录不存在即不外泄）。
+    #[test]
+    fn blueprint_queries_are_scoped_and_denials_are_audited() {
+        let mut env = governed_env("blueprint-scope");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let frank = scoped_caller(1006);
+
+        let created = env.svc.handle_uds(
+            alice,
+            bp_create_req("alpha", "proj-a", "bp-a", "app-a", BlueprintSource::Cli),
+        );
+        assert!(matches!(created, FactoryResponse::Blueprint(_)), "{created:?}");
+
+        // 属主空间成员：列表与单份查询可见
+        let listed = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BlueprintList { organization: "alpha".into(), space_id: "proj-a".into() },
+        );
+        let FactoryResponse::Blueprints(list) = listed else { panic!("{listed:?}") };
+        assert_eq!(list.len(), 1);
+        let got = env.svc.handle_uds(alice, FactoryRequest::BlueprintGet { blueprint_id: "bp-a".into() });
+        assert!(matches!(got, FactoryResponse::Blueprint(_)), "{got:?}");
+
+        // 另一组织的成员：单份查询被成员层拦截（EPERM + allowed:false），列表为空
+        let denied = env.svc.handle_uds(bob, FactoryRequest::BlueprintGet { blueprint_id: "bp-a".into() });
+        assert!(
+            matches!(&denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{denied:?}"
+        );
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "blueprint:alpha:bp-a" && a.actor == "bob"));
+        let bob_list = env.svc.handle_uds(
+            bob,
+            FactoryRequest::BlueprintList { organization: "alpha".into(), space_id: "proj-a".into() },
+        );
+        let FactoryResponse::Blueprints(list) = bob_list else { panic!("{bob_list:?}") };
+        assert!(list.is_empty(), "不可见空间不泄露蓝图存在性");
+
+        // 跨组织（组织↔空间不一致）：Admin 也不豁免
+        let cross_org = env.svc.handle_uds(
+            alice,
+            bp_create_req("beta", "proj-a", "bp-cross", "app-c", BlueprintSource::Cli),
+        );
+        assert!(
+            matches!(&cross_org, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不一致")),
+            "{cross_org:?}"
+        );
+        let admin_cross = env.svc.handle_uds(
+            UdsCaller::root(None),
+            bp_create_req("beta", "proj-a", "bp-cross", "app-c", BlueprintSource::Cli),
+        );
+        assert!(
+            matches!(&admin_cross, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不一致")),
+            "{admin_cross:?}"
+        );
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "blueprint:beta:bp-cross"));
+
+        // 跨空间写：另一组织成员改不动 proj-a 的蓝图（成员层 EPERM + allowed:false 审计）
+        let cross_space = env.svc.handle_uds(
+            bob,
+            FactoryRequest::BlueprintNodeAdd {
+                blueprint_id: "bp-a".into(),
+                node_id: "core".into(),
+                component_id: "core".into(),
+                version: "1.0.0".into(),
+                layout: String::new(),
+                source: BlueprintSource::Cli,
+            },
+        );
+        assert!(
+            matches!(&cross_space, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{cross_space:?}"
+        );
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "blueprint:bp-a" && a.actor == "bob"));
+        assert!(env.svc.blueprints.blueprints["bp-a"].draft.nodes.is_empty());
+
+        // 角色闸门：EndUser 不能创建蓝图
+        let role_denied = env.svc.handle_uds(
+            frank,
+            bp_create_req("beta", "proj-b", "bp-frank", "app-f", BlueprintSource::Cli),
+        );
+        assert!(
+            matches!(&role_denied, FactoryResponse::Err { code, .. } if *code == abi::EPERM),
+            "{role_denied:?}"
+        );
+        assert!(env
+            .svc
+            .audits
+            .iter()
+            .any(|a| !a.allowed && a.target == "blueprint:bp-frank" && a.actor == "frank"));
+
+        // 不存在的蓝图：ESRCH + allowed:false 审计；审计目标解析不出空间（fail-closed）
+        let missing = env.svc.handle_uds(alice, FactoryRequest::BlueprintGet { blueprint_id: "bp-ghost".into() });
+        assert!(
+            matches!(&missing, FactoryResponse::Err { code, .. } if *code == abi::ESRCH),
+            "{missing:?}"
+        );
+        let bob_audits = audits_of(&mut env.svc, bob);
+        assert!(
+            !bob_audits
+                .iter()
+                .any(|a| a.actor == "alice" && a.target == "blueprint:bp-ghost"),
+            "解析不出空间的审计目标不得外泄给其他主体"
+        );
+        assert!(
+            !bob_audits
+                .iter()
+                .any(|a| a.actor == "alice" && a.allowed && a.target == "blueprint:alpha:bp-a"),
+            "proj-a 的蓝图审计不得外泄给 beta 成员"
+        );
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

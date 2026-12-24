@@ -14,6 +14,7 @@ pub mod assembler;
 pub mod assets;
 pub mod audit;
 pub mod baseline;
+pub mod blueprint;
 pub mod budget;
 pub mod build;
 pub mod build_coverage;

@@ -1716,6 +1716,66 @@ impl MarketStore {
         Ok(())
     }
 
+    /// 判定「带授权的依赖」是否可解析（10.1 晋升与 10.2 蓝图物化共用的唯一实现）：
+    /// 授权须存在；依赖版本须已登记、未撤回、与属主同组织；授权须适用（复用 `grant_matches`：
+    /// 组织一致、签发空间 = 依赖版本的属主空间、被授权空间含属主所在空间、目标覆盖该依赖）；
+    /// 在 `at_ms` 未过期。`moment` 只用于过期文案的时刻措辞（`晋升` / `物化`）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_dependency_grant(
+        &self,
+        owner_key: &str,
+        owner_organization: &str,
+        owner_space_id: &str,
+        dep_component_id: &str,
+        dep_version: &str,
+        grant_id: &str,
+        at_ms: u64,
+        moment: &str,
+    ) -> Result<(), String> {
+        let dep_key = version_key(dep_component_id, dep_version);
+        let Some(grant) = self.grants.get(grant_id) else {
+            return Err(format!(
+                "构件 {owner_key} 的依赖 {dep_key} 引用的授权 {grant_id} 不存在——依赖授权须可解析"
+            ));
+        };
+        let Some(dep_record) = self.versions.get(&dep_key) else {
+            return Err(format!(
+                "构件 {owner_key} 的依赖 {dep_key} 引用的授权 {grant_id} 无法解析：依赖版本未登记"
+            ));
+        };
+        if dep_record.status == VersionStatus::Revoked {
+            return Err(format!(
+                "{AUDIT_LABEL_MARKET_REVOKED}: 构件 {owner_key} 的依赖 {dep_key}（引用的授权 {grant_id}）已撤回，不得作为受控版本的依赖"
+            ));
+        }
+        if dep_record.organization != owner_organization {
+            return Err(format!(
+                "构件 {owner_key} 的依赖 {dep_key}（引用的授权 {grant_id}）属于组织 {}，与晋升版本所属组织 {} 不一致",
+                dep_record.organization, owner_organization
+            ));
+        }
+        let subject = GrantSubject {
+            organization: &dep_record.organization,
+            owner_space_id: &dep_record.space_id,
+            component_id: &dep_record.component_id,
+            version: &dep_record.version,
+            artifact_digest: &dep_record.artifact_digest,
+            digest_only: false,
+        };
+        if let Err(reason) = Self::grant_matches(grant, &subject, owner_space_id) {
+            return Err(format!(
+                "构件 {owner_key} 的依赖 {dep_key} 引用的授权 {grant_id} 不适用: {reason}"
+            ));
+        }
+        if at_ms > grant.valid_until_ms {
+            return Err(format!(
+                "{AUDIT_LABEL_MARKET_GRANT_EXPIRED}: 构件 {owner_key} 的依赖 {dep_key} 引用的授权 {grant_id} 已于 {} 过期（{moment}时刻 {}）",
+                grant.valid_until_ms, at_ms
+            ));
+        }
+        Ok(())
+    }
+
     /// 晋升为受控（已验证）：只走 `release::report_gate`（组织, 属主空间, 版本摘要）。
     /// 未补录（缺质量 / 许可证 / 来源）拒绝；摘要不符点名两个摘要；缺报告沿用 `missing-report`。
     pub fn promote_version(
@@ -1768,47 +1828,16 @@ impl MarketStore {
             let Some(grant_id) = dependency.grant_id.as_deref() else {
                 continue;
             };
-            let dep_key = version_key(&dependency.component_id, &dependency.version);
-            let Some(grant) = self.grants.get(grant_id) else {
-                return Err(format!(
-                    "构件 {key} 的依赖 {dep_key} 引用的授权 {grant_id} 不存在——依赖授权须可解析"
-                ));
-            };
-            let Some(dep_version) = self.versions.get(&dep_key) else {
-                return Err(format!(
-                    "构件 {key} 的依赖 {dep_key} 引用的授权 {grant_id} 无法解析：依赖版本未登记"
-                ));
-            };
-            if dep_version.status == VersionStatus::Revoked {
-                return Err(format!(
-                    "{AUDIT_LABEL_MARKET_REVOKED}: 构件 {key} 的依赖 {dep_key}（引用的授权 {grant_id}）已撤回，不得作为受控版本的依赖"
-                ));
-            }
-            if dep_version.organization != record.organization {
-                return Err(format!(
-                    "构件 {key} 的依赖 {dep_key}（引用的授权 {grant_id}）属于组织 {}，与晋升版本所属组织 {} 不一致",
-                    dep_version.organization, record.organization
-                ));
-            }
-            let subject = GrantSubject {
-                organization: &dep_version.organization,
-                owner_space_id: &dep_version.space_id,
-                component_id: &dep_version.component_id,
-                version: &dep_version.version,
-                artifact_digest: &dep_version.artifact_digest,
-                digest_only: false,
-            };
-            if let Err(reason) = Self::grant_matches(grant, &subject, &record.space_id) {
-                return Err(format!(
-                    "构件 {key} 的依赖 {dep_key} 引用的授权 {grant_id} 不适用: {reason}"
-                ));
-            }
-            if at_ms > grant.valid_until_ms {
-                return Err(format!(
-                    "{AUDIT_LABEL_MARKET_GRANT_EXPIRED}: 构件 {key} 的依赖 {dep_key} 引用的授权 {grant_id} 已于 {} 过期（晋升时刻 {}）",
-                    grant.valid_until_ms, at_ms
-                ));
-            }
+            self.check_dependency_grant(
+                &key,
+                &record.organization,
+                &record.space_id,
+                &dependency.component_id,
+                &dependency.version,
+                grant_id,
+                at_ms,
+                "晋升",
+            )?;
         }
         if let Some(quality) = &record.quality {
             check_quality_evidence(

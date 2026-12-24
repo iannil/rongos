@@ -3,6 +3,7 @@
 //! 容忍崩溃截断尾行，与 `gateway/src/ledger.rs` 保持一致的零外部 C 依赖高可靠纪律。
 
 use crate::assets::{AssetCatalog, AssetRecord};
+use crate::blueprint::{BlueprintStore, BlueprintWalOp};
 use crate::market::{
     AcceptanceRecord, ComponentVersion, ConsumptionInput, EncapsulationInput, GrantRecord,
     LegacySupplement, LicenseRef, MarketStore, QualityRef, SourceRef, UsageRecord,
@@ -153,6 +154,9 @@ pub struct FactoryStateSnapshot {
     /// 10.1 构件市场：版本 / 授权 / 使用 / 验收 / 旧资产补录 / 封装记录；旧快照没有这个字段。
     #[serde(default)]
     pub market: MarketStore,
+    /// 10.2 蓝图：草稿 / 撤销栈 / 修订 / 验证戳 / 物化记录与候选推荐提案；旧快照没有这个字段。
+    #[serde(default)]
+    pub blueprints: BlueprintStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -856,6 +860,14 @@ pub enum FactoryWalOp {
         component_id: String,
         version: String,
         reason: String,
+        by: String,
+        at_ms: u64,
+    },
+    /// 10.2 蓝图：单一变体，内层枚举镜像 store 方法；重放走
+    /// `BlueprintStore::apply_op`（与写路径同一实现）。
+    BlueprintApply {
+        blueprint_id: String,
+        op: BlueprintWalOp,
         by: String,
         at_ms: u64,
     },
@@ -1743,6 +1755,9 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::MarketVersionRevoke { component_id, version, reason, by, at_ms } => {
                 self.market.revoke_version(component_id, version, reason, by, *at_ms)?;
+            }
+            FactoryWalOp::BlueprintApply { blueprint_id, op, by, at_ms } => {
+                self.blueprints.apply_op(blueprint_id, op, by, *at_ms)?;
             }
         }
         Ok(())
