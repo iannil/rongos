@@ -604,30 +604,31 @@ pub enum FactoryWalOp {
         at_ms: u64,
     },
     /// 08.1 设计评审登记（重放走 `DesignStore::submit_review` 同一校验：设计版本+接口版本
-    /// 集合的组合摘要确定性重建、矛盾与落后绑定阻断通过、外部回执闸门在 `at_ms` 重算）
+    /// 集合的组合摘要确定性重建、矛盾与落后绑定阻断通过、作者独立性、登记期声明的外部
+    /// 回执闸门在 `at_ms` 按 09.2 工具登记重算）
     DesignReviewSubmit {
         organization: String,
         candidate_id: String,
         review_id: String,
         conclusion: ReviewConclusion,
         comment: String,
-        requires_external_receipt: bool,
         export_digest: Option<String>,
         reviewer: String,
         at_ms: u64,
     },
     /// 08.1 接口冻结（重放走 `DesignStore::freeze_interfaces` 同一校验：有效评审报告、
-    /// 可测试原型绑定、无未解决矛盾/落后绑定、外部回执闸门在 `at_ms` 重算）
+    /// 可测试原型绑定、无未解决矛盾/落后绑定、作者独立性、登记期声明的外部回执闸门
+    /// 在 `at_ms` 按 09.2 工具登记重算）
     DesignInterfaceFreeze {
         organization: String,
         candidate_id: String,
-        requires_external_receipt: bool,
         export_digest: Option<String>,
         by: String,
         at_ms: u64,
     },
-    /// 08.1 外部建模器回执登记（重放走 `DesignStore::register_receipt` 同一校验：回执 ID
-    /// 唯一、登记时已过期拒绝）
+    /// 08.1 外部建模器回执登记（重放走 `DesignStore::register_receipt` 同一校验：工具
+    /// 身份须已在 09.2 工具登记中登记、登记人独立于候选作者、回执 ID 唯一、登记时已
+    /// 过期拒绝）
     DesignModelerReceiptRegister(ModelerReceipt),
 }
 
@@ -1214,37 +1215,36 @@ impl FactoryStateSnapshot {
                 review_id,
                 conclusion,
                 comment,
-                requires_external_receipt,
                 export_digest,
                 reviewer,
                 at_ms,
             } => {
                 self.designs.submit_review(
+                    &self.provenance,
                     &self.requirements,
                     organization,
                     candidate_id,
                     review_id,
                     *conclusion,
                     comment,
-                    *requires_external_receipt,
                     export_digest.clone(),
                     reviewer,
                     *at_ms,
                 )?;
             }
-            FactoryWalOp::DesignInterfaceFreeze { organization, candidate_id, requires_external_receipt, export_digest, by, at_ms } => {
+            FactoryWalOp::DesignInterfaceFreeze { organization, candidate_id, export_digest, by, at_ms } => {
                 self.designs.freeze_interfaces(
+                    &self.provenance,
                     &self.requirements,
                     organization,
                     candidate_id,
-                    *requires_external_receipt,
                     export_digest.clone(),
                     by,
                     *at_ms,
                 )?;
             }
             FactoryWalOp::DesignModelerReceiptRegister(record) => {
-                self.designs.register_receipt(record.clone())?;
+                self.designs.register_receipt(&self.provenance, record.clone())?;
             }
         }
         Ok(())

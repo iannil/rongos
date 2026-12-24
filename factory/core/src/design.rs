@@ -12,7 +12,7 @@
 //! 08.2/08.3 使用。
 
 use crate::ids::{is_safe_id, is_safe_version};
-use crate::provenance::ToolIdentity;
+use crate::provenance::{ProvenanceStore, ToolIdentity};
 use crate::requirements::RequirementStore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -236,6 +236,9 @@ pub struct DesignCandidate {
     pub status: CandidateStatus,
     /// 当前版本的作者（= 登记/修改的认证调用方）
     pub author: String,
+    /// 外部建模器实证要求的登记期声明（sticky：登记后不可由评审/冻结调用方取消）
+    #[serde(default)]
+    pub requires_external_receipt: bool,
     pub version: u64,
     pub at_ms: u64,
     pub history: Vec<CandidateVersion>,
@@ -471,9 +474,11 @@ impl InterfaceStatus {
     }
 }
 
-/// 接口 ID + 版本的引用（接口依赖、评审绑定、冻结集合、矛盾对都用它）。
+/// 候选限定的接口引用：所属候选 + 接口 ID + 版本（绑定、原型关联、依赖、评审绑定、
+/// 冻结集合、矛盾对都用它；同名接口在不同候选下各自独立，不以空间为命名空间）。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct InterfaceRef {
+    pub candidate_id: String,
     pub interface_id: String,
     pub version: String,
 }
@@ -506,6 +511,9 @@ pub struct InterfaceRecord {
     pub registered_by: String,
     pub at_ms: u64,
     pub revisions: Vec<InterfaceRevision>,
+    /// 外部建模器实证要求的登记期声明（sticky：不可由评审/冻结调用方取消）
+    #[serde(default)]
+    pub requires_external_receipt: bool,
 }
 
 impl InterfaceRecord {
@@ -575,6 +583,7 @@ impl UiPrototype {
         check_id("原型所属空间", &self.space_id)?;
         check_text("原型登记人", &self.registered_by, MAX_DESIGN_FIELD_BYTES)?;
         for reference in &self.interfaces {
+            check_id("原型关联接口所属候选", &reference.candidate_id)?;
             check_id("原型关联接口 ID", &reference.interface_id)?;
             check_version("原型关联接口", &reference.version)?;
         }
@@ -615,9 +624,11 @@ pub enum DependencyStatus {
     Invalidated,
 }
 
-/// 依赖对象的一次失效：失效原因指向接口 ID 与新旧版本。
+/// 依赖对象的一次失效：失效原因指向所属候选、接口 ID 与新旧版本。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DependencyInvalidation {
+    #[serde(default)]
+    pub candidate_id: String,
     pub interface_id: String,
     pub from_version: String,
     pub to_version: String,
@@ -696,6 +707,7 @@ fn check_interface_ref_list(references: &[InterfaceRef], subject: &str) -> Resul
         }
     }
     for reference in references {
+        check_id("依赖接口所属候选", &reference.candidate_id)?;
         check_id("依赖接口 ID", &reference.interface_id)?;
         check_version("依赖接口", &reference.version)?;
     }
@@ -710,7 +722,8 @@ fn check_interface_ref_list(references: &[InterfaceRef], subject: &str) -> Resul
 pub enum BindingTarget {
     Requirement { item_id: String },
     Element { element_id: String },
-    Interface { interface_id: String, version: String },
+    /// 接口目标按候选限定（`candidate_id` 须与绑定所属候选一致）
+    Interface { candidate_id: String, interface_id: String, version: String },
     Prototype { prototype_id: String, version: String },
     Case { case_id: String },
 }
@@ -721,7 +734,9 @@ impl BindingTarget {
         match self {
             BindingTarget::Requirement { item_id } => format!("requirement:{item_id}"),
             BindingTarget::Element { element_id } => format!("element:{element_id}"),
-            BindingTarget::Interface { interface_id, version } => format!("interface:{interface_id}@{version}"),
+            BindingTarget::Interface { candidate_id, interface_id, version } => {
+                format!("interface:{candidate_id}@{interface_id}@{version}")
+            }
             BindingTarget::Prototype { prototype_id, version } => format!("prototype:{prototype_id}@{version}"),
             BindingTarget::Case { case_id } => format!("case:{case_id}"),
         }
@@ -757,6 +772,9 @@ pub struct StaleBinding {
     pub target: String,
     pub bound_version: String,
     pub current_version: String,
+    /// 非版本号变化导致的落后原因（如用例已失效、原型关联接口已非现行）
+    #[serde(default)]
+    pub reason: String,
 }
 
 // —— 评审、冻结、回执 ——
@@ -1466,7 +1484,8 @@ impl DesignStore {
         Ok(record.clone())
     }
 
-    /// 候选内某接口的现行受控版本（控制时刻最晚；同刻按版本串）。
+    /// 候选内某接口的现行受控版本（控制时刻最晚；同刻按版本串）。接口现行版本按候选
+    /// 计算（候选限定命名空间），不同候选的同名接口互不影响。
     pub fn current_interface(&self, candidate_id: &str, interface_id: &str) -> Option<&InterfaceRecord> {
         self.interfaces
             .values()
@@ -1476,27 +1495,6 @@ impl DesignStore {
             .max_by(|a, b| {
                 (a.status.control_at_ms(), a.version.as_str()).cmp(&(b.status.control_at_ms(), b.version.as_str()))
             })
-    }
-
-    /// 空间内某接口的现行受控版本号。
-    pub fn current_version_in_space(
-        &self,
-        organization: &str,
-        space_id: &str,
-        interface_id: &str,
-    ) -> Option<String> {
-        self.interfaces
-            .values()
-            .filter(|r| {
-                r.organization == organization
-                    && r.space_id == space_id
-                    && r.interface_id == interface_id
-                    && r.status.controlled()
-            })
-            .max_by(|a, b| {
-                (a.status.control_at_ms(), a.version.as_str()).cmp(&(b.status.control_at_ms(), b.version.as_str()))
-            })
-            .map(|r| r.version.clone())
     }
 
     /// 接口草稿版本登记为受控。若此前已有现行受控版本，则视为接口版本变更：
@@ -1545,7 +1543,11 @@ impl DesignStore {
         let Some(previous) = previous else {
             return Ok(outcome);
         };
-        let old_ref = InterfaceRef { interface_id: interface_id.to_string(), version: previous.clone() };
+        let old_ref = InterfaceRef {
+            candidate_id: candidate_id.to_string(),
+            interface_id: interface_id.to_string(),
+            version: previous.clone(),
+        };
         let reason = format!(
             "接口 {interface_id} 版本 {previous}→{version}（新版本登记为受控）"
         );
@@ -1572,6 +1574,7 @@ impl DesignStore {
                 {
                     dependent.status = DependencyStatus::Invalidated;
                     dependent.invalidations.push(DependencyInvalidation {
+                        candidate_id: candidate_id.to_string(),
                         interface_id: interface_id.to_string(),
                         from_version: previous.clone(),
                         to_version: version.to_string(),
@@ -1598,9 +1601,37 @@ impl DesignStore {
         Ok(outcome)
     }
 
-    fn interface_record(&self, candidate_id: &str, reference: &InterfaceRef) -> Option<&InterfaceRecord> {
-        self.interfaces
-            .get(&Self::interface_key(candidate_id, &reference.interface_id, &reference.version))
+    fn interface_record(&self, reference: &InterfaceRef) -> Option<&InterfaceRecord> {
+        self.interfaces.get(&Self::interface_key(
+            &reference.candidate_id,
+            &reference.interface_id,
+            &reference.version,
+        ))
+    }
+
+    /// 同组织同空间内声明了 {interface_id}@{version} 的候选（升序去重；用于跨候选引用
+    /// 时显式点名归属候选）。
+    fn interface_owners(
+        &self,
+        organization: &str,
+        space_id: &str,
+        interface_id: &str,
+        version: &str,
+    ) -> Vec<String> {
+        let mut owners: Vec<String> = self
+            .interfaces
+            .values()
+            .filter(|r| {
+                r.organization == organization
+                    && r.space_id == space_id
+                    && r.interface_id == interface_id
+                    && r.version == version
+            })
+            .map(|r| r.candidate_id.clone())
+            .collect();
+        owners.sort();
+        owners.dedup();
+        owners
     }
 
     /// 确定性接口矛盾检测（只看候选当前生效的接口绑定）：
@@ -1612,7 +1643,8 @@ impl DesignStore {
             .values()
             .filter(|b| b.candidate_id == candidate_id && b.withdrawn.is_none())
             .filter_map(|b| match &b.target {
-                BindingTarget::Interface { interface_id, version } => Some(InterfaceRef {
+                BindingTarget::Interface { candidate_id, interface_id, version } => Some(InterfaceRef {
+                    candidate_id: candidate_id.clone(),
                     interface_id: interface_id.clone(),
                     version: version.clone(),
                 }),
@@ -1638,8 +1670,8 @@ impl DesignStore {
                         ),
                     });
                     // 规则 B
-                    let left_record = self.interface_record(candidate_id, left);
-                    let right_record = self.interface_record(candidate_id, right);
+                    let left_record = self.interface_record(left);
+                    let right_record = self.interface_record(right);
                     if let (Some(lr), Some(rr)) = (left_record, right_record) {
                         if lr.contract_digest != rr.contract_digest {
                             found.push(InterfaceContradiction {
@@ -1658,8 +1690,8 @@ impl DesignStore {
                 }
                 // 规则 C
                 if left.interface_id != right.interface_id {
-                    let left_record = self.interface_record(candidate_id, left);
-                    let right_record = self.interface_record(candidate_id, right);
+                    let left_record = self.interface_record(left);
+                    let right_record = self.interface_record(right);
                     if let (Some(lr), Some(rr)) = (left_record, right_record) {
                         if lr.direction == rr.direction
                             && lr.endpoint_element_id == rr.endpoint_element_id
@@ -1692,28 +1724,44 @@ impl DesignStore {
 
     // —— UI 原型 ——
 
-    /// 接口引用须指向本空间内已受控的接口版本（草稿不参与）。
+    /// 接口引用须指向本空间内、引用所标候选名下已受控的接口版本（草稿不参与）；
+    /// 引用所标候选与接口实际归属不一致时显式点名归属候选。
     fn check_interface_ref_in_space(
         &self,
         organization: &str,
         space_id: &str,
         reference: &InterfaceRef,
     ) -> Result<(), String> {
-        let exists = self.interfaces.values().any(|r| {
-            r.organization == organization
-                && r.space_id == space_id
-                && r.interface_id == reference.interface_id
-                && r.version == reference.version
-                && r.status.controlled()
-        });
-        if exists {
-            Ok(())
-        } else {
-            Err(format!(
-                "接口 {}@{} 在组织 {organization} 空间 {space_id} 内不存在或未受控（草稿不参与）",
-                reference.interface_id, reference.version
-            ))
+        let key = Self::interface_key(&reference.candidate_id, &reference.interface_id, &reference.version);
+        let Some(record) = self.interfaces.get(&key) else {
+            let owners = self.interface_owners(organization, space_id, &reference.interface_id, &reference.version);
+            if !owners.is_empty() {
+                return Err(format!(
+                    "接口 {}@{} 归属于候选 {}，与引用所标候选 {} 不一致（候选限定接口引用须与所属候选一致）",
+                    reference.interface_id,
+                    reference.version,
+                    owners.join("、"),
+                    reference.candidate_id
+                ));
+            }
+            return Err(format!(
+                "接口 {}@{}（候选 {}）在组织 {organization} 空间 {space_id} 内不存在",
+                reference.interface_id, reference.version, reference.candidate_id
+            ));
+        };
+        if record.organization != organization || record.space_id != space_id {
+            return Err(format!(
+                "接口 {}@{}（候选 {}）不在组织 {organization} 空间 {space_id} 内",
+                reference.interface_id, reference.version, reference.candidate_id
+            ));
         }
+        if !record.status.controlled() {
+            return Err(format!(
+                "接口 {}@{}（候选 {}）未受控（草稿不参与）",
+                reference.interface_id, reference.version, reference.candidate_id
+            ));
+        }
+        Ok(())
     }
 
     pub fn register_prototype(&mut self, record: UiPrototype) -> Result<(), String> {
@@ -1774,12 +1822,32 @@ impl DesignStore {
                 }
                 Ok(element.version.to_string())
             }
-            BindingTarget::Interface { interface_id, version } => {
-                let key = Self::interface_key(candidate_id, interface_id, version);
-                let record = self
-                    .interfaces
-                    .get(&key)
-                    .ok_or_else(|| format!("绑定 {binding_id} 的接口不存在: {key}"))?;
+            BindingTarget::Interface { candidate_id: target_candidate, interface_id, version } => {
+                if target_candidate != candidate_id {
+                    let owners = self.interface_owners(organization, space_id, interface_id, version);
+                    let owner_desc = if owners.is_empty() {
+                        format!("未找到归属候选 {target_candidate}")
+                    } else {
+                        format!("归属于候选 {}", owners.join("、"))
+                    };
+                    return Err(format!(
+                        "绑定 {binding_id} 的接口 {interface_id}@{version} 引用所标候选 {target_candidate} 与绑定所属候选 {candidate_id} 不一致（{owner_desc}，不得跨候选绑定接口）"
+                    ));
+                }
+                let key = Self::interface_key(target_candidate, interface_id, version);
+                let Some(record) = self.interfaces.get(&key) else {
+                    let owners = self.interface_owners(organization, space_id, interface_id, version)
+                        .into_iter()
+                        .filter(|owner| owner != candidate_id)
+                        .collect::<Vec<_>>();
+                    if !owners.is_empty() {
+                        return Err(format!(
+                            "绑定 {binding_id} 的接口 {interface_id}@{version} 归属于候选 {}，不属于候选 {candidate_id}（不得跨候选绑定接口）",
+                            owners.join("、")
+                        ));
+                    }
+                    return Err(format!("绑定 {binding_id} 的接口不存在: {key}"));
+                };
                 if record.organization != organization || record.space_id != space_id {
                     return Err(format!("绑定 {binding_id} 的接口 {key} 不在候选 {candidate_id} 所在空间内"));
                 }
@@ -1864,6 +1932,7 @@ impl DesignStore {
         let bound_version = self.resolve_binding_version(
             requirements, organization, &space_id, candidate_id, &target, binding_id,
         )?;
+        let before = self.bound_interface_refs(candidate_id);
         let binding = DesignBinding {
             binding_id: binding_id.to_string(),
             organization: organization.to_string(),
@@ -1876,7 +1945,36 @@ impl DesignStore {
             withdrawn: None,
         };
         self.bindings.insert(binding_id.to_string(), binding.clone());
+        let after = self.bound_interface_refs(candidate_id);
+        if before != after {
+            self.invalidate_reviews_for_interface_set_change(
+                candidate_id,
+                format!("候选 {candidate_id} 生效接口集合变化（绑定 {binding_id} 新增 {target_key}）"),
+                by,
+                at_ms,
+            );
+        }
         Ok(binding)
+    }
+
+    /// 生效接口集合变化：该候选全部 `Valid` 评审显式失效并追加原因（历史留存）。
+    fn invalidate_reviews_for_interface_set_change(
+        &mut self,
+        candidate_id: &str,
+        reason: String,
+        by: &str,
+        at_ms: u64,
+    ) {
+        for review in self.reviews.values_mut() {
+            if review.candidate_id == candidate_id && review.status == ReviewStatus::Valid {
+                review.status = ReviewStatus::Invalidated;
+                review.invalidations.push(DesignInvalidation {
+                    reason: reason.clone(),
+                    by: by.to_string(),
+                    at_ms,
+                });
+            }
+        }
     }
 
     pub fn withdraw_binding(
@@ -1890,12 +1988,17 @@ impl DesignStore {
     ) -> Result<DesignBinding, String> {
         check_text("撤回理由", reason, MAX_DESIGN_BASIS_BYTES)?;
         check_text("撤回人", by, MAX_DESIGN_FIELD_BYTES)?;
-        let (binding_org, binding_candidate, already_withdrawn) = {
+        let (binding_org, binding_candidate, already_withdrawn, target_key) = {
             let binding = self
                 .bindings
                 .get(binding_id)
                 .ok_or_else(|| format!("绑定不存在: {binding_id}"))?;
-            (binding.organization.clone(), binding.candidate_id.clone(), binding.withdrawn.is_some())
+            (
+                binding.organization.clone(),
+                binding.candidate_id.clone(),
+                binding.withdrawn.is_some(),
+                binding.target.key(),
+            )
         };
         if binding_org != organization || binding_candidate != candidate_id {
             return Err(format!(
@@ -1908,13 +2011,24 @@ impl DesignStore {
         if self.has_active_freeze(candidate_id) {
             return Err(format!("候选 {candidate_id} 的接口已冻结，冻结后绑定不可增删"));
         }
+        let before = self.bound_interface_refs(candidate_id);
         let binding = self.bindings.get_mut(binding_id).expect("绑定已存在");
         binding.withdrawn = Some(BindingWithdrawal {
             reason: reason.to_string(),
             by: by.to_string(),
             at_ms,
         });
-        Ok(binding.clone())
+        let withdrawn = binding.clone();
+        let after = self.bound_interface_refs(candidate_id);
+        if before != after {
+            self.invalidate_reviews_for_interface_set_change(
+                candidate_id,
+                format!("候选 {candidate_id} 生效接口集合变化（撤回绑定 {binding_id} 移除 {target_key}）"),
+                by,
+                at_ms,
+            );
+        }
+        Ok(withdrawn)
     }
 
     /// 候选当前生效的接口绑定引用的版本集合（升序去重）。
@@ -1924,7 +2038,8 @@ impl DesignStore {
             .values()
             .filter(|b| b.candidate_id == candidate_id && b.withdrawn.is_none())
             .filter_map(|b| match &b.target {
-                BindingTarget::Interface { interface_id, version } => Some(InterfaceRef {
+                BindingTarget::Interface { candidate_id, interface_id, version } => Some(InterfaceRef {
+                    candidate_id: candidate_id.clone(),
                     interface_id: interface_id.clone(),
                     version: version.clone(),
                 }),
@@ -1951,11 +2066,9 @@ impl DesignStore {
                 .get(element_id)
                 .filter(|e| e.organization == binding.organization && e.space_id == binding.space_id)
                 .map(|e| e.version.to_string()),
-            BindingTarget::Interface { interface_id, .. } => self.current_version_in_space(
-                &binding.organization,
-                &binding.space_id,
-                interface_id,
-            ),
+            BindingTarget::Interface { candidate_id, interface_id, .. } => self
+                .current_interface(candidate_id, interface_id)
+                .map(|r| r.version.clone()),
             BindingTarget::Prototype { prototype_id, .. } => self.current_prototype_version(
                 &binding.organization,
                 &binding.space_id,
@@ -1969,26 +2082,104 @@ impl DesignStore {
         }
     }
 
-    /// 绑定版本落后于现行版本的条目：评审通过/冻结按绑定版本判定。
+    /// 原型的关联接口引用须逐条等于所属候选的现行受控版本；非现行即判原型落后。
+    fn prototype_stale_interface_reasons(&self, prototype: &UiPrototype) -> Vec<String> {
+        let mut reasons = Vec::new();
+        for reference in &prototype.interfaces {
+            let current = self
+                .current_interface(&reference.candidate_id, &reference.interface_id)
+                .map(|r| r.version.as_str());
+            if current != Some(reference.version.as_str()) {
+                reasons.push(format!(
+                    "关联接口 {}@{}（候选 {}）已非现行受控版本（现行 {}）",
+                    reference.interface_id,
+                    reference.version,
+                    reference.candidate_id,
+                    current.unwrap_or("无")
+                ));
+            }
+        }
+        reasons
+    }
+
+    /// 绑定版本落后于现行版本的条目：评审通过/冻结按绑定版本判定。已失效的已绑定用例
+    /// （`status != Valid`）与关联接口引用非现行的原型均判落后。
     pub fn stale_bindings(&self, requirements: &RequirementStore, candidate_id: &str) -> Vec<StaleBinding> {
-        let mut stale: Vec<StaleBinding> = self
+        let mut stale: Vec<StaleBinding> = Vec::new();
+        for b in self
             .bindings
             .values()
             .filter(|b| b.candidate_id == candidate_id && b.withdrawn.is_none())
-            .filter_map(|b| {
-                let current = self.current_target_version(requirements, b);
-                if current.as_deref() == Some(b.bound_version.as_str()) {
-                    None
-                } else {
-                    Some(StaleBinding {
-                        binding_id: b.binding_id.clone(),
-                        target: b.target.key(),
-                        bound_version: b.bound_version.clone(),
-                        current_version: current.unwrap_or_else(|| "缺失".to_string()),
-                    })
+        {
+            let current = self.current_target_version(requirements, b);
+            let version_stale = current.as_deref() != Some(b.bound_version.as_str());
+            let entry = |current_version: String, reason: String| StaleBinding {
+                binding_id: b.binding_id.clone(),
+                target: b.target.key(),
+                bound_version: b.bound_version.clone(),
+                current_version,
+                reason,
+            };
+            match &b.target {
+                BindingTarget::Case { case_id } => {
+                    let record = self
+                        .cases
+                        .get(case_id)
+                        .filter(|c| c.organization == b.organization && c.space_id == b.space_id);
+                    match record {
+                        None => stale.push(entry(
+                            current.unwrap_or_else(|| "缺失".to_string()),
+                            format!("用例 {case_id} 不存在"),
+                        )),
+                        Some(record) if record.status != DependencyStatus::Valid => {
+                            let why = record
+                                .invalidations
+                                .last()
+                                .map(|i| {
+                                    format!(
+                                        "接口 {} 版本 {}→{}（候选 {}，新版本登记为受控）",
+                                        i.interface_id, i.from_version, i.to_version, i.candidate_id
+                                    )
+                                })
+                                .unwrap_or_else(|| "未给出原因".to_string());
+                            stale.push(entry(
+                                record.generation.to_string(),
+                                format!("用例 {case_id} 已失效：{why}"),
+                            ));
+                        }
+                        Some(_) if version_stale => stale.push(entry(
+                            current.unwrap_or_else(|| "缺失".to_string()),
+                            String::new(),
+                        )),
+                        Some(_) => {}
+                    }
                 }
-            })
-            .collect();
+                BindingTarget::Prototype { prototype_id, version } => {
+                    if version_stale {
+                        stale.push(entry(
+                            current.unwrap_or_else(|| "缺失".to_string()),
+                            String::new(),
+                        ));
+                    } else if let Some(prototype) = self.prototypes.get(&Self::prototype_key(prototype_id, version)) {
+                        let reasons = self.prototype_stale_interface_reasons(prototype);
+                        if !reasons.is_empty() {
+                            stale.push(entry(
+                                version.clone(),
+                                format!("原型 {prototype_id}@{version} {}", reasons.join("；")),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    if version_stale {
+                        stale.push(entry(
+                            current.unwrap_or_else(|| "缺失".to_string()),
+                            String::new(),
+                        ));
+                    }
+                }
+            }
+        }
         stale.sort_by(|a, b| a.binding_id.cmp(&b.binding_id));
         stale
     }
@@ -2016,43 +2207,51 @@ impl DesignStore {
         reference: &InterfaceRef,
         subject: &str,
     ) -> Result<(), String> {
+        check_id("依赖接口所属候选", &reference.candidate_id)?;
         check_id("依赖接口 ID", &reference.interface_id)?;
         check_version("依赖接口", &reference.version)?;
-        let matches: Vec<&InterfaceRecord> = self
-            .interfaces
-            .values()
-            .filter(|r| {
-                r.organization == organization
-                    && r.space_id == space_id
-                    && r.interface_id == reference.interface_id
-                    && r.version == reference.version
-                    && r.status.controlled()
-            })
-            .collect();
-        match matches.as_slice() {
-            [] => Err(format!(
-                "{subject} 依赖的接口 {}@{} 在组织 {organization} 空间 {space_id} 内不存在或未受控（草稿不参与）",
-                reference.interface_id, reference.version
-            )),
-            [_] => {
-                let current = self.current_version_in_space(organization, space_id, &reference.interface_id);
-                if current.as_deref() == Some(reference.version.as_str()) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "{subject} 依赖的接口 {} 版本 {} 已非现行受控版本（现行 {}），不得登记新依赖",
-                        reference.interface_id,
-                        reference.version,
-                        current.as_deref().unwrap_or("无")
-                    ))
-                }
+        let key = Self::interface_key(&reference.candidate_id, &reference.interface_id, &reference.version);
+        let Some(record) = self.interfaces.get(&key) else {
+            let owners = self.interface_owners(organization, space_id, &reference.interface_id, &reference.version);
+            if !owners.is_empty() {
+                return Err(format!(
+                    "{subject} 引用的接口 {}@{} 归属于候选 {}，与引用所标注的候选 {} 不一致（候选限定接口引用须与所属候选一致）",
+                    reference.interface_id,
+                    reference.version,
+                    owners.join("、"),
+                    reference.candidate_id
+                ));
             }
-            many => Err(format!(
-                "{subject} 依赖的接口 {}@{} 引用歧义：候选 {} 均定义了同名同版本接口",
+            return Err(format!(
+                "{subject} 依赖的接口 {}@{}（候选 {}）在组织 {organization} 空间 {space_id} 内不存在或未受控（草稿不参与）",
+                reference.interface_id, reference.version, reference.candidate_id
+            ));
+        };
+        if record.organization != organization || record.space_id != space_id {
+            return Err(format!(
+                "{subject} 依赖的接口 {}@{}（候选 {}）不在组织 {organization} 空间 {space_id} 内",
+                reference.interface_id, reference.version, reference.candidate_id
+            ));
+        }
+        if !record.status.controlled() {
+            return Err(format!(
+                "{subject} 依赖的接口 {}@{}（候选 {}）未受控（草稿不参与）",
+                reference.interface_id, reference.version, reference.candidate_id
+            ));
+        }
+        let current = self.current_interface(&reference.candidate_id, &reference.interface_id);
+        let current_version = current.map(|r| r.version.as_str());
+        if current_version == Some(reference.version.as_str()) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{subject} 依赖的接口 {}（候选 {}）版本 {} 已非现行受控版本（候选 {} 现行 {}），不得登记新依赖",
                 reference.interface_id,
+                reference.candidate_id,
                 reference.version,
-                many.iter().map(|r| r.candidate_id.as_str()).collect::<Vec<_>>().join("、")
-            )),
+                reference.candidate_id,
+                current_version.unwrap_or("无")
+            ))
         }
     }
 
@@ -2148,11 +2347,32 @@ impl DesignStore {
 
     // —— 评审 ——
 
-    /// 外部建模器回执是否有效：None = 有未过期的匹配回执；Some(说明) = 无效原因。
+    /// 候选设计是否已声明外部建模器实证要求：登记期声明（候选或该候选任一接口）为
+    /// sticky 属性，评审/冻结调用方不得取消。
+    pub fn requires_external_receipt(&self, candidate_id: &str) -> bool {
+        self.candidates
+            .get(candidate_id)
+            .is_some_and(|c| c.requires_external_receipt)
+            || self
+                .interfaces
+                .values()
+                .any(|r| r.candidate_id == candidate_id && r.requires_external_receipt)
+    }
+
+    /// 外部建模器回执是否有效：None = 有未过期的匹配独立回执；Some(说明) = 无效原因。
+    ///
+    /// 显式 open item（专项规格）：回执的签署身份（建模器签名/信任根验签）尚未验证——
+    /// 本册只校验本地可验证义务：工具身份须已在 09.2 `ProvenanceStore` 登记（先登记后
+    /// 引用）；回执登记人不得为候选作者或消费该回执的评审人/冻结人；回执未过期且导出
+    /// 物摘要匹配。真实建模器签名接入 09.2 签名策略/验签记录后须替换本闸门并加强此
+    /// 义务，不得把本地回执登记当作"已附有效回执"。
     fn receipt_problem(
         &self,
+        provenance: &ProvenanceStore,
         organization: &str,
         candidate_id: &str,
+        candidate_author: &str,
+        actor: &str,
         export_digest: &str,
         now: u64,
     ) -> Option<String> {
@@ -2181,17 +2401,58 @@ impl DesignStore {
                 "缺少导出物摘要 {export_digest} 的外部建模器回执（{hint}）；第三方未连接时保持未验，不得以本地声明替代回执"
             ));
         }
-        if matching.iter().any(|r| r.valid_until_ms > now) {
-            return None;
+        let mut unregistered: Vec<String> = Vec::new();
+        let mut self_signed: Vec<String> = Vec::new();
+        let mut independent_expiry: Vec<u64> = Vec::new();
+        for record in &matching {
+            let tool_key = record.tool.key();
+            if !provenance.tools.contains_key(&tool_key) {
+                unregistered.push(tool_key);
+                continue;
+            }
+            if record.registered_by == candidate_author || record.registered_by == actor {
+                self_signed.push(record.registered_by.clone());
+                continue;
+            }
+            if record.valid_until_ms > now {
+                return None;
+            }
+            independent_expiry.push(record.valid_until_ms);
         }
-        let latest = matching.iter().map(|r| r.valid_until_ms).max().unwrap_or(0);
-        Some(format!(
-            "导出物摘要 {export_digest} 的外部建模器回执已过期（有效期截止 {latest}，当前 {now}），保持未验"
-        ))
+        if !independent_expiry.is_empty() {
+            let latest = independent_expiry.into_iter().max().unwrap_or(0);
+            return Some(format!(
+                "导出物摘要 {export_digest} 的外部建模器回执已过期（有效期截止 {latest}，当前 {now}），保持未验"
+            ));
+        }
+        if !self_signed.is_empty() {
+            self_signed.sort();
+            self_signed.dedup();
+            return Some(format!(
+                "导出物摘要 {export_digest} 的外部建模器回执由候选作者或本闸门执行人自签（{}），不满足独立性，保持未验",
+                self_signed.join("、")
+            ));
+        }
+        if !unregistered.is_empty() {
+            unregistered.sort();
+            unregistered.dedup();
+            return Some(format!(
+                "导出物摘要 {export_digest} 的外部建模器回执工具身份未在 09.2 工具登记中登记（{}），不满足先登记后引用，保持未验",
+                unregistered.join("、")
+            ));
+        }
+        None
     }
 
-    pub fn register_receipt(&mut self, record: ModelerReceipt) -> Result<(), String> {
+    pub fn register_receipt(&mut self, provenance: &ProvenanceStore, record: ModelerReceipt) -> Result<(), String> {
         record.validate()?;
+        let tool_key = record.tool.key();
+        if !provenance.tools.contains_key(&tool_key) {
+            return Err(format!(
+                "回执 {} 的工具身份 {} 未在 09.2 工具登记中登记（工具身份是数据，须先登记后引用）",
+                record.receipt_id, tool_key
+            ));
+        }
         let candidate = self
             .candidates
             .get(&record.candidate_id)
@@ -2200,6 +2461,12 @@ impl DesignStore {
             return Err(format!(
                 "回执 {} 的候选 {} 不在组织 {} 空间 {} 内",
                 record.receipt_id, record.candidate_id, record.organization, record.space_id
+            ));
+        }
+        if record.registered_by == candidate.author {
+            return Err(format!(
+                "回执 {} 的登记人 {} 不得为候选 {} 作者（回执须独立于设计作者，不得自签）",
+                record.receipt_id, record.registered_by, record.candidate_id
             ));
         }
         if self.receipts.contains_key(&record.receipt_id) {
@@ -2218,13 +2485,13 @@ impl DesignStore {
     #[allow(clippy::too_many_arguments)]
     pub fn submit_review(
         &mut self,
+        provenance: &ProvenanceStore,
         requirements: &RequirementStore,
         organization: &str,
         candidate_id: &str,
         review_id: &str,
         conclusion: ReviewConclusion,
         comment: &str,
-        requires_external_receipt: bool,
         export_digest: Option<String>,
         reviewer: &str,
         at_ms: u64,
@@ -2232,7 +2499,7 @@ impl DesignStore {
         check_id("评审 ID", review_id)?;
         check_text("评审评语", comment, MAX_DESIGN_BASIS_BYTES)?;
         check_text("评审人", reviewer, MAX_DESIGN_FIELD_BYTES)?;
-        let (space_id, candidate_version, candidate_status) = {
+        let (space_id, candidate_version, candidate_status, candidate_author) = {
             let candidate = self
                 .candidates
                 .get(candidate_id)
@@ -2243,7 +2510,12 @@ impl DesignStore {
                     candidate.organization
                 ));
             }
-            (candidate.space_id.clone(), candidate.version, candidate.status)
+            (
+                candidate.space_id.clone(),
+                candidate.version,
+                candidate.status,
+                candidate.author.clone(),
+            )
         };
         if candidate_status == CandidateStatus::Rejected {
             return Err(format!("候选 {candidate_id} 已否决，不再接受评审"));
@@ -2251,24 +2523,20 @@ impl DesignStore {
         if self.reviews.contains_key(review_id) {
             return Err(format!("评审 ID 已存在，拒绝重复登记: {review_id}"));
         }
-        let mut stored_digest = None;
-        if requires_external_receipt {
-            let Some(digest) = export_digest.as_deref() else {
-                return Err(format!(
-                    "{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 评审 {review_id} 声明需外部建模器实证但未给出导出物摘要；不得以本地声明替代回执"
-                ));
-            };
-            if digest.trim().is_empty() {
-                return Err(format!(
-                    "{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 评审 {review_id} 的导出物摘要为空；不得以本地声明替代回执"
-                ));
-            }
-            if let Some(problem) = self.receipt_problem(organization, candidate_id, digest, at_ms) {
-                return Err(format!("{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 评审 {review_id} {problem}"));
-            }
-            stored_digest = Some(digest.to_string());
+        if reviewer == candidate_author {
+            return Err(format!(
+                "评审人 {reviewer} 不得为候选 {candidate_id} 当前版本作者（作者基准取最后一次登记/修订的调用方，自审无效）"
+            ));
         }
-        let interfaces = self.bound_interface_refs(candidate_id);
+        let declared = self.requires_external_receipt(candidate_id);
+        if !declared {
+            if let Some(digest) = export_digest.as_deref() {
+                return Err(format!(
+                    "候选 {candidate_id} 未在候选/接口登记时声明外部建模器实证要求，评审 {review_id} 不得附带导出物摘要 {digest}（不得以调用方声明替代登记期声明）"
+                ));
+            }
+        }
+        let mut stored_digest = None;
         if conclusion == ReviewConclusion::Approved {
             let contradictions = self.contradictions(candidate_id);
             if !contradictions.is_empty() {
@@ -2285,15 +2553,47 @@ impl DesignStore {
             let stale = self.stale_bindings(requirements, candidate_id);
             if !stale.is_empty() {
                 return Err(format!(
-                    "评审 {review_id} 通过被拒——候选 {candidate_id} 的绑定版本落后于现行版本: {}（评审按绑定版本判定，须先改绑到现行版本）",
+                    "评审 {review_id} 通过被拒——候选 {candidate_id} 的绑定版本落后于现行版本: {}（评审按绑定版本判定，须先改绑/重建到现行版本）",
                     stale
                         .iter()
-                        .map(|s| format!("{} 绑定 {}（现行 {}）", s.target, s.bound_version, s.current_version))
+                        .map(|s| {
+                            let why = if s.reason.is_empty() {
+                                String::new()
+                            } else {
+                                format!("：{}", s.reason)
+                            };
+                            format!("{} 绑定 {}（现行 {}）{}", s.target, s.bound_version, s.current_version, why)
+                        })
                         .collect::<Vec<_>>()
                         .join("；")
                 ));
             }
+            if declared {
+                let Some(digest) = export_digest.as_deref() else {
+                    return Err(format!(
+                        "{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 评审 {review_id} 通过被拒——候选 {candidate_id} 已声明需外部建模器实证（登记期声明）但未给出导出物摘要；不得以本地声明替代回执"
+                    ));
+                };
+                if digest.trim().is_empty() {
+                    return Err(format!(
+                        "{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 评审 {review_id} 的导出物摘要为空；不得以本地声明替代回执"
+                    ));
+                }
+                if let Some(problem) = self.receipt_problem(
+                    provenance,
+                    organization,
+                    candidate_id,
+                    &candidate_author,
+                    reviewer,
+                    digest,
+                    at_ms,
+                ) {
+                    return Err(format!("{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 评审 {review_id} {problem}"));
+                }
+                stored_digest = Some(digest.to_string());
+            }
         }
+        let interfaces = self.bound_interface_refs(candidate_id);
         let review = DesignReview {
             review_id: review_id.to_string(),
             organization: organization.to_string(),
@@ -2304,7 +2604,7 @@ impl DesignStore {
             interfaces,
             conclusion,
             comment: comment.to_string(),
-            requires_external_receipt,
+            requires_external_receipt: declared,
             export_digest: stored_digest,
             reviewer: reviewer.to_string(),
             at_ms,
@@ -2336,19 +2636,20 @@ impl DesignStore {
     // —— 冻结 ——
 
     /// 冻结接口：须有对当前设计版本与当前接口集合的有效通过评审、至少一个可测试
-    /// 原型绑定，且无未解决接口矛盾、无落后绑定；声明需外部实证时须有有效回执。
+    /// 且关联接口均为现行受控版本的原型绑定，且无未解决接口矛盾、无落后绑定；
+    /// 设计已在登记期声明需外部实证时须有独立有效回执（调用方不得临时声明或取消）。
     pub fn freeze_interfaces(
         &mut self,
+        provenance: &ProvenanceStore,
         requirements: &RequirementStore,
         organization: &str,
         candidate_id: &str,
-        requires_external_receipt: bool,
         export_digest: Option<String>,
         by: &str,
         at_ms: u64,
     ) -> Result<InterfaceFreeze, String> {
         check_text("冻结人", by, MAX_DESIGN_FIELD_BYTES)?;
-        let (space_id, candidate_version, candidate_status) = {
+        let (space_id, candidate_version, candidate_status, candidate_author) = {
             let candidate = self
                 .candidates
                 .get(candidate_id)
@@ -2359,10 +2660,20 @@ impl DesignStore {
                     candidate.organization
                 ));
             }
-            (candidate.space_id.clone(), candidate.version, candidate.status)
+            (
+                candidate.space_id.clone(),
+                candidate.version,
+                candidate.status,
+                candidate.author.clone(),
+            )
         };
         if candidate_status == CandidateStatus::Rejected {
             return Err(format!("候选 {candidate_id} 已否决，不得冻结接口"));
+        }
+        if by == candidate_author {
+            return Err(format!(
+                "冻结人 {by} 不得为候选 {candidate_id} 当前版本作者（作者基准取最后一次登记/修订的调用方，自冻无效）"
+            ));
         }
         if let Some(active) = self
             .freezes
@@ -2378,22 +2689,13 @@ impl DesignStore {
         if bound.is_empty() {
             return Err(format!("候选 {candidate_id} 没有绑定任何接口，无可冻结的接口"));
         }
-        let mut stored_digest = None;
-        if requires_external_receipt {
-            let Some(digest) = export_digest.as_deref() else {
+        let declared = self.requires_external_receipt(candidate_id);
+        if !declared {
+            if let Some(digest) = export_digest.as_deref() {
                 return Err(format!(
-                    "{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 候选 {candidate_id} 的冻结声明需外部建模器实证但未给出导出物摘要；不得以本地声明替代回执"
-                ));
-            };
-            if digest.trim().is_empty() {
-                return Err(format!(
-                    "{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 候选 {candidate_id} 的冻结导出物摘要为空；不得以本地声明替代回执"
+                    "候选 {candidate_id} 未在候选/接口登记时声明外部建模器实证要求，冻结不得附带导出物摘要 {digest}（不得以调用方声明替代登记期声明）"
                 ));
             }
-            if let Some(problem) = self.receipt_problem(organization, candidate_id, digest, at_ms) {
-                return Err(format!("{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 候选 {candidate_id} 的冻结{problem}"));
-            }
-            stored_digest = Some(digest.to_string());
         }
         let contradictions = self.contradictions(candidate_id);
         if !contradictions.is_empty() {
@@ -2453,10 +2755,17 @@ impl DesignStore {
         let stale = self.stale_bindings(requirements, candidate_id);
         if !stale.is_empty() {
             return Err(format!(
-                "候选 {candidate_id} 冻结被拒——绑定版本落后于现行版本: {}（冻结按绑定版本判定，须先改绑到现行版本）",
+                "候选 {candidate_id} 冻结被拒——绑定版本落后于现行版本: {}（冻结按绑定版本判定，须先改绑/重建到现行版本）",
                 stale
                     .iter()
-                    .map(|s| format!("{} 绑定 {}（现行 {}）", s.target, s.bound_version, s.current_version))
+                    .map(|s| {
+                        let why = if s.reason.is_empty() {
+                            String::new()
+                        } else {
+                            format!("：{}", s.reason)
+                        };
+                        format!("{} 绑定 {}（现行 {}）{}", s.target, s.bound_version, s.current_version, why)
+                    })
                     .collect::<Vec<_>>()
                     .join("；")
             ));
@@ -2479,14 +2788,41 @@ impl DesignStore {
             .filter(|p| {
                 self.prototypes
                     .get(&Self::prototype_key(&p.prototype_id, &p.version))
-                    .is_some_and(|record| record.testable)
+                    .is_some_and(|record| {
+                        record.testable && self.prototype_stale_interface_reasons(record).is_empty()
+                    })
             })
             .cloned()
             .collect();
         if testable.is_empty() {
             return Err(format!(
-                "候选 {candidate_id} 冻结被拒——缺少可测试原型绑定（原型记录 testable 须为真且已绑定到候选）；6.06 要求冻结接口并产生可测试原型"
+                "候选 {candidate_id} 冻结被拒——缺少可测试原型绑定（原型记录 testable 须为真且已绑定到候选，且关联接口须为所属候选现行受控版本）；6.06 要求冻结接口并产生可测试原型"
             ));
+        }
+        let mut stored_digest = None;
+        if declared {
+            let Some(digest) = export_digest.as_deref() else {
+                return Err(format!(
+                    "{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 候选 {candidate_id} 的冻结已声明需外部建模器实证（登记期声明）但未给出导出物摘要；不得以本地声明替代回执"
+                ));
+            };
+            if digest.trim().is_empty() {
+                return Err(format!(
+                    "{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 候选 {candidate_id} 的冻结导出物摘要为空；不得以本地声明替代回执"
+                ));
+            }
+            if let Some(problem) = self.receipt_problem(
+                provenance,
+                organization,
+                candidate_id,
+                &candidate_author,
+                by,
+                digest,
+                at_ms,
+            ) {
+                return Err(format!("{AUDIT_LABEL_DESIGN_MISSING_REPORT}: 候选 {candidate_id} 的冻结{problem}"));
+            }
+            stored_digest = Some(digest.to_string());
         }
         let freeze = InterfaceFreeze {
             organization: organization.to_string(),
@@ -2497,7 +2833,7 @@ impl DesignStore {
             interfaces: bound,
             prototypes: testable,
             review_id: review.review_id,
-            requires_external_receipt,
+            requires_external_receipt: declared,
             export_digest: stored_digest,
             frozen_by: by.to_string(),
             at_ms,
@@ -2536,15 +2872,6 @@ impl DesignStore {
             .and_then(|id| self.candidates.get(id))
             .filter(|c| c.organization == organization)
             .map(|c| c.space_id.clone());
-        let owned_interfaces: Vec<&str> = match candidate_id {
-            None => Vec::new(),
-            Some(id) => self
-                .interfaces
-                .values()
-                .filter(|r| r.candidate_id == id)
-                .map(|r| r.interface_id.as_str())
-                .collect(),
-        };
         let mut out = Vec::new();
         for review in self.reviews.values() {
             if review.organization == organization
@@ -2589,12 +2916,9 @@ impl DesignStore {
                 }
                 let related = match candidate_id {
                     None => true,
-                    Some(_) => {
+                    Some(id) => {
                         candidate_space.as_deref() == Some(record.space_id.as_str())
-                            && record
-                                .invalidations
-                                .iter()
-                                .any(|inv| owned_interfaces.contains(&inv.interface_id.as_str()))
+                            && record.invalidations.iter().any(|inv| inv.candidate_id == id)
                     }
                 };
                 if !related {
@@ -2779,7 +3103,7 @@ impl DesignStore {
                 });
             }
             for binding in interface_bindings {
-                if let BindingTarget::Interface { interface_id, version } = &binding.target {
+                if let BindingTarget::Interface { candidate_id: target_candidate, interface_id, version } = &binding.target {
                     hops.push(TraceHop {
                         stage: "interface".into(),
                         id: interface_id.clone(),
@@ -2788,16 +3112,18 @@ impl DesignStore {
                         organization: organization.into(),
                         space_id: space.clone(),
                     });
-                    let current = self.current_version_in_space(organization, &space, interface_id);
-                    if current.as_deref() != Some(version.as_str()) {
+                    let current = self
+                        .current_interface(target_candidate, interface_id)
+                        .map(|r| r.version.as_str());
+                    if current != Some(version.as_str()) {
                         gaps.push(TraceGap {
                             stage: "interface".into(),
                             subject: interface_id.clone(),
                             organization: organization.into(),
                             space_id: space.clone(),
                             detail: format!(
-                                "接口 {interface_id} 绑定版本 {version} 落后于现行受控版本 {}（绑定版本已失效）",
-                                current.as_deref().unwrap_or("无")
+                                "接口 {interface_id}（候选 {target_candidate}）绑定版本 {version} 落后于现行受控版本 {}（绑定版本已失效）",
+                                current.unwrap_or("无")
                             ),
                         });
                     }
@@ -2860,22 +3186,21 @@ impl DesignStore {
                                 });
                             }
                             for reference in &prototype.interfaces {
-                                let cur = self.current_version_in_space(
-                                    organization,
-                                    &space,
-                                    &reference.interface_id,
-                                );
-                                if cur.as_deref() != Some(reference.version.as_str()) {
+                                let cur = self
+                                    .current_interface(&reference.candidate_id, &reference.interface_id)
+                                    .map(|r| r.version.as_str());
+                                if cur != Some(reference.version.as_str()) {
                                     gaps.push(TraceGap {
                                         stage: "prototype".into(),
                                         subject: prototype_id.clone(),
                                         organization: organization.into(),
                                         space_id: space.clone(),
                                         detail: format!(
-                                            "原型 {prototype_id}@{version} 关联的接口 {} 版本 {} 已失效（现行受控版本 {}）",
+                                            "原型 {prototype_id}@{version} 关联的接口 {}（候选 {}）版本 {} 已失效（现行受控版本 {}）",
                                             reference.interface_id,
+                                            reference.candidate_id,
                                             reference.version,
-                                            cur.as_deref().unwrap_or("无")
+                                            cur.unwrap_or("无")
                                         ),
                                     });
                                 }
@@ -3007,15 +3332,33 @@ impl DesignStore {
                 (element.space_id.clone(), owners)
             }
             "interface" => {
+                let (want_candidate, interface_id) = match object_id.split_once('@') {
+                    Some((candidate, iface)) => (Some(candidate), iface),
+                    None => (None, object_id),
+                };
                 let records: Vec<&InterfaceRecord> = self
                     .interfaces
                     .values()
                     .filter(|r| {
-                        r.organization == organization && r.interface_id == object_id && r.status.controlled()
+                        r.organization == organization
+                            && r.interface_id == interface_id
+                            && r.status.controlled()
+                            && want_candidate.map_or(true, |c| r.candidate_id == c)
                     })
                     .collect();
                 if records.is_empty() {
                     return Err(format!("接口不存在或尚未受控（无法定位所属候选）: {object_id}"));
+                }
+                if want_candidate.is_none() {
+                    let mut candidates: Vec<&str> = records.iter().map(|r| r.candidate_id.as_str()).collect();
+                    candidates.sort();
+                    candidates.dedup();
+                    if candidates.len() > 1 {
+                        return Err(format!(
+                            "接口 {interface_id} 被多个候选定义（{}），反向追溯须以 候选@interface 指明所属候选",
+                            candidates.join("、")
+                        ));
+                    }
                 }
                 let current = records
                     .iter()
@@ -3026,14 +3369,19 @@ impl DesignStore {
                     .expect("records 非空");
                 hops.push(TraceHop {
                     stage: "interface".into(),
-                    id: object_id.to_string(),
+                    id: interface_id.to_string(),
                     version: current.version.clone(),
                     via: String::new(),
                     organization: organization.into(),
                     space_id: current.space_id.clone(),
                 });
-                let mut owners = self.binding_candidates(organization, |t| {
-                    matches!(t, BindingTarget::Interface { interface_id, .. } if interface_id == object_id)
+                let mut owners = self.binding_candidates(organization, |t| match t {
+                    BindingTarget::Interface { candidate_id, interface_id: bound_iface, .. } => {
+                        bound_iface == interface_id
+                            && want_candidate.map_or(true, |c| candidate_id == c)
+                            && (want_candidate.is_some() || candidate_id == &current.candidate_id)
+                    }
+                    _ => false,
                 });
                 if !owners.contains(&current.candidate_id) {
                     owners.push(current.candidate_id.clone());
@@ -3206,6 +3554,7 @@ mod tests {
             tradeoffs: vec![tradeoff()],
             status: CandidateStatus::Draft,
             author: "alice".into(),
+            requires_external_receipt: false,
             version: 1,
             at_ms: 2_000,
             history: Vec::new(),
@@ -3256,10 +3605,21 @@ mod tests {
             registered_by: "alice".into(),
             at_ms: 2_200,
             revisions: Vec::new(),
+            requires_external_receipt: false,
         }
     }
 
-    fn prototype(id: &str, version: &str, testable: bool, interfaces: &[(&str, &str)]) -> UiPrototype {
+    fn receipt_tool() -> ToolIdentity {
+        ToolIdentity { vendor: "vendor-m".into(), tool_id: "sysml-modeler".into(), version: "1.0".into() }
+    }
+
+    fn provenance() -> ProvenanceStore {
+        let mut provenance = ProvenanceStore::default();
+        provenance.register_tool(receipt_tool()).unwrap();
+        provenance
+    }
+
+    fn prototype(id: &str, version: &str, testable: bool, interfaces: &[(&str, &str, &str)]) -> UiPrototype {
         UiPrototype {
             prototype_id: id.into(),
             version: version.into(),
@@ -3268,14 +3628,18 @@ mod tests {
             testable,
             interfaces: interfaces
                 .iter()
-                .map(|(id, version)| InterfaceRef { interface_id: id.to_string(), version: version.to_string() })
+                .map(|(candidate_id, id, version)| InterfaceRef {
+                    candidate_id: candidate_id.to_string(),
+                    interface_id: id.to_string(),
+                    version: version.to_string(),
+                })
                 .collect(),
             registered_by: "alice".into(),
             at_ms: 2_500,
         }
     }
 
-    fn dependent(kind: DependentKind, id: &str, interfaces: &[(&str, &str)]) -> DependentRecord {
+    fn dependent(kind: DependentKind, id: &str, interfaces: &[(&str, &str, &str)]) -> DependentRecord {
         DependentRecord {
             dependency_id: id.into(),
             kind,
@@ -3284,7 +3648,11 @@ mod tests {
             generation: 1,
             interfaces: interfaces
                 .iter()
-                .map(|(id, version)| InterfaceRef { interface_id: id.to_string(), version: version.to_string() })
+                .map(|(candidate_id, id, version)| InterfaceRef {
+                    candidate_id: candidate_id.to_string(),
+                    interface_id: id.to_string(),
+                    version: version.to_string(),
+                })
                 .collect(),
             status: DependencyStatus::Valid,
             invalidations: Vec::new(),
@@ -3300,20 +3668,34 @@ mod tests {
             organization: ORG.into(),
             space_id: SPACE.into(),
             candidate_id: candidate_id.into(),
-            tool: ToolIdentity { vendor: "vendor-m".into(), tool_id: "sysml-modeler".into(), version: "1.0".into() },
+            tool: receipt_tool(),
             export_digest: digest.into(),
             at_ms: at,
             valid_until_ms: until,
-            registered_by: "alice".into(),
+            registered_by: "dave".into(),
         }
     }
 
-    fn iface(id: &str, version: &str) -> BindingTarget {
-        BindingTarget::Interface { interface_id: id.into(), version: version.into() }
+    fn iface(candidate_id: &str, id: &str, version: &str) -> BindingTarget {
+        BindingTarget::Interface { candidate_id: candidate_id.into(), interface_id: id.into(), version: version.into() }
     }
 
     fn proto(id: &str, version: &str) -> BindingTarget {
         BindingTarget::Prototype { prototype_id: id.into(), version: version.into() }
+    }
+
+    /// 已声明需外部建模器实证的设计（候选登记期声明为 sticky）。
+    fn declared_design(reqs: &RequirementStore, candidate_id: &str) -> DesignStore {
+        let mut store = DesignStore::default();
+        let mut declared = candidate(candidate_id, &["set-a-0001"]);
+        declared.requires_external_receipt = true;
+        store.register_candidate(reqs, declared).unwrap();
+        store.register_element(element("el-app", ViewKind::Application)).unwrap();
+        store.register_element(element("el-tech", ViewKind::Technology)).unwrap();
+        store.register_interface(interface(candidate_id, "ifc-a", "v1", "el-app", "d-a1")).unwrap();
+        store.control_interface(ORG, candidate_id, "ifc-a", "v1", "carol", 2_300).unwrap();
+        store.bind(reqs, ORG, candidate_id, "bnd-ifc-a", iface(candidate_id, "ifc-a", "v1"), "alice", 2_400).unwrap();
+        store
     }
 
     /// 候选 + 两个视图元素 + 受控接口 ifc-a@v1（已绑定）。
@@ -3324,7 +3706,7 @@ mod tests {
         store.register_element(element("el-tech", ViewKind::Technology)).unwrap();
         store.register_interface(interface(candidate_id, "ifc-a", "v1", "el-app", "d-a1")).unwrap();
         store.control_interface(ORG, candidate_id, "ifc-a", "v1", "carol", 2_300).unwrap();
-        store.bind(reqs, ORG, candidate_id, "bnd-ifc-a", iface("ifc-a", "v1"), "alice", 2_400).unwrap();
+        store.bind(reqs, ORG, candidate_id, "bnd-ifc-a", iface(candidate_id, "ifc-a", "v1"), "alice", 2_400).unwrap();
         store
     }
 
@@ -3486,7 +3868,7 @@ mod tests {
         // 规则 A/B：同名接口多版本同时被绑定 + 契约摘要不一致
         store.register_interface(interface("cand-a", "ifc-a", "v2", "el-app", "d-a2")).unwrap();
         store.control_interface(ORG, "cand-a", "ifc-a", "v2", "carol", 5_000).unwrap();
-        store.bind(&reqs, ORG, "cand-a", "bnd-ifc-a2", iface("ifc-a", "v2"), "alice", 5_100).unwrap();
+        store.bind(&reqs, ORG, "cand-a", "bnd-ifc-a2", iface("cand-a", "ifc-a", "v2"), "alice", 5_100).unwrap();
         let found = store.contradictions("cand-a");
         assert_eq!(
             found.iter().map(|c| c.rule).collect::<Vec<_>>(),
@@ -3503,7 +3885,7 @@ mod tests {
         // 规则 C：同一方向同一端点声明冲突（端点元素引用可定位）
         store.register_interface(interface("cand-a", "ifc-b", "v1", "el-app", "d-b1")).unwrap();
         store.control_interface(ORG, "cand-a", "ifc-b", "v1", "carol", 5_200).unwrap();
-        store.bind(&reqs, ORG, "cand-a", "bnd-ifc-b", iface("ifc-b", "v1"), "alice", 5_300).unwrap();
+        store.bind(&reqs, ORG, "cand-a", "bnd-ifc-b", iface("cand-a", "ifc-b", "v1"), "alice", 5_300).unwrap();
         let found = store.contradictions("cand-a");
         let conflict = found
             .iter()
@@ -3514,20 +3896,20 @@ mod tests {
         // 不同端点不算；同端点同契约不算
         store.register_interface(interface("cand-a", "ifc-c", "v1", "el-tech", "d-c1")).unwrap();
         store.control_interface(ORG, "cand-a", "ifc-c", "v1", "carol", 5_400).unwrap();
-        store.bind(&reqs, ORG, "cand-a", "bnd-ifc-c", iface("ifc-c", "v1"), "alice", 5_500).unwrap();
+        store.bind(&reqs, ORG, "cand-a", "bnd-ifc-c", iface("cand-a", "ifc-c", "v1"), "alice", 5_500).unwrap();
         let found = store.contradictions("cand-a");
         assert_eq!(found.iter().filter(|c| c.rule == ContradictionRule::EndpointConflict).count(), 2);
         assert!(!found.iter().any(|c| c.left.interface_id == "ifc-c" || c.right.interface_id == "ifc-c"));
 
         // 矛盾未解决：评审通过与冻结被拒（错误点名矛盾）
         let err = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", false, None, "carol", 5_600)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", None, "carol", 5_600)
             .unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_DESIGN_CONFLICT) && err.contains("ifc-a"), "{err}");
-        assert!(store.freeze_interfaces(&reqs, ORG, "cand-a", false, None, "carol", 5_700).is_err());
+        assert!(store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 5_700).is_err());
         // 结论为驳回的评审可记录（矛盾进评语）
         let rejected = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-r", ReviewConclusion::Rejected, "接口矛盾未解决", false, None, "carol", 5_800)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-r", ReviewConclusion::Rejected, "接口矛盾未解决", None, "carol", 5_800)
             .unwrap();
         assert_eq!(rejected.conclusion, ReviewConclusion::Rejected);
 
@@ -3537,20 +3919,20 @@ mod tests {
         assert!(store.contradictions("cand-a").is_empty(), "{:?}", store.contradictions("cand-a"));
         assert!(store.bindings["bnd-ifc-a"].withdrawn.is_some(), "撤回留痕不删除");
         assert!(store.withdraw_binding(ORG, "cand-a", "bnd-ifc-a", "重复撤回", "alice", 6_100).is_err());
-        assert!(store.bind(&reqs, ORG, "cand-a", "bnd-dup", iface("ifc-a", "v2"), "alice", 6_200).is_err(), "同一目标不得重复绑定");
+        assert!(store.bind(&reqs, ORG, "cand-a", "bnd-dup", iface("cand-a", "ifc-a", "v2"), "alice", 6_200).is_err(), "同一目标不得重复绑定");
         // 草稿版本不得绑定
         store.register_interface(interface("cand-a", "ifc-d", "v1", "el-tech", "d-d1")).unwrap();
-        assert!(store.bind(&reqs, ORG, "cand-a", "bnd-d", iface("ifc-d", "v1"), "alice", 6_300).is_err());
+        assert!(store.bind(&reqs, ORG, "cand-a", "bnd-d", iface("cand-a", "ifc-d", "v1"), "alice", 6_300).is_err());
 
         // 解决后评审通过可落
         let approved = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", false, None, "carol", 6_400)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", None, "carol", 6_400)
             .unwrap();
         assert_eq!(
             approved.interfaces,
             vec![
-                InterfaceRef { interface_id: "ifc-a".into(), version: "v2".into() },
-                InterfaceRef { interface_id: "ifc-c".into(), version: "v1".into() },
+                InterfaceRef { candidate_id: "cand-a".into(), interface_id: "ifc-a".into(), version: "v2".into() },
+                InterfaceRef { candidate_id: "cand-a".into(), interface_id: "ifc-c".into(), version: "v1".into() },
             ],
             "评审绑定当前生效的接口版本集合（升序）"
         );
@@ -3563,22 +3945,22 @@ mod tests {
     fn interface_version_change_invalidates_builds_cases_and_reviews_and_rebuilt_recovers() {
         let reqs = requirements();
         let mut store = ready_design(&reqs, "cand-a");
-        store.register_dependent(dependent(DependentKind::Build, "build-1", &[("ifc-a", "v1")])).unwrap();
-        store.register_dependent(dependent(DependentKind::Case, "case-1", &[("ifc-a", "v1")])).unwrap();
-        assert!(store.register_dependent(dependent(DependentKind::Build, "build-1", &[("ifc-a", "v1")])).is_err(), "依赖 ID 幂等");
-        assert!(store.register_dependent(dependent(DependentKind::Build, "build-x", &[("ifc-a", "v9")])).is_err(), "未知版本拒绝");
+        store.register_dependent(dependent(DependentKind::Build, "build-1", &[("cand-a", "ifc-a", "v1")])).unwrap();
+        store.register_dependent(dependent(DependentKind::Case, "case-1", &[("cand-a", "ifc-a", "v1")])).unwrap();
+        assert!(store.register_dependent(dependent(DependentKind::Build, "build-1", &[("cand-a", "ifc-a", "v1")])).is_err(), "依赖 ID 幂等");
+        assert!(store.register_dependent(dependent(DependentKind::Build, "build-x", &[("cand-a", "ifc-a", "v9")])).is_err(), "未知版本拒绝");
         store.register_interface(interface("cand-a", "ifc-e", "v1", "el-tech", "d-e1")).unwrap();
-        assert!(store.register_dependent(dependent(DependentKind::Build, "build-y", &[("ifc-e", "v1")])).is_err(), "草稿版本不得作依赖");
+        assert!(store.register_dependent(dependent(DependentKind::Build, "build-y", &[("cand-a", "ifc-e", "v1")])).is_err(), "草稿版本不得作依赖");
 
         let review = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", false, None, "carol", 6_000)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", None, "carol", 6_000)
             .unwrap();
-        let v1 = InterfaceRef { interface_id: "ifc-a".into(), version: "v1".into() };
+        let v1 = InterfaceRef { candidate_id: "cand-a".into(), interface_id: "ifc-a".into(), version: "v1".into() };
         assert_eq!((review.candidate_version, review.interfaces.clone()), (1, vec![v1.clone()]));
         assert_eq!(review.design_digest, design_digest("cand-a", 1, &[v1.clone()]));
-        store.register_prototype(prototype("proto-1", "1", true, &[("ifc-a", "v1")])).unwrap();
+        store.register_prototype(prototype("proto-1", "1", true, &[("cand-a", "ifc-a", "v1")])).unwrap();
         store.bind(&reqs, ORG, "cand-a", "bnd-proto", proto("proto-1", "1"), "alice", 6_050).unwrap();
-        let frozen = store.freeze_interfaces(&reqs, ORG, "cand-a", false, None, "carol", 6_100).unwrap();
+        let frozen = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 6_100).unwrap();
         assert_eq!(frozen.status, FreezeStatus::Active);
         assert!(!store.recovered("cand-a"), "正常通过不是恢复");
 
@@ -3608,7 +3990,7 @@ mod tests {
         assert!(store.admit_dependent(DependentKind::Build, "build-1").is_err());
         assert!(store.admit_dependent(DependentKind::Case, "case-1").is_err());
         assert!(store.admit_review("rev-1").is_err());
-        let err = store.freeze_interfaces(&reqs, ORG, "cand-a", false, None, "carol", 6_300).unwrap_err();
+        let err = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 6_300).unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && err.contains("rev-1"), "{err}");
         // 失效查询逐项列出
         let listed = store.invalidated_objects(ORG, Some("cand-a"));
@@ -3623,13 +4005,13 @@ mod tests {
         // 恢复路径：重新绑定现行版本 + 重建 + 重新评审
         assert!(
             store
-                .submit_review(&reqs, ORG, "cand-a", "rev-2", ReviewConclusion::Approved, "复评", false, None, "carol", 6_400)
+                .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-2", ReviewConclusion::Approved, "复评", None, "carol", 6_400)
                 .is_err(),
             "绑定版本落后时不得通过评审"
         );
         store.withdraw_binding(ORG, "cand-a", "bnd-ifc-a", "接口升版", "alice", 6_500).unwrap();
-        store.bind(&reqs, ORG, "cand-a", "bnd-ifc-a2", iface("ifc-a", "v2"), "alice", 6_600).unwrap();
-        let v2 = InterfaceRef { interface_id: "ifc-a".into(), version: "v2".into() };
+        store.bind(&reqs, ORG, "cand-a", "bnd-ifc-a2", iface("cand-a", "ifc-a", "v2"), "alice", 6_600).unwrap();
+        let v2 = InterfaceRef { candidate_id: "cand-a".into(), interface_id: "ifc-a".into(), version: "v2".into() };
         let rebuilt = store.rebuild_dependent(ORG, DependentKind::Build, "build-1", &[v2.clone()], "alice", 6_700).unwrap();
         assert_eq!((rebuilt.generation, rebuilt.status.clone()), (2, DependencyStatus::Valid));
         assert_eq!(rebuilt.history.len(), 1);
@@ -3639,15 +4021,15 @@ mod tests {
         store.rebuild_dependent(ORG, DependentKind::Case, "case-1", &[v2.clone()], "alice", 6_800).unwrap();
         assert!(store.rebuild_dependent(ORG, DependentKind::Case, "case-1", &[v2.clone()], "alice", 6_900).is_err(), "未失效不得重建");
         assert!(store.rebuild_dependent(ORG, DependentKind::Build, "build-1", &[v1.clone()], "alice", 6_950).is_err(), "不得重建到已非现行的版本");
-        store.register_prototype(prototype("proto-1", "2", true, &[("ifc-a", "v2")])).unwrap();
+        store.register_prototype(prototype("proto-1", "2", true, &[("cand-a", "ifc-a", "v2")])).unwrap();
         store.withdraw_binding(ORG, "cand-a", "bnd-proto", "改绑新版原型", "alice", 7_000).unwrap();
         store.bind(&reqs, ORG, "cand-a", "bnd-proto-2", proto("proto-1", "2"), "alice", 7_100).unwrap();
         let rereview = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-2", ReviewConclusion::Approved, "复评通过", false, None, "carol", 7_200)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-2", ReviewConclusion::Approved, "复评通过", None, "carol", 7_200)
             .unwrap();
         assert_eq!((rereview.status.clone(), rereview.interfaces.clone()), (ReviewStatus::Valid, vec![v2]));
         assert_eq!(store.reviews["rev-1"].status, ReviewStatus::Invalidated, "旧评审不复活");
-        let refrozen = store.freeze_interfaces(&reqs, ORG, "cand-a", false, None, "carol", 7_300).unwrap();
+        let refrozen = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 7_300).unwrap();
         assert_eq!((refrozen.status.clone(), refrozen.review_id.as_str()), (FreezeStatus::Active, "rev-2"));
         assert!(store.recovered("cand-a"), "失效后经重建/重新评审恢复");
         assert_eq!(store.freeze_history.len(), 2, "两次冻结均留存");
@@ -3661,18 +4043,18 @@ mod tests {
         let reqs = requirements();
         let mut store = ready_design(&reqs, "cand-a");
         // 无评审报告：冻结被拒（missing-report）
-        let err = store.freeze_interfaces(&reqs, ORG, "cand-a", false, None, "carol", 7_000).unwrap_err();
+        let err = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 7_000).unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT), "{err}");
         store
-            .submit_review(&reqs, ORG, "cand-a", "rev-r", ReviewConclusion::Rejected, "取舍不充分", false, None, "carol", 7_100)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-r", ReviewConclusion::Rejected, "取舍不充分", None, "carol", 7_100)
             .unwrap();
-        assert!(store.freeze_interfaces(&reqs, ORG, "cand-a", false, None, "carol", 7_200).unwrap_err().starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT));
+        assert!(store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 7_200).unwrap_err().starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT));
         assert!(
-            store.submit_review(&reqs, ORG, "cand-a", "rev-e", ReviewConclusion::Rejected, "", false, None, "carol", 7_250).is_err(),
+            store.submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-e", ReviewConclusion::Rejected, "", None, "carol", 7_250).is_err(),
             "驳回结论须带评语"
         );
         let review = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", false, None, "carol", 7_300)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", None, "carol", 7_300)
             .unwrap();
         assert_eq!(store.candidates["cand-a"].status, CandidateStatus::InReview, "评审登记后候选进入评审中");
         assert_eq!(review.reviewer, "carol");
@@ -3688,23 +4070,23 @@ mod tests {
             .is_err());
 
         // 评审通过但无可测试原型：冻结被拒
-        store.register_prototype(prototype("proto-1", "1", false, &[("ifc-a", "v1")])).unwrap();
+        store.register_prototype(prototype("proto-1", "1", false, &[("cand-a", "ifc-a", "v1")])).unwrap();
         store.bind(&reqs, ORG, "cand-a", "bnd-proto", proto("proto-1", "1"), "alice", 7_400).unwrap();
-        let err = store.freeze_interfaces(&reqs, ORG, "cand-a", false, None, "carol", 7_500).unwrap_err();
+        let err = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 7_500).unwrap_err();
         assert!(err.contains("可测试原型"), "{err}");
 
         // 登记可测试原型新版本（旧版本留存）；绑定版本落后时冻结按绑定版本判定
-        store.register_prototype(prototype("proto-1", "2", true, &[("ifc-a", "v1")])).unwrap();
-        assert!(store.register_prototype(prototype("proto-1", "2", true, &[("ifc-a", "v1")])).is_err(), "原型版本幂等");
-        let err = store.freeze_interfaces(&reqs, ORG, "cand-a", false, None, "carol", 7_600).unwrap_err();
+        store.register_prototype(prototype("proto-1", "2", true, &[("cand-a", "ifc-a", "v1")])).unwrap();
+        assert!(store.register_prototype(prototype("proto-1", "2", true, &[("cand-a", "ifc-a", "v1")])).is_err(), "原型版本幂等");
+        let err = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 7_600).unwrap_err();
         assert!(err.contains("proto-1"), "{err}");
         store.withdraw_binding(ORG, "cand-a", "bnd-proto", "改绑可测试原型", "alice", 7_700).unwrap();
         store.bind(&reqs, ORG, "cand-a", "bnd-proto-2", proto("proto-1", "2"), "alice", 7_800).unwrap();
-        let frozen = store.freeze_interfaces(&reqs, ORG, "cand-a", false, None, "carol", 7_900).unwrap();
+        let frozen = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 7_900).unwrap();
         assert_eq!((frozen.status.clone(), frozen.review_id.as_str(), frozen.candidate_version), (FreezeStatus::Active, "rev-1", 1));
         assert_eq!(frozen.prototypes, vec![PrototypeRef { prototype_id: "proto-1".into(), version: "2".into() }]);
         assert!(!store.recovered("cand-a"), "正常通过不是恢复");
-        assert!(store.freeze_interfaces(&reqs, ORG, "cand-a", false, None, "carol", 7_950).is_err(), "拒绝重复冻结");
+        assert!(store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 7_950).is_err(), "拒绝重复冻结");
 
         // 冻结后：接口版本不可原地修改；候选只读；绑定不可增删
         store.register_interface(interface("cand-a", "ifc-c", "v1", "el-tech", "d-c1")).unwrap();
@@ -3722,7 +4104,7 @@ mod tests {
         // 候选版本变化即失效：评审只对所绑定的设计版本有效
         let mut other = ready_design(&reqs, "cand-b");
         other
-            .submit_review(&reqs, ORG, "cand-b", "rev-b1", ReviewConclusion::Approved, "通过", false, None, "carol", 9_000)
+            .submit_review(&provenance(), &reqs, ORG, "cand-b", "rev-b1", ReviewConclusion::Approved, "通过", None, "carol", 9_000)
             .unwrap();
         let revised = other.revise_candidate(&reqs, ORG, "cand-b", CandidateContent {
             requirement_items: vec!["set-a-0001".into()],
@@ -3736,75 +4118,113 @@ mod tests {
         assert!(other.admit_review("rev-b1").is_err());
         // 绑定集合变化也使旧评审不再对当前设计版本有效（记录本身保持原状）
         other
-            .submit_review(&reqs, ORG, "cand-b", "rev-b2", ReviewConclusion::Approved, "复评", false, None, "carol", 9_200)
+            .submit_review(&provenance(), &reqs, ORG, "cand-b", "rev-b2", ReviewConclusion::Approved, "复评", None, "carol", 9_200)
             .unwrap();
         other.register_interface(interface("cand-b", "ifc-z", "v1", "el-app", "d-z1")).unwrap();
         other.control_interface(ORG, "cand-b", "ifc-z", "v1", "carol", 9_300).unwrap();
-        other.bind(&reqs, ORG, "cand-b", "bnd-z", iface("ifc-z", "v1"), "alice", 9_400).unwrap();
-        assert!(other.freeze_interfaces(&reqs, ORG, "cand-b", false, None, "carol", 9_500).is_err(), "评审所绑接口集合已变");
-        assert_eq!(other.reviews["rev-b2"].status, ReviewStatus::Valid);
+        other.bind(&reqs, ORG, "cand-b", "bnd-z", iface("cand-b", "ifc-z", "v1"), "alice", 9_400).unwrap();
+        assert_eq!(other.reviews["rev-b2"].status, ReviewStatus::Invalidated, "绑定集合变化使原有效评审显式失效");
+        let reason = &other.reviews["rev-b2"].invalidations[0].reason;
+        assert!(reason.contains("ifc-z") && reason.contains("bnd-z") && reason.contains("集合"), "{reason}");
+        assert!(other.admit_review("rev-b2").is_err());
+        assert!(other.freeze_interfaces(&provenance(), &reqs, ORG, "cand-b", None, "carol", 9_500).is_err(), "评审所绑接口集合已变");
     }
 
-    /// 外部建模器无有效回执不能通过：声明需要实证的评审通过与冻结在回执缺失/摘要
-    /// 不匹配/过期时一律拒绝（missing-report，点名缺哪一份）；无本地声明可替代回执；
-    /// 他候选的回执不得交叉放行。
+    /// 外部建模器实证要求为登记期 sticky 声明：未声明不得附加导出物摘要，声明后
+    /// 评审通过与冻结均须有独立有效回执；工具身份须先在 09.2 工具登记中登记；
+    /// 回执缺失/摘要不匹配/过期/他候选均拒（missing-report，点名缺哪一份）。
     #[test]
     fn modeler_receipt_missing_mismatched_or_expired_blocks_declared_steps() {
         let reqs = requirements();
-        let mut store = ready_design(&reqs, "cand-a");
-        store.register_candidate(&reqs, candidate("cand-b", &["set-a-0001"])).unwrap();
+        // —— 未声明：无回执义务；调用方不得临时以导出物摘要替代登记期声明 ——
+        let mut plain = ready_design(&reqs, "cand-p");
+        let err = plain
+            .submit_review(&provenance(), &reqs, ORG, "cand-p", "rev-p", ReviewConclusion::Approved, "通过", Some("exp-p".into()), "carol", 9_000)
+            .unwrap_err();
+        assert!(err.contains("未在候选/接口登记时声明"), "{err}");
+        let plain_review = plain
+            .submit_review(&provenance(), &reqs, ORG, "cand-p", "rev-p", ReviewConclusion::Approved, "通过", None, "carol", 9_050)
+            .unwrap();
+        assert!(!plain_review.requires_external_receipt);
+        plain.register_prototype(prototype("proto-p", "1", true, &[("cand-p", "ifc-a", "v1")])).unwrap();
+        plain.bind(&reqs, ORG, "cand-p", "bnd-proto-p", proto("proto-p", "1"), "alice", 9_100).unwrap();
+        let err = plain.freeze_interfaces(&provenance(), &reqs, ORG, "cand-p", Some("exp-p".into()), "carol", 9_150).unwrap_err();
+        assert!(err.contains("冻结不得附带"), "{err}");
+        let plain_freeze = plain.freeze_interfaces(&provenance(), &reqs, ORG, "cand-p", None, "carol", 9_200).unwrap();
+        assert!(!plain_freeze.requires_external_receipt);
 
+        // —— 候选登记期声明：回执缺失/不匹配/过期/他候选均拒 ——
+        let mut store = declared_design(&reqs, "cand-a");
+        store.register_candidate(&reqs, candidate("cand-b", &["set-a-0001"])).unwrap();
+        // 声明需要回执却不给导出物摘要：拒绝（不得以本地声明替代回执）
+        let err = store
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", None, "carol", 10_050)
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && err.contains("未给出导出物摘要"), "{err}");
         // 缺回执：拒绝并点名缺哪一份（第三方未连接时保持未验）
         let err = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", true, Some("exp-1".into()), "carol", 10_000)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", Some("exp-1".into()), "carol", 10_090)
             .unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && err.contains("exp-1"), "{err}");
-        // 声明需要回执却不给导出物摘要：拒绝（不得以本地声明替代回执）
-        assert!(store.submit_review(&reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", true, None, "carol", 10_050).is_err());
         // 登记即过期的回执拒绝
-        assert!(store.register_receipt(receipt("rcpt-x", "cand-a", "exp-1", 10_100, 10_000)).unwrap_err().starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT));
-        store.register_receipt(receipt("rcpt-1", "cand-a", "exp-1", 10_150, 12_000)).unwrap();
-        assert!(store.register_receipt(receipt("rcpt-1", "cand-a", "exp-1", 10_150, 12_000)).is_err(), "回执 ID 幂等");
+        assert!(store.register_receipt(&provenance(), receipt("rcpt-x", "cand-a", "exp-1", 10_100, 10_000)).unwrap_err().starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT));
+        store.register_receipt(&provenance(), receipt("rcpt-1", "cand-a", "exp-1", 10_150, 12_000)).unwrap();
+        assert!(store.register_receipt(&provenance(), receipt("rcpt-1", "cand-a", "exp-1", 10_150, 12_000)).is_err(), "回执 ID 幂等");
         // 摘要不匹配：有回执但不是本次导出物
         let err = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", true, Some("exp-2".into()), "carol", 10_200)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", Some("exp-2".into()), "carol", 10_200)
             .unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && err.contains("exp-2") && err.contains("exp-1"), "{err}");
-        // 有效回执：评审通过
+        // 有效独立回执：评审通过（sticky 声明记录在评审上）
         let review = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", true, Some("exp-1".into()), "carol", 10_300)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", Some("exp-1".into()), "carol", 10_300)
             .unwrap();
         assert!(review.requires_external_receipt);
         assert_eq!(review.export_digest.as_deref(), Some("exp-1"));
-        // 未声明需要实证的步骤不受回执约束
-        let plain = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-0", ReviewConclusion::Approved, "通过", false, None, "carol", 10_400)
-            .unwrap();
-        assert!(!plain.requires_external_receipt);
         // 过期：截止等于现在即无效（严格大于）
         let err = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-late", ReviewConclusion::Approved, "通过", true, Some("exp-1".into()), "carol", 12_000)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-late", ReviewConclusion::Approved, "通过", Some("exp-1".into()), "carol", 12_000)
             .unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && err.contains("过期"), "{err}");
         // 他候选的回执不得交叉放行
-        store.register_receipt(receipt("rcpt-b", "cand-b", "exp-3", 10_500, 12_000)).unwrap();
+        store.register_receipt(&provenance(), receipt("rcpt-b", "cand-b", "exp-3", 10_500, 12_000)).unwrap();
         let err = store
-            .submit_review(&reqs, ORG, "cand-a", "rev-x", ReviewConclusion::Approved, "通过", true, Some("exp-3".into()), "carol", 10_600)
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-x", ReviewConclusion::Approved, "通过", Some("exp-3".into()), "carol", 10_600)
             .unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && err.contains("exp-3"), "{err}");
         // 回执须属于同一空间
         let mut foreign = receipt("rcpt-f", "cand-a", "exp-4", 10_700, 12_000);
         foreign.space_id = "proj-b".into();
-        assert!(store.register_receipt(foreign).is_err());
+        assert!(store.register_receipt(&provenance(), foreign).is_err());
 
-        // 冻结同样可声明需要实证：缺回执即拒
-        store.register_prototype(prototype("proto-1", "1", true, &[("ifc-a", "v1")])).unwrap();
+        // 冻结同样按登记期声明：缺回执即拒，有效回执通过
+        store.register_prototype(prototype("proto-1", "1", true, &[("cand-a", "ifc-a", "v1")])).unwrap();
         store.bind(&reqs, ORG, "cand-a", "bnd-proto", proto("proto-1", "1"), "alice", 10_800).unwrap();
-        let err = store.freeze_interfaces(&reqs, ORG, "cand-a", true, Some("exp-9".into()), "carol", 10_900).unwrap_err();
+        let err = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", Some("exp-9".into()), "carol", 10_900).unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && err.contains("exp-9"), "{err}");
-        let frozen = store.freeze_interfaces(&reqs, ORG, "cand-a", true, Some("exp-1".into()), "carol", 11_000).unwrap();
+        let frozen = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", Some("exp-1".into()), "carol", 11_000).unwrap();
         assert!(frozen.requires_external_receipt);
         assert_eq!(frozen.export_digest.as_deref(), Some("exp-1"));
+
+        // —— 接口登记期声明同样为 sticky：任一接口声明即整设计需回执 ——
+        let mut other = ready_design(&reqs, "cand-b");
+        let mut declared_ifc = interface("cand-b", "ifc-b", "v1", "el-tech", "d-b1");
+        declared_ifc.requires_external_receipt = true;
+        other.register_interface(declared_ifc).unwrap();
+        other.control_interface(ORG, "cand-b", "ifc-b", "v1", "carol", 5_000).unwrap();
+        other.bind(&reqs, ORG, "cand-b", "bnd-ifc-b", iface("cand-b", "ifc-b", "v1"), "alice", 5_050).unwrap();
+        let err = other
+            .submit_review(&provenance(), &reqs, ORG, "cand-b", "rev-b", ReviewConclusion::Approved, "通过", None, "carol", 5_100)
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && err.contains("未给出导出物摘要"), "{err}");
+        other.register_receipt(&provenance(), receipt("rcpt-i", "cand-b", "exp-i", 5_120, 20_000)).unwrap();
+        other.register_prototype(prototype("proto-b", "1", true, &[("cand-b", "ifc-b", "v1")])).unwrap();
+        other.bind(&reqs, ORG, "cand-b", "bnd-proto-b", proto("proto-b", "1"), "alice", 5_130).unwrap();
+        other
+            .submit_review(&provenance(), &reqs, ORG, "cand-b", "rev-b", ReviewConclusion::Approved, "通过", Some("exp-i".into()), "carol", 5_150)
+            .unwrap();
+        let frozen = other.freeze_interfaces(&provenance(), &reqs, ORG, "cand-b", Some("exp-i".into()), "carol", 5_200).unwrap();
+        assert!(frozen.requires_external_receipt);
     }
 
     /// 2.05 反向可查：需求 ID → 候选 → 视图元素 → 接口 → 原型 → 用例正向可查，用例
@@ -3814,9 +4234,9 @@ mod tests {
         let reqs = requirements();
         let mut store = ready_design(&reqs, "cand-a");
         store.bind(&reqs, ORG, "cand-a", "bnd-el", BindingTarget::Element { element_id: "el-app".into() }, "alice", 13_000).unwrap();
-        store.register_prototype(prototype("proto-1", "1", true, &[("ifc-a", "v1")])).unwrap();
+        store.register_prototype(prototype("proto-1", "1", true, &[("cand-a", "ifc-a", "v1")])).unwrap();
         store.bind(&reqs, ORG, "cand-a", "bnd-proto", proto("proto-1", "1"), "alice", 13_100).unwrap();
-        store.register_dependent(dependent(DependentKind::Case, "case-1", &[("ifc-a", "v1")])).unwrap();
+        store.register_dependent(dependent(DependentKind::Case, "case-1", &[("cand-a", "ifc-a", "v1")])).unwrap();
         store.bind(&reqs, ORG, "cand-a", "bnd-case", BindingTarget::Case { case_id: "case-1".into() }, "alice", 13_200).unwrap();
 
         let forward = store.trace_from_requirement(&reqs, ORG, "set-a-0001");
@@ -3880,5 +4300,237 @@ mod tests {
         assert_eq!(gaps, vec![("element", "el-app"), ("interface", "ifc-a"), ("prototype", "proto-1"), ("case", "case-1")]);
         assert!(report.gaps.iter().all(|g| g.detail.contains("落后") || g.detail.contains("失效")), "{:?}", report.gaps);
         assert!(store.trace_to_requirement(ORG, "bogus", "x").is_err());
+    }
+
+    /// I-1：评审人不得等于候选当前版本作者；冻结人不得等于作者（作者基准取最后一次
+    /// 登记/修订的调用方）。
+    #[test]
+    fn author_cannot_review_or_freeze_own_candidate() {
+        let reqs = requirements();
+        let mut store = ready_design(&reqs, "cand-a");
+        store.register_prototype(prototype("proto-1", "1", true, &[("cand-a", "ifc-a", "v1")])).unwrap();
+        store.bind(&reqs, ORG, "cand-a", "bnd-proto", proto("proto-1", "1"), "alice", 3_000).unwrap();
+        let err = store
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-self", ReviewConclusion::Approved, "自审", None, "alice", 3_100)
+            .unwrap_err();
+        assert!(err.contains("作者") || err.contains("自审"), "{err}");
+        store
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", None, "carol", 3_200)
+            .unwrap();
+        let err = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "alice", 3_300).unwrap_err();
+        assert!(err.contains("作者") || err.contains("自审"), "{err}");
+        // 修订后作者基准随最后一次修订调用方变化（bob 修订则 bob 不得再自评）
+        let mut other = ready_design(&reqs, "cand-b");
+        other
+            .revise_candidate(
+                &reqs,
+                ORG,
+                "cand-b",
+                CandidateContent {
+                    requirement_items: vec!["set-a-0001".into()],
+                    summary: "方案 cand-b 修订".into(),
+                    tradeoffs: vec![],
+                },
+                "bob",
+                3_400,
+            )
+            .unwrap();
+        let err = other
+            .submit_review(&provenance(), &reqs, ORG, "cand-b", "rev-b", ReviewConclusion::Approved, "作者自审", None, "bob", 3_500)
+            .unwrap_err();
+        assert!(err.contains("作者") || err.contains("自审"), "{err}");
+    }
+
+    /// I-2：回执工具身份须已在 09.2 工具登记中登记；回执登记人不得是候选作者，
+    /// 也不得是消费回执的评审人/冻结人（自签不放行）；独立登记人可正常通过。
+    #[test]
+    fn modeler_receipt_must_be_independent_of_author_and_gate_actor() {
+        let reqs = requirements();
+        let mut store = declared_design(&reqs, "cand-a");
+        // 候选作者自签回执：登记即拒
+        let mut by_author = receipt("rcpt-author", "cand-a", "exp-1", 10_000, 20_000);
+        by_author.registered_by = "alice".into();
+        let err = store.register_receipt(&provenance(), by_author).unwrap_err();
+        assert!(err.contains("作者") || err.contains("独立") || err.contains("自签"), "{err}");
+        // 未在 09.2 工具登记中登记的工具身份：登记即拒（工具身份是数据，须先登记后引用）
+        let mut unregistered = receipt("rcpt-unreg", "cand-a", "exp-1", 10_000, 20_000);
+        unregistered.tool = ToolIdentity { vendor: "vendor-x".into(), tool_id: "sysml-modeler".into(), version: "9.9".into() };
+        let err = store.register_receipt(&ProvenanceStore::default(), unregistered).unwrap_err();
+        assert!(err.contains("工具身份") && err.contains("先登记后引用"), "{err}");
+        // 评审人自签回执：可登记，但评审闸门拒绝（不得自签）
+        let mut by_reviewer = receipt("rcpt-reviewer", "cand-a", "exp-2", 10_000, 20_000);
+        by_reviewer.registered_by = "carol".into();
+        store.register_receipt(&provenance(), by_reviewer).unwrap();
+        let err = store
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", Some("exp-2".into()), "carol", 10_100)
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && (err.contains("自签") || err.contains("独立性")), "{err}");
+        // 独立登记人 dave 的回执：评审通过
+        store.register_receipt(&provenance(), receipt("rcpt-ok", "cand-a", "exp-3", 10_000, 20_000)).unwrap();
+        let review = store
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", Some("exp-3".into()), "carol", 10_200)
+            .unwrap();
+        assert!(review.requires_external_receipt);
+        // 冻结人自签回执：冻结闸门拒绝
+        let mut by_freezer = receipt("rcpt-freezer", "cand-a", "exp-4", 10_000, 20_000);
+        by_freezer.registered_by = "carol".into();
+        store.register_receipt(&provenance(), by_freezer).unwrap();
+        store.register_prototype(prototype("proto-1", "1", true, &[("cand-a", "ifc-a", "v1")])).unwrap();
+        store.bind(&reqs, ORG, "cand-a", "bnd-proto", proto("proto-1", "1"), "alice", 10_250).unwrap();
+        let err = store
+            .freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", Some("exp-4".into()), "carol", 10_300)
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_DESIGN_MISSING_REPORT) && (err.contains("自签") || err.contains("独立性")), "{err}");
+        // 独立冻结人 erin 消费 dave 登记的回执：冻结通过
+        let frozen = store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", Some("exp-3".into()), "erin", 10_400).unwrap();
+        assert!(frozen.requires_external_receipt);
+    }
+
+    /// I-3：失效的已绑定用例与指向非现行接口版本的原型均判为落后绑定，阻断评审通过与
+    /// 冻结（冻结选可测试原型时同口径）。
+    #[test]
+    fn invalidated_bound_case_and_stale_prototype_block_approval_and_freeze() {
+        let reqs = requirements();
+        let mut store = ready_design(&reqs, "cand-a");
+        store.register_dependent(dependent(DependentKind::Case, "case-1", &[("cand-a", "ifc-a", "v1")])).unwrap();
+        store
+            .bind(&reqs, ORG, "cand-a", "bnd-case", BindingTarget::Case { case_id: "case-1".into() }, "alice", 6_000)
+            .unwrap();
+        store.register_prototype(prototype("proto-1", "1", true, &[("cand-a", "ifc-a", "v1")])).unwrap();
+        store.bind(&reqs, ORG, "cand-a", "bnd-proto", proto("proto-1", "1"), "alice", 6_050).unwrap();
+        store
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", None, "carol", 6_100)
+            .unwrap();
+        store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 6_150).unwrap();
+
+        store.register_interface(interface("cand-a", "ifc-a", "v2", "el-app", "d-a2")).unwrap();
+        store.control_interface(ORG, "cand-a", "ifc-a", "v2", "carol", 6_200).unwrap();
+        // 恢复时只撤回并改绑接口到 v2，不动已失效用例、不换原型
+        store.withdraw_binding(ORG, "cand-a", "bnd-ifc-a", "接口升版", "alice", 6_300).unwrap();
+        store.bind(&reqs, ORG, "cand-a", "bnd-ifc-a2", iface("cand-a", "ifc-a", "v2"), "alice", 6_400).unwrap();
+        let stale = store.stale_bindings(&reqs, "cand-a");
+        assert!(stale.iter().any(|s| s.binding_id == "bnd-case"), "失效用例须判落后: {stale:?}");
+        assert!(stale.iter().any(|s| s.binding_id == "bnd-proto"), "原型指向旧接口须判落后: {stale:?}");
+        let err = store
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-2", ReviewConclusion::Approved, "复评", None, "carol", 6_500)
+            .unwrap_err();
+        assert!(err.contains("case-1") && (err.contains("失效") || err.contains("落后")), "{err}");
+        assert!(err.contains("proto-1"), "{err}");
+
+        // 冻结选可测试原型同口径：评审仍有效，但绑定的原型关联旧接口版本 → 冻结被拒
+        let mut other = ready_design(&reqs, "cand-b");
+        other.register_interface(interface("cand-b", "ifc-z", "v1", "el-tech", "d-z1")).unwrap();
+        other.control_interface(ORG, "cand-b", "ifc-z", "v1", "carol", 7_000).unwrap();
+        other.register_prototype(prototype("proto-z", "1", true, &[("cand-b", "ifc-z", "v1")])).unwrap();
+        other.bind(&reqs, ORG, "cand-b", "bnd-proto-z", proto("proto-z", "1"), "alice", 7_100).unwrap();
+        other
+            .submit_review(&provenance(), &reqs, ORG, "cand-b", "rev-b", ReviewConclusion::Approved, "通过", None, "carol", 7_200)
+            .unwrap();
+        other.register_interface(interface("cand-b", "ifc-z", "2", "el-tech", "d-z2")).unwrap();
+        other.control_interface(ORG, "cand-b", "ifc-z", "2", "carol", 7_300).unwrap();
+        assert_eq!(other.reviews["rev-b"].status, ReviewStatus::Valid, "评审未绑定 ifc-z，保持有效");
+        let err = other.freeze_interfaces(&provenance(), &reqs, ORG, "cand-b", None, "carol", 7_400).unwrap_err();
+        assert!(err.contains("proto-z") && err.contains("ifc-z"), "冻结须拒绝关联旧接口的原型: {err}");
+    }
+
+    /// I-4（旧口径复现）：同名接口按候选限定；跨候选控制版本不得阻断/回滚另一候选，
+    /// 两候选同名同版本不产生引用歧义死锁。
+    #[test]
+    fn interface_namespace_is_candidate_qualified_across_candidates() {
+        let reqs = requirements();
+        // (1) 跨候选阻断：cand-b 受控同名接口 v2 不得使 cand-a 的绑定落后或冻结被拒
+        let mut store = ready_design(&reqs, "cand-a");
+        store.register_prototype(prototype("proto-1", "1", true, &[("cand-a", "ifc-a", "v1")])).unwrap();
+        store.bind(&reqs, ORG, "cand-a", "bnd-proto", proto("proto-1", "1"), "alice", 3_000).unwrap();
+        store
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-a1", ReviewConclusion::Approved, "通过", None, "carol", 3_100)
+            .unwrap();
+        store.register_candidate(&reqs, candidate("cand-b", &["set-a-0001"])).unwrap();
+        store.register_interface(interface("cand-b", "ifc-a", "v2", "el-app", "d-b2")).unwrap();
+        store.control_interface(ORG, "cand-b", "ifc-a", "v2", "carol", 3_200).unwrap();
+        assert_eq!(store.reviews["rev-a1"].status, ReviewStatus::Valid, "跨候选不得使 cand-a 评审失效");
+        assert!(store.stale_bindings(&reqs, "cand-a").is_empty(), "{:?}", store.stale_bindings(&reqs, "cand-a"));
+        // 跨候选绑定/依赖引用显式拒绝并点名所属候选
+        let err = store.bind(&reqs, ORG, "cand-a", "bnd-cross", iface("cand-b", "ifc-a", "v2"), "alice", 3_250).unwrap_err();
+        assert!(err.contains("归属于候选 cand-b") && err.contains("不得跨候选绑定接口"), "{err}");
+        let err = store
+            .register_dependent(dependent(DependentKind::Build, "build-wrong-owner", &[("cand-b", "ifc-a", "v1")]))
+            .unwrap_err();
+        assert!(err.contains("归属于候选 cand-a") && err.contains("不一致"), "{err}");
+        store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 3_300).unwrap();
+
+        // (2) 回滚不失效：cand-a 依赖已重建到 ifc-a@v2，cand-b 首次受控 ifc-a@v1 不得回滚
+        let mut rb = ready_design(&reqs, "cand-a");
+        rb.register_dependent(dependent(DependentKind::Build, "build-1", &[("cand-a", "ifc-a", "v1")])).unwrap();
+        rb.register_interface(interface("cand-a", "ifc-a", "v2", "el-app", "d-a2")).unwrap();
+        rb.control_interface(ORG, "cand-a", "ifc-a", "v2", "carol", 4_000).unwrap();
+        let v2 = InterfaceRef { candidate_id: "cand-a".into(), interface_id: "ifc-a".into(), version: "v2".into() };
+        rb.rebuild_dependent(ORG, DependentKind::Build, "build-1", &[v2.clone()], "alice", 4_100).unwrap();
+        rb.register_candidate(&reqs, candidate("cand-b", &["set-a-0001"])).unwrap();
+        rb.register_interface(interface("cand-b", "ifc-a", "v1", "el-app", "d-b1")).unwrap();
+        let outcome = rb.control_interface(ORG, "cand-b", "ifc-a", "v1", "carol", 4_200).unwrap();
+        assert!(outcome.invalidated_dependents.is_empty(), "{outcome:?}");
+        let late = rb.register_dependent(dependent(DependentKind::Build, "build-2", &[("cand-a", "ifc-a", "v2")]));
+        assert!(late.is_ok(), "cand-a 的现行版本不得被 cand-b 回滚: {late:?}");
+        assert_eq!(rb.admit_dependent(DependentKind::Build, "build-1").unwrap().generation, 2);
+
+        // (3) 歧义死锁：两候选各受控同名同版本后，依赖登记仍可用（按候选限定）
+        let mut amb = DesignStore::default();
+        amb.register_candidate(&reqs, candidate("cand-a", &["set-a-0001"])).unwrap();
+        amb.register_candidate(&reqs, candidate("cand-b", &["set-a-0001"])).unwrap();
+        amb.register_element(element("el-app", ViewKind::Application)).unwrap();
+        for cand in ["cand-a", "cand-b"] {
+            amb.register_interface(interface(cand, "ifc-a", "v1", "el-app", "d-1")).unwrap();
+            amb.control_interface(ORG, cand, "ifc-a", "v1", "carol", 5_000).unwrap();
+        }
+        let registered = amb.register_dependent(dependent(DependentKind::Build, "build-a", &[("cand-a", "ifc-a", "v1")]));
+        assert!(registered.is_ok(), "同名同版本多候选不得歧义死锁: {registered:?}");
+        amb.bind(&reqs, ORG, "cand-a", "bnd-a", iface("cand-a", "ifc-a", "v1"), "alice", 5_100).unwrap();
+        amb.bind(&reqs, ORG, "cand-b", "bnd-b", iface("cand-b", "ifc-a", "v1"), "alice", 5_110).unwrap();
+        let err = amb.trace_to_requirement(ORG, "interface", "ifc-a").unwrap_err();
+        assert!(err.contains("cand-a") && err.contains("cand-b") && err.contains("候选@interface"), "{err}");
+        let report = amb.trace_to_requirement(ORG, "interface", "cand-a@ifc-a").unwrap();
+        assert_eq!(report.hops[0].id, "ifc-a");
+        assert!(report.hops.iter().any(|h| h.stage == "candidate" && h.id == "cand-a"), "{:?}", report.hops);
+        assert!(!report.hops.iter().any(|h| h.stage == "candidate" && h.id == "cand-b"), "{:?}", report.hops);
+    }
+
+    /// I-5：绑定/撤回改变候选生效接口集合时，该候选 Valid 评审显式失效并注明变化；
+    /// 非接口绑定不触发失效。
+    #[test]
+    fn interface_set_change_invalidates_valid_reviews_explicitly() {
+        let reqs = requirements();
+        let mut store = ready_design(&reqs, "cand-a");
+        store
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-1", ReviewConclusion::Approved, "通过", None, "carol", 3_000)
+            .unwrap();
+        assert_eq!(store.reviews["rev-1"].status, ReviewStatus::Valid);
+        assert!(store.admit_review("rev-1").is_ok());
+        store.register_interface(interface("cand-a", "ifc-b", "v1", "el-tech", "d-b1")).unwrap();
+        store.control_interface(ORG, "cand-a", "ifc-b", "v1", "carol", 3_100).unwrap();
+        store.bind(&reqs, ORG, "cand-a", "bnd-ifc-b", iface("cand-a", "ifc-b", "v1"), "alice", 3_200).unwrap();
+        let rev = &store.reviews["rev-1"];
+        assert_eq!(rev.status, ReviewStatus::Invalidated);
+        let reason = &rev.invalidations[0].reason;
+        assert!(
+            reason.contains("ifc-b")
+                && reason.contains("bnd-ifc-b")
+                && (reason.contains("新增") || reason.contains("集合")),
+            "{reason}"
+        );
+        assert!(store.admit_review("rev-1").is_err());
+        // 非接口绑定不改变接口集合：新评审保持有效
+        store
+            .submit_review(&provenance(), &reqs, ORG, "cand-a", "rev-2", ReviewConclusion::Approved, "通过", None, "carol", 3_300)
+            .unwrap();
+        store.bind(&reqs, ORG, "cand-a", "bnd-el", BindingTarget::Element { element_id: "el-app".into() }, "alice", 3_400).unwrap();
+        assert_eq!(store.reviews["rev-2"].status, ReviewStatus::Valid);
+        // 撤回接口绑定同样失效并注明移除
+        store.withdraw_binding(ORG, "cand-a", "bnd-ifc-b", "不再使用", "alice", 3_500).unwrap();
+        let rev2 = &store.reviews["rev-2"];
+        assert_eq!(rev2.status, ReviewStatus::Invalidated);
+        let reason = &rev2.invalidations[0].reason;
+        assert!(reason.contains("ifc-b") && reason.contains("bnd-ifc-b") && reason.contains("移除"), "{reason}");
+        assert!(store.admit_review("rev-2").is_err());
     }
 }
