@@ -1046,6 +1046,17 @@ fn regression_finding(metric: &PerfMetric, baseline: &PerfBaseline) -> Option<Re
     })
 }
 
+/// 接口引用列表的展示串（`候选/接口@版本`，顿号分隔；空列表显式标注）。
+fn interface_list(refs: &[InterfaceRef]) -> String {
+    if refs.is_empty() {
+        return "无".to_string();
+    }
+    refs.iter()
+        .map(|reference| format!("{}/{}@{}", reference.candidate_id, reference.interface_id, reference.version))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
 /// 用例的 08.1 依赖是否仍然有效：失效用例的结果不得计入覆盖，也不得支撑闸门与修复
 /// 校验（失效状态的单一事实源在 design.rs，08.2 不镜像）。
 pub fn case_is_current(designs: &DesignStore, case_id: &str) -> Result<(), String> {
@@ -1067,9 +1078,23 @@ impl BuildStore {
                 build.invalidations.last().map(|i| i.reason.as_str()).unwrap_or("失效原因未记录")
             ));
         }
-        designs
+        let dependent = designs
             .admit_dependent(DependentKind::Build, &build.build_id)
             .map_err(|msg| format!("{AUDIT_LABEL_DESIGN_INVALIDATED}: 构建 {}：{msg}", build.build_id))?;
+        // I-1：08.1 依赖记录的接口声明必须与构建自身声明一致——08.2 登记依赖与构建接口同源，
+        // 被改写/冒充的依赖记录不得支撑构建现行性（不采信依赖记录单方声明）。
+        let declared = &dependent.interfaces;
+        let same = declared.len() == build.interfaces.len()
+            && declared.iter().all(|reference| build.interfaces.contains(reference))
+            && build.interfaces.iter().all(|reference| declared.contains(reference));
+        if !same {
+            return Err(format!(
+                "{AUDIT_LABEL_DESIGN_INVALIDATED}: 构建 {} 的 08.1 依赖声明接口（{}）与构建自身接口（{}）不一致——依赖记录不得冒充构建的依赖，须重新构建",
+                build.build_id,
+                interface_list(declared),
+                interface_list(&build.interfaces)
+            ));
+        }
         let change = self
             .changes
             .get(&build.change_id)
@@ -2139,10 +2164,16 @@ impl BuildStore {
                 return Err(format!("确认 {} 结论为拒绝，不得据此建构建", input.confirmation_id));
             }
         }
+        // 被重建取代的旧构建：08.2 侧已失效，或 08.1 依赖已失效（接口升版；08.1 失效不镜像进
+        // BuildStatus，但旧构建的制品与报告同样不得再被当作现行依据）——两者都按重建归档。
         let rebuilt_from = self
             .builds
             .values()
-            .filter(|b| b.change_id == input.change_id && b.status == BuildStatus::Invalidated)
+            .filter(|b| b.change_id == input.change_id)
+            .filter(|b| {
+                b.status == BuildStatus::Invalidated
+                    || designs.admit_dependent(DependentKind::Build, &b.build_id).is_err()
+            })
             .max_by(|a, b| (a.at_ms, a.build_id.as_str()).cmp(&(b.at_ms, b.build_id.as_str())))
             .map(|b| b.build_id.clone());
         let dependent = DependentRecord {
@@ -4322,6 +4353,63 @@ mod tests {
         let gate = store3.pass_build(&designs3, ORG, "bld-2", "alice", 5_400).unwrap();
         assert_eq!(gate.build.status, BuildStatus::Passed);
         assert!(gate.unbaselined.is_empty());
+    }
+
+    /// I-1 末段：08.1 依赖记录的接口声明必须与 `IsolatedBuild.interfaces` 一致——被改写或
+    /// 冒充的依赖记录不得支撑构建现行性（`build_binding_current` / `build_is_current` 拒绝）。
+    #[test]
+    fn build_binding_rejects_dependency_record_that_does_not_match_build_interfaces() {
+        let mut designs = designs_two_interfaces();
+        let mut store = chain();
+        store.register_project(project("proj-1", "alice", 4_000)).unwrap();
+        store
+            .create_build(
+                &mut designs,
+                build_input_on("ifc-a", "v1", "bld-1", "chg-a", "diff-a", "cfm-a", 1, "alice", 4_000),
+            )
+            .unwrap();
+        store.execute_build(ORG, "bld-1", "alice", 4_001).unwrap();
+        for (idx, kind) in [RunKind::RuleCheck, RunKind::UnitTest, RunKind::IntegrationTest, RunKind::PerformanceTest]
+            .into_iter()
+            .enumerate()
+        {
+            let metrics: &[(&str, u64, &str)] =
+                if kind == RunKind::PerformanceTest { &[("latency_p95", 100, "ms")] } else { &[] };
+            store
+                .record_run(run_input(
+                    &format!("bld-1-run-{idx}"),
+                    "bld-1",
+                    kind,
+                    RunOutcome::Passed,
+                    &format!("bld-1-rep-{idx}"),
+                    &[],
+                    metrics,
+                    "alice",
+                    4_010 + idx as u64,
+                ))
+                .unwrap();
+        }
+        let gate = store.pass_build(&designs, ORG, "bld-1", "alice", 4_100).unwrap();
+        assert_eq!(gate.label, AUDIT_LABEL_BUILD_COVERED);
+        assert!(store.build_is_current(&designs, &store.builds["bld-1"]).is_ok());
+
+        // 依赖记录被改写为另一现行受控接口（ifc-b@v1）：与构建自身声明分叉 → 拒绝
+        designs.builds.get_mut("bld-1").unwrap().interfaces = vec![ifref_named("ifc-b", "v1")];
+        let err = store.build_binding_current(&designs, &store.builds["bld-1"]).unwrap_err();
+        assert!(
+            err.starts_with(AUDIT_LABEL_DESIGN_INVALIDATED) && err.contains("bld-1") && err.contains("不一致"),
+            "{err}"
+        );
+        assert!(store.build_is_current(&designs, &store.builds["bld-1"]).is_err());
+
+        // 依赖记录多声明一条接口：同样拒绝
+        designs.builds.get_mut("bld-1").unwrap().interfaces =
+            vec![ifref_named("ifc-a", "v1"), ifref_named("ifc-b", "v1")];
+        assert!(store.build_is_current(&designs, &store.builds["bld-1"]).is_err());
+
+        // 恢复一致后重新现行
+        designs.builds.get_mut("bld-1").unwrap().interfaces = vec![ifref_named("ifc-a", "v1")];
+        assert!(store.build_is_current(&designs, &store.builds["bld-1"]).is_ok());
     }
 
     /// 2.06/4.04：变更修订使旧构建、旧 run 与旧报告失效（重建后旧报告失效）；旧报告

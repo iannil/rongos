@@ -1783,8 +1783,8 @@ mod tests {
         IsolatedBuildInput, LifecycleStatus, PerfMetric, ProjectRecord, RunInput, WorkRef,
     };
     use crate::design::{
-        CandidateStatus, DesignCandidate, InterfaceDirection, InterfaceRecord, InterfaceRef,
-        InterfaceStatus, Tradeoff, ViewElement, ViewKind,
+        CandidateStatus, DependencyStatus, DependentKind, DesignCandidate, InterfaceDirection,
+        InterfaceRecord, InterfaceRef, InterfaceStatus, Tradeoff, ViewElement, ViewKind,
     };
     use crate::promotion::{
         AssessmentConclusion, AssessmentRecord, ClassificationLevel, ClassificationMark, StageEntry,
@@ -2570,6 +2570,137 @@ mod tests {
         assert!(err.contains("bld-1-rep-1") && err.contains("bld-1") && err.contains("08.1 依赖"), "{err}");
         let err = report_gate(&store3, &designs3, &reqs, ORG, SPACE, D).unwrap_err();
         assert!(err.starts_with(AUDIT_LABEL_RELEASE_MISSING_REPORT) && err.contains(REPORT_GATE_REASON_STALE), "{err}");
+    }
+
+    /// I-1：构建的 08.1 依赖不得原地重建——`rebuild_dependent(Build)` 拒绝，失效构建保持失效
+    /// （`build_is_current` 为假），报告闸门与送产品库晋升在复活尝试之后仍按缺报告/旧报告重投
+    /// 拒绝；恢复只能经 08.2 新建隔离构建（现行受控新接口版本 → 四类新运行 → `pass_build`），
+    /// 届时闸门放行且标签为 `rebuilt`，旧 v1 时期报告不得被当作现行报告重投。
+    #[test]
+    fn build_dependency_rebuild_is_rejected_and_recovery_requires_a_new_build() {
+        let reqs = requirements();
+        let mut designs = designs();
+        let mut store = chain(&["set-a-0001"]);
+        covered_build(&mut store, &mut designs, &reqs, "bld-1", D, 4_000);
+        let (mut promotions, standards, provenance) = promotion_ready(D);
+        let mut releases = ReleaseStore::default();
+
+        // 基线：闸门通过（covered），dev→controlled 逐级晋升通过
+        let gate = report_gate(&store, &designs, &reqs, ORG, SPACE, D).unwrap();
+        assert_eq!(
+            (gate.label.as_str(), gate.build_id.as_str()),
+            (AUDIT_LABEL_RELEASE_COVERED, "bld-1")
+        );
+        let controlled = promote_with_report_gate(
+            &mut promotions,
+            &mut releases,
+            &store,
+            &designs,
+            &reqs,
+            &standards,
+            &provenance,
+            &promo_req("p-1", D, LibraryStage::Controlled),
+        )
+        .unwrap();
+        assert_eq!(controlled.gate_record.build_id, "bld-1");
+        product_evaluation(&mut promotions, D);
+
+        // 接口升版：08.1 依赖失效（08.2 不镜像状态）；闸门按旧报告重投拒绝
+        let outcome = designs.control_interface(ORG, "cand-a", "ifc-a", "v2", "carol", 5_000).unwrap();
+        assert!(outcome.invalidated_dependents.contains(&"bld-1".to_string()), "{outcome:?}");
+        assert!(store.build_is_current(&designs, &store.builds["bld-1"]).is_err());
+        let err = report_gate(&store, &designs, &reqs, ORG, SPACE, D).unwrap_err();
+        assert!(
+            err.starts_with(AUDIT_LABEL_RELEASE_MISSING_REPORT) && err.contains(REPORT_GATE_REASON_STALE),
+            "{err}"
+        );
+
+        // 原地复活被拒：点名构建 ID + 须新建隔离构建；状态、接口声明与代次原样保留
+        let err = designs
+            .rebuild_dependent(ORG, DependentKind::Build, "bld-1", &[ifref("ifc-a", "v2")], "alice", 5_100)
+            .unwrap_err();
+        assert!(err.contains("bld-1") && err.contains("新建隔离构建"), "{err}");
+        let kept = designs.dependent(DependentKind::Build, "bld-1").unwrap();
+        assert_eq!((kept.generation, kept.status.clone()), (1, DependencyStatus::Invalidated));
+        assert_eq!(kept.interfaces, vec![ifref("ifc-a", "v1")], "被拒的复活不得改写依赖声明");
+        assert!(
+            store.build_is_current(&designs, &store.builds["bld-1"]).is_err(),
+            "被拒的复活不得使构建重新现行"
+        );
+
+        // 复活尝试之后：闸门与送产品库晋升仍拒绝（缺报告/旧报告重投），阶段停在受控库
+        let err = report_gate(&store, &designs, &reqs, ORG, SPACE, D).unwrap_err();
+        assert!(
+            err.starts_with(AUDIT_LABEL_RELEASE_MISSING_REPORT) && err.contains(REPORT_GATE_REASON_STALE),
+            "{err}"
+        );
+        let err = promote_with_report_gate(
+            &mut promotions,
+            &mut releases,
+            &store,
+            &designs,
+            &reqs,
+            &standards,
+            &provenance,
+            &promo_req("p-2", D, LibraryStage::Product),
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with(AUDIT_LABEL_RELEASE_MISSING_REPORT) && err.contains(REPORT_GATE_REASON_STALE),
+            "{err}"
+        );
+        assert_eq!(
+            promotions.stage_of(ORG, SPACE, D).map(|entry| entry.stage),
+            Some(LibraryStage::Controlled)
+        );
+        assert!(!releases.gated_promotions.contains_key("p-2"), "闸门拒绝不得落闸门记录");
+
+        // 恢复：用例依赖重建到现行受控 v2（Case 侧照常）；构建侧必须新建隔离构建
+        designs
+            .rebuild_dependent(ORG, DependentKind::Case, "case-1", &[ifref("ifc-a", "v2")], "alice", 5_200)
+            .unwrap();
+        let mut input = build_input("bld-2", D, "chg-a", "diff-a", "cfm-a", 6_000);
+        input.interfaces = vec![ifref("ifc-a", "v2")];
+        let rebuilt = store.create_build(&mut designs, input).unwrap();
+        assert_eq!(rebuilt.rebuilt_from.as_deref(), Some("bld-1"), "08.1 失效后的新建构建按重建归档");
+        store.execute_build(ORG, "bld-2", "alice", 6_001).unwrap();
+        four_passing_runs(&mut store, "bld-2", &[("case-1", true)], 6_002);
+        store.pass_build(&designs, ORG, "bld-2", "alice", 6_100).unwrap();
+        assert!(
+            store.build_is_current(&designs, &store.builds["bld-1"]).is_err(),
+            "旧构建仍失效"
+        );
+
+        // 旧 v1 时期报告不得被当作现行报告重投；闸门按新构建放行且标签 rebuilt
+        let err =
+            check_report_resubmission(&store, &designs, &reqs, ORG, SPACE, D, "bld-1-rep-1").unwrap_err();
+        assert!(
+            err.starts_with(AUDIT_LABEL_RELEASE_MISSING_REPORT)
+                && err.contains(REPORT_GATE_REASON_STALE)
+                && err.contains("bld-1"),
+            "{err}"
+        );
+        let gate = report_gate(&store, &designs, &reqs, ORG, SPACE, D).unwrap();
+        assert_eq!(gate.label, AUDIT_LABEL_RELEASE_REBUILT);
+        assert_eq!(gate.build_id, "bld-2");
+        assert!(gate.coverage.covered && gate.coverage.gaps.is_empty(), "{:?}", gate.coverage.gaps);
+
+        // 送产品库：独立 QA 签署 + rebuilt 闸门 → 通过，闸门记录绑定新构建
+        promotions.approve(&approval_req("ap-1", D, "carol"), &standards, &provenance).unwrap();
+        let product = promote_with_report_gate(
+            &mut promotions,
+            &mut releases,
+            &store,
+            &designs,
+            &reqs,
+            &standards,
+            &provenance,
+            &promo_req("p-3", D, LibraryStage::Product),
+        )
+        .unwrap();
+        assert_eq!(product.record.to_stage, LibraryStage::Product);
+        assert_eq!(product.gate.label, AUDIT_LABEL_RELEASE_REBUILT);
+        assert_eq!(product.gate_record.build_id, "bld-2");
     }
 
     /// I-2：同一条目「一条现行通过用例 + 一条 08.1 失效用例」时，08.2 `coverage_report` 的

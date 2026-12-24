@@ -2099,9 +2099,10 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::PromotionReportGatedCreate { promotion_id, .. } => {
             Some((Action::AssetPromote, format!("promotion:{promotion_id}")))
         }
-        FactoryRequest::ReleaseRegister { release_id, organization, .. } => {
-            Some((Action::AssetPromote, format!("release:{organization}:{release_id}")))
-        }
+        FactoryRequest::ReleaseRegister { release_id, organization, space_id, .. } => Some((
+            Action::AssetPromote,
+            format!("release-record:{organization}:{space_id}:{release_id}"),
+        )),
         FactoryRequest::ReleaseTraceQuery { organization, space_id, release_id, artifact_digest } => Some((
             Action::MetricsRead,
             format!(
@@ -4475,7 +4476,58 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     /// 审计目标 → 对象所属空间。`space:`/`budget:`/`dispatch:` 直接给出空间；
     /// `workflow:`/`gate:`/`ticket:`/`asset:` 反查对象；`template:` 按 "ID@版本" 复合键
     /// 反查模板；其余形状解析不出空间（返回 `None`）。
+    /// 08 追溯审计目标中的需求条目空间：按组织内首个含该条目的需求集反查（无则 None）。
+    fn requirement_item_audit_space(&self, organization: &str, item_id: &str) -> Option<String> {
+        if item_id.is_empty() {
+            return None;
+        }
+        self.requirements
+            .sets
+            .values()
+            .filter(|set| {
+                set.organization == organization && set.items.iter().any(|item| item.item_id == item_id)
+            })
+            .map(|set| set.space_id.clone())
+            .find(|space| !space.is_empty())
+    }
+
     fn audit_target_space(&self, audit: &GovernanceAudit) -> Option<String> {
+        // 08 审计目标 `<kind>` 或 `<kind>:<组织>:<对象 ID>` 的通用反查：组织一致且空间非空
+        // 才给出所属空间（对象未知、组织不符或空间为空一律 None，fail-closed）。
+        fn object_space<'a, T: 'a>(
+            id: &str,
+            lookup: impl FnOnce(&str) -> Option<&'a T>,
+            org_and_space: impl FnOnce(&'a T) -> (&'a str, &'a str),
+        ) -> Option<String> {
+            let (organization, key) = id.split_once(':')?;
+            if organization.is_empty() || key.is_empty() {
+                return None;
+            }
+            let record = lookup(key)?;
+            let (record_org, record_space) = org_and_space(record);
+            if record_org == organization && !record_space.is_empty() {
+                Some(record_space.to_string())
+            } else {
+                None
+            }
+        }
+
+        // 同一目标 ID 可能是两类对象之一（如构建/项目、基线/运行）：并存且空间不一致即 None。
+        fn agree(organization: &str, candidates: &[Option<(&str, &str)>]) -> Option<String> {
+            let mut found: Option<&str> = None;
+            for (record_org, record_space) in candidates.iter().flatten().copied() {
+                if record_org != organization || record_space.is_empty() {
+                    return None;
+                }
+                match found {
+                    None => found = Some(record_space),
+                    Some(space) if space == record_space => {}
+                    Some(_) => return None,
+                }
+            }
+            found.map(str::to_string)
+        }
+
         let (kind, id) = audit.target.split_once(':')?;
         match kind {
             "space" | "budget" | "dispatch" => Some(id.to_string()),
@@ -4656,6 +4708,342 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 .find(|r| r.replay_id == id)
                 .and_then(|r| self.promotions.work_order_pins.get(&r.work_order_id))
                 .map(|p| p.space_id.clone()),
+            // —— 08.1 设计工作台 ——
+            "design-candidate" => object_space(
+                id,
+                |key| self.designs.candidates.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "design-element" => object_space(
+                id,
+                |key| self.designs.elements.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "design-link" => object_space(
+                id,
+                |key| self.designs.links.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "design-views" | "design-query" => {
+                // 08.1 视图清单/组织级查询拒绝审计形如 <kind>:<org>:<空间>：直接给出空间
+                let (_organization, space) = id.split_once(':')?;
+                (!space.is_empty()).then(|| space.to_string())
+            }
+            "design-interface" => {
+                // 08.1 接口审计形如 design-interface:<org>:<候选>:<接口>@<版本>
+                let (organization, rest) = id.split_once(':')?;
+                let (candidate_id, qualified) = rest.split_once(':')?;
+                let (interface_id, version) = qualified.split_once('@')?;
+                let key = DesignStore::interface_key(candidate_id, interface_id, version);
+                let record = self.designs.interfaces.get(&key)?;
+                (record.organization == organization && !record.space_id.is_empty())
+                    .then(|| record.space_id.clone())
+            }
+            "design-prototype" => {
+                // 08.1 原型审计形如 design-prototype:<org>:<原型>@<版本>
+                let (organization, rest) = id.split_once(':')?;
+                let (prototype_id, version) = rest.split_once('@')?;
+                let key = DesignStore::prototype_key(prototype_id, version);
+                let record = self.designs.prototypes.get(&key)?;
+                (record.organization == organization && !record.space_id.is_empty())
+                    .then(|| record.space_id.clone())
+            }
+            "design-binding" => {
+                // 08.1 绑定审计形如 design-binding:<org>:<候选>:<绑定 ID>
+                let (organization, rest) = id.split_once(':')?;
+                let (candidate_id, binding_id) = rest.split_once(':')?;
+                let binding = self.designs.bindings.get(binding_id)?;
+                (binding.organization == organization
+                    && binding.candidate_id == candidate_id
+                    && !binding.space_id.is_empty())
+                .then(|| binding.space_id.clone())
+            }
+            "design-dependency" => {
+                // 08.1 依赖审计形如 design-dependency:<org>:<build|case>:<依赖 ID>
+                let (organization, rest) = id.split_once(':')?;
+                let (kind_label, dependency_id) = rest.split_once(':')?;
+                let kind = match kind_label {
+                    "build" => DependentKind::Build,
+                    "case" => DependentKind::Case,
+                    _ => return None,
+                };
+                let record = self.designs.dependent(kind, dependency_id)?;
+                (record.organization == organization && !record.space_id.is_empty())
+                    .then(|| record.space_id.clone())
+            }
+            "design-review" => {
+                // 08.1 评审审计形如 design-review:<org>:<候选>:<评审 ID>
+                let (organization, rest) = id.split_once(':')?;
+                let (_candidate_id, review_id) = rest.split_once(':')?;
+                let review = self.designs.reviews.get(review_id)?;
+                (review.organization == organization && !review.space_id.is_empty())
+                    .then(|| review.space_id.clone())
+            }
+            "design-freeze" => object_space(
+                id,
+                |key| self.designs.freezes.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "design-receipt" => object_space(
+                id,
+                |key| self.designs.receipts.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "design-invalidations" => {
+                // 08.1 失效清单审计：按候选过滤形如 design-invalidations:<org>:<候选>；
+                // 组织级（design-invalidations:<org>）无单一属空间可反查（fail-closed）
+                let (organization, candidate_id) = id.split_once(':')?;
+                let candidate = self.designs.candidates.get(candidate_id)?;
+                (candidate.organization == organization && !candidate.space_id.is_empty())
+                    .then(|| candidate.space_id.clone())
+            }
+            "design-contradictions" => object_space(
+                id,
+                |key| self.designs.candidates.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "design-trace" => {
+                // 08.1 追溯审计：正向 design-trace:<org>:<需求条目>（需求集所在空间）；
+                // 反向 design-trace:<org>:<阶段>:<对象 ID>（按阶段对象反查，同请求作用域口径）
+                let (organization, rest) = id.split_once(':')?;
+                if let Some((stage, object_id)) = rest.split_once(':') {
+                    return match stage {
+                        "candidate" => self
+                            .designs
+                            .candidates
+                            .get(object_id)
+                            .filter(|r| r.organization == organization)
+                            .map(|r| r.space_id.clone())
+                            .filter(|s| !s.is_empty()),
+                        "element" => self
+                            .designs
+                            .elements
+                            .get(object_id)
+                            .filter(|r| r.organization == organization)
+                            .map(|r| r.space_id.clone())
+                            .filter(|s| !s.is_empty()),
+                        "interface" => {
+                            let (want_candidate, interface_id) = match object_id.split_once('@') {
+                                Some((candidate, iface)) => (Some(candidate), iface),
+                                None => (None, object_id),
+                            };
+                            self.designs
+                                .interfaces
+                                .values()
+                                .filter(|r| {
+                                    r.organization == organization
+                                        && r.interface_id == interface_id
+                                        && r.status.controlled()
+                                        && want_candidate.map_or(true, |c| r.candidate_id == c)
+                                })
+                                .max_by(|a, b| {
+                                    (a.status.control_at_ms(), a.version.as_str())
+                                        .cmp(&(b.status.control_at_ms(), b.version.as_str()))
+                                })
+                                .map(|r| r.space_id.clone())
+                                .filter(|s| !s.is_empty())
+                        }
+                        "prototype" => self
+                            .designs
+                            .prototypes
+                            .values()
+                            .filter(|p| p.organization == organization && p.prototype_id == object_id)
+                            .max_by(|a, b| (a.at_ms, a.version.as_str()).cmp(&(b.at_ms, b.version.as_str())))
+                            .map(|p| p.space_id.clone())
+                            .filter(|s| !s.is_empty()),
+                        "case" => self
+                            .designs
+                            .cases
+                            .get(object_id)
+                            .filter(|r| r.organization == organization)
+                            .map(|r| r.space_id.clone())
+                            .filter(|s| !s.is_empty()),
+                        _ => None,
+                    };
+                }
+                self.requirement_item_audit_space(organization, rest)
+            }
+            // —— 08.2 共享上下文、差异确认、隔离构建与测试执行 ——
+            "build-context" => object_space(
+                id,
+                |key| self.builds.contexts.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "build-change" | "build-fix" => {
+                object_space(id, |key| self.builds.changes.get(key), |r| (&r.organization, &r.space_id))
+            }
+            "build-diff" => object_space(
+                id,
+                |key| self.builds.diffs.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "build-confirmation" => {
+                object_space(id, |key| self.builds.confirmations.get(key), |r| (&r.organization, &r.space_id))
+            }
+            "build-merge" => object_space(
+                id,
+                |key| self.builds.merges.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "build-project" => object_space(
+                id,
+                |key| self.builds.projects.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "build-preview" => object_space(
+                id,
+                |key| self.builds.previews.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "build-coverage" | "build-failure" => object_space(
+                id,
+                |key| self.builds.builds.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "isolated-build" => {
+                // 08.2 构建审计：目标可能是构建 ID 或项目 ID（创建前置校验），并存须一致
+                let (organization, key) = id.split_once(':')?;
+                agree(
+                    organization,
+                    &[
+                        self.builds
+                            .builds
+                            .get(key)
+                            .map(|r| (r.organization.as_str(), r.space_id.as_str())),
+                        self.builds
+                            .projects
+                            .get(key)
+                            .map(|r| (r.organization.as_str(), r.space_id.as_str())),
+                    ],
+                )
+            }
+            "test-run" => object_space(
+                id,
+                |key| self.builds.runs.get(key),
+                |r| (&r.organization, &r.space_id),
+            ),
+            "test-case" => {
+                // 08.2 用例审计：08.2 用例台账与 08.1 依赖记录并存须一致
+                let (organization, key) = id.split_once(':')?;
+                agree(
+                    organization,
+                    &[
+                        self.builds
+                            .cases
+                            .get(key)
+                            .map(|r| (r.organization.as_str(), r.space_id.as_str())),
+                        self.designs
+                            .cases
+                            .get(key)
+                            .map(|r| (r.organization.as_str(), r.space_id.as_str())),
+                    ],
+                )
+            }
+            "performance-baseline" => {
+                // 08.2 性能基线审计：目标可能是基线 ID 或运行 ID（登记前置校验），并存须一致
+                let (organization, key) = id.split_once(':')?;
+                agree(
+                    organization,
+                    &[
+                        self.builds
+                            .baselines
+                            .get(key)
+                            .map(|r| (r.organization.as_str(), r.space_id.as_str())),
+                        self.builds
+                            .runs
+                            .get(key)
+                            .map(|r| (r.organization.as_str(), r.space_id.as_str())),
+                    ],
+                )
+            }
+            "build-trace" => {
+                // 08.2 验收审计：正向 build-trace:<org>:<需求条目>（需求集所在空间）；
+                // 反向 build-trace:<org>:<阶段>:<对象 ID>（change/build/case）
+                let (organization, rest) = id.split_once(':')?;
+                if let Some((stage, object_id)) = rest.split_once(':') {
+                    return match stage {
+                        "change" => self
+                            .builds
+                            .changes
+                            .get(object_id)
+                            .filter(|r| r.organization == organization)
+                            .map(|r| r.space_id.clone())
+                            .filter(|s| !s.is_empty()),
+                        "build" => self
+                            .builds
+                            .builds
+                            .get(object_id)
+                            .filter(|r| r.organization == organization)
+                            .map(|r| r.space_id.clone())
+                            .filter(|s| !s.is_empty()),
+                        "case" => self
+                            .builds
+                            .cases
+                            .get(object_id)
+                            .filter(|r| r.organization == organization)
+                            .map(|r| r.space_id.clone())
+                            .filter(|s| !s.is_empty()),
+                        _ => None,
+                    };
+                }
+                self.requirement_item_audit_space(organization, rest)
+            }
+            // —— 08.3 覆盖缺口、报告闸门晋升与运维工单 ——
+            "requirement-coverage" => {
+                // 08.3 覆盖查询审计形如 requirement-coverage:<org>:<空间>
+                let (_organization, space_id) = id.split_once(':')?;
+                (!space_id.is_empty()).then(|| space_id.to_string())
+            }
+            "report-gate" | "report-resubmission" => {
+                // 08.3 闸门/旧报告重投审计形如 <kind>:<org>:<空间>:<摘要或报告 ID>
+                let (_organization, rest) = id.split_once(':')?;
+                let (space_id, _tail) = rest.split_once(':')?;
+                (!space_id.is_empty()).then(|| space_id.to_string())
+            }
+            "release-record" => {
+                // 08.3 发布记录审计形如 release-record:<org>:<空间>:<发布 ID>：空间来自请求
+                // space_id（经组织↔空间一致性与成员校验），调用方自选发布 ID 不参与空间解析
+                let (organization, rest) = id.split_once(':')?;
+                let (space_id, release_id) = rest.split_once(':')?;
+                if organization.is_empty() || space_id.is_empty() || release_id.is_empty() {
+                    return None;
+                }
+                if let Some(record) = self.releases.releases.get(release_id) {
+                    if record.organization != organization || record.space_id != space_id {
+                        return None;
+                    }
+                }
+                Some(space_id.to_string())
+            }
+            "release-trace" => {
+                // 08.3 发布反查审计形如 release-trace:<org>:<空间>:<发布 ID 或摘要>
+                let (_organization, rest) = id.split_once(':')?;
+                let (space_id, _key) = rest.split_once(':')?;
+                (!space_id.is_empty()).then(|| space_id.to_string())
+            }
+            "pipeline-failure" => {
+                // 08.3 流水线故障审计：目标可能是故障 ID 或构建 ID（登记前置校验），并存须一致
+                let (organization, key) = id.split_once(':')?;
+                agree(
+                    organization,
+                    &[
+                        self.releases
+                            .failures
+                            .get(key)
+                            .map(|r| (r.organization.as_str(), r.space_id.as_str())),
+                        self.builds
+                            .builds
+                            .get(key)
+                            .map(|r| (r.organization.as_str(), r.space_id.as_str())),
+                    ],
+                )
+            }
+            "pipeline-handoff" => {
+                // 08.3 故障转交审计形如 pipeline-handoff:<故障 ID>[:<工单 ID>]
+                let failure_id = id.split(':').next()?;
+                let failure = self.releases.failures.get(failure_id)?;
+                (!failure.space_id.is_empty()).then(|| failure.space_id.clone())
+            }
             _ => None,
         }
     }
@@ -14425,7 +14813,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         role: ActorRole,
     ) -> FactoryResponse {
         const ACTION: Action = Action::AssetPromote;
-        let target = format!("release:{organization}:{release_id}");
+        // 目标形如 release-record:<org>:<空间>:<发布 ID>：不与 09.2 准出核查的
+        // release:<org>:<空间>:<摘要> 撞形，调用方自选的发布 ID 不参与空间解析
+        let target = format!("release-record:{organization}:{space_id}:{release_id}");
         if let Some(denied) = self.provenance_scope_denial(organization, space_id, ACTION, target.clone(), actor, role)
         {
             return denied;
@@ -29551,21 +29941,50 @@ role = "end_user"
             message.contains("proto-ui") && message.contains("非现行"),
             "原型关联旧接口版本须判落后并点名: {message}"
         );
-        for (kind, id) in [(DependentKind::Build, "build-a"), (DependentKind::Case, "case-a")] {
-            let r = env.svc.handle_uds(
-                alice,
-                FactoryRequest::DesignDependencyRebuild {
-                    organization: "alpha".into(),
-                    kind,
-                    dependency_id: id.into(),
-                    interfaces: vec![ifref("cand-a", "ifc-api", "v2")],
-                },
-            );
-            let FactoryResponse::DesignDependency(rec) = r else { panic!("{id}: {r:?}"); };
-            assert_eq!(rec.generation, 2, "{id} 重建为第 2 代");
-            assert_eq!(rec.status, DependencyStatus::Valid);
-            assert_eq!(rec.history.len(), 1, "{id} 旧代与失效原因留存");
-        }
+        // I-1：构建依赖不得原地重建（恢复只能经 08.2 新建隔离构建）；拒绝留痕为审计拒绝，失效构建保持失效
+        let resurrect_build = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignDependencyRebuild {
+                organization: "alpha".into(),
+                kind: DependentKind::Build,
+                dependency_id: "build-a".into(),
+                interfaces: vec![ifref("cand-a", "ifc-api", "v2")],
+            },
+        );
+        let FactoryResponse::Err { code, message } = resurrect_build else { panic!("{resurrect_build:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(
+            message.contains("build-a") && message.contains("新建隔离构建"),
+            "构建依赖重建须点名构建并指明新建隔离构建: {message}"
+        );
+        let kept_build = env.svc.designs.dependent(DependentKind::Build, "build-a").unwrap();
+        assert_eq!(kept_build.generation, 1, "被拒的复活不得换代");
+        assert_eq!(kept_build.status, DependencyStatus::Invalidated, "失效构建保持失效");
+        assert_eq!(
+            kept_build.interfaces,
+            vec![ifref("cand-a", "ifc-api", "v1")],
+            "被拒的复活不得改写接口声明"
+        );
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.target == "design-dependency:alpha:build:build-a"
+                && a.reason.starts_with(AUDIT_LABEL_DESIGN_DEPENDENCY)),
+            "构建依赖重建拒绝须落 allowed:false 审计"
+        );
+        // 用例侧重建照常（换代 + 旧代与失效原因留存）
+        let case_rebuild = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignDependencyRebuild {
+                organization: "alpha".into(),
+                kind: DependentKind::Case,
+                dependency_id: "case-a".into(),
+                interfaces: vec![ifref("cand-a", "ifc-api", "v2")],
+            },
+        );
+        let FactoryResponse::DesignDependency(rec) = case_rebuild else { panic!("{case_rebuild:?}"); };
+        assert_eq!(rec.generation, 2, "case-a 重建为第 2 代");
+        assert_eq!(rec.status, DependencyStatus::Valid);
+        assert_eq!(rec.history.len(), 1, "case-a 旧代与失效原因留存");
         // 可测试原型随接口 v2 出新版本并改绑（原 p1 关联旧接口版本）
         let proto_v2 = env.svc.handle_uds(
             alice,
@@ -33701,6 +34120,343 @@ role = "end_user"
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 
+    /// I-1（评审场景端到端）：已通过构建 bld-rel + 四类报告 → 接口 ifc-a 升 v2 → 尝试
+    /// `DesignDependencyRebuild(Build)` 被拒（点名构建 + 新建隔离构建 + allowed:false 审计），
+    /// 晋升仍按缺报告/旧报告重投拒绝；经 08.2 新建隔离构建 bld-rel2（新接口版本、新四类运行、
+    /// `BuildPass`）后晋升通过且闸门标签 `rebuilt`，旧报告不得重投。
+    #[test]
+    fn build_dependency_rebuild_is_rejected_and_recovery_requires_a_new_build() {
+        let mut env = governed_env("rebuild-recovery");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let erin = scoped_caller(1005);
+        let digest = "sha256:rb-art";
+
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+        build_controlled_interface(&mut env.svc, alice, "cand-a", "set-a-0001");
+        build_open_chain(&mut env.svc, alice, carol);
+        release_covered_build(&mut env.svc, alice, digest);
+        release_quality_standard(&mut env.svc, alice);
+        release_quality_digest(&mut env.svc, alice, erin, digest, "as-rb");
+        let r = env.svc.handle_uds(alice, gated_promotion("pr-rb-c", digest, LibraryStage::Controlled));
+        let FactoryResponse::PromotionReportGated { gate, gate_record, .. } = r else { panic!("{r:?}") };
+        assert_eq!(
+            (gate.label.as_str(), gate_record.build_id.as_str()),
+            (AUDIT_LABEL_BUILD_COVERED, "bld-rel")
+        );
+
+        // 接口升级 v2：08.1 失效依赖（构建侧不镜像 08.2 状态，但报告口径失效）
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                candidate_id: "cand-a".into(),
+                interface_id: "ifc-a".into(),
+                version: "v2".into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "grpc".into(),
+                endpoint_element_id: "elem-app".into(),
+                contract_digest: "dg-contract-v2".into(),
+                requires_external_receipt: false,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignInterface(_)), "{r:?}");
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignInterfaceControl {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                interface_id: "ifc-a".into(),
+                version: "v2".into(),
+            },
+        );
+        let FactoryResponse::DesignInterfaceControl(outcome) = r else { panic!("{r:?}") };
+        assert!(outcome.invalidated_dependents.contains(&"bld-rel".to_string()), "{outcome:?}");
+        assert!(outcome.invalidated_dependents.contains(&"case-rel".to_string()), "{outcome:?}");
+
+        // 尝试原地复活构建依赖：拒绝 + 点名 + 审计拒绝（目标 design-dependency:alpha:build:bld-rel）
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignDependencyRebuild {
+                organization: "alpha".into(),
+                kind: DependentKind::Build,
+                dependency_id: "bld-rel".into(),
+                interfaces: vec![ifref("cand-a", "ifc-a", "v2")],
+            },
+        );
+        assert!(
+            matches!(&r, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("bld-rel") && message.contains("新建隔离构建")),
+            "{r:?}"
+        );
+        let kept = env.svc.designs.dependent(DependentKind::Build, "bld-rel").unwrap();
+        assert_eq!((kept.generation, kept.status.clone()), (1, DependencyStatus::Invalidated));
+        assert_eq!(
+            kept.interfaces,
+            vec![ifref("cand-a", "ifc-a", "v1")],
+            "被拒的复活不得改写接口声明"
+        );
+        assert!(
+            env.svc.audits.iter().any(|a| !a.allowed
+                && a.target == "design-dependency:alpha:build:bld-rel"
+                && a.reason.starts_with(AUDIT_LABEL_DESIGN_DEPENDENCY)),
+            "构建依赖重建拒绝须落 allowed:false 审计"
+        );
+        assert!(
+            env.svc.builds.build_is_current(&env.svc.designs, &env.svc.builds.builds["bld-rel"]).is_err(),
+            "失效构建不得现行"
+        );
+
+        // 复活尝试之后：闸门与送产品库晋升仍按缺报告/旧报告重投拒绝，阶段停在受控库
+        quality_test_result(&mut env.svc, alice, "tr-rb", digest, 0, &[("t-1", true)]);
+        let gate = quality_gate(&mut env.svc, alice, "ev-rb", digest);
+        assert!(gate.met, "{gate:?}");
+        release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-rb", digest);
+        let r = env.svc.handle_uds(alice, gated_promotion("pr-rb-p", digest, LibraryStage::Product));
+        assert!(
+            matches!(&r, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
+                    && message.contains(factory_core::release::REPORT_GATE_REASON_STALE)
+                    && message.contains("bld-rel")),
+            "{r:?}"
+        );
+        assert_eq!(
+            env.svc.promotions.stage_of("alpha", "proj-a", digest).map(|e| e.stage),
+            Some(LibraryStage::Controlled)
+        );
+        assert!(!env.svc.releases.gated_promotions.contains_key("pr-rb-p"));
+
+        // 恢复：用例依赖重建到 v2（Case 侧照常）；构建侧新建隔离构建 bld-rel2
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::DesignDependencyRebuild {
+                organization: "alpha".into(),
+                kind: DependentKind::Case,
+                dependency_id: "case-rel".into(),
+                interfaces: vec![ifref("cand-a", "ifc-a", "v2")],
+            },
+        );
+        let FactoryResponse::DesignDependency(case_rec) = r else { panic!("{r:?}") };
+        assert_eq!((case_rec.generation, case_rec.status), (2, DependencyStatus::Valid));
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildIsolatedCreate {
+                organization: "alpha".into(),
+                build_id: "bld-rel2".into(),
+                project_id: "proj-1".into(),
+                change_id: "chg-a".into(),
+                diff_id: "diff-a".into(),
+                confirmation_id: "cfm-a".into(),
+                context_version: 1,
+                isolation_id: "iso-rel2".into(),
+                isolation_digest: "dg-iso-rel2".into(),
+                commit_id: "p0".into(),
+                artifact_digest: digest.into(),
+                interfaces: vec![ifref("cand-a", "ifc-a", "v2")],
+            },
+        );
+        let FactoryResponse::BuildIsolated(built) = r else { panic!("{r:?}") };
+        assert_eq!(built.rebuilt_from.as_deref(), Some("bld-rel"), "08.1 失效后的新建构建按重建归档");
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-rel2".into() },
+        );
+        assert!(matches!(r, FactoryResponse::BuildIsolated(_)), "{r:?}");
+        build_four_runs(
+            &mut env.svc,
+            alice,
+            "bld-rel2",
+            "rel2",
+            vec![CaseResult { case_id: "case-rel".into(), passed: true, reason: String::new() }],
+        );
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-rel2".into() },
+        );
+        let FactoryResponse::BuildGate(gate) = r else { panic!("{r:?}") };
+        assert_eq!(gate.label, AUDIT_LABEL_BUILD_REBUILT);
+
+        // 旧 v1 时期报告不得当作现行报告重投；新构建闸门放行且标签 rebuilt，产品库晋升通过
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReportResubmissionCheck {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                report_id: "rel-rep-1".into(),
+            },
+        );
+        assert!(
+            matches!(&r, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
+                    && message.contains("旧报告重投")
+                    && message.contains("rel-rep-1") && message.contains("bld-rel")),
+            "{r:?}"
+        );
+        let r = env.svc.handle_uds(alice, gated_promotion("pr-rb-p", digest, LibraryStage::Product));
+        let FactoryResponse::PromotionReportGated { record, gate, gate_record, .. } = r else { panic!("{r:?}") };
+        assert_eq!(record.to_stage, LibraryStage::Product);
+        assert_eq!(gate.label, AUDIT_LABEL_BUILD_REBUILT);
+        assert_eq!(gate.build_id, "bld-rel2");
+        assert_eq!(gate_record.build_id, "bld-rel2");
+        assert!(env.svc.builds.build_is_current(&env.svc.designs, &env.svc.builds.builds["bld-rel"]).is_err());
+
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// I-2：08 各审计目标都能反查到所属空间——同空间非管理员成员（carol，非同主体 alice）
+    /// 看得见 alice 在 alpha/proj-a 的 08 审计（放行与拒绝），跨组织成员（bob，beta/proj-b）
+    /// 一律看不见；发布 ID 故意取另一空间名（proj-b）也不得把发布记录审计暴露给该空间成员。
+    #[test]
+    fn book08_audit_targets_follow_member_visibility_and_release_id_cannot_select_space() {
+        let mut env = governed_env("book08-audit-scope");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let carol = scoped_caller(1003);
+        let erin = scoped_caller(1005);
+        let digest = "sha256:aud-art";
+
+        // 08.1/08.2 前置链：候选/受控接口（design-candidate、design-interface 放行审计）
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+        build_controlled_interface(&mut env.svc, alice, "cand-a", "set-a-0001");
+        // 拒绝审计（design-candidate）：重复登记候选
+        let dup_cand = env.svc.handle_uds(alice, design_candidate_req("alpha", "proj-a", "cand-a", "set-a-0001"));
+        assert!(matches!(&dup_cand, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{dup_cand:?}");
+        build_open_chain(&mut env.svc, alice, carol);
+        // 拒绝审计（build-project）：重复登记项目
+        let dup_proj = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildProjectRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                project_id: "proj-1".into(),
+                owner: "alice".into(),
+                name: "应用".into(),
+                binding: "repo#a".into(),
+            },
+        );
+        assert!(matches!(&dup_proj, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{dup_proj:?}");
+        release_covered_build(&mut env.svc, alice, digest);
+
+        // 08.3 前置链：发布登记（发布 ID 故意取另一空间名 "proj-b"）
+        release_quality_standard(&mut env.svc, alice);
+        release_quality_digest(&mut env.svc, alice, erin, digest, "as-aud");
+        let r = env.svc.handle_uds(alice, gated_promotion("pr-aud-c", digest, LibraryStage::Controlled));
+        assert!(matches!(r, FactoryResponse::PromotionReportGated { .. }), "{r:?}");
+        quality_test_result(&mut env.svc, alice, "tr-aud", digest, 0, &[("t-1", true)]);
+        let gate = quality_gate(&mut env.svc, alice, "ev-aud", digest);
+        assert!(gate.met, "{gate:?}");
+        release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-aud", digest);
+        let r = env.svc.handle_uds(alice, gated_promotion("pr-aud-p", digest, LibraryStage::Product));
+        assert!(matches!(r, FactoryResponse::PromotionReportGated { .. }), "{r:?}");
+        // 查询类放行审计（requirement-coverage、report-gate）
+        let r = env.svc.handle_uds(alice, coverage_query(vec![]));
+        assert!(matches!(r, FactoryResponse::RequirementCoverage(_)), "{r:?}");
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PromotionReportGateCheck {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::ReportGate(_)), "{r:?}");
+        // 发布登记：拒绝一条（未入产品库）+ 放行一条（发布 ID = "proj-b"）
+        let denied = env.svc.handle_uds(alice, release_reg("rel-ghost", "1.0.0", "sha256:ghost"));
+        assert!(matches!(&denied, FactoryResponse::Err { code, .. } if *code == abi::EINVAL), "{denied:?}");
+        let r = env.svc.handle_uds(alice, release_reg("proj-b", "1.0.0", digest));
+        let FactoryResponse::Release(record) = r else { panic!("{r:?}") };
+        assert_eq!((record.space_id.as_str(), record.organization.as_str()), ("proj-a", "alpha"));
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::ReleaseTraceQuery {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                release_id: Some("proj-b".into()),
+                artifact_digest: None,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::ReleaseTrace(_)), "{r:?}");
+        // 08.3 运维面：故障登记与转交（放行审计）
+        let r =
+            env.svc.handle_uds(alice, failure_reg("f-aud", "bld-rel", "rel-run-2", PipelineFailureKind::RunFailed));
+        assert!(matches!(r, FactoryResponse::PipelineFailure(_)), "{r:?}");
+        let r = env.svc.handle_uds(
+            alice,
+            FactoryRequest::PipelineFailureTicketHandoff {
+                failure_id: "f-aud".into(),
+                ticket_id: "t-aud".into(),
+                organization: "alpha".into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::PipelineFailureHandoff { .. }), "{r:?}");
+
+        // 可见性：carol（alpha/proj-a 成员，非 Admin，不同主体）看得见 alice 的 08 审计
+        let carol_audits = audits_of(&mut env.svc, carol);
+        let visible_target = |target: &str, allowed: bool| -> bool {
+            carol_audits
+                .iter()
+                .any(|a| a.actor == "alice" && a.allowed == allowed && a.target == target)
+        };
+        for target in [
+            "design-candidate:alpha:cand-a",
+            "design-interface:alpha:cand-a:ifc-a@v1",
+            "build-project:alpha:proj-1",
+            "isolated-build:alpha:bld-rel",
+            "test-case:alpha:case-rel",
+            "test-run:alpha:rel-run-0",
+            "requirement-coverage:alpha:proj-a",
+            "report-gate:alpha:proj-a:sha256:aud-art",
+            "release-record:alpha:proj-a:proj-b",
+            "release-trace:alpha:proj-a:proj-b",
+            "pipeline-failure:alpha:f-aud",
+            "pipeline-handoff:f-aud:t-aud",
+        ] {
+            assert!(visible_target(target, true), "carol 须看得见放行审计 {target}");
+        }
+        for target in [
+            "design-candidate:alpha:cand-a",
+            "build-project:alpha:proj-1",
+            "release-record:alpha:proj-a:rel-ghost",
+        ] {
+            assert!(visible_target(target, false), "carol 须看得见拒绝审计 {target}");
+        }
+
+        // 跨组织成员 bob（beta/proj-b）一律看不见上述 alpha/proj-a 审计，
+        // 包括发布 ID 伪装 proj-b 的发布记录审计（注入不得把记录暴露给 proj-b 成员）
+        let bob_audits = audits_of(&mut env.svc, bob);
+        for target in [
+            "design-candidate:alpha:cand-a",
+            "design-interface:alpha:cand-a:ifc-a@v1",
+            "build-project:alpha:proj-1",
+            "isolated-build:alpha:bld-rel",
+            "test-case:alpha:case-rel",
+            "test-run:alpha:rel-run-0",
+            "requirement-coverage:alpha:proj-a",
+            "report-gate:alpha:proj-a:sha256:aud-art",
+            "release-record:alpha:proj-a:proj-b",
+            "release-record:alpha:proj-a:rel-ghost",
+            "release-trace:alpha:proj-a:proj-b",
+            "pipeline-failure:alpha:f-aud",
+            "pipeline-handoff:f-aud:t-aud",
+        ] {
+            assert!(
+                !bob_audits.iter().any(|a| a.target == target),
+                "bob 不得看见 alpha/proj-a 的审计 {target}"
+            );
+        }
+        // 08.3 发布登记不再使用 09.2 准出核查的 release:<org>:<空间>:<摘要> 目标形状
+        assert!(
+            !env.svc.audits.iter().any(|a| a.target.starts_with("release:alpha:")),
+            "发布登记目标不得与 09.2 release: 形状相撞"
+        );
+
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
     /// 角色闸门、list_scope、跨空间/跨组织拒绝（Admin 不豁免）与显式失败路径。
     #[test]
     fn release_requests_enforce_roles_list_scope_and_cross_org() {
@@ -33781,7 +34537,7 @@ role = "end_user"
                 if *code == abi::EPERM && message.contains("规制拦截")),
             "{user_release:?}"
         );
-        // 发布登记：制品未入库 → 显式拒绝并落否认审计（审计目标 release:alpha:rel-x）
+        // 发布登记：制品未入库 → 显式拒绝并落否认审计（审计目标 release-record:alpha:proj-a:rel-x）
         let missing = env.svc.handle_uds(alice, release_reg("rel-x", "1.0.0", "sha256:x"));
         assert!(
             matches!(&missing, FactoryResponse::Err { code, message }
@@ -33790,7 +34546,7 @@ role = "end_user"
         );
         assert!(
             env.svc.audits.iter().any(|a| !a.allowed
-                && a.target == "release:alpha:rel-x"
+                && a.target == "release-record:alpha:proj-a:rel-x"
                 && a.reason.starts_with(AUDIT_LABEL_RELEASE_RECORD)),
             "发布登记拒绝须落否认审计"
         );

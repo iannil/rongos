@@ -2281,6 +2281,11 @@ impl DesignStore {
     }
 
     /// 失效后的恢复路径：以现行受控接口版本重建为新一代（旧代与失效原因留存）。
+    ///
+    /// **构建依赖不得原地重建**：`DependentKind::Build` 一律拒绝——已失效构建的恢复只能经
+    /// 08.2 新建隔离构建（`create_build` 强制有效接受确认 + 新运行与新报告 + `pass_build`）。
+    /// 原地复活会让按旧接口版本产出的制品与报告冒充现行接口版本的身份，用例侧（`Case`）
+    /// 重建照常（用例结果本来就靠 `case_is_current` 逐次判定，无制品身份可冒充）。
     pub fn rebuild_dependent(
         &mut self,
         organization: &str,
@@ -2292,6 +2297,11 @@ impl DesignStore {
     ) -> Result<DependentRecord, String> {
         check_text("重建人", by, MAX_DESIGN_FIELD_BYTES)?;
         let subject = format!("{} {dependency_id}", kind.as_label());
+        if kind == DependentKind::Build {
+            return Err(format!(
+                "{subject} 的 08.1 依赖不得原地重建——构建依赖只能随 08.2 新建隔离构建登记（create_build 强制有效接受确认、新运行与新报告、pass_build）；已失效构建 {dependency_id} 须新建隔离构建，新构建登记前旧构建保持失效"
+            ));
+        }
         let space_id = {
             let record = self
                 .dependent(kind, dependency_id)
@@ -4012,15 +4022,34 @@ mod tests {
         store.withdraw_binding(ORG, "cand-a", "bnd-ifc-a", "接口升版", "alice", 6_500).unwrap();
         store.bind(&reqs, ORG, "cand-a", "bnd-ifc-a2", iface("cand-a", "ifc-a", "v2"), "alice", 6_600).unwrap();
         let v2 = InterfaceRef { candidate_id: "cand-a".into(), interface_id: "ifc-a".into(), version: "v2".into() };
-        let rebuilt = store.rebuild_dependent(ORG, DependentKind::Build, "build-1", &[v2.clone()], "alice", 6_700).unwrap();
+        // I-1：构建依赖不得原地重建（须由 08.2 新建隔离构建登记）；状态/接口声明/代次原样保留
+        let err = store
+            .rebuild_dependent(ORG, DependentKind::Build, "build-1", &[v2.clone()], "alice", 6_700)
+            .unwrap_err();
+        assert!(err.contains("build-1") && err.contains("新建隔离构建"), "{err}");
+        let kept = store.dependent(DependentKind::Build, "build-1").unwrap();
+        assert_eq!((kept.generation, kept.status.clone()), (1, DependencyStatus::Invalidated));
+        assert_eq!(kept.interfaces, vec![v1.clone()], "被拒的重建不得改写依赖声明");
+        assert!(kept.history.is_empty(), "被拒的重建不得写入旧代");
+        assert!(store.admit_dependent(DependentKind::Build, "build-1").is_err(), "失效构建不得复活");
+        // 恢复只能靠新建构建：依赖现行受控 v2 的新构建登记后，旧构建仍保持失效
+        store.register_dependent(dependent(DependentKind::Build, "build-2", &[("cand-a", "ifc-a", "v2")])).unwrap();
+        assert!(store.admit_dependent(DependentKind::Build, "build-2").is_ok());
+        assert!(store.admit_dependent(DependentKind::Build, "build-1").is_err());
+        // 用例侧重建照常（换代 + 旧代与失效原因留存；不得重建到已非现行的版本）
+        assert!(
+            store
+                .rebuild_dependent(ORG, DependentKind::Case, "case-1", &[v1.clone()], "alice", 6_750)
+                .unwrap_err()
+                .contains("已非现行受控版本"),
+            "不得重建到已非现行的版本"
+        );
+        let rebuilt = store.rebuild_dependent(ORG, DependentKind::Case, "case-1", &[v2.clone()], "alice", 6_800).unwrap();
         assert_eq!((rebuilt.generation, rebuilt.status.clone()), (2, DependencyStatus::Valid));
         assert_eq!(rebuilt.history.len(), 1);
         assert_eq!(rebuilt.history[0].generation, 1);
         assert_eq!(rebuilt.history[0].invalidations.len(), 1, "旧代的失效原因留存");
-        assert!(store.admit_dependent(DependentKind::Build, "build-1").is_ok());
-        store.rebuild_dependent(ORG, DependentKind::Case, "case-1", &[v2.clone()], "alice", 6_800).unwrap();
         assert!(store.rebuild_dependent(ORG, DependentKind::Case, "case-1", &[v2.clone()], "alice", 6_900).is_err(), "未失效不得重建");
-        assert!(store.rebuild_dependent(ORG, DependentKind::Build, "build-1", &[v1.clone()], "alice", 6_950).is_err(), "不得重建到已非现行的版本");
         store.register_prototype(prototype("proto-1", "2", true, &[("cand-a", "ifc-a", "v2")])).unwrap();
         store.withdraw_binding(ORG, "cand-a", "bnd-proto", "改绑新版原型", "alice", 7_000).unwrap();
         store.bind(&reqs, ORG, "cand-a", "bnd-proto-2", proto("proto-1", "2"), "alice", 7_100).unwrap();
@@ -4459,20 +4488,28 @@ mod tests {
         assert!(err.contains("归属于候选 cand-a") && err.contains("不一致"), "{err}");
         store.freeze_interfaces(&provenance(), &reqs, ORG, "cand-a", None, "carol", 3_300).unwrap();
 
-        // (2) 回滚不失效：cand-a 依赖已重建到 ifc-a@v2，cand-b 首次受控 ifc-a@v1 不得回滚
+        // (2) 回滚不失效：cand-a 的新构建依赖现行 ifc-a@v2，cand-b 首次受控 ifc-a@v1 不得回滚
         let mut rb = ready_design(&reqs, "cand-a");
         rb.register_dependent(dependent(DependentKind::Build, "build-1", &[("cand-a", "ifc-a", "v1")])).unwrap();
         rb.register_interface(interface("cand-a", "ifc-a", "v2", "el-app", "d-a2")).unwrap();
         rb.control_interface(ORG, "cand-a", "ifc-a", "v2", "carol", 4_000).unwrap();
         let v2 = InterfaceRef { candidate_id: "cand-a".into(), interface_id: "ifc-a".into(), version: "v2".into() };
-        rb.rebuild_dependent(ORG, DependentKind::Build, "build-1", &[v2.clone()], "alice", 4_100).unwrap();
+        // I-1：构建依赖不得原地重建；恢复只能登记依赖现行版本的新构建
+        assert!(
+            rb.rebuild_dependent(ORG, DependentKind::Build, "build-1", &[v2.clone()], "alice", 4_100)
+                .unwrap_err()
+                .contains("新建隔离构建"),
+            "构建依赖不得原地重建"
+        );
+        rb.register_dependent(dependent(DependentKind::Build, "build-1b", &[("cand-a", "ifc-a", "v2")])).unwrap();
         rb.register_candidate(&reqs, candidate("cand-b", &["set-a-0001"])).unwrap();
         rb.register_interface(interface("cand-b", "ifc-a", "v1", "el-app", "d-b1")).unwrap();
         let outcome = rb.control_interface(ORG, "cand-b", "ifc-a", "v1", "carol", 4_200).unwrap();
         assert!(outcome.invalidated_dependents.is_empty(), "{outcome:?}");
         let late = rb.register_dependent(dependent(DependentKind::Build, "build-2", &[("cand-a", "ifc-a", "v2")]));
         assert!(late.is_ok(), "cand-a 的现行版本不得被 cand-b 回滚: {late:?}");
-        assert_eq!(rb.admit_dependent(DependentKind::Build, "build-1").unwrap().generation, 2);
+        assert!(rb.admit_dependent(DependentKind::Build, "build-1").is_err(), "失效构建不得复活");
+        assert_eq!(rb.admit_dependent(DependentKind::Build, "build-1b").unwrap().generation, 1);
 
         // (3) 歧义死锁：两候选各受控同名同版本后，依赖登记仍可用（按候选限定）
         let mut amb = DesignStore::default();
