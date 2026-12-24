@@ -33,6 +33,8 @@ pub const AUDIT_LABEL_QUALITY_EXPIRED: &str = "expired";
 pub const AUDIT_LABEL_QUALITY_REVIEWED: &str = "reviewed";
 /// 09.3 拒绝标签：晋升被重核拒绝（非过期原因）。
 pub const AUDIT_LABEL_PROMOTION_REJECTED: &str = "promotion-rejected";
+/// 09.3 拒绝标签：审批被审批时刻重核拒绝（非过期原因）。
+pub const AUDIT_LABEL_APPROVAL_REJECTED: &str = "approval-rejected";
 /// 09.3 拒绝标签：审批/晋升重核未通过。
 pub const AUDIT_LABEL_RECHECK_FAILED: &str = "recheck-failed";
 /// 09.3 归档标签：未评定（缺制度版本或缺主管方测评结论）。
@@ -207,6 +209,150 @@ pub struct PromotionRecord {
     /// 本次晋升是否跨域（源空间 ≠ 目标空间）
     pub cross_domain: bool,
     pub at_ms: u64,
+}
+
+/// 09.3 审批请求（带制品摘要的审批入口；判定输入，`qa` 由服务端的成员关系派生，不采信
+/// 调用方）。审批时刻与晋升时刻调用同一 `recheck`。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    pub approval_id: String,
+    pub organization: String,
+    /// 审批对象所在空间（制品所在库）
+    pub space_id: String,
+    /// 目标空间（等于源空间 = 域内审批；不同 = 跨域，须跨域授权）
+    pub target_space_id: String,
+    /// 本次审批核查所按的对象类型
+    pub object_type: String,
+    pub artifact_digest: String,
+    /// 审批事项（记入审批记录）
+    pub subject: String,
+    /// 审批签署人（认证调用方）
+    pub signer: String,
+    /// 判定用的（主体, 空间）QA 对
+    pub qa: Vec<(String, String)>,
+    pub at_ms: u64,
+}
+
+impl ApprovalRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        let who = format!("审批 {}", self.approval_id);
+        if !is_safe_id(&self.approval_id, MAX_PROMOTION_ID_BYTES) {
+            return Err(format!("{who} 的审批 ID 非法: {:?}", self.approval_id));
+        }
+        if !is_safe_id(&self.organization, MAX_PROMOTION_ID_BYTES)
+            || !is_safe_id(&self.space_id, MAX_PROMOTION_ID_BYTES)
+            || !is_safe_id(&self.target_space_id, MAX_PROMOTION_ID_BYTES)
+        {
+            return Err(format!("{who} 的组织/空间 ID 非法"));
+        }
+        check_digest(&who, &self.artifact_digest)?;
+        if !is_safe_id(&self.object_type, MAX_PROMOTION_ID_BYTES) {
+            return Err(format!("{who} 的对象类型非法: {:?}", self.object_type));
+        }
+        check_text(&who, "审批事项", &self.subject, MAX_PROMOTION_TEXT_BYTES)?;
+        check_actor(&who, &self.signer)?;
+        if self.qa.len() > MAX_QA_PAIRS {
+            return Err(format!("{who} 的 QA 判定输入 {} 对超过上限 {MAX_QA_PAIRS}", self.qa.len()));
+        }
+        for (principal, space) in &self.qa {
+            check_actor(&who, principal)?;
+            if !is_safe_id(space, MAX_PROMOTION_ID_BYTES) {
+                return Err(format!("{who} 的 QA 判定输入空间非法: {space:?}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 09.3 审批记录（追加保留；决策时刻重核的结论与时刻随记录留存，审计上可区分
+/// 「审批时重核过」与「没重核」）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRecord {
+    pub approval_id: String,
+    pub organization: String,
+    pub space_id: String,
+    pub artifact_digest: String,
+    pub object_type: String,
+    pub subject: String,
+    /// 制品作者（取入库登记，不采信调用方）
+    pub author: String,
+    /// 审批签署人（认证调用方）
+    pub approver: String,
+    /// 决策时刻重核的逐项摘要
+    pub recheck_summary: String,
+    pub at_ms: u64,
+}
+
+/// 审批对象种类：05 工单门禁 / 07 模板审批节点。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalObjectKind {
+    WorkflowGate,
+    TemplateNode,
+}
+
+impl ApprovalObjectKind {
+    pub fn as_label(self) -> &'static str {
+        match self {
+            ApprovalObjectKind::WorkflowGate => "工单门禁",
+            ApprovalObjectKind::TemplateNode => "模板审批节点",
+        }
+    }
+
+    /// 绑定键前缀（安全标识，不含 `:` 与 `#`）。
+    pub fn as_key(self) -> &'static str {
+        match self {
+            ApprovalObjectKind::WorkflowGate => "workflow-gate",
+            ApprovalObjectKind::TemplateNode => "template-node",
+        }
+    }
+}
+
+/// 审批对象 → 制品摘要绑定（09.3）：绑定存在时，该对象的审批在**决策时刻**强制重核；
+/// 无绑定时 05/07 既有语义不变。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalBinding {
+    pub kind: ApprovalObjectKind,
+    pub object_id: String,
+    /// 模板审批节点的步骤（工单门禁不得带步骤）
+    #[serde(default)]
+    pub step_id: Option<String>,
+    pub organization: String,
+    pub space_id: String,
+    pub object_type: String,
+    pub artifact_digest: String,
+    pub bound_by: String,
+    pub at_ms: u64,
+}
+
+impl ApprovalBinding {
+    pub fn validate(&self) -> Result<(), String> {
+        let who = format!("审批对象绑定 {} {}", self.kind.as_label(), self.object_id);
+        if !is_safe_id(&self.object_id, MAX_PROMOTION_ID_BYTES) {
+            return Err(format!("{who} 的对象 ID 非法: {:?}", self.object_id));
+        }
+        match (&self.kind, &self.step_id) {
+            (ApprovalObjectKind::WorkflowGate, Some(step)) => {
+                return Err(format!("{who} 不得带步骤 {step:?}——工单门禁按工单 ID 绑定"))
+            }
+            (ApprovalObjectKind::TemplateNode, None) => {
+                return Err(format!("{who} 必须指定审批步骤——模板审批节点按（实例, 步骤）绑定"))
+            }
+            (ApprovalObjectKind::TemplateNode, Some(step)) if !is_safe_id(step, MAX_PROMOTION_ID_BYTES) => {
+                return Err(format!("{who} 的步骤 ID 非法: {step:?}"))
+            }
+            _ => {}
+        }
+        if !is_safe_id(&self.organization, MAX_PROMOTION_ID_BYTES)
+            || !is_safe_id(&self.space_id, MAX_PROMOTION_ID_BYTES)
+            || !is_safe_id(&self.object_type, MAX_PROMOTION_ID_BYTES)
+        {
+            return Err(format!("{who} 的组织/空间/对象类型非法"));
+        }
+        check_digest(&who, &self.artifact_digest)?;
+        check_actor(&who, &self.bound_by)?;
+        Ok(())
+    }
 }
 
 /// 数据分级（6.14）：密级越高，发布/访问越需要跨域授权。
@@ -644,13 +790,16 @@ impl RecheckItem {
     ];
 }
 
-/// 单项重核结论：通过 / 未通过 / 未评定（未评定既不是通过也不是失败）。
+/// 单项重核结论：通过 / 未通过 / 未评定（未评定既不是通过也不是失败）/ 待签署人判定
+/// （只读显示面上尚无签署记录时，签署独立性不在读者身份下判定）。
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RecheckStatus {
     Passed,
     Failed,
     Unassessed,
+    /// 待签署人判定：尚无审批/晋升签署记录，签署独立性在签署（决策）时刻强制判定
+    PendingSigner,
 }
 
 impl RecheckStatus {
@@ -659,6 +808,7 @@ impl RecheckStatus {
             RecheckStatus::Passed => "通过",
             RecheckStatus::Failed => "未通过",
             RecheckStatus::Unassessed => UNASSESSED_LABEL,
+            RecheckStatus::PendingSigner => "待签署人判定",
         }
     }
 }
@@ -701,10 +851,14 @@ pub struct RecheckReport {
     pub artifact_digest: String,
     pub entries: Vec<RecheckEntry>,
     pub outcome: RecheckOutcome,
-    /// 显式未评定（缺制度版本或缺测评结论）
+    /// 显式未评定：**任一条目未评定**（缺制度版本或缺测评结论）——与聚合 `outcome` 解耦，
+    /// 硬失败与未评定并存时整体结论是未通过，但未评定标志仍须显式给出。
     pub unassessed: bool,
     /// 任一项因过期失效
     pub expired: bool,
+    /// 签署独立性待签署人判定（只读显示面：尚无签署记录；决策时刻强制判定）
+    #[serde(default)]
+    pub pending_signer: bool,
 }
 
 impl RecheckReport {
@@ -724,12 +878,21 @@ impl RecheckReport {
             .join("、")
     }
 
-    /// 未通过的项（按固定次序）。
+    /// 未通过或未评定的项（按固定次序；待签署人判定不计入——它不是结论）。
     pub fn failed_items(&self) -> Vec<&'static str> {
         self.entries
             .iter()
-            .filter(|e| e.status != RecheckStatus::Passed)
+            .filter(|e| matches!(e.status, RecheckStatus::Failed | RecheckStatus::Unassessed))
             .map(|e| e.item.as_label())
+            .collect()
+    }
+
+    /// 未通过或未评定项的明细（`项：原因`），用于拒绝错误与审计。
+    pub fn failed_details(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.status, RecheckStatus::Failed | RecheckStatus::Unassessed))
+            .map(|e| format!("{}：{}", e.item.as_label(), e.detail))
             .collect()
     }
 }
@@ -895,6 +1058,12 @@ pub struct PromotionStore {
     pub stage_entries: BTreeMap<String, StageEntry>,
     /// 晋升台账（按晋升序追加；历史保留）
     pub promotions: Vec<PromotionRecord>,
+    /// 审批记录（追加保留；决策时刻重核结论与时刻随记录留存）
+    #[serde(default)]
+    pub approvals: Vec<ApprovalRecord>,
+    /// 审批对象 → 制品摘要绑定（按 `种类:对象[#步骤]` 键保存）
+    #[serde(default)]
+    pub approval_bindings: BTreeMap<String, ApprovalBinding>,
     /// 分级标记（按 `组织/空间/摘要` 键保存，取最新一条）
     pub classifications: BTreeMap<String, ClassificationMark>,
     /// 分级标记历史（追加保留）
@@ -932,9 +1101,16 @@ impl PromotionStore {
         format!("{policy_id}@{version}")
     }
 
-    /// 制品入库登记（开发库）：键已存在拒绝。
+    /// 制品入库登记（开发库）：键已存在拒绝。**作者基准取入库登记人（认证调用方）**，
+    /// 不接受自报作者——否则 QA 把自己写成别人再自签，独立签署形同自签。
     pub fn register_stage(&mut self, entry: StageEntry) -> Result<(), String> {
         entry.validate()?;
+        if entry.author != entry.registered_by {
+            return Err(format!(
+                "制品 {} 的作者基准必须是入库登记人 {}（认证调用方），不接受自报作者 {:?}——自报作者会让独立签署形同自签",
+                entry.artifact_digest, entry.registered_by, entry.author
+            ));
+        }
         let key = Self::stage_key(&entry.organization, &entry.space_id, &entry.artifact_digest);
         if self.stage_entries.contains_key(&key) {
             return Err(format!(
@@ -944,6 +1120,62 @@ impl PromotionStore {
         }
         self.stage_entries.insert(key, entry);
         Ok(())
+    }
+
+    /// 审批对象绑定键：`种类:对象[#步骤]`。
+    pub fn approval_binding_key(kind: ApprovalObjectKind, object_id: &str, step_id: Option<&str>) -> String {
+        match step_id {
+            Some(step) => format!("{}:{object_id}#{step}", kind.as_key()),
+            None => format!("{}:{object_id}", kind.as_key()),
+        }
+    }
+
+    /// 审批对象 → 制品摘要绑定登记（09.3）：键唯一；绑定存在时该对象的审批在决策时刻
+    /// 强制重核。
+    pub fn bind_approval_object(&mut self, binding: ApprovalBinding) -> Result<(), String> {
+        binding.validate()?;
+        let key = Self::approval_binding_key(binding.kind, &binding.object_id, binding.step_id.as_deref());
+        if self.approval_bindings.contains_key(&key) {
+            return Err(format!("审批对象 {key} 已绑定制品摘要，拒绝重复绑定"));
+        }
+        self.approval_bindings.insert(key, binding);
+        Ok(())
+    }
+
+    /// 审批对象绑定的制品摘要（无绑定返回 `None`——05/07 既有语义不变）。
+    pub fn approval_binding(
+        &self,
+        kind: ApprovalObjectKind,
+        object_id: &str,
+        step_id: Option<&str>,
+    ) -> Option<&ApprovalBinding> {
+        self.approval_bindings
+            .get(&Self::approval_binding_key(kind, object_id, step_id))
+    }
+
+    /// 该（组织/空间/摘要）**已记录的实际签署人**：最近一条晋升或审批记录的签署人
+    /// （按（时刻, 记录 ID）取最大，同刻优先审批）。只读显示面的签署独立性按此判定，
+    /// 不按读者身份。返回（签署人, 来源说明）。
+    pub fn recorded_signer(&self, organization: &str, space_id: &str, artifact_digest: &str) -> Option<(String, String)> {
+        let best = self
+            .promotions
+            .iter()
+            .filter(|p| {
+                p.organization == organization && p.space_id == space_id && p.artifact_digest == artifact_digest
+            })
+            .map(|p| (p.at_ms, 0u8, p.promotion_id.as_str(), p.signer.as_str(), "晋升"))
+            .chain(
+                self.approvals
+                    .iter()
+                    .filter(|a| {
+                        a.organization == organization
+                            && a.space_id == space_id
+                            && a.artifact_digest == artifact_digest
+                    })
+                    .map(|a| (a.at_ms, 1u8, a.approval_id.as_str(), a.approver.as_str(), "审批")),
+            )
+            .max_by_key(|(at, rank, id, _, _)| (*at, *rank, *id));
+        best.map(|(_, _, id, signer, kind)| (signer.to_string(), format!("{kind} {id}")))
     }
 
     /// 制品当前所在库阶段。
@@ -1565,11 +1797,34 @@ impl PromotionStore {
         Ok(record)
     }
 
-    /// 晋升/审批重核（09.3 核心）：五项 + 测评结论维度在**决策时刻**逐项重算，
-    /// 不缓存任何旧判定。
+    /// 晋升/审批重核（09.3 核心，**决策时刻**）：五项 + 测评结论维度逐项重算，不缓存任何
+    /// 旧判定；签署独立性按本次签署人 `ctx.signer`（认证调用方）判定。
     pub fn recheck(
         &self,
         ctx: &RecheckContext,
+        standards: &StandardsStore,
+        provenance: &ProvenanceStore,
+    ) -> RecheckReport {
+        self.recheck_inner(ctx, Some(ctx.signer.as_str()), standards, provenance)
+    }
+
+    /// 只读显示/导出的重核：签署独立性按**已记录的实际签署人**（最近一条晋升或审批记录）
+    /// 判定，不按读者身份；尚无签署记录时该项为 `PendingSigner`（待签署人判定），不参与
+    /// 整体结论（签署时刻在晋升/审批路径强制判定）。
+    pub fn recheck_display(
+        &self,
+        ctx: &RecheckContext,
+        standards: &StandardsStore,
+        provenance: &ProvenanceStore,
+    ) -> RecheckReport {
+        let recorded = self.recorded_signer(&ctx.organization, &ctx.space_id, &ctx.artifact_digest);
+        self.recheck_inner(ctx, recorded.as_ref().map(|(signer, _)| signer.as_str()), standards, provenance)
+    }
+
+    fn recheck_inner(
+        &self,
+        ctx: &RecheckContext,
+        signer: Option<&str>,
         standards: &StandardsStore,
         provenance: &ProvenanceStore,
     ) -> RecheckReport {
@@ -1729,24 +1984,38 @@ impl PromotionStore {
             }
         });
 
-        // ④ 签署独立性（复用 05 may_sign：签署人 ≠ 作者且为目标空间在岗 QA）
+        // ④ 签署独立性（复用 05 may_sign：签署人 ≠ 作者且为源空间在岗 QA）。决策路径按本次
+        // 签署人判定；只读显示面按已记录的实际签署人判定，尚无签署记录则待签署人判定。
         let qa: Vec<(&str, &str)> = ctx.qa.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
-        entries.push(if may_sign(&ctx.signer, &ctx.author, &ctx.space_id, &qa) {
-            entry(
+        entries.push(match signer {
+            None => entry(
                 RecheckItem::SignerIndependence,
-                RecheckStatus::Passed,
+                RecheckStatus::PendingSigner,
                 false,
-                format!("签署人 {} 独立于作者 {}（在岗 QA）", ctx.signer, ctx.author),
-            )
-        } else {
-            let detail = if ctx.signer == ctx.author {
-                format!("签署人 {} 不得签署自己提交的制品", ctx.signer)
-            } else if !qa.contains(&(ctx.signer.as_str(), ctx.space_id.as_str())) {
-                format!("签署人 {} 不是空间 {} 的在岗 QA", ctx.signer, ctx.space_id)
-            } else {
-                format!("签署人 {} 不满足独立签署的必要条件", ctx.signer)
-            };
-            entry(RecheckItem::SignerIndependence, RecheckStatus::Failed, false, detail)
+                format!(
+                    "待签署人判定：制品 {} 在空间 {} 尚无审批/晋升签署记录——签署独立性在签署时刻强制判定（不按读者身份）",
+                    ctx.artifact_digest, ctx.space_id
+                ),
+            ),
+            Some(signer) => {
+                if may_sign(signer, &ctx.author, &ctx.space_id, &qa) {
+                    entry(
+                        RecheckItem::SignerIndependence,
+                        RecheckStatus::Passed,
+                        false,
+                        format!("签署人 {signer} 独立于作者 {}（在岗 QA）", ctx.author),
+                    )
+                } else {
+                    let detail = if signer == ctx.author {
+                        format!("签署人 {signer} 不得签署自己提交的制品")
+                    } else if !qa.contains(&(signer, ctx.space_id.as_str())) {
+                        format!("签署人 {signer} 不是空间 {} 的在岗 QA", ctx.space_id)
+                    } else {
+                        format!("签署人 {signer} 不满足独立签署的必要条件")
+                    };
+                    entry(RecheckItem::SignerIndependence, RecheckStatus::Failed, false, detail)
+                }
+            }
         });
 
         // ⑤ 例外期限：09.1 过期豁免不豁免、09.2 过期例外不豁免
@@ -1883,21 +2152,23 @@ impl PromotionStore {
             space_id: ctx.space_id.clone(),
             object_type: ctx.object_type.clone(),
             artifact_digest: ctx.artifact_digest.clone(),
-            unassessed: outcome == RecheckOutcome::Unassessed,
+            unassessed: entries.iter().any(|e| e.status == RecheckStatus::Unassessed),
             expired: entries.iter().any(|e| e.expired),
+            pending_signer: entries.iter().any(|e| e.status == RecheckStatus::PendingSigner),
             entries,
             outcome,
         }
     }
 
-    /// 审计导出：未评定状态下仍可用，带未评定标志与晋升/评价历史。
+    /// 审计导出：未评定状态下仍可用，带未评定标志与晋升/评价历史。签署独立性按已记录的
+    /// 实际签署人判定（不按读者身份）。
     pub fn status_export(
         &self,
         ctx: &RecheckContext,
         standards: &StandardsStore,
         provenance: &ProvenanceStore,
     ) -> QualityStatusExport {
-        let report = self.recheck(ctx, standards, provenance);
+        let report = self.recheck_display(ctx, standards, provenance);
         let promotions: Vec<PromotionRecord> = self
             .promotion_history(&ctx.organization, &ctx.artifact_digest)
             .into_iter()
@@ -1916,6 +2187,11 @@ impl PromotionStore {
         let note = if report.unassessed {
             format!(
                 "{UNASSESSED_LABEL}：{}（审计导出保留，未评定既不是通过也不是失败）",
+                report.summary()
+            )
+        } else if report.pending_signer {
+            format!(
+                "{}（签署独立性待签署人判定——尚无签署记录，签署时刻强制判定）",
                 report.summary()
             )
         } else {
@@ -1990,14 +2266,57 @@ impl PromotionStore {
                 from_stage.as_label()
             ));
         }
-        // 1.06：产品库发布前须有达标评价（最近一条评价为准）
+        // 目标库阶段冲突前置检查（1.14）：跨空间晋升不得覆盖目标库已有的阶段条目——
+        // 目标库已在更高的阶段是回退（不得静默降级），目标库差一级以上是目标库越级。
+        let target_key = Self::stage_key(&req.organization, &req.target_space_id, &req.artifact_digest);
+        if let Some(existing) = self.stage_entries.get(&target_key) {
+            if req.to_stage.rank() <= existing.stage.rank() {
+                return Err(format!(
+                    "{who} 被拒：目标库阶段冲突——制品 {} 在目标空间 {} 已在 {} 库，请求写入 {} 库，不得回退或重复",
+                    req.artifact_digest,
+                    req.target_space_id,
+                    existing.stage.as_label(),
+                    req.to_stage.as_label()
+                ));
+            }
+            if req.to_stage.rank() > existing.stage.rank() + 1 {
+                return Err(format!(
+                    "{who} 越级发布被拒：制品 {} 在目标空间 {} 在 {} 库，请求直接写入 {} 库——目标库同一摘要须逐级晋升（dev→controlled→product）",
+                    req.artifact_digest,
+                    req.target_space_id,
+                    existing.stage.as_label(),
+                    req.to_stage.as_label()
+                ));
+            }
+        }
+        // 1.06：产品库发布前须在**决策时刻**从最新测试结果重新推导达标（不采信陈旧评价）：
+        // 最新测试结果须达标，且最近一条评价的证据引用必须是该最新结果。
         if req.to_stage == LibraryStage::Product {
+            let Some(result) = self.latest_test_result(&req.organization, &req.space_id, &req.artifact_digest) else {
+                return Err(format!(
+                    "{AUDIT_LABEL_TEST_GATE_BLOCKED}: {who} 被拒：没有测试结果记录——发布前须有测试结果记录（无记录视为未达标）"
+                ));
+            };
+            if !result.met() {
+                return Err(format!(
+                    "{AUDIT_LABEL_TEST_GATE_BLOCKED}: {who} 被拒：最新测试结果 {} 未达标（{} 项中失败 {} 项）——测试未达标不得发布（决策时刻从测试结果重新推导，不采信陈旧评价）",
+                    result.result_id,
+                    result.total(),
+                    result.failed()
+                ));
+            }
             match self.latest_evaluation(&req.organization, &req.space_id, &req.artifact_digest) {
-                Some(evaluation) if evaluation.met => {}
-                Some(evaluation) => {
+                Some(evaluation) if evaluation.met && evaluation.evidence_ref == result.result_id => {}
+                Some(evaluation) if !evaluation.met => {
                     return Err(format!(
                         "{AUDIT_LABEL_TEST_GATE_BLOCKED}: {who} 被拒：最新评价 {} 未达标（{}）——测试未达标不得发布",
                         evaluation.evaluation_id, evaluation.detail
+                    ))
+                }
+                Some(evaluation) => {
+                    return Err(format!(
+                        "{AUDIT_LABEL_TEST_GATE_BLOCKED}: {who} 被拒：最新评价 {} 的证据引用 {} 不是最新测试结果 {}——评价已陈旧，须对最新测试结果重跑质量门禁并回写评价",
+                        evaluation.evaluation_id, evaluation.evidence_ref, result.result_id
                     ))
                 }
                 None => {
@@ -2020,17 +2339,12 @@ impl PromotionStore {
         };
         let report = self.recheck(&ctx, standards, provenance);
         if report.outcome != RecheckOutcome::Passed {
-            let label = if report.expired {
-                AUDIT_LABEL_QUALITY_EXPIRED
-            } else if report.unassessed {
-                AUDIT_LABEL_UNASSESSED
-            } else {
-                AUDIT_LABEL_PROMOTION_REJECTED
-            };
+            let label = Self::decision_rejection_label(&report, AUDIT_LABEL_PROMOTION_REJECTED);
             return Err(format!(
-                "{label}: {who} 被拒（重核未通过，逐项：{}）——失效项：{}",
+                "{label}: {who} 被拒（重核未通过，逐项：{}）——失效项：{}；明细：{}",
                 report.summary(),
-                report.failed_items().join("、")
+                report.failed_items().join("、"),
+                report.failed_details().join("；")
             ));
         }
         let record = PromotionRecord {
@@ -2048,7 +2362,6 @@ impl PromotionStore {
             at_ms: req.at_ms,
         };
         self.promotions.push(record.clone());
-        let target_key = Self::stage_key(&req.organization, &req.target_space_id, &req.artifact_digest);
         self.stage_entries.insert(
             target_key,
             StageEntry {
@@ -2061,6 +2374,74 @@ impl PromotionStore {
                 at_ms: req.at_ms,
             },
         );
+        Ok((record, report))
+    }
+
+    /// 决策路径（晋升/审批）的拒绝标签：过期 → 未评定（整体结论为未评定时）→ 各自的拒绝
+    /// 标签。硬失败与未评定并存时按硬失败归类（整体结论未通过），未评定在逐项明细里显式。
+    fn decision_rejection_label(report: &RecheckReport, fallback: &'static str) -> &'static str {
+        if report.expired {
+            AUDIT_LABEL_QUALITY_EXPIRED
+        } else if report.outcome == RecheckOutcome::Unassessed {
+            AUDIT_LABEL_UNASSESSED
+        } else {
+            fallback
+        }
+    }
+
+    /// 审批时刻重核（09.3）：带制品摘要的审批在**决策时刻**调用同一 `recheck`（签署人 =
+    /// 认证调用方，作者取入库登记），任一不满足即拒绝审批并列明失效项，不落审批记录。
+    pub fn approve(
+        &mut self,
+        req: &ApprovalRequest,
+        standards: &StandardsStore,
+        provenance: &ProvenanceStore,
+    ) -> Result<(ApprovalRecord, RecheckReport), String> {
+        req.validate()?;
+        let who = format!("审批 {}", req.approval_id);
+        if self.approvals.iter().any(|a| a.approval_id == req.approval_id) {
+            return Err(format!("{who} 的审批 ID 已存在，拒绝重复审批"));
+        }
+        let Some(entry) = self.stage_of(&req.organization, &req.space_id, &req.artifact_digest).cloned() else {
+            return Err(format!(
+                "{who} 被拒：制品 {} 在空间 {} 未登记入库——缺作者基准，无法比对签署独立性",
+                req.artifact_digest, req.space_id
+            ));
+        };
+        let ctx = RecheckContext {
+            organization: req.organization.clone(),
+            space_id: req.space_id.clone(),
+            target_space_id: req.target_space_id.clone(),
+            object_type: req.object_type.clone(),
+            artifact_digest: req.artifact_digest.clone(),
+            author: entry.author.clone(),
+            signer: req.signer.clone(),
+            qa: req.qa.clone(),
+            now: req.at_ms,
+        };
+        let report = self.recheck(&ctx, standards, provenance);
+        if report.outcome != RecheckOutcome::Passed {
+            let label = Self::decision_rejection_label(&report, AUDIT_LABEL_APPROVAL_REJECTED);
+            return Err(format!(
+                "{label}: {who} 被拒（审批时刻重核未通过，逐项：{}）——失效项：{}；明细：{}",
+                report.summary(),
+                report.failed_items().join("、"),
+                report.failed_details().join("；")
+            ));
+        }
+        let record = ApprovalRecord {
+            approval_id: req.approval_id.clone(),
+            organization: req.organization.clone(),
+            space_id: req.space_id.clone(),
+            artifact_digest: req.artifact_digest.clone(),
+            object_type: req.object_type.clone(),
+            subject: req.subject.clone(),
+            author: entry.author,
+            approver: req.signer.clone(),
+            recheck_summary: report.summary(),
+            at_ms: req.at_ms,
+        };
+        self.approvals.push(record.clone());
         Ok((record, report))
     }
 }
@@ -2156,8 +2537,9 @@ mod tests {
             space_id: "proj-a".into(),
             artifact_digest: D.into(),
             stage: LibraryStage::Dev,
+            // 作者基准 = 入库登记人（认证调用方），登记时不接受自报作者
             author: "erin".into(),
-            registered_by: "alice".into(),
+            registered_by: "erin".into(),
             at_ms: 1_300,
         }
     }
@@ -2236,12 +2618,11 @@ mod tests {
         result(id, 0, &[("t1", true), ("t2", true)], at)
     }
 
-    fn entry_of(report: &RecheckReport, item: RecheckItem) -> &RecheckEntry {
-        report
-            .entries
+    fn entry_of(entries: &[RecheckEntry], item: RecheckItem) -> &RecheckEntry {
+        entries
             .iter()
             .find(|e| e.item == item)
-            .unwrap_or_else(|| panic!("缺重核项 {item:?}: {:?}", report.entries))
+            .unwrap_or_else(|| panic!("缺重核项 {item:?}: {:?}", entries))
     }
 
     /// 1.14：同一摘要逐级晋升（dev→controlled→product），越级发布被拒，重复晋升被拒，
@@ -2334,7 +2715,7 @@ mod tests {
         standards.signoffs.clear();
         sign_clause(&mut standards, "c-sec", D, NOW);
         let report = store.recheck(&ctx_of(&promotion("pr-1", LibraryStage::Controlled)), &standards, &provenance);
-        let entry = entry_of(&report, RecheckItem::Applicability);
+        let entry = entry_of(&report.entries, RecheckItem::Applicability);
         assert_eq!(entry.status, RecheckStatus::Failed);
         assert!(entry.detail.contains("c-sec"), "{}", entry.detail);
         assert_eq!(report.outcome, RecheckOutcome::Failed);
@@ -2348,21 +2729,21 @@ mod tests {
         standards.signoffs.clear();
         sign_clause(&mut standards, "c-sec", "sha256:other", 9_000);
         let report = store.recheck(&ctx_of(&promotion("pr-2", LibraryStage::Controlled)), &standards, &provenance);
-        assert_eq!(entry_of(&report, RecheckItem::Applicability).status, RecheckStatus::Failed);
+        assert_eq!(entry_of(&report.entries, RecheckItem::Applicability).status, RecheckStatus::Failed);
 
         // ② 分级：缺分级标记 → 失败
         let (mut store, standards, provenance) = ready();
         store.classifications.clear();
         let report = store.recheck(&ctx_of(&promotion("pr-3", LibraryStage::Controlled)), &standards, &provenance);
-        assert_eq!(entry_of(&report, RecheckItem::Classification).status, RecheckStatus::Failed);
-        assert!(entry_of(&report, RecheckItem::Classification).detail.contains("缺分级标记"));
+        assert_eq!(entry_of(&report.entries, RecheckItem::Classification).status, RecheckStatus::Failed);
+        assert!(entry_of(&report.entries, RecheckItem::Classification).detail.contains("缺分级标记"));
 
         // ③ 跨域授权：跨空间晋升无授权 → 失败；过期授权 → 失败且 expired
         let (mut store, standards, provenance) = ready();
         let mut cross = promotion("pr-4", LibraryStage::Controlled);
         cross.target_space_id = "rel-a".into();
         let report = store.recheck(&ctx_of(&cross), &standards, &provenance);
-        assert_eq!(entry_of(&report, RecheckItem::CrossDomain).status, RecheckStatus::Failed);
+        assert_eq!(entry_of(&report.entries, RecheckItem::CrossDomain).status, RecheckStatus::Failed);
         assert!(!report.expired, "无授权不是过期");
         store
             .register_cross_domain_approval(CrossDomainApproval {
@@ -2378,7 +2759,7 @@ mod tests {
             })
             .unwrap();
         let report = store.recheck(&ctx_of(&cross), &standards, &provenance);
-        let entry = entry_of(&report, RecheckItem::CrossDomain);
+        let entry = entry_of(&report.entries, RecheckItem::CrossDomain);
         assert_eq!(entry.status, RecheckStatus::Failed, "截止等于现在即过期（严格大于）");
         assert!(entry.expired && report.expired, "{}", entry.detail);
         let err = store.promote(&cross, &standards, &provenance).unwrap_err();
@@ -2413,7 +2794,7 @@ mod tests {
             })
             .unwrap();
         let report = store.recheck(&ctx_of(&cross), &standards, &provenance);
-        assert_eq!(entry_of(&report, RecheckItem::CrossDomain).status, RecheckStatus::Passed);
+        assert_eq!(entry_of(&report.entries, RecheckItem::CrossDomain).status, RecheckStatus::Passed);
         let (record, _) = store.promote(&cross, &standards, &provenance).unwrap();
         assert!(record.cross_domain);
         assert_eq!(store.stage_of("alpha", "rel-a", D).unwrap().stage, LibraryStage::Controlled);
@@ -2427,7 +2808,7 @@ mod tests {
         let (mut store, standards, provenance) = ready();
         store.set_classification(mark(ClassificationLevel::Secret)).unwrap();
         let report = store.recheck(&ctx_of(&promotion("pr-5", LibraryStage::Controlled)), &standards, &provenance);
-        assert_eq!(entry_of(&report, RecheckItem::CrossDomain).status, RecheckStatus::Failed);
+        assert_eq!(entry_of(&report.entries, RecheckItem::CrossDomain).status, RecheckStatus::Failed);
         assert!(ClassificationLevel::Secret.requires_cross_domain());
         assert!(!ClassificationLevel::Internal.requires_cross_domain());
 
@@ -2437,14 +2818,14 @@ mod tests {
         self_sign.signer = "erin".into();
         self_sign.qa = vec![("erin".into(), "proj-a".into())];
         let report = store.recheck(&ctx_of(&self_sign), &standards, &provenance);
-        let entry = entry_of(&report, RecheckItem::SignerIndependence);
+        let entry = entry_of(&report.entries, RecheckItem::SignerIndependence);
         assert_eq!(entry.status, RecheckStatus::Failed);
         assert!(entry.detail.contains("自己提交"), "{}", entry.detail);
         let mut not_qa = promotion("pr-7", LibraryStage::Controlled);
         not_qa.signer = "dave".into();
         not_qa.qa = vec![("carol".into(), "proj-a".into())];
         let report = store.recheck(&ctx_of(&not_qa), &standards, &provenance);
-        assert_eq!(entry_of(&report, RecheckItem::SignerIndependence).status, RecheckStatus::Failed);
+        assert_eq!(entry_of(&report.entries, RecheckItem::SignerIndependence).status, RecheckStatus::Failed);
         assert!(store.promote(&not_qa, &standards, &provenance).is_err());
 
         // ⑤ 例外期限：09.1 过期豁免不豁免（条款无有效签署 → 失败且 expired）
@@ -2465,13 +2846,13 @@ mod tests {
             )
             .unwrap();
         let report = store.recheck(&ctx_of(&promotion("pr-8", LibraryStage::Controlled)), &standards, &provenance);
-        let entry = entry_of(&report, RecheckItem::ExceptionDeadline);
+        let entry = entry_of(&report.entries, RecheckItem::ExceptionDeadline);
         assert_eq!(entry.status, RecheckStatus::Failed, "{}", entry.detail);
         assert!(entry.expired && report.expired, "{}", entry.detail);
         // 补上有效签署后：过期豁免不被依赖，例外期限项通过（过期不豁免但也不影响结论）
         sign_clause(&mut standards, "c-sec2", D, 9_000);
         let report = store.recheck(&ctx_of(&promotion("pr-8", LibraryStage::Controlled)), &standards, &provenance);
-        let entry = entry_of(&report, RecheckItem::ExceptionDeadline);
+        let entry = entry_of(&report.entries, RecheckItem::ExceptionDeadline);
         assert_eq!(entry.status, RecheckStatus::Passed, "{}", entry.detail);
         assert!(entry.detail.contains("过期"), "{}", entry.detail);
         assert_eq!(report.outcome, RecheckOutcome::Passed, "{report:?}");
@@ -2492,7 +2873,7 @@ mod tests {
             })
             .unwrap();
         let report = store.recheck(&ctx_of(&promotion("pr-9", LibraryStage::Controlled)), &standards, &provenance);
-        let entry = entry_of(&report, RecheckItem::ExceptionDeadline);
+        let entry = entry_of(&report.entries, RecheckItem::ExceptionDeadline);
         assert_eq!(entry.status, RecheckStatus::Failed, "{}", entry.detail);
         assert!(entry.expired, "{}", entry.detail);
         assert!(entry.detail.contains(GAP_SOURCE_COMMIT), "{}", entry.detail);
@@ -2559,7 +2940,7 @@ mod tests {
         );
         assert_eq!(report.outcome, RecheckOutcome::Unassessed);
         assert!(report.unassessed && !report.expired);
-        let entry = entry_of(&report, RecheckItem::Applicability);
+        let entry = entry_of(&report.entries, RecheckItem::Applicability);
         assert_eq!(entry.status, RecheckStatus::Unassessed);
         assert!(entry.detail.contains(UNASSESSED_LABEL), "{}", entry.detail);
 
@@ -2568,7 +2949,7 @@ mod tests {
         store2.assessments.clear();
         let report = store2.recheck(&ctx_of(&promotion("pr-u", LibraryStage::Controlled)), &standards2, &provenance2);
         assert_eq!(report.outcome, RecheckOutcome::Unassessed, "{report:?}");
-        assert_eq!(entry_of(&report, RecheckItem::Assessment).status, RecheckStatus::Unassessed);
+        assert_eq!(entry_of(&report.entries, RecheckItem::Assessment).status, RecheckStatus::Unassessed);
 
         // 未评定不得晋升（显式拒绝，带未评定标签）
         let err = store2
@@ -2592,7 +2973,7 @@ mod tests {
         store3.register_assessment(failed).unwrap();
         let report = store3.recheck(&ctx_of(&promotion("pr-x", LibraryStage::Controlled)), &standards3, &provenance3);
         assert_eq!(report.outcome, RecheckOutcome::Failed);
-        assert_eq!(entry_of(&report, RecheckItem::Assessment).status, RecheckStatus::Failed);
+        assert_eq!(entry_of(&report.entries, RecheckItem::Assessment).status, RecheckStatus::Failed);
 
         // 审计导出保留：未评定状态下导出面仍可用，带未评定标志与历史
         let export = store2.status_export(&ctx_of(&promotion("pr-u", LibraryStage::Controlled)), &standards2, &provenance2);
@@ -2841,5 +3222,418 @@ mod tests {
 
         // 未钉版工单 / 不存在的工单
         assert!(store.replay_work_order("rp-3", "wo-ghost", "alice", 3_400).is_err());
+    }
+
+    /// I-4：作者基准取入库登记人（认证调用方），不接受自报作者——否则 QA 把自己写成
+    /// 别人再自签，独立签署形同自签。
+    #[test]
+    fn stage_author_basis_is_the_registering_actor() {
+        let mut store = PromotionStore::default();
+        let mut forged = stage_entry();
+        forged.author = "alice".into();
+        forged.registered_by = "erin".into();
+        let err = store.register_stage(forged).unwrap_err();
+        assert!(err.contains("作者"), "{err}");
+        assert!(store.stage_entries.is_empty(), "伪造作者不得入库");
+
+        // 登记人即作者：入库后晋升的独立性基准就是登记人（不采信请求里的签署人自报）
+        let mut mine = stage_entry();
+        mine.registered_by = mine.author.clone();
+        store.register_stage(mine).unwrap();
+        let (standards, provenance) = (StandardsStore::default(), ProvenanceStore::default());
+        let mut self_sign = promotion("pr-self", LibraryStage::Controlled);
+        self_sign.signer = "erin".into();
+        self_sign.qa = vec![("erin".into(), "proj-a".into())];
+        assert!(store
+            .promote(&self_sign, &standards, &provenance)
+            .unwrap_err()
+            .contains("签署独立性=未通过"));
+    }
+
+    /// I-3（1.06 P0）：产品库发布在**决策时刻**从最新测试结果重新推导——达标评价之后
+    /// 登记了更新的失败结果而未重跑门禁，陈旧达标评价不得放行。
+    #[test]
+    fn stale_passing_evaluation_does_not_release_to_product() {
+        let (mut store, standards, provenance) = ready();
+        store.register_test_result(passing_result("tr-1", 2_000)).unwrap();
+        let gate = store
+            .release_quality_gate("ev-1", "alpha", "proj-a", D, "release", "carol", 2_100)
+            .unwrap();
+        assert!(gate.met);
+        store
+            .promote(&promotion("pr-1", LibraryStage::Controlled), &standards, &provenance)
+            .unwrap();
+
+        // 复测发现回归：登记更新的失败结果（退出码 0）但未重跑门禁
+        store
+            .register_test_result(result("tr-2", 0, &[("t1", true), ("t2", false)], 3_000))
+            .unwrap();
+        let err = store
+            .promote(&promotion("pr-2", LibraryStage::Product), &standards, &provenance)
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_TEST_GATE_BLOCKED), "{err}");
+        assert!(err.contains("tr-2"), "拒绝须指明最新测试结果 ID：{err}");
+        assert_eq!(
+            store.stage_of("alpha", "proj-a", D).unwrap().stage,
+            LibraryStage::Controlled,
+            "陈旧达标评价不得放行产品库"
+        );
+        assert!(store.promotions.iter().all(|p| p.promotion_id != "pr-2"), "拒绝不得落晋升记录");
+
+        // 重跑门禁：最新结果仍失败 → 评价未达标，仍阻断
+        let gate = store
+            .release_quality_gate("ev-2", "alpha", "proj-a", D, "release", "carol", 3_100)
+            .unwrap();
+        assert!(!gate.met);
+        assert!(store
+            .promote(&promotion("pr-2", LibraryStage::Product), &standards, &provenance)
+            .unwrap_err()
+            .starts_with(AUDIT_LABEL_TEST_GATE_BLOCKED));
+
+        // 新的全过结果 + 重跑门禁（评价证据引用 = 最新结果）→ 放行
+        store.register_test_result(passing_result("tr-3", 4_000)).unwrap();
+        let gate = store
+            .release_quality_gate("ev-3", "alpha", "proj-a", D, "release", "carol", 4_100)
+            .unwrap();
+        assert!(gate.met);
+        let (record, _) = store
+            .promote(&promotion("pr-2", LibraryStage::Product), &standards, &provenance)
+            .unwrap();
+        assert_eq!(record.to_stage, LibraryStage::Product);
+
+        // 达标评价之后又登记更新的结果（哪怕全过）但未重跑门禁：评价证据引用已陈旧，仍阻断
+        let (mut store, standards, provenance) = ready();
+        store.register_test_result(passing_result("tr-a", 2_000)).unwrap();
+        store
+            .release_quality_gate("ev-a", "alpha", "proj-a", D, "release", "carol", 2_100)
+            .unwrap();
+        store
+            .promote(&promotion("pr-a", LibraryStage::Controlled), &standards, &provenance)
+            .unwrap();
+        store.register_test_result(passing_result("tr-b", 3_000)).unwrap();
+        let err = store
+            .promote(&promotion("pr-b", LibraryStage::Product), &standards, &provenance)
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_TEST_GATE_BLOCKED), "{err}");
+        assert!(err.contains("tr-b") && err.contains("ev-a"), "须指明最新结果与陈旧评价：{err}");
+    }
+
+    /// I-5（1.14）：跨空间晋升不得覆盖目标库的阶段条目——目标库已更高的阶段是回退
+    /// （拒绝，不得静默降级），目标库在更低的阶段而请求跨级是越级（拒绝）。
+    #[test]
+    fn cross_space_promotion_never_demotes_or_skips_target_stage() {
+        let (mut store, standards, provenance) = ready();
+        store
+            .register_cross_domain_approval(CrossDomainApproval {
+                approval_id: "cd-1".into(),
+                organization: "alpha".into(),
+                space_id: "rel-a".into(),
+                from_space_id: "proj-a".into(),
+                artifact_digest: D.into(),
+                approved_by: "carol".into(),
+                reason: "跨域发布授权".into(),
+                valid_until_ms: 9_000,
+                at_ms: 1_600,
+            })
+            .unwrap();
+        let cross = |id: &str, to_stage: LibraryStage| {
+            let mut req = promotion(id, to_stage);
+            req.target_space_id = "rel-a".into();
+            req
+        };
+        let target_key = PromotionStore::stage_key("alpha", "rel-a", D);
+
+        // 场景 A（回退）：目标空间 rel-a 的该制品已在产品库
+        store.stage_entries.insert(
+            target_key.clone(),
+            StageEntry {
+                organization: "alpha".into(),
+                space_id: "rel-a".into(),
+                artifact_digest: D.into(),
+                stage: LibraryStage::Product,
+                author: "erin".into(),
+                registered_by: "carol".into(),
+                at_ms: 1_700,
+            },
+        );
+        let err = store
+            .promote(&cross("pr-demote", LibraryStage::Controlled), &standards, &provenance)
+            .unwrap_err();
+        assert!(err.contains("不得回退"), "{err}");
+        assert_eq!(
+            store.stage_of("alpha", "rel-a", D).unwrap().stage,
+            LibraryStage::Product,
+            "产品库条目不得被静默降级"
+        );
+        assert!(
+            store.promotions.iter().all(|p| p.promotion_id != "pr-demote"),
+            "拒绝不得落晋升记录"
+        );
+
+        // 场景 B（越级）：目标空间 rel-a 的该制品在开发库；源空间已到受控库且评价达标
+        assert!(store.stage_entries.remove(&target_key).is_some(), "场景 A 的目标库条目仍在（未被降级）");
+        store
+            .register_stage(StageEntry {
+                organization: "alpha".into(),
+                space_id: "rel-a".into(),
+                artifact_digest: D.into(),
+                stage: LibraryStage::Dev,
+                author: "erin".into(),
+                registered_by: "erin".into(),
+                at_ms: 1_650,
+            })
+            .unwrap();
+        store
+            .promote(&promotion("pr-src", LibraryStage::Controlled), &standards, &provenance)
+            .unwrap();
+        store.register_test_result(passing_result("tr-1", 2_000)).unwrap();
+        let gate = store
+            .release_quality_gate("ev-1", "alpha", "proj-a", D, "release", "carol", 2_100)
+            .unwrap();
+        assert!(gate.met);
+        let err = store
+            .promote(&cross("pr-skip", LibraryStage::Product), &standards, &provenance)
+            .unwrap_err();
+        assert!(err.contains("越级"), "{err}");
+        assert_eq!(
+            store.stage_of("alpha", "rel-a", D).unwrap().stage,
+            LibraryStage::Dev,
+            "目标库不得跳过受控库"
+        );
+        assert!(store.promotions.iter().all(|p| p.promotion_id != "pr-skip"));
+
+        // 正常逐级：源库在开发库、目标库也在开发库 → 受控库放行（目标库逐级，不跳级）
+        let (mut store, standards, provenance) = ready();
+        store
+            .register_cross_domain_approval(CrossDomainApproval {
+                approval_id: "cd-ok".into(),
+                organization: "alpha".into(),
+                space_id: "rel-a".into(),
+                from_space_id: "proj-a".into(),
+                artifact_digest: D.into(),
+                approved_by: "carol".into(),
+                reason: "跨域发布授权".into(),
+                valid_until_ms: 9_000,
+                at_ms: 1_600,
+            })
+            .unwrap();
+        store
+            .register_stage(StageEntry {
+                organization: "alpha".into(),
+                space_id: "rel-a".into(),
+                artifact_digest: D.into(),
+                stage: LibraryStage::Dev,
+                author: "erin".into(),
+                registered_by: "erin".into(),
+                at_ms: 1_650,
+            })
+            .unwrap();
+        let (record, _) = store
+            .promote(&cross("pr-ok", LibraryStage::Controlled), &standards, &provenance)
+            .unwrap();
+        assert!(record.cross_domain);
+        assert_eq!(store.stage_of("alpha", "rel-a", D).unwrap().stage, LibraryStage::Controlled);
+        assert_eq!(store.stage_of("alpha", "proj-a", D).unwrap().stage, LibraryStage::Dev, "源库记录保留");
+    }
+
+    /// I-2：只读显示/导出不得让「读者能否签署」主导结论——签署独立性按**已记录的实际
+    /// 签署人**判定（尚无签署记录则待签署人判定），未评定不得被读者身份掩盖。
+    #[test]
+    fn display_is_reader_independent_and_unassessed_surfaces() {
+        // 缺测评结论 + 读者是非在岗 QA：显示仍须未评定（不是未通过）
+        let (mut store, standards, provenance) = ready();
+        store.assessments.clear();
+        let mut reader = ctx_of(&promotion("pr-d", LibraryStage::Controlled));
+        reader.signer = "dave".into();
+        let export = store.status_export(&reader, &standards, &provenance);
+        assert!(export.unassessed, "未评定不得被读者身份掩盖：{}", export.note);
+        assert!(export.note.contains(UNASSESSED_LABEL), "{}", export.note);
+        assert!(
+            !export
+                .entries
+                .iter()
+                .any(|e| e.item == RecheckItem::SignerIndependence && e.status == RecheckStatus::Failed),
+            "读者不能签署不得主导显示结论：{}",
+            export.note
+        );
+        assert_eq!(export.outcome, RecheckOutcome::Unassessed, "{}", export.note);
+
+        // 硬失败 + 未评定并存：整体结论是未通过，但未评定标志仍须显式给出
+        store.classifications.clear();
+        let export = store.status_export(&reader, &standards, &provenance);
+        assert_eq!(export.outcome, RecheckOutcome::Failed);
+        assert!(export.unassessed, "未评定与失败并存时未评定标志仍须显式：{}", export.note);
+
+        // 已有签署记录（carol 晋升签署）：按实际签署人判定，不按读者 dave
+        let (mut store, standards, provenance) = ready();
+        store
+            .promote(&promotion("pr-1", LibraryStage::Controlled), &standards, &provenance)
+            .unwrap();
+        let mut reader = ctx_of(&promotion("pr-d2", LibraryStage::Controlled));
+        reader.signer = "dave".into();
+        let export = store.status_export(&reader, &standards, &provenance);
+        let entry = entry_of(&export.entries, RecheckItem::SignerIndependence);
+        assert_eq!(entry.status, RecheckStatus::Passed, "按已记录签署人判定：{}", entry.detail);
+        assert!(entry.detail.contains("carol") && entry.detail.contains("erin"), "{}", entry.detail);
+        assert_eq!(export.outcome, RecheckOutcome::Passed, "{}", export.note);
+    }
+
+    /// I-1：审批时刻重核——带摘要的审批在**决策时刻**调用同一 `recheck`，任一不满足即
+    /// 拒绝审批（列明失效项）且不落审批记录；审批对象绑定制品摘要后，05 工单门禁 /
+    /// 07 模板审批节点在绑定存在时强制重核（无绑定保持既有语义）。
+    #[test]
+    fn approval_rechecks_at_decision_time_and_rejects_when_items_fail() {
+        let approval_req = |id: &str| ApprovalRequest {
+            approval_id: id.into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            target_space_id: "proj-a".into(),
+            object_type: "release".into(),
+            artifact_digest: D.into(),
+            subject: "设计门禁审批".into(),
+            signer: "carol".into(),
+            qa: vec![("carol".into(), "proj-a".into())],
+            at_ms: NOW,
+        };
+
+        // 基线通过：审批记录落账（重核结论与时刻随记录留存）
+        let (mut store, standards, provenance) = ready();
+        let (record, report) = store.approve(&approval_req("ap-1"), &standards, &provenance).unwrap();
+        assert_eq!(record.approver, "carol");
+        assert_eq!(record.author, "erin", "作者取入库登记，不采信调用方");
+        assert_eq!(record.recheck_summary, report.summary());
+        assert_eq!(report.outcome, RecheckOutcome::Passed);
+        assert_eq!(store.approvals.len(), 1);
+        assert!(store.approve(&approval_req("ap-1"), &standards, &provenance).is_err(), "审批 ID 幂等");
+
+        // 缺分级标记 → 拒绝审批（不落记录）
+        let (mut store, standards, provenance) = ready();
+        store.classifications.clear();
+        let err = store.approve(&approval_req("ap-cls"), &standards, &provenance).unwrap_err();
+        assert!(err.contains("重核未通过") && err.contains("分级"), "{err}");
+        assert!(store.approvals.is_empty(), "拒绝不得落审批记录");
+
+        // 过期例外不豁免 → 拒绝审批，标签 expired
+        let (mut store, standards, mut provenance) = ready();
+        provenance
+            .register_exception(ProvenanceException {
+                exception_id: "ex-1".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                artifact_digest: D.into(),
+                requirement: GAP_SOURCE_COMMIT.into(),
+                reason: "临时例外".into(),
+                approved_by: "carol".into(),
+                valid_until_ms: 2_000,
+                at_ms: 1_500,
+            })
+            .unwrap();
+        let err = store.approve(&approval_req("ap-exp"), &standards, &provenance).unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_QUALITY_EXPIRED), "{err}");
+        assert!(err.contains("例外期限"), "{err}");
+
+        // 缺制度版本（未评定）→ 拒绝审批，标签 unassessed
+        let mut store = PromotionStore::default();
+        store
+            .register_stage(StageEntry {
+                organization: "alpha".into(),
+                space_id: "proj-b".into(),
+                artifact_digest: D.into(),
+                stage: LibraryStage::Dev,
+                author: "erin".into(),
+                registered_by: "erin".into(),
+                at_ms: 1_300,
+            })
+            .unwrap();
+        store
+            .set_classification(ClassificationMark {
+                organization: "alpha".into(),
+                space_id: "proj-b".into(),
+                artifact_digest: D.into(),
+                level: ClassificationLevel::Internal,
+                marked_by: "carol".into(),
+                at_ms: 1_400,
+            })
+            .unwrap();
+        let mut no_policy = approval_req("ap-un");
+        no_policy.space_id = "proj-b".into();
+        no_policy.target_space_id = "proj-b".into();
+        no_policy.qa = vec![("carol".into(), "proj-b".into())];
+        let standards = StandardsStore::default();
+        let err = store
+            .approve(&no_policy, &standards, &ProvenanceStore::default())
+            .unwrap_err();
+        assert!(err.starts_with(AUDIT_LABEL_UNASSESSED), "{err}");
+        assert!(err.contains(UNASSESSED_LABEL), "{err}");
+        assert!(store.approvals.is_empty());
+
+        // 自签（签署人 = 作者）→ 拒绝；非在岗 QA → 拒绝
+        let (mut store, standards, provenance) = ready();
+        let mut self_sign = approval_req("ap-self");
+        self_sign.signer = "erin".into();
+        self_sign.qa = vec![("erin".into(), "proj-a".into())];
+        let err = store.approve(&self_sign, &standards, &provenance).unwrap_err();
+        assert!(err.contains("签署独立性=未通过"), "{err}");
+        let mut not_qa = approval_req("ap-pm");
+        not_qa.signer = "dave".into();
+        assert!(store
+            .approve(&not_qa, &standards, &provenance)
+            .unwrap_err()
+            .contains("签署独立性=未通过"));
+        assert!(store.approvals.is_empty());
+
+        // 未入库摘要 → 拒绝（缺作者基准）
+        let mut ghost = approval_req("ap-ghost");
+        ghost.artifact_digest = "sha256:unknown".into();
+        assert!(store
+            .approve(&ghost, &standards, &provenance)
+            .unwrap_err()
+            .contains("未登记入库"));
+
+        // 审批对象绑定：键唯一、按（种类, 对象, 步骤）可查
+        let bind = |kind: ApprovalObjectKind, object_id: &str, step_id: Option<&str>| ApprovalBinding {
+            kind,
+            object_id: object_id.into(),
+            step_id: step_id.map(str::to_string),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            object_type: "release".into(),
+            artifact_digest: D.into(),
+            bound_by: "alice".into(),
+            at_ms: 1_800,
+        };
+        store
+            .bind_approval_object(bind(ApprovalObjectKind::WorkflowGate, "wf-1", None))
+            .unwrap();
+        assert!(
+            store
+                .bind_approval_object(bind(ApprovalObjectKind::WorkflowGate, "wf-1", None))
+                .is_err(),
+            "绑定键唯一"
+        );
+        store
+            .bind_approval_object(bind(ApprovalObjectKind::TemplateNode, "inst-1", Some("review")))
+            .unwrap();
+        assert_eq!(
+            store
+                .approval_binding(ApprovalObjectKind::WorkflowGate, "wf-1", None)
+                .unwrap()
+                .artifact_digest,
+            D
+        );
+        assert!(store
+            .approval_binding(ApprovalObjectKind::TemplateNode, "inst-1", Some("review"))
+            .is_some());
+        assert!(store
+            .approval_binding(ApprovalObjectKind::TemplateNode, "inst-1", Some("final"))
+            .is_none());
+        assert!(store.approval_binding(ApprovalObjectKind::WorkflowGate, "wf-2", None).is_none());
+        // 模板审批节点绑定必须带步骤；工单门禁绑定不得带步骤
+        assert!(store
+            .bind_approval_object(bind(ApprovalObjectKind::TemplateNode, "inst-2", None))
+            .is_err());
+        assert!(store
+            .bind_approval_object(bind(ApprovalObjectKind::WorkflowGate, "wf-3", Some("x")))
+            .is_err());
     }
 }

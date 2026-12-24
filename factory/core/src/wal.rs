@@ -10,9 +10,9 @@ use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::compliance::ReqSpecialist;
 use crate::planning::{DispatchAction, DraftSection, PlanStore};
 use crate::promotion::{
-    AssessmentRecord, AssuranceMaterials, AssuranceScopeConfirmation, ClassificationMark,
-    CrossDomainApproval, PolicyVersionRecord, PromotionRequest, PromotionStore, ReplayAuthorization,
-    StageEntry, TestResultRecord,
+    ApprovalBinding, ApprovalRequest, AssessmentRecord, AssuranceMaterials, AssuranceScopeConfirmation,
+    ClassificationMark, CrossDomainApproval, PolicyVersionRecord, PromotionRequest, PromotionStore,
+    ReplayAuthorization, StageEntry, TestResultRecord,
 };
 use crate::provenance::{
     ProvenanceBinding, ProvenanceException, ProvenanceStore, RulePack, SignaturePolicyRecord,
@@ -490,6 +490,11 @@ pub enum FactoryWalOp {
         by: String,
         at_ms: u64,
     },
+    /// 09.3 审批对象 → 制品摘要绑定（重放同校验：绑定键唯一）
+    ApprovalObjectBind(ApprovalBinding),
+    /// 09.3 带制品摘要的审批（重放走 `PromotionStore::approve` 同一校验：审批时刻重核在
+    /// `at_ms` 重算——判定输入随 op 落盘，重放始终同源）
+    QualityApprove(ApprovalRequest),
 }
 
 impl FactoryStateSnapshot {
@@ -980,6 +985,13 @@ impl FactoryStateSnapshot {
             FactoryWalOp::PolicyReplay { replay_id, work_order_id, by, at_ms } => {
                 self.promotions
                     .replay_work_order(replay_id, work_order_id, by, *at_ms)?;
+            }
+            FactoryWalOp::ApprovalObjectBind(binding) => {
+                self.promotions.bind_approval_object(binding.clone())?;
+            }
+            FactoryWalOp::QualityApprove(request) => {
+                // 重放与写路径同源：审批时刻重核在 op 记录的判定时刻重算（不缓存旧判定）
+                self.promotions.approve(request, &self.standards, &self.provenance)?;
             }
         }
         Ok(())
@@ -3263,10 +3275,10 @@ mod tests {
     #[test]
     fn promotion_records_replay_and_are_validated_on_the_wal_path() {
         use crate::promotion::{
-            AssessmentConclusion, AssessmentRecord, AssuranceMaterials, AssuranceScopeConfirmation,
-            ClassificationLevel, ClassificationMark, CrossDomainApproval, LibraryStage,
-            PolicyVersionRecord, PolicyVersionStatus, PromotionRequest, PromotionStore,
-            ReplayAuthorization, StageEntry, TestCase, TestResultRecord,
+            ApprovalBinding, ApprovalObjectKind, ApprovalRequest, AssessmentConclusion, AssessmentRecord,
+            AssuranceMaterials, AssuranceScopeConfirmation, ClassificationLevel, ClassificationMark,
+            CrossDomainApproval, LibraryStage, PolicyVersionRecord, PolicyVersionStatus, PromotionRequest,
+            PromotionStore, ReplayAuthorization, StageEntry, TestCase, TestResultRecord,
         };
         use crate::standards::{
             Clause, ClauseSignoff, StandardCategory, StandardRecord, StandardScope, StandardStatus,
@@ -3323,7 +3335,7 @@ mod tests {
         state.apply(&signoff).unwrap();
         wal.append(&state, &signoff).unwrap();
 
-        let mut push = |state: &mut FactoryStateSnapshot, wal: &mut FactoryWal, op: FactoryWalOp| {
+        let push = |state: &mut FactoryStateSnapshot, wal: &mut FactoryWal, op: FactoryWalOp| {
             state.apply(&op).expect("记录应通过校验");
             wal.append(state, &op).expect("记录应落盘");
         };
@@ -3336,8 +3348,9 @@ mod tests {
                 space_id: "proj-a".into(),
                 artifact_digest: digest.into(),
                 stage: LibraryStage::Dev,
+                // 作者基准 = 入库登记人（认证调用方）
                 author: "erin".into(),
-                registered_by: "alice".into(),
+                registered_by: "erin".into(),
                 at_ms: 1_300,
             }),
         );
@@ -3473,6 +3486,36 @@ mod tests {
             }),
         );
 
+        // 审批对象绑定与审批记录（审批时刻重核随 op 重放同源）
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::ApprovalObjectBind(ApprovalBinding {
+                kind: ApprovalObjectKind::WorkflowGate,
+                object_id: "wf-1".into(),
+                step_id: None,
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                object_type: "release".into(),
+                artifact_digest: digest.into(),
+                bound_by: "alice".into(),
+                at_ms: 2_250,
+            }),
+        );
+        let approval = FactoryWalOp::QualityApprove(ApprovalRequest {
+            approval_id: "ap-1".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            target_space_id: "proj-a".into(),
+            object_type: "release".into(),
+            artifact_digest: digest.into(),
+            subject: "设计门禁审批".into(),
+            signer: "carol".into(),
+            qa: vec![("carol".into(), "proj-a".into())],
+            at_ms: 2_260,
+        });
+        push(&mut state, &mut wal, approval.clone());
+
         // 制度版本与工单钉版重放：wo-a 钉 v1（当时最新受控），随后 v2 受控（新工单执行新版）
         push(
             &mut state,
@@ -3562,6 +3605,10 @@ mod tests {
         assert_eq!(recovered.promotions.work_order_pins["wo-a"].pinned_version, "1");
         assert_eq!(recovered.promotions.replays[0].version, "1");
         assert_eq!(recovered.promotions.replays[0].latest_version.as_deref(), Some("2"));
+        assert_eq!(recovered.promotions.approvals.len(), 1);
+        assert_eq!(recovered.promotions.approvals[0].approver, "carol");
+        assert_eq!(recovered.promotions.approvals[0].author, "erin");
+        assert!(recovered.promotions.approval_bindings.contains_key("workflow-gate:wf-1"));
 
         // 压缩后的快照同样带 09.3 状态
         wal.compact(&state).unwrap();
@@ -3583,6 +3630,30 @@ mod tests {
             at_ms: 2_800,
         });
         assert!(state.apply(&skip).is_err(), "越级晋升拒绝");
+        assert!(state.apply(&approval).is_err(), "重复审批 ID 拒绝");
+        let self_approval = FactoryWalOp::QualityApprove(ApprovalRequest {
+            approval_id: "ap-self".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            target_space_id: "proj-a".into(),
+            object_type: "release".into(),
+            artifact_digest: digest.into(),
+            subject: "自签".into(),
+            signer: "erin".into(),
+            qa: vec![("erin".into(), "proj-a".into())],
+            at_ms: 2_850,
+        });
+        assert!(state.apply(&self_approval).is_err(), "自签审批拒绝");
+        let forged_author = FactoryWalOp::PromotionStageRegister(StageEntry {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            artifact_digest: "sha256:artifact-c".into(),
+            stage: LibraryStage::Dev,
+            author: "alice".into(),
+            registered_by: "erin".into(),
+            at_ms: 2_860,
+        });
+        assert!(state.apply(&forged_author).is_err(), "自报作者入库拒绝");
         let unauthorized = FactoryWalOp::PolicyReplay {
             replay_id: "rp-2".into(),
             work_order_id: "wo-b".into(),
