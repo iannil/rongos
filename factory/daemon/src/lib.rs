@@ -8724,6 +8724,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return resp;
         }
         let record = match self.builds.record_merge(
+            &self.designs,
             organization,
             merge_id,
             change_id,
@@ -9123,7 +9124,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         ) {
             return resp;
         }
-        if let Err(msg) = self.builds.register_preview(record.clone()) {
+        if let Err(msg) = self.builds.register_preview(&self.designs, record.clone()) {
             return self.build_in_memory_failed(msg);
         }
         if let Err(e) = self.record_audit(GovernanceAudit {
@@ -9469,7 +9470,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
         }
-        match self.builds.coverage_report(&self.requirements, organization, build_id, &required_items) {
+        match self
+            .builds
+            .coverage_report(&self.designs, &self.requirements, organization, build_id, &required_items)
+        {
             Ok(report) => FactoryResponse::BuildCoverage(report),
             Err(msg) => self.reject_with_audit(
                 actor,
@@ -9573,7 +9577,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
         }
-        match self.builds.verify_fix(organization, change_id, prior_build_id, new_build_id) {
+        match self.builds.verify_fix(&self.designs, organization, change_id, prior_build_id, new_build_id) {
             Ok(verification) => FactoryResponse::BuildFix(verification),
             Err(msg) => self.reject_with_audit(
                 actor,
@@ -31430,6 +31434,357 @@ role = "end_user"
             FactoryRequest::BuildContextQuery { organization: "alpha".into(), context_id: "ctx-a".into() },
         );
         assert!(matches!(admin_q, FactoryResponse::BuildContext(_)), "{admin_q:?}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // —— 08.2 复审修复轮（I-1/I-2/I-3）daemon 侧回归 ——
+
+    /// 登记并受控一个接口版本（候选 cand-a、端点元素 elem-app）。
+    fn build_control_interface(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        interface_id: &str,
+        version: &str,
+    ) {
+        let r = svc.handle_uds(
+            caller,
+            FactoryRequest::DesignInterfaceRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                candidate_id: "cand-a".into(),
+                interface_id: interface_id.into(),
+                version: version.into(),
+                direction: InterfaceDirection::Inbound,
+                protocol: "grpc".into(),
+                endpoint_element_id: "elem-app".into(),
+                contract_digest: format!("dg-{interface_id}-{version}"),
+                requires_external_receipt: false,
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignInterface(_)), "{r:?}");
+        let r = svc.handle_uds(
+            caller,
+            FactoryRequest::DesignInterfaceControl {
+                organization: "alpha".into(),
+                candidate_id: "cand-a".into(),
+                interface_id: interface_id.into(),
+                version: version.into(),
+            },
+        );
+        assert!(matches!(r, FactoryResponse::DesignInterfaceControl(_)), "{r:?}");
+    }
+
+    /// 四类运行全部通过（单元测试带用例结果；性能测试带指标）。
+    fn build_four_runs(
+        svc: &mut FactoryService<MockRuntimeClient, MockExec>,
+        caller: UdsCaller,
+        build_id: &str,
+        prefix: &str,
+        cases: Vec<CaseResult>,
+    ) {
+        for (idx, kind) in [RunKind::RuleCheck, RunKind::UnitTest, RunKind::IntegrationTest, RunKind::PerformanceTest]
+            .into_iter()
+            .enumerate()
+        {
+            let case_results = if kind == RunKind::UnitTest { cases.clone() } else { vec![] };
+            let metrics = if kind == RunKind::PerformanceTest {
+                vec![PerfMetric { name: "latency_p95".into(), value: 100, unit: "ms".into() }]
+            } else {
+                vec![]
+            };
+            let r = svc.handle_uds(
+                caller,
+                build_run_req(
+                    &format!("{prefix}-run-{idx}"),
+                    build_id,
+                    kind,
+                    RunOutcome::Passed,
+                    &format!("{prefix}-rep-{idx}"),
+                    case_results,
+                    metrics,
+                ),
+            );
+            assert!(matches!(r, FactoryResponse::BuildRun(_)), "{r:?}");
+        }
+    }
+
+    /// I-1（daemon）：合入须绑定变更现行版本、现行差异与有效接受确认的现行通过构建；
+    /// I-2（daemon）：08.1 接口失效后该构建不得合入、不得预览、不得出覆盖率。
+    #[test]
+    fn build_merge_binding_and_design_invalidation_are_enforced() {
+        let mut env = governed_env("build-merge-bind");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+        build_controlled_interface(&mut env.svc, alice, "cand-a", "set-a-0001");
+        build_open_chain(&mut env.svc, alice, carol);
+
+        // v1 构建通过并合入
+        let created = env.svc.handle_uds(alice, build_create_req("bld-1", "diff-a", "cfm-a", 1));
+        assert!(matches!(created, FactoryResponse::BuildIsolated(_)), "{created:?}");
+        let exec = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        assert!(matches!(exec, FactoryResponse::BuildIsolated(_)), "{exec:?}");
+        build_four_runs(&mut env.svc, alice, "bld-1", "b1", vec![]);
+        let gate = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        assert!(matches!(gate, FactoryResponse::BuildGate(_)), "{gate:?}");
+        let mrg = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildMergeRecord {
+                organization: "alpha".into(),
+                merge_id: "mrg-1".into(),
+                change_id: "chg-a".into(),
+                confirmation_id: "cfm-a".into(),
+                context_version: 1,
+                commit_id: "m1".into(),
+                commit_digest: "dg-m1".into(),
+                artifact_digest: "art-bld-1".into(),
+            },
+        );
+        assert!(matches!(mrg, FactoryResponse::BuildMerge(_)), "{mrg:?}");
+
+        // 修订到 v2 + 新差异 + 新确认；没有任何 v2 构建 → v2 合入必须拒绝（v1 构建留作历史）
+        let revised = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildChangeRevise {
+                organization: "alpha".into(),
+                change_id: "chg-a".into(),
+                context_version: 1,
+                proposed_commit: "p1".into(),
+                commit_digest: "dg-p1".into(),
+                patch_digest: "dg-patch-1".into(),
+                patch: "diff --git a/x b/x（修订）".into(),
+            },
+        );
+        assert!(matches!(revised, FactoryResponse::BuildChange(_)), "{revised:?}");
+        assert_eq!(env.svc.builds.builds["bld-1"].status.as_label(), "passed", "已合入版本的构建留作历史");
+        let diff_b = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildDiffRegister {
+                organization: "alpha".into(),
+                diff_id: "diff-b".into(),
+                change_id: "chg-a".into(),
+                context_version: 1,
+                files: vec!["src/a.rs".into()],
+                summary: "修订差异".into(),
+            },
+        );
+        assert!(matches!(diff_b, FactoryResponse::BuildDiff(_)), "{diff_b:?}");
+        let cfm_b = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildConfirmationSubmit {
+                organization: "alpha".into(),
+                confirmation_id: "cfm-b".into(),
+                change_id: "chg-a".into(),
+                diff_id: "diff-b".into(),
+                context_version: 1,
+                accept: true,
+                reason: "复评通过".into(),
+            },
+        );
+        assert!(matches!(cfm_b, FactoryResponse::BuildConfirmation(_)), "{cfm_b:?}");
+        let no_v2_build = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildMergeRecord {
+                organization: "alpha".into(),
+                merge_id: "mrg-2".into(),
+                change_id: "chg-a".into(),
+                confirmation_id: "cfm-b".into(),
+                context_version: 1,
+                commit_id: "m2".into(),
+                commit_digest: "dg-m2".into(),
+                artifact_digest: "art-bld-2".into(),
+            },
+        );
+        let FactoryResponse::Err { code, message } = no_v2_build else { panic!("{no_v2_build:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("chg-a"), "{message}");
+        assert!(env.svc.builds.merges.get("mrg-2").is_none(), "被拒合入不得落状态");
+
+        // v2 重建并通过
+        let created2 = env.svc.handle_uds(alice, build_create_req("bld-2", "diff-b", "cfm-b", 1));
+        assert!(matches!(created2, FactoryResponse::BuildIsolated(_)), "{created2:?}");
+        let exec2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-2".into() },
+        );
+        assert!(matches!(exec2, FactoryResponse::BuildIsolated(_)), "{exec2:?}");
+        build_four_runs(&mut env.svc, alice, "bld-2", "b2", vec![]);
+        let gate2 = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-2".into() },
+        );
+        assert!(matches!(gate2, FactoryResponse::BuildGate(_)), "{gate2:?}");
+
+        // 08.1 接口版本变更使构建依赖失效（08.2 状态不镜像）
+        build_control_interface(&mut env.svc, carol, "ifc-a", "v2");
+        assert_eq!(env.svc.builds.builds["bld-2"].status.as_label(), "passed");
+
+        let after_invalidation = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildMergeRecord {
+                organization: "alpha".into(),
+                merge_id: "mrg-2".into(),
+                change_id: "chg-a".into(),
+                confirmation_id: "cfm-b".into(),
+                context_version: 1,
+                commit_id: "m2".into(),
+                commit_digest: "dg-m2".into(),
+                artifact_digest: "art-bld-2".into(),
+            },
+        );
+        let FactoryResponse::Err { code, message } = after_invalidation else { panic!("{after_invalidation:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("bld-2") && message.contains("失效"), "{message}");
+        assert!(env.svc.builds.merges.get("mrg-2").is_none());
+
+        let pv = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildPreviewRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                preview_id: "pv-2".into(),
+                project_id: "proj-1".into(),
+                build_id: "bld-2".into(),
+                artifact_digest: "art-bld-2".into(),
+                surface: "http://preview/bld-2".into(),
+            },
+        );
+        let FactoryResponse::Err { code, message } = pv else { panic!("{pv:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("bld-2") && message.contains("失效"), "{message}");
+
+        let cov = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildCoverageQuery {
+                organization: "alpha".into(),
+                build_id: "bld-2".into(),
+                required_items: vec!["set-a-0001".into()],
+            },
+        );
+        let FactoryResponse::Err { code, message } = cov else { panic!("{cov:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("bld-2") && message.contains("失效"), "{message}");
+
+        let restarted = restart_governed(&env);
+        assert_eq!(restarted.builds, env.svc.builds, "重启后 08.2 状态一致（WAL 重放）");
+        assert_eq!(restarted.designs, env.svc.designs, "重启后 08.1 设计依赖一致（WAL 重放）");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// I-3（daemon）：08.1 用例依赖失效后，该用例的通过结果不得计入覆盖率（显式缺口），
+    /// 也不得支撑构建通过。
+    #[test]
+    fn build_case_invalidation_blocks_coverage_and_gate() {
+        let mut env = governed_env("build-case-invalid");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let imported = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(imported, FactoryResponse::Requirement(_)), "{imported:?}");
+        build_controlled_interface(&mut env.svc, alice, "cand-a", "set-a-0001");
+        build_control_interface(&mut env.svc, alice, "ifc-b", "v1");
+        build_open_chain(&mut env.svc, alice, carol);
+
+        // 用例依赖 ifc-b v1；构建依赖 ifc-a v1（只失效用例时构建仍现行）
+        let case = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildCaseRegister {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                case_id: "case-1".into(),
+                project_id: Some("proj-1".into()),
+                candidate_id: Some("cand-a".into()),
+                requirement_item_id: "set-a-0001".into(),
+                acceptance: Some("支持离线推理".into()),
+                expected: "冷启成功".into(),
+                steps: "启动后离线推理".into(),
+                interfaces: vec![ifref("cand-a", "ifc-b", "v1")],
+            },
+        );
+        assert!(matches!(case, FactoryResponse::BuildCase(_)), "{case:?}");
+
+        let created = env.svc.handle_uds(alice, build_create_req("bld-1", "diff-a", "cfm-a", 1));
+        assert!(matches!(created, FactoryResponse::BuildIsolated(_)), "{created:?}");
+        let exec = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        assert!(matches!(exec, FactoryResponse::BuildIsolated(_)), "{exec:?}");
+        build_four_runs(
+            &mut env.svc,
+            alice,
+            "bld-1",
+            "b1",
+            vec![CaseResult { case_id: "case-1".into(), passed: true, reason: String::new() }],
+        );
+        let gate = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-1".into() },
+        );
+        assert!(matches!(gate, FactoryResponse::BuildGate(_)), "{gate:?}");
+        let cov = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildCoverageQuery {
+                organization: "alpha".into(),
+                build_id: "bld-1".into(),
+                required_items: vec!["set-a-0001".into()],
+            },
+        );
+        let FactoryResponse::BuildCoverage(cov) = cov else { panic!("{cov:?}"); };
+        assert!(cov.covered, "{cov:?}");
+
+        // C1：接口 ifc-b 版本变更只失效用例依赖（构建依赖 ifc-a 仍有效）
+        build_control_interface(&mut env.svc, carol, "ifc-b", "v2");
+
+        // C2：失效用例的通过结果不得计入覆盖，显式列为缺口
+        let cov = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildCoverageQuery {
+                organization: "alpha".into(),
+                build_id: "bld-1".into(),
+                required_items: vec!["set-a-0001".into()],
+            },
+        );
+        let FactoryResponse::BuildCoverage(cov) = cov else { panic!("{cov:?}"); };
+        assert!(!cov.covered, "{cov:?}");
+        assert!(cov.covered_items.is_empty(), "{cov:?}");
+        assert_eq!(cov.gaps.len(), 1, "{cov:?}");
+        assert_eq!(cov.gaps[0].invalidated_cases, vec!["case-1".to_string()], "{cov:?}");
+        assert!(cov.gaps[0].reason.contains("失效"), "{cov:?}");
+
+        // 闸门：运行引用失效用例的构建不得通过
+        let created2 = env.svc.handle_uds(alice, build_create_req("bld-2", "diff-a", "cfm-a", 1));
+        assert!(matches!(created2, FactoryResponse::BuildIsolated(_)), "{created2:?}");
+        let exec2 = env.svc.handle_uds(
+            alice,
+            FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-2".into() },
+        );
+        assert!(matches!(exec2, FactoryResponse::BuildIsolated(_)), "{exec2:?}");
+        build_four_runs(
+            &mut env.svc,
+            alice,
+            "bld-2",
+            "b2",
+            vec![CaseResult { case_id: "case-1".into(), passed: true, reason: String::new() }],
+        );
+        let gate2 = env.svc.handle_uds(
+            carol,
+            FactoryRequest::BuildPass { organization: "alpha".into(), build_id: "bld-2".into() },
+        );
+        let FactoryResponse::Err { code, message } = gate2 else { panic!("{gate2:?}"); };
+        assert_eq!(code, abi::EINVAL);
+        assert!(message.contains("case-1") && message.contains("失效"), "{message}");
+        assert_eq!(env.svc.builds.builds["bld-2"].status.as_label(), "executed");
+
+        let restarted = restart_governed(&env);
+        assert_eq!(restarted.builds, env.svc.builds, "重启后 08.2 状态一致（WAL 重放）");
+        assert_eq!(restarted.designs, env.svc.designs, "重启后 08.1 设计依赖一致（WAL 重放）");
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

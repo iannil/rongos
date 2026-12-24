@@ -1509,6 +1509,7 @@ impl FactoryStateSnapshot {
                 at_ms,
             } => {
                 self.builds.record_merge(
+                    &self.designs,
                     organization,
                     merge_id,
                     change_id,
@@ -1538,7 +1539,7 @@ impl FactoryStateSnapshot {
                 }
             }
             FactoryWalOp::BuildPreviewRegister(record) => {
-                self.builds.register_preview(record.clone())?;
+                self.builds.register_preview(&self.designs, record.clone())?;
             }
             FactoryWalOp::BuildRunRecord(input) => {
                 self.builds.record_run(input.clone())?;
