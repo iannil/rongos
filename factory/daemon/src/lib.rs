@@ -4004,6 +4004,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             tasks: self.tasks.clone(),
             leases: self.leases.clone(),
             task_results: self.task_results.clone(),
+            rollouts: Default::default(),
         }
     }
 

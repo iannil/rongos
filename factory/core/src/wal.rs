@@ -35,6 +35,10 @@ use crate::provenance::{
     SignatureSubmission, SignerRevocationRecord, ToolIdentity,
 };
 use crate::release::{PipelineFailure, ReleaseRecord, ReleaseStore};
+use crate::rollout::{
+    BatchRecord, BatchState, EnvironmentRecord, PlanRecord, RollbackPoint, RolloutReceipt,
+    RolloutStore,
+};
 use crate::requirements::{
     AdjudicationOutcome, ItemPlan, ReportRecord, RequirementSetRecord, RequirementStore,
 };
@@ -183,6 +187,9 @@ pub struct FactoryStateSnapshot {
     /// 14.2 调度域：结项结果（按 task_id，仅当前最大尝试号可写）；旧快照没有这个字段。
     #[serde(default)]
     pub task_results: BTreeMap<String, TaskResult>,
+    /// 13.1 交付与运维：环境 / 回退点 / 发布计划 / 发布批次 / 实际回执；旧快照没有这个字段。
+    #[serde(default)]
+    pub rollouts: RolloutStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -936,6 +943,44 @@ pub enum FactoryWalOp {
     /// 14.2 调度域：租约到期/撤销回收（匹配 `(task_id, attempt)` 的 `Held` → `Expired`，
     /// 任务回到 `Queued` 待以递增尝试号重分配；不匹配/已终结的记录幂等忽略）
     LeaseExpired { task_id: String, attempt: u64 },
+    /// 13.1 交付与运维：设置发布环境（同 env_id 整体替换；重放走
+    /// `RolloutStore::set_environment` 同一校验）
+    RolloutEnvironmentSet { env: EnvironmentRecord },
+    /// 13.1 交付与运维：设置回退点（同 point_id 整体替换；已验证须有验真者与验真时间；
+    /// 重放走 `RolloutStore::set_rollback_point` 同一校验）
+    RolloutRollbackPointSet { point: RollbackPoint },
+    /// 13.1 交付与运维：提交发布计划（plan_id 已存在幂等忽略；store 重算写入审批摘要；
+    /// 重放走 `RolloutStore::submit_plan` 同一校验）
+    RolloutPlanSubmit { plan: PlanRecord },
+    /// 13.1 交付与运维：批准发布计划（自批拒绝；有效期晚于批准时间；重放走
+    /// `RolloutStore::approve_plan` 同一校验：仅 Draft 可批准）
+    RolloutPlanApprove {
+        plan_id: String,
+        approver: String,
+        approved_at_ms: u64,
+        valid_until_ms: u64,
+    },
+    /// 13.1 交付与运维：创建发布批次（batch_id 已存在幂等忽略；重放走
+    /// `RolloutStore::create_batch` 同一校验：计划 Approved/Executing、目标为计划子集）
+    RolloutBatchCreate { batch: BatchRecord },
+    /// 13.1 交付与运维：批次状态迁移（非法迁移拒绝、同态幂等；Frozen→Active 重投
+    /// attempt + 1；重放走 `RolloutStore::set_batch_state` 同一校验）
+    RolloutBatchState {
+        batch_id: String,
+        state: BatchState,
+        reason: Option<String>,
+    },
+    /// 13.1 交付与运维：记录实际设备回执（离线不得成功；完全相同回执幂等忽略；
+    /// 重放走 `RolloutStore::record_receipt` 同一校验）
+    RolloutReceiptRecord { receipt: RolloutReceipt },
+    /// 13.1 交付与运维：授权回退（需已验证回退点且环境相符；已 RolledBack 的同计划/
+    /// 批次幂等忽略；重放走 `RolloutStore::apply_rollback` 同一校验）
+    RolloutRollback {
+        plan_id: String,
+        batch_id: String,
+        authorized_by: String,
+        at_ms: u64,
+    },
 }
 
 impl FactoryStateSnapshot {
@@ -1983,6 +2028,46 @@ impl FactoryStateSnapshot {
                     }
                 }
             }
+            FactoryWalOp::RolloutEnvironmentSet { env } => {
+                self.rollouts.set_environment(env.clone())?;
+            }
+            FactoryWalOp::RolloutRollbackPointSet { point } => {
+                self.rollouts.set_rollback_point(point.clone())?;
+            }
+            FactoryWalOp::RolloutPlanSubmit { plan } => {
+                self.rollouts.submit_plan(plan.clone())?;
+            }
+            FactoryWalOp::RolloutPlanApprove {
+                plan_id,
+                approver,
+                approved_at_ms,
+                valid_until_ms,
+            } => {
+                self.rollouts.approve_plan(
+                    plan_id,
+                    approver,
+                    *approved_at_ms,
+                    *valid_until_ms,
+                )?;
+            }
+            FactoryWalOp::RolloutBatchCreate { batch } => {
+                self.rollouts.create_batch(batch.clone())?;
+            }
+            FactoryWalOp::RolloutBatchState { batch_id, state, reason } => {
+                self.rollouts.set_batch_state(batch_id, *state, reason.clone())?;
+            }
+            FactoryWalOp::RolloutReceiptRecord { receipt } => {
+                self.rollouts.record_receipt(receipt.clone())?;
+            }
+            FactoryWalOp::RolloutRollback {
+                plan_id,
+                batch_id,
+                authorized_by,
+                at_ms,
+            } => {
+                self.rollouts
+                    .apply_rollback(plan_id, batch_id, authorized_by, *at_ms)?;
+            }
         }
         Ok(())
     }
@@ -2167,6 +2252,7 @@ impl FactoryWal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rollout::{EnvStage, EnvState, PlanState};
     use crate::space::SpaceKind;
     use abi::{ExitReason, Quota};
     use crate::workflow::AgentExit;
@@ -5344,6 +5430,319 @@ mod tests {
         assert!(loaded.tasks.is_empty());
         assert!(loaded.leases.is_empty());
         assert!(loaded.task_results.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rollout_point(point_id: &str, env_id: &str, verified: bool) -> RollbackPoint {
+        RollbackPoint {
+            point_id: point_id.into(),
+            env_id: env_id.into(),
+            artifact_digest: "sha256:artifact-v0".into(),
+            version_label: "v0.9.0".into(),
+            verified,
+            verified_by: if verified { "qa-lead".into() } else { String::new() },
+            verified_at_ms: if verified { 9_000 } else { 0 },
+        }
+    }
+
+    fn rollout_plan(plan_id: &str, rollback_point_id: &str, env_id: &str) -> PlanRecord {
+        PlanRecord {
+            plan_id: plan_id.into(),
+            organization: "org-alpha".into(),
+            space_id: "space-proj".into(),
+            env_id: env_id.into(),
+            artifact_digest: "sha256:artifact-v1".into(),
+            version_label: "v1.0.0".into(),
+            change_diff: "diff --git a/app b/app".into(),
+            submitted_by: "alice".into(),
+            approved_by: String::new(),
+            approved_at_ms: 0,
+            approval_valid_until_ms: 0,
+            rollback_point_id: rollback_point_id.into(),
+            target_state: EnvState {
+                env_id: env_id.into(),
+                cluster: "cluster-a".into(),
+                network: "net-a".into(),
+                config: "cfg-v1".into(),
+                storage: "storage-a".into(),
+                database: "db-v1".into(),
+            },
+            device_group: "group-edge".into(),
+            targets: vec!["d1".into(), "d2".into()],
+            plan_digest: String::new(),
+            state: PlanState::Draft,
+        }
+    }
+
+    fn rollout_batch(
+        batch_id: &str,
+        plan_id: &str,
+        env_id: &str,
+        targets: Vec<&str>,
+    ) -> BatchRecord {
+        BatchRecord {
+            batch_id: batch_id.into(),
+            plan_id: plan_id.into(),
+            env_id: env_id.into(),
+            device_group: "group-edge".into(),
+            targets: targets.into_iter().map(Into::into).collect(),
+            attempt: 1,
+            state: BatchState::Planned,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn wal_rollout_ops_round_trip_and_apply_idempotent() {
+        use crate::rollout::plan_digest_of;
+
+        let plan = rollout_plan("plan-1", "rp-1", "env-test");
+        let digest = plan_digest_of(&plan);
+        let ops = vec![
+            FactoryWalOp::RolloutEnvironmentSet {
+                env: EnvironmentRecord {
+                    env_id: "env-test".into(),
+                    organization: "org-alpha".into(),
+                    space_id: "space-proj".into(),
+                    name: "测试环境".into(),
+                    stage: EnvStage::Test,
+                },
+            },
+            FactoryWalOp::RolloutRollbackPointSet {
+                point: rollout_point("rp-1", "env-test", true),
+            },
+            FactoryWalOp::RolloutPlanSubmit { plan: plan.clone() },
+            FactoryWalOp::RolloutPlanApprove {
+                plan_id: "plan-1".into(),
+                approver: "bob".into(),
+                approved_at_ms: 100,
+                valid_until_ms: 2_000,
+            },
+            FactoryWalOp::RolloutBatchCreate {
+                batch: rollout_batch("batch-1", "plan-1", "env-test", vec!["d1", "d2"]),
+            },
+            FactoryWalOp::RolloutBatchState {
+                batch_id: "batch-1".into(),
+                state: BatchState::Active,
+                reason: None,
+            },
+            FactoryWalOp::RolloutReceiptRecord {
+                receipt: RolloutReceipt {
+                    device_id: "d1".into(),
+                    batch_id: "batch-1".into(),
+                    plan_digest: digest.clone(),
+                    artifact_digest: plan.artifact_digest.clone(),
+                    attempt: 1,
+                    healthy: true,
+                    offline: false,
+                    version: "v1.0.0".into(),
+                    at_ms: 300,
+                },
+            },
+            FactoryWalOp::RolloutRollback {
+                plan_id: "plan-1".into(),
+                batch_id: "batch-1".into(),
+                authorized_by: "ops-lead".into(),
+                at_ms: 400,
+            },
+        ];
+
+        for op in &ops {
+            let json = serde_json::to_string(op).unwrap();
+            let back: FactoryWalOp = serde_json::from_str(&json).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{op:?}"), "WAL 记录往返必须稳定");
+        }
+
+        let mut snap = FactoryStateSnapshot::default();
+        for (idx, op) in ops.iter().enumerate() {
+            snap.apply(op).unwrap_or_else(|e| panic!("op {idx} 应可应用: {e}"));
+        }
+        assert_eq!(snap.rollouts.environments["env-test"].stage, EnvStage::Test);
+        assert_eq!(
+            snap.rollouts.rollback_points["rp-1"],
+            rollout_point("rp-1", "env-test", true)
+        );
+        assert_eq!(snap.rollouts.plans["plan-1"].plan_digest, digest, "store 重算摘要");
+        assert_eq!(snap.rollouts.plans["plan-1"].approved_by, "bob");
+        assert_eq!(snap.rollouts.plans["plan-1"].state, PlanState::RolledBack);
+        assert_eq!(snap.rollouts.batches["batch-1"].state, BatchState::RolledBack);
+        assert_eq!(
+            snap.rollouts.batches["batch-1"].reason.as_deref(),
+            Some("rollback: ops-lead")
+        );
+        assert_eq!(snap.rollouts.receipts.len(), 1);
+
+        // 幂等重放：重复 plan submit / batch create / receipt / 已回滚的 rollback
+        let before = snap.clone();
+        for idx in [2usize, 4, 6, 7] {
+            snap.apply(&ops[idx])
+                .unwrap_or_else(|e| panic!("幂等重放 op {idx} 应可应用: {e}"));
+        }
+        assert_eq!(snap, before, "幂等 op 重放不得改变状态");
+
+        // 完整 WAL 文件重放与直接落账一致
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-rollout-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("factory.state.json");
+        let wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut lines = String::new();
+        for op in &ops {
+            lines.push_str(&serde_json::to_string(op).unwrap());
+            lines.push('\n');
+        }
+        std::fs::write(wal.wal_path(), lines).unwrap();
+        let loaded = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(loaded, snap, "WAL 重放结果必须与直接落账一致");
+
+        // Frozen → Active 为回滚复测后重投同批次：attempt + 1
+        snap.apply(&FactoryWalOp::RolloutPlanSubmit {
+            plan: rollout_plan("plan-2", "rp-1", "env-test"),
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::RolloutPlanApprove {
+            plan_id: "plan-2".into(),
+            approver: "bob".into(),
+            approved_at_ms: 100,
+            valid_until_ms: 2_000,
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::RolloutBatchCreate {
+            batch: rollout_batch("batch-2", "plan-2", "env-test", vec!["d1"]),
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::RolloutBatchState {
+            batch_id: "batch-2".into(),
+            state: BatchState::Frozen,
+            reason: Some("offline: d1".into()),
+        })
+        .unwrap();
+        assert_eq!(snap.rollouts.batches["batch-2"].attempt, 1);
+        snap.apply(&FactoryWalOp::RolloutBatchState {
+            batch_id: "batch-2".into(),
+            state: BatchState::Active,
+            reason: None,
+        })
+        .unwrap();
+        let retried = &snap.rollouts.batches["batch-2"];
+        assert_eq!(retried.state, BatchState::Active);
+        assert_eq!(retried.attempt, 2, "冻结后重投同批次 attempt 必须 +1");
+        assert!(retried.reason.is_none());
+
+        // Completed 可回滚；Completed → Active 非法迁移拒绝
+        snap.apply(&FactoryWalOp::RolloutBatchState {
+            batch_id: "batch-2".into(),
+            state: BatchState::Completed,
+            reason: None,
+        })
+        .unwrap();
+        assert_eq!(snap.rollouts.batches["batch-2"].state, BatchState::Completed);
+        let err = snap
+            .apply(&FactoryWalOp::RolloutBatchState {
+                batch_id: "batch-2".into(),
+                state: BatchState::Active,
+                reason: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("state"), "{err}");
+        assert_eq!(snap.rollouts.batches["batch-2"].state, BatchState::Completed);
+
+        snap.apply(&FactoryWalOp::RolloutRollback {
+            plan_id: "plan-2".into(),
+            batch_id: "batch-2".into(),
+            authorized_by: "ops-lead".into(),
+            at_ms: 500,
+        })
+        .unwrap();
+        assert_eq!(snap.rollouts.plans["plan-2"].state, PlanState::RolledBack);
+        assert_eq!(snap.rollouts.batches["batch-2"].state, BatchState::RolledBack);
+        assert_eq!(
+            snap.rollouts.batches["batch-2"].reason.as_deref(),
+            Some("rollback: ops-lead")
+        );
+        let rolled_back = snap.rollouts.batches["batch-2"].clone();
+        snap.apply(&FactoryWalOp::RolloutRollback {
+            plan_id: "plan-2".into(),
+            batch_id: "batch-2".into(),
+            authorized_by: "ops-lead".into(),
+            at_ms: 600,
+        })
+        .unwrap();
+        assert_eq!(snap.rollouts.batches["batch-2"], rolled_back, "重复回滚幂等");
+
+        // RolledBack 为终态：任何迁移拒绝
+        for state in [BatchState::Active, BatchState::Paused, BatchState::Frozen] {
+            assert!(
+                snap.apply(&FactoryWalOp::RolloutBatchState {
+                    batch_id: "batch-2".into(),
+                    state,
+                    reason: None,
+                })
+                .is_err(),
+                "RolledBack → {state:?} 必须拒绝"
+            );
+        }
+
+        // 回滚需已验证回退点
+        snap.apply(&FactoryWalOp::RolloutRollbackPointSet {
+            point: rollout_point("rp-unverified", "env-test", false),
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::RolloutPlanSubmit {
+            plan: rollout_plan("plan-3", "rp-unverified", "env-test"),
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::RolloutPlanApprove {
+            plan_id: "plan-3".into(),
+            approver: "bob".into(),
+            approved_at_ms: 100,
+            valid_until_ms: 2_000,
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::RolloutBatchCreate {
+            batch: rollout_batch("batch-3", "plan-3", "env-test", vec!["d1"]),
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::RolloutBatchState {
+            batch_id: "batch-3".into(),
+            state: BatchState::Active,
+            reason: None,
+        })
+        .unwrap();
+        let err = snap
+            .apply(&FactoryWalOp::RolloutRollback {
+                plan_id: "plan-3".into(),
+                batch_id: "batch-3".into(),
+                authorized_by: "ops-lead".into(),
+                at_ms: 700,
+            })
+            .unwrap_err();
+        assert!(err.contains("rollback-point"), "{err}");
+        assert_eq!(snap.rollouts.batches["batch-3"].state, BatchState::Active);
+        assert_eq!(snap.rollouts.plans["plan-3"].state, PlanState::Executing);
+
+        // 旧快照（无 rollouts 字段）兼容
+        let mut value = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        assert!(value.get("rollouts").is_some(), "快照必须序列化 rollouts");
+        value.as_object_mut().unwrap().remove("rollouts");
+        let old: FactoryStateSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(old.rollouts, RolloutStore::default());
+
+        let old_dir =
+            std::env::temp_dir().join(format!("rongos-fwal-rollout-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&old_dir);
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_snap_path = old_dir.join("factory.state.json");
+        let mut old_value = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        old_value.as_object_mut().unwrap().remove("rollouts");
+        std::fs::write(&old_snap_path, serde_json::to_string(&old_value).unwrap()).unwrap();
+        let loaded = FactoryWal::new(old_snap_path, 100)
+            .load()
+            .expect("旧快照无 rollouts 字段必须可加载");
+        assert!(loaded.rollouts.environments.is_empty());
+        assert!(loaded.rollouts.plans.is_empty());
+        assert!(loaded.rollouts.receipts.is_empty());
+        let _ = std::fs::remove_dir_all(&old_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
