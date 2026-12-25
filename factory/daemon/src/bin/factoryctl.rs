@@ -3,9 +3,14 @@ use abi::{read_msg, write_msg};
 use factory_core::governance::ActorRole;
 use factory_core::lines::LineKind;
 use factory_core::metrics::{Complexity, PricingRequest};
+use factory_core::rollout::{
+    BatchRecord, BatchState, EnvState, EnvironmentRecord, PlanRecord, RollbackPoint,
+    RolloutReceipt,
+};
 use factory_core::scheduler::{TaskRecord, TaskState, TeamProfile};
 use factoryd::{factory_sock_path, http, FactoryRequest as Request, FactoryResponse as Response};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 
 const USAGE: &str = "factoryctl [--jsonl] <command>
@@ -24,7 +29,15 @@ const USAGE: &str = "factoryctl [--jsonl] <command>
   task claim <node> <token> | task result <node> <token> <task> <attempt> <digest> <summary> [--artifact <rel-path>]
   task cancel <task> <reason>
   memory put [--principal <p>] <content> | memory list [--principal <p>]
-  memory export [--principal <p>] | memory delete [--principal <p>] <id>";
+  memory export [--principal <p>] | memory delete [--principal <p>] <id>
+  rollout env set --json <json> | rollout rollback-point set --json <json>
+  rollout plan submit --json <json> | rollout plan approve --plan-id <id> --valid-until-ms <N>
+  rollout plan view --plan-id <id> | rollout plan list --org <org> --space <space>
+  rollout batch create --json <json>
+  rollout batch state --batch-id <id> --state <planned|active|paused|frozen|completed|rolled_back> [--reason <text>]
+  rollout batch list --plan-id <id> | rollout receipt record --json <json>
+  rollout drift check --plan-id <id> --batch-id <id> --json <json>
+  rollout rollback --plan-id <id> --batch-id <id>";
 
 fn call(req: Request) -> Result<Response, String> {
     let sock = factory_sock_path();
@@ -192,9 +205,146 @@ fn model(args: &[&str]) -> Result<Value, String> {
     Ok(response)
 }
 
+/// 解析 `--flag value` / `--flag=value` 形式的子命令参数（顺序无关，不接受位置参数）。
+fn parse_flags<'a>(
+    args: &[&'a str],
+    allowed: &[&str],
+) -> Result<BTreeMap<&'a str, &'a str>, String> {
+    let mut out = BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let Some(rest) = args[i].strip_prefix("--") else {
+            return Err(USAGE.into());
+        };
+        let (name, value) = match rest.split_once('=') {
+            Some((name, value)) => (name, value),
+            None => {
+                if i + 1 >= args.len() {
+                    return Err(USAGE.into());
+                }
+                i += 1;
+                (rest, args[i])
+            }
+        };
+        if !allowed.contains(&name) || out.insert(name, value).is_some() {
+            return Err(USAGE.into());
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// 解析 `--json '<json串>'` 载荷为领域记录（格式错误显式拒绝）。
+fn parse_json_arg<T: serde::de::DeserializeOwned>(flags: &BTreeMap<&str, &str>, what: &str) -> Result<T, String> {
+    let raw = flags.get("json").ok_or_else(|| USAGE.to_string())?;
+    serde_json::from_str::<T>(raw).map_err(|e| format!("{what} JSON 解析失败: {e}"))
+}
+
+fn required_flag<'a>(flags: &BTreeMap<&str, &'a str>, name: &str) -> Result<&'a str, String> {
+    flags.get(name).copied().ok_or_else(|| USAGE.to_string())
+}
+
+/// 13.1 交付与运维中心子命令解析：复杂记录走 `--json`，简单参数走 flag。
+fn parse_rollout(args: &[&str]) -> Result<Request, String> {
+    match args {
+        ["env", "set", rest @ ..] => {
+            let flags = parse_flags(rest, &["json"])?;
+            Ok(Request::RolloutEnvironmentSet {
+                environment: parse_json_arg::<EnvironmentRecord>(&flags, "EnvironmentRecord")?,
+            })
+        }
+        ["rollback-point", "set", rest @ ..] => {
+            let flags = parse_flags(rest, &["json"])?;
+            Ok(Request::RolloutRollbackPointSet {
+                point: parse_json_arg::<RollbackPoint>(&flags, "RollbackPoint")?,
+            })
+        }
+        ["plan", "submit", rest @ ..] => {
+            let flags = parse_flags(rest, &["json"])?;
+            Ok(Request::RolloutPlanSubmit {
+                plan: parse_json_arg::<PlanRecord>(&flags, "PlanRecord")?,
+            })
+        }
+        ["plan", "approve", rest @ ..] => {
+            let flags = parse_flags(rest, &["plan-id", "valid-until-ms"])?;
+            let plan_id = required_flag(&flags, "plan-id")?.to_string();
+            let valid_until_ms = required_flag(&flags, "valid-until-ms")?
+                .parse::<u64>()
+                .map_err(|_| USAGE.to_string())?;
+            Ok(Request::RolloutPlanApprove { plan_id, valid_until_ms })
+        }
+        ["plan", "view", rest @ ..] => {
+            let flags = parse_flags(rest, &["plan-id"])?;
+            Ok(Request::RolloutPlanView {
+                plan_id: required_flag(&flags, "plan-id")?.to_string(),
+            })
+        }
+        ["plan", "list", rest @ ..] => {
+            let flags = parse_flags(rest, &["org", "space"])?;
+            Ok(Request::RolloutPlans {
+                organization: required_flag(&flags, "org")?.to_string(),
+                space_id: required_flag(&flags, "space")?.to_string(),
+            })
+        }
+        ["batch", "create", rest @ ..] => {
+            let flags = parse_flags(rest, &["json"])?;
+            Ok(Request::RolloutBatchCreate {
+                batch: parse_json_arg::<BatchRecord>(&flags, "BatchRecord")?,
+            })
+        }
+        ["batch", "state", rest @ ..] => {
+            let flags = parse_flags(rest, &["batch-id", "state", "reason"])?;
+            let batch_id = required_flag(&flags, "batch-id")?.to_string();
+            let state = match required_flag(&flags, "state")? {
+                "planned" => BatchState::Planned,
+                "active" => BatchState::Active,
+                "paused" => BatchState::Paused,
+                "frozen" => BatchState::Frozen,
+                "completed" => BatchState::Completed,
+                "rolled_back" => BatchState::RolledBack,
+                _ => return Err(USAGE.into()),
+            };
+            Ok(Request::RolloutBatchState {
+                batch_id,
+                state,
+                reason: flags.get("reason").map(|reason| (*reason).to_string()),
+            })
+        }
+        ["batch", "list", rest @ ..] => {
+            let flags = parse_flags(rest, &["plan-id"])?;
+            Ok(Request::RolloutBatchList {
+                plan_id: required_flag(&flags, "plan-id")?.to_string(),
+            })
+        }
+        ["receipt", "record", rest @ ..] => {
+            let flags = parse_flags(rest, &["json"])?;
+            Ok(Request::RolloutReceiptRecord {
+                receipt: parse_json_arg::<RolloutReceipt>(&flags, "RolloutReceipt")?,
+            })
+        }
+        ["drift", "check", rest @ ..] => {
+            let flags = parse_flags(rest, &["plan-id", "batch-id", "json"])?;
+            Ok(Request::RolloutDriftCheck {
+                plan_id: required_flag(&flags, "plan-id")?.to_string(),
+                batch_id: required_flag(&flags, "batch-id")?.to_string(),
+                actual: parse_json_arg::<EnvState>(&flags, "EnvState")?,
+            })
+        }
+        ["rollback", rest @ ..] => {
+            let flags = parse_flags(rest, &["plan-id", "batch-id"])?;
+            Ok(Request::RolloutRollback {
+                plan_id: required_flag(&flags, "plan-id")?.to_string(),
+                batch_id: required_flag(&flags, "batch-id")?.to_string(),
+            })
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
 fn execute(args: &[&str]) -> Result<Value, String> {
     let req = match args {
         ["model", rest @ ..] => return model(rest),
+        ["rollout", rest @ ..] => parse_rollout(rest)?,
         ["compliance", "desensitize"] => {
             use std::io::Read;
             let mut text = String::new();
@@ -465,4 +615,133 @@ fn main() {
         println!("{value:#}");
     }
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_core::rollout::{EnvStage, PlanState};
+
+    const ENV_JSON: &str = r#"{"env_id":"env1","organization":"alpha","space_id":"proj","name":"测试环境","stage":"test"}"#;
+    const POINT_JSON: &str = r#"{"point_id":"rp1","env_id":"env1","artifact_digest":"art1","version_label":"v1","verified":true,"verified_by":"ops","verified_at_ms":7}"#;
+    const PLAN_JSON: &str = r#"{"plan_id":"plan1","organization":"alpha","space_id":"proj","env_id":"env1","artifact_digest":"art2","version_label":"v2","change_diff":"升级","submitted_by":"arch","approved_by":"","approved_at_ms":0,"approval_valid_until_ms":0,"rollback_point_id":"rp1","target_state":{"env_id":"env1","cluster":"c","network":"n","config":"cfg","storage":"s","database":"d"},"device_group":"edge","targets":["d1"],"plan_digest":"sha256:00","state":"draft"}"#;
+    const BATCH_JSON: &str = r#"{"batch_id":"b1","plan_id":"plan1","env_id":"env1","device_group":"edge","targets":["d1"],"attempt":1,"state":"planned","reason":null}"#;
+    const RECEIPT_JSON: &str = r#"{"device_id":"d1","batch_id":"b1","plan_digest":"sha256:00","artifact_digest":"art2","attempt":1,"healthy":true,"offline":false,"version":"v2","at_ms":9}"#;
+    const STATE_JSON: &str = r#"{"env_id":"env1","cluster":"c","network":"n","config":"cfg","storage":"s","database":"d"}"#;
+
+    #[test]
+    fn rollout_subcommands_parse_to_expected_requests() {
+        match parse_rollout(&["env", "set", "--json", ENV_JSON]).unwrap() {
+            Request::RolloutEnvironmentSet { environment } => {
+                assert_eq!(environment.env_id, "env1");
+                assert_eq!(environment.stage, EnvStage::Test);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&["rollback-point", "set", "--json", POINT_JSON]).unwrap() {
+            Request::RolloutRollbackPointSet { point } => {
+                assert_eq!(point.point_id, "rp1");
+                assert!(point.verified);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&["plan", "submit", "--json", PLAN_JSON]).unwrap() {
+            Request::RolloutPlanSubmit { plan } => {
+                assert_eq!(plan.plan_id, "plan1");
+                assert_eq!(plan.state, PlanState::Draft);
+                assert_eq!(plan.targets, vec!["d1".to_string()]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&["plan", "approve", "--plan-id", "plan1", "--valid-until-ms", "1234"])
+            .unwrap()
+        {
+            Request::RolloutPlanApprove { plan_id, valid_until_ms } => {
+                assert_eq!(plan_id, "plan1");
+                assert_eq!(valid_until_ms, 1234);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&["plan", "view", "--plan-id=plan1"]).unwrap() {
+            Request::RolloutPlanView { plan_id } => assert_eq!(plan_id, "plan1"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&["plan", "list", "--org", "alpha", "--space", "proj"]).unwrap() {
+            Request::RolloutPlans { organization, space_id } => {
+                assert_eq!(organization, "alpha");
+                assert_eq!(space_id, "proj");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&["batch", "create", "--json", BATCH_JSON]).unwrap() {
+            Request::RolloutBatchCreate { batch } => {
+                assert_eq!(batch.batch_id, "b1");
+                assert_eq!(batch.state, BatchState::Planned);
+                assert_eq!(batch.reason, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&[
+            "batch", "state", "--batch-id", "b1", "--state", "frozen", "--reason", "offline: d1",
+        ])
+        .unwrap()
+        {
+            Request::RolloutBatchState { batch_id, state, reason } => {
+                assert_eq!(batch_id, "b1");
+                assert_eq!(state, BatchState::Frozen);
+                assert_eq!(reason.as_deref(), Some("offline: d1"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&["batch", "state", "--batch-id", "b1", "--state", "rolled_back"])
+            .unwrap()
+        {
+            Request::RolloutBatchState { state, reason, .. } => {
+                assert_eq!(state, BatchState::RolledBack);
+                assert_eq!(reason, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&["batch", "list", "--plan-id", "plan1"]).unwrap() {
+            Request::RolloutBatchList { plan_id } => assert_eq!(plan_id, "plan1"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&["receipt", "record", "--json", RECEIPT_JSON]).unwrap() {
+            Request::RolloutReceiptRecord { receipt } => {
+                assert_eq!(receipt.device_id, "d1");
+                assert!(receipt.healthy);
+                assert!(!receipt.offline);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&[
+            "drift", "check", "--plan-id", "plan1", "--batch-id", "b1", "--json", STATE_JSON,
+        ])
+        .unwrap()
+        {
+            Request::RolloutDriftCheck { plan_id, batch_id, actual } => {
+                assert_eq!(plan_id, "plan1");
+                assert_eq!(batch_id, "b1");
+                assert_eq!(actual.database, "d");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_rollout(&["rollback", "--plan-id", "plan1", "--batch-id", "b1"]).unwrap() {
+            Request::RolloutRollback { plan_id, batch_id } => {
+                assert_eq!(plan_id, "plan1");
+                assert_eq!(batch_id, "b1");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rollout_subcommands_reject_bad_input() {
+        assert!(parse_rollout(&["env", "set"]).is_err());
+        assert!(parse_rollout(&["env", "set", "--json", "{bad"]).is_err());
+        assert!(parse_rollout(&["batch", "state", "--batch-id", "b1", "--state", "bogus"]).is_err());
+        assert!(parse_rollout(&["plan", "approve", "--plan-id", "p"]).is_err());
+        assert!(parse_rollout(&["plan", "list", "--org", "a", "--space", "s", "--extra", "x"]).is_err());
+        assert!(parse_rollout(&["nope"]).is_err());
+    }
 }

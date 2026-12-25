@@ -154,6 +154,11 @@ use factory_core::release::{
     AUDIT_LABEL_RELEASE_COVERAGE, AUDIT_LABEL_RELEASE_GATE, AUDIT_LABEL_RELEASE_PROMOTION,
     AUDIT_LABEL_RELEASE_RECORD, AUDIT_LABEL_RELEASE_TRACE,
 };
+use factory_core::rollout::{
+    batch_verdict, drift_check, may_execute, plan_digest_of, BatchRecord, BatchState, BatchVerdict,
+    DriftItem, EnvState, EnvironmentRecord, PlanRecord, PlanState, RollbackPoint, RolloutReceipt,
+    RolloutStore,
+};
 use factory_core::build::{TestReport, AUDIT_LABEL_BUILD_COVERED, AUDIT_LABEL_BUILD_REBUILT};
 use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp, ToolGrantRecord};
 use factory_core::workflow::{
@@ -1939,6 +1944,46 @@ pub enum FactoryRequest {
         principal: Option<String>,
         id: String,
     },
+    // —— 13.1 交付与运维中心：发布环境 / 回退点 / 计划审批 / 批次 / 回执 / 漂移 / 回退 ——
+    /// 设置发布环境记录（仅 Admin；同 env_id 整体替换）
+    RolloutEnvironmentSet { environment: EnvironmentRecord },
+    /// 设置回退点（Admin/OpsEngineer；verified=true 时验真者绑定调用方）
+    RolloutRollbackPointSet { point: RollbackPoint },
+    /// 提交发布计划（Admin/Architect/Developer；提交人绑定调用方，摘要重算）
+    RolloutPlanSubmit { plan: PlanRecord },
+    /// 批准发布计划（Admin/OpsEngineer；批准人=调用方，批准时间=daemon now_ms）
+    RolloutPlanApprove {
+        plan_id: String,
+        valid_until_ms: u64,
+    },
+    /// 发布计划视图（目标环境 / 变更差异 / 批准者 / 计划摘要 / 回退点）
+    RolloutPlanView { plan_id: String },
+    /// 发布计划清单（按组织与空间过滤；可见域按成员关系过滤）
+    RolloutPlans {
+        organization: String,
+        space_id: String,
+    },
+    /// 创建发布批次（Admin/OpsEngineer；回退点已验证且与批准者分离后才会落盘）
+    RolloutBatchCreate { batch: BatchRecord },
+    /// 批次状态迁移（core 迁移表；Frozen→Active 为回滚复测后重投同批次，attempt + 1）
+    RolloutBatchState {
+        batch_id: String,
+        state: BatchState,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// 记录实际设备回执（离线不得成功；批次为 Active 时按裁定自动迁移批次状态）
+    RolloutReceiptRecord { receipt: RolloutReceipt },
+    /// 漂移核对（集群/网络/配置/存储/数据库五维；有漂移且批次 Active/Planned 时暂停）
+    RolloutDriftCheck {
+        plan_id: String,
+        batch_id: String,
+        actual: EnvState,
+    },
+    /// 授权回退（Admin/OpsEngineer；需已验证回退点；授权人=调用方）
+    RolloutRollback { plan_id: String, batch_id: String },
+    /// 发布批次清单（按计划 ID，batch_id 字典序；可见域按成员关系过滤）
+    RolloutBatchList { plan_id: String },
 }
 
 fn default_true() -> bool {
@@ -2752,6 +2797,62 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         | FactoryRequest::MemoryList { .. }
         | FactoryRequest::MemoryExport { .. }
         | FactoryRequest::MemoryDelete { .. } => None,
+        // —— 13.1 交付与运维中心（穷举，无兜底臂）：环境设置仅 Admin，计划提交按创建动作，
+        // 其余写按运维审批动作，查询按只读动作（可见域在处理器里按 `list_scope` 过滤）——
+        FactoryRequest::RolloutEnvironmentSet { environment } => Some((
+            Action::SpaceManage,
+            format!(
+                "rollout-env:{}:{}:{}",
+                environment.organization, environment.space_id, environment.env_id
+            ),
+        )),
+        FactoryRequest::RolloutRollbackPointSet { point } => Some((
+            Action::ApproveOpsGate,
+            format!("rollout-rp:{}:{}", point.env_id, point.point_id),
+        )),
+        FactoryRequest::RolloutPlanSubmit { plan } => Some((
+            Action::WorkflowCreate,
+            format!(
+                "rollout-plan:{}:{}:{}",
+                plan.organization, plan.space_id, plan.plan_id
+            ),
+        )),
+        FactoryRequest::RolloutPlanApprove { plan_id, .. } => Some((
+            Action::ApproveOpsGate,
+            format!("rollout-approve:{plan_id}"),
+        )),
+        FactoryRequest::RolloutPlanView { plan_id } => Some((
+            Action::MetricsRead,
+            format!("rollout-plan-view:{plan_id}"),
+        )),
+        FactoryRequest::RolloutPlans { organization, space_id } => Some((
+            Action::MetricsRead,
+            format!("rollout-plans:{organization}:{space_id}"),
+        )),
+        FactoryRequest::RolloutBatchCreate { batch } => Some((
+            Action::ApproveOpsGate,
+            format!("rollout-batch:{}:{}", batch.plan_id, batch.batch_id),
+        )),
+        FactoryRequest::RolloutBatchState { batch_id, .. } => Some((
+            Action::ApproveOpsGate,
+            format!("rollout-batch-state:{batch_id}"),
+        )),
+        FactoryRequest::RolloutReceiptRecord { receipt } => Some((
+            Action::ApproveOpsGate,
+            format!("rollout-receipt:{}:{}", receipt.batch_id, receipt.device_id),
+        )),
+        FactoryRequest::RolloutDriftCheck { plan_id, batch_id, .. } => Some((
+            Action::ApproveOpsGate,
+            format!("rollout-drift:{plan_id}:{batch_id}"),
+        )),
+        FactoryRequest::RolloutRollback { plan_id, batch_id } => Some((
+            Action::ApproveOpsGate,
+            format!("rollout-rollback:{plan_id}:{batch_id}"),
+        )),
+        FactoryRequest::RolloutBatchList { plan_id } => Some((
+            Action::MetricsRead,
+            format!("rollout-batches:{plan_id}"),
+        )),
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -3081,6 +3182,39 @@ pub enum FactoryResponse {
         id: String,
         deleted: bool,
     },
+    // —— 13.1 交付与运维中心回执 ——
+    RolloutEnvironment(EnvironmentRecord),
+    RolloutRollbackPoint(RollbackPoint),
+    RolloutPlan(PlanRecord),
+    RolloutPlanView(RolloutPlanView),
+    RolloutPlans(Vec<PlanRecord>),
+    RolloutBatch(BatchRecord),
+    RolloutReceipt {
+        receipt: RolloutReceipt,
+        verdict: BatchVerdict,
+        batch: BatchRecord,
+    },
+    RolloutDrift {
+        drift: Vec<DriftItem>,
+        batch: BatchRecord,
+    },
+    RolloutRollback(RolloutRollbackOutcome),
+    RolloutBatches(Vec<BatchRecord>),
+}
+
+/// 13.1 发布计划视图：计划本身 + 目标环境与回退点（查表，缺失时 None）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RolloutPlanView {
+    pub plan: PlanRecord,
+    pub environment: Option<EnvironmentRecord>,
+    pub rollback_point: Option<RollbackPoint>,
+}
+
+/// 13.1 授权回退结果：计划与批次均置 RolledBack
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RolloutRollbackOutcome {
+    pub plan: PlanRecord,
+    pub batch: BatchRecord,
 }
 
 /// 14.2 调度域：节点注册回执（一次性明文 token 仅此处可见）。
@@ -3154,6 +3288,17 @@ pub enum Deferred<E: ToolExecutor> {
     Health(Vec<ToolPlugin>),
 }
 
+/// 13.1 交付与运维中心审计标签：逐字写入 `GovernanceAudit.reason` 开头（如
+/// `rollout-plan: ...`），证据脚本按字面检索。
+const AUDIT_LABEL_ROLLOUT_ENV: &str = "rollout-env";
+const AUDIT_LABEL_ROLLOUT_ROLLBACK_POINT: &str = "rollout-rollback-point";
+const AUDIT_LABEL_ROLLOUT_PLAN: &str = "rollout-plan";
+const AUDIT_LABEL_ROLLOUT_APPROVE: &str = "rollout-approve";
+const AUDIT_LABEL_ROLLOUT_BATCH: &str = "rollout-batch";
+const AUDIT_LABEL_ROLLOUT_RECEIPT: &str = "rollout-receipt";
+const AUDIT_LABEL_ROLLOUT_DRIFT: &str = "rollout-drift";
+const AUDIT_LABEL_ROLLOUT_ROLLBACK: &str = "rollout-rollback";
+
 pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor> {
     pub spaces: SpaceStore,
     pub workflows: WorkflowStore,
@@ -3203,6 +3348,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub builds: BuildStore,
     /// 08.3 流水线故障与运维工单转交、发布记录与报告闸门晋升落账（WAL/快照侧）
     pub releases: ReleaseStore,
+    /// 13.1 交付与运维中心：环境 / 回退点 / 发布计划 / 批次 / 实际回执（WAL/快照侧）
+    pub rollouts: RolloutStore,
     /// 10.1 构件市场：版本 / 授权 / 使用 / 验收 / 旧资产补录 / 封装记录（WAL/快照侧）
     pub market: MarketStore,
     /// 10.2 蓝图：草稿 / 撤销栈 / 修订 / 验证戳 / 物化记录与候选推荐提案（WAL/快照侧）
@@ -3540,6 +3687,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             designs: recovered.designs,
             builds: recovered.builds,
             releases: recovered.releases,
+            rollouts: recovered.rollouts,
             market: recovered.market,
             blueprints: recovered.blueprints,
             previews: recovered.previews,
@@ -4004,7 +4152,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             tasks: self.tasks.clone(),
             leases: self.leases.clone(),
             task_results: self.task_results.clone(),
-            rollouts: Default::default(),
+            rollouts: self.rollouts.clone(),
         }
     }
 
@@ -5304,8 +5452,132 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             // 节点清单与任务清单的可见域由处理器按 `list_scope` 过滤
             FactoryRequest::NodeList | FactoryRequest::TaskList => None,
+            // —— 13.1 交付与运维中心：写请求按所属空间做成员可见性校验；未知对象显式 ESRCH ——
+            FactoryRequest::RolloutEnvironmentSet { environment } => self
+                .scope_check_space(actor, &environment.space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (
+                        code,
+                        message,
+                        format!(
+                            "rollout-env:{}:{}:{}",
+                            environment.organization, environment.space_id, environment.env_id
+                        ),
+                    )
+                }),
+            FactoryRequest::RolloutRollbackPointSet { point } => {
+                let target = format!("rollout-rp:{}:{}", point.env_id, point.point_id);
+                match self.rollouts.environments.get(&point.env_id) {
+                    Some(env) => self
+                        .scope_check_space(actor, &env.space_id, now)
+                        .err()
+                        .map(|(code, message)| (code, message, target)),
+                    None => Some((abi::ESRCH, format!("发布环境不存在: {}", point.env_id), target)),
+                }
+            }
+            FactoryRequest::RolloutPlanSubmit { plan } => self
+                .scope_check_space(actor, &plan.space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (
+                        code,
+                        message,
+                        format!(
+                            "rollout-plan:{}:{}:{}",
+                            plan.organization, plan.space_id, plan.plan_id
+                        ),
+                    )
+                }),
+            FactoryRequest::RolloutPlanApprove { plan_id, .. } => self.rollout_plan_scope_denial(
+                actor,
+                plan_id,
+                format!("rollout-approve:{plan_id}"),
+                now,
+            ),
+            FactoryRequest::RolloutBatchCreate { batch } => self.rollout_plan_scope_denial(
+                actor,
+                &batch.plan_id,
+                format!("rollout-batch:{}:{}", batch.plan_id, batch.batch_id),
+                now,
+            ),
+            FactoryRequest::RolloutBatchState { batch_id, .. } => self.rollout_batch_scope_denial(
+                actor,
+                batch_id,
+                format!("rollout-batch-state:{batch_id}"),
+                now,
+            ),
+            FactoryRequest::RolloutReceiptRecord { receipt } => self.rollout_batch_scope_denial(
+                actor,
+                &receipt.batch_id,
+                format!("rollout-receipt:{}:{}", receipt.batch_id, receipt.device_id),
+                now,
+            ),
+            FactoryRequest::RolloutDriftCheck { plan_id, batch_id, .. } => {
+                let target = format!("rollout-drift:{plan_id}:{batch_id}");
+                match self.rollouts.batches.get(batch_id) {
+                    Some(batch) if batch.plan_id == *plan_id => {
+                        self.rollout_plan_scope_denial(actor, plan_id, target, now)
+                    }
+                    Some(batch) => Some((
+                        abi::EINVAL,
+                        format!("批次不属于该发布计划: {} != {plan_id}", batch.plan_id),
+                        target,
+                    )),
+                    None => Some((abi::ESRCH, format!("发布批次不存在: {batch_id}"), target)),
+                }
+            }
+            FactoryRequest::RolloutRollback { plan_id, batch_id } => {
+                let target = format!("rollout-rollback:{plan_id}:{batch_id}");
+                match self.rollouts.batches.get(batch_id) {
+                    Some(batch) if batch.plan_id == *plan_id => {
+                        self.rollout_plan_scope_denial(actor, plan_id, target, now)
+                    }
+                    Some(batch) => Some((
+                        abi::EINVAL,
+                        format!("批次不属于该发布计划: {} != {plan_id}", batch.plan_id),
+                        target,
+                    )),
+                    None => Some((abi::ESRCH, format!("发布批次不存在: {batch_id}"), target)),
+                }
+            }
+            // 发布计划视图 / 清单 / 批次清单：可见性由处理器按 `list_scope` 过滤并决定
+            FactoryRequest::RolloutPlanView { .. }
+            | FactoryRequest::RolloutPlans { .. }
+            | FactoryRequest::RolloutBatchList { .. } => None,
             _ => None,
         }
+    }
+
+    /// 13.1 发布计划空间校验（非 Admin 成员可见性）：未知计划显式 ESRCH
+    fn rollout_plan_scope_denial(
+        &self,
+        actor: &str,
+        plan_id: &str,
+        target: String,
+        now: u64,
+    ) -> Option<(u16, String, String)> {
+        match self.rollouts.plans.get(plan_id) {
+            Some(plan) => self
+                .scope_check_space(actor, &plan.space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, target)),
+            None => Some((abi::ESRCH, format!("发布计划不存在: {plan_id}"), target)),
+        }
+    }
+
+    /// 13.1 发布批次→计划空间校验（非 Admin 成员可见性）：未知批次/计划显式 ESRCH
+    fn rollout_batch_scope_denial(
+        &self,
+        actor: &str,
+        batch_id: &str,
+        target: String,
+        now: u64,
+    ) -> Option<(u16, String, String)> {
+        let Some(batch) = self.rollouts.batches.get(batch_id) else {
+            return Some((abi::ESRCH, format!("发布批次不存在: {batch_id}"), target));
+        };
+        self.rollout_plan_scope_denial(actor, &batch.plan_id, target, now)
     }
 
     /// 成员与对象两层校验。对象所属空间必须存在，且（挂组织时）在调用方
@@ -8388,6 +8660,43 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             ),
             FactoryRequest::PipelineFailureTicketHandoff { failure_id, ticket_id, organization } => {
                 self.pipeline_failure_handoff(&failure_id, &ticket_id, &organization, actor, role)
+            }
+            // —— 13.1 交付与运维中心 ——
+            FactoryRequest::RolloutEnvironmentSet { environment } => {
+                self.rollout_environment_set(environment, actor, role)
+            }
+            FactoryRequest::RolloutRollbackPointSet { point } => {
+                self.rollout_rollback_point_set(point, actor, role)
+            }
+            FactoryRequest::RolloutPlanSubmit { plan } => {
+                self.rollout_plan_submit(plan, actor, role)
+            }
+            FactoryRequest::RolloutPlanApprove { plan_id, valid_until_ms } => {
+                self.rollout_plan_approve(&plan_id, valid_until_ms, actor, role)
+            }
+            FactoryRequest::RolloutPlanView { plan_id } => {
+                self.rollout_plan_view(&plan_id, actor, role)
+            }
+            FactoryRequest::RolloutPlans { organization, space_id } => {
+                self.rollout_plans(&organization, &space_id, actor, role)
+            }
+            FactoryRequest::RolloutBatchCreate { batch } => {
+                self.rollout_batch_create(batch, actor, role)
+            }
+            FactoryRequest::RolloutBatchState { batch_id, state, reason } => {
+                self.rollout_batch_state(&batch_id, state, reason, actor, role)
+            }
+            FactoryRequest::RolloutReceiptRecord { receipt } => {
+                self.rollout_receipt_record(receipt, actor, role)
+            }
+            FactoryRequest::RolloutDriftCheck { plan_id, batch_id, actual } => {
+                self.rollout_drift_check(&plan_id, &batch_id, actual, actor, role)
+            }
+            FactoryRequest::RolloutRollback { plan_id, batch_id } => {
+                self.rollout_rollback(&plan_id, &batch_id, actor, role)
+            }
+            FactoryRequest::RolloutBatchList { plan_id } => {
+                self.rollout_batch_list(&plan_id, actor, role)
             }
             // —— 10.1 构件市场 ——
             FactoryRequest::MarketVersionRegister {
@@ -21412,6 +21721,1243 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 FactoryResponse::Err { code, message: msg }
             }
         }
+    }
+
+    // —— 13.1 交付与运维中心：环境 / 回退点 / 计划审批 / 批次 / 回执 / 漂移 / 回退 ——
+
+    /// 13.1 写路径统一提交（与 08.3 `release_commit` 同构）：先在快照副本上 `apply`
+    /// 校验（失败只拒本次请求并落否认审计、不落盘）→ `wal_append`（失败停机，EIO）。
+    /// core 校验文案原样保留在 reason 中（含 `rollback-point` / `separation` / `state` 等关键字）。
+    fn rollout_commit(
+        &mut self,
+        op: &FactoryWalOp,
+        action: Action,
+        target: String,
+        label: &str,
+        marker: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> Result<(), FactoryResponse> {
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(op) {
+            return Err(self.reject_with_audit(
+                actor,
+                role,
+                action,
+                target,
+                format!("{label}: {marker} 未通过校验，未落盘: {msg}"),
+            ));
+        }
+        if let Err(msg) = self.wal_append(snap, op) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: msg });
+        }
+        Ok(())
+    }
+
+    /// 13.1 成功审计（审计写失败沿用 if-let-Err 停机语义）
+    fn rollout_ok_audit(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        action: Action,
+        target: String,
+        reason: String,
+    ) -> Result<(), FactoryResponse> {
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action,
+            target,
+            allowed: true,
+            reason,
+        }) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: e });
+        }
+        Ok(())
+    }
+
+    /// 13.1 设置发布环境（仅 Admin）：org/space/env_id/name 由 core 校验；同 env_id 整体替换。
+    fn rollout_environment_set(
+        &mut self,
+        environment: EnvironmentRecord,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::SpaceManage;
+        let target = format!(
+            "rollout-env:{}:{}:{}",
+            environment.organization, environment.space_id, environment.env_id
+        );
+        if let Some(denied) = self.provenance_scope_denial(
+            &environment.organization,
+            &environment.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let op = FactoryWalOp::RolloutEnvironmentSet { env: environment.clone() };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_ROLLOUT_ENV,
+            "环境设置",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.rollouts.set_environment(environment.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("发布环境落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_ENV}: 设置发布环境（13.1）：{actor} 登记环境 {}（名称 {}，阶段 {:?}，组织 {} 空间 {}）",
+                environment.env_id,
+                environment.name,
+                environment.stage,
+                environment.organization,
+                environment.space_id
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutEnvironment(environment)
+    }
+
+    /// 13.1 设置回退点：环境须存在；`verified=true` 时验真者/验真时间绑定调用方与 now_ms
+    /// （不能冒名）；`verified=false` 时清空；同 id 整体替换（可从未验证改为已验证）。
+    fn rollout_rollback_point_set(
+        &mut self,
+        point: RollbackPoint,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveOpsGate;
+        let target = format!("rollout-rp:{}:{}", point.env_id, point.point_id);
+        let env = match self.rollouts.environments.get(&point.env_id) {
+            Some(env) => env.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_ROLLOUT_ROLLBACK_POINT}: 发布环境不存在: {}",
+                        point.env_id
+                    ),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &env.organization,
+            &env.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let mut normalized = point;
+        if normalized.verified {
+            normalized.verified_by = actor.to_string();
+            normalized.verified_at_ms = now_ms();
+        } else {
+            normalized.verified_by = String::new();
+            normalized.verified_at_ms = 0;
+        }
+        let op = FactoryWalOp::RolloutRollbackPointSet { point: normalized.clone() };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_ROLLOUT_ROLLBACK_POINT,
+            "回退点设置",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.rollouts.set_rollback_point(normalized.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("回退点落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_ROLLBACK_POINT}: 设置回退点（13.1）：{actor} 登记回退点 {}（环境 {}，制品 {}，版本 {}，已验证 {}，验真者 {}）",
+                normalized.point_id,
+                normalized.env_id,
+                normalized.artifact_digest,
+                normalized.version_label,
+                normalized.verified,
+                if normalized.verified_by.is_empty() { "-" } else { normalized.verified_by.as_str() }
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutRollbackPoint(normalized)
+    }
+
+    /// 13.1 提交发布计划：覆盖调用方提交的审批/摘要字段（提交人=调用方、Draft、批准者清空、
+    /// 摘要重算）；同 plan_id 幂等忽略并返回已存记录；归属不一致显式拒绝（防跨空间回显）。
+    fn rollout_plan_submit(
+        &mut self,
+        plan: PlanRecord,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!(
+            "rollout-plan:{}:{}:{}",
+            plan.organization, plan.space_id, plan.plan_id
+        );
+        if let Some(denied) = self.provenance_scope_denial(
+            &plan.organization,
+            &plan.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        if let Some(existing) = self.rollouts.plans.get(&plan.plan_id) {
+            if existing.organization != plan.organization || existing.space_id != plan.space_id {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_ROLLOUT_PLAN}: 发布计划 {} 已存在且归属组织 {} 空间 {}，未落盘",
+                        plan.plan_id, existing.organization, existing.space_id
+                    ),
+                );
+            }
+        }
+        let mut normalized = plan;
+        normalized.submitted_by = actor.to_string();
+        normalized.state = PlanState::Draft;
+        normalized.approved_by = String::new();
+        normalized.approved_at_ms = 0;
+        normalized.approval_valid_until_ms = 0;
+        normalized.plan_digest = plan_digest_of(&normalized);
+        let plan_id = normalized.plan_id.clone();
+        let op = FactoryWalOp::RolloutPlanSubmit { plan: normalized.clone() };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_ROLLOUT_PLAN,
+            "计划提交",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.rollouts.submit_plan(normalized.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("发布计划落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let stored = match self.rollouts.plans.get(&plan_id).cloned() {
+            Some(plan) => plan,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("发布计划落盘后读取失败（内部不一致）: {plan_id}"),
+                };
+            }
+        };
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_PLAN}: 提交发布计划（13.1）：{actor} 提交计划 {}（环境 {}，版本 {}，制品 {}，变更差异 {}，计划摘要 {}，回退点 {}，目标 {:?}）",
+                stored.plan_id,
+                stored.env_id,
+                stored.version_label,
+                stored.artifact_digest,
+                stored.change_diff,
+                stored.plan_digest,
+                stored.rollback_point_id,
+                stored.targets
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutPlan(stored)
+    }
+
+    /// 13.1 批准发布计划：批准者=调用方、批准时间=now_ms；自批/非 Draft/期限由 core 拒绝。
+    fn rollout_plan_approve(
+        &mut self,
+        plan_id: &str,
+        valid_until_ms: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveOpsGate;
+        let target = format!("rollout-approve:{plan_id}");
+        let (organization, space_id) = match self.rollouts.plans.get(plan_id) {
+            Some(plan) => (plan.organization.clone(), plan.space_id.clone()),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_APPROVE}: 发布计划不存在: {plan_id}"),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &organization,
+            &space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let approved_at_ms = now_ms();
+        let op = FactoryWalOp::RolloutPlanApprove {
+            plan_id: plan_id.to_string(),
+            approver: actor.to_string(),
+            approved_at_ms,
+            valid_until_ms,
+        };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_ROLLOUT_APPROVE,
+            "计划批准",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.rollouts.approve_plan(plan_id, actor, approved_at_ms, valid_until_ms) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("发布计划落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let plan = match self.rollouts.plans.get(plan_id).cloned() {
+            Some(plan) => plan,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("发布计划落盘后读取失败（内部不一致）: {plan_id}"),
+                };
+            }
+        };
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_APPROVE}: 批准发布计划（13.1）：{actor} 批准计划 {plan_id}（批准者 {}，批准时间 {}，有效期至 {}，计划摘要 {}）",
+                plan.approved_by, plan.approved_at_ms, plan.approval_valid_until_ms, plan.plan_digest
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutPlan(plan)
+    }
+
+    /// 13.1 发布计划视图：目标环境、变更差异、批准者、计划摘要、回退点（不触发执行闸门）。
+    fn rollout_plan_view(
+        &mut self,
+        plan_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("rollout-plan-view:{plan_id}");
+        let plan = match self.rollouts.plans.get(plan_id) {
+            Some(plan) => plan.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_PLAN}: 发布计划不存在: {plan_id}"),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &plan.organization,
+            &plan.space_id,
+            action,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = &visible {
+            if plan.space_id.is_empty() || !visible.contains(&plan.space_id) {
+                return self.deny_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含发布计划 {plan_id} 的所属空间 {}（计划视图不在可见域内）",
+                        plan.space_id
+                    ),
+                );
+            }
+        }
+        let environment = self.rollouts.environments.get(&plan.env_id).cloned();
+        let rollback_point = self.rollouts.rollback_points.get(&plan.rollback_point_id).cloned();
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_PLAN}: 发布计划视图（13.1）：{actor} 查看计划 {plan_id}（环境 {}，变更差异 {}，批准者 {}，计划摘要 {}，回退点 {}，回退点已验证 {}）",
+                plan.env_id,
+                plan.change_diff,
+                plan.approved_by,
+                plan.plan_digest,
+                plan.rollback_point_id,
+                rollback_point.as_ref().is_some_and(|p| p.verified)
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutPlanView(RolloutPlanView { plan, environment, rollback_point })
+    }
+
+    /// 13.1 发布计划清单：按组织与空间过滤，plan_id 字典序；可见域按 `list_scope`。
+    fn rollout_plans(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("rollout-plans:{organization}:{space_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            action,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = &visible {
+            if space_id.is_empty() || !visible.contains(space_id) {
+                return self.deny_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含 {space_id}（发布计划清单不在可见域内）"
+                    ),
+                );
+            }
+        }
+        let mut plans: Vec<PlanRecord> = self
+            .rollouts
+            .plans
+            .values()
+            .filter(|plan| plan.organization == organization && plan.space_id == space_id)
+            .cloned()
+            .collect();
+        plans.sort_by(|left, right| left.plan_id.cmp(&right.plan_id));
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_PLAN}: 发布计划清单（13.1）：{actor} 列出组织 {organization} 空间 {space_id} 的 {} 份发布计划",
+                plans.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutPlans(plans)
+    }
+
+    /// 13.1 创建发布批次：执行前闸门 `may_execute`（回退点已验证/审批未过期/执行与批准
+    /// 分离/摘要完整）→ 归一化（Planned、attempt≥1、reason 清空、同 id 归属不同计划拒绝）
+    /// → 两步 WAL（Create → Active；两步之间崩溃后重试可自愈：create 幂等 + Active 同态幂等）。
+    fn rollout_batch_create(
+        &mut self,
+        batch: BatchRecord,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveOpsGate;
+        let target = format!("rollout-batch:{}:{}", batch.plan_id, batch.batch_id);
+        let plan = match self.rollouts.plans.get(&batch.plan_id) {
+            Some(plan) => plan.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 发布计划不存在: {}", batch.plan_id),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &plan.organization,
+            &plan.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        if let Err(msg) = may_execute(&plan, &self.rollouts.rollback_points, actor, now_ms()) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 执行前闸门拒绝，未落盘: {msg}"),
+            );
+        }
+        if batch.state != BatchState::Planned {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!(
+                    "{AUDIT_LABEL_ROLLOUT_BATCH}: 新创建批次必须为 Planned（state），未落盘: {:?}",
+                    batch.state
+                ),
+            );
+        }
+        if batch.attempt < 1 {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!(
+                    "{AUDIT_LABEL_ROLLOUT_BATCH}: 批次尝试号必须从 1 起，未落盘: {}",
+                    batch.attempt
+                ),
+            );
+        }
+        let mut batch = batch;
+        batch.reason = None;
+        if let Some(existing) = self.rollouts.batches.get(&batch.batch_id) {
+            if existing.plan_id != batch.plan_id {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_ROLLOUT_BATCH}: 发布批次 {} 已存在且归属其他计划 {}，未落盘",
+                        batch.batch_id, existing.plan_id
+                    ),
+                );
+            }
+        }
+        let batch_id = batch.batch_id.clone();
+        let plan_id = batch.plan_id.clone();
+        let op_create = FactoryWalOp::RolloutBatchCreate { batch: batch.clone() };
+        let op_active = FactoryWalOp::RolloutBatchState {
+            batch_id: batch_id.clone(),
+            state: BatchState::Active,
+            reason: None,
+        };
+        // 先在快照副本上预检两步都合法，避免第一步落盘后才在第二步被拒
+        let mut probe = self.snapshot();
+        if let Err(msg) = probe.apply(&op_create) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 创建批次未通过校验，未落盘: {msg}"),
+            );
+        }
+        if let Err(msg) = probe.apply(&op_active) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 激活批次未通过校验，未落盘: {msg}"),
+            );
+        }
+        // 第一步：批次创建落盘（计划 Approved → Executing）
+        let mut snap_create = self.snapshot();
+        if let Err(msg) = snap_create.apply(&op_create) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("创建批次预检后重放失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap_create, &op_create) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.rollouts.create_batch(batch.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("发布批次落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        // 第二步：批次激活落盘（Planned → Active；同态 Active 幂等）
+        let mut snap_active = self.snapshot();
+        if let Err(msg) = snap_active.apply(&op_active) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("创建批次落盘后激活校验失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(msg) = self.wal_append(snap_active, &op_active) {
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        if let Err(msg) = self.rollouts.set_batch_state(&batch_id, BatchState::Active, None) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("发布批次激活落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let stored = match self.rollouts.batches.get(&batch_id).cloned() {
+            Some(batch) => batch,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("发布批次落盘后读取失败（内部不一致）: {batch_id}"),
+                };
+            }
+        };
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_BATCH}: 创建发布批次（13.1）：{actor} 为计划 {plan_id} 创建批次 {}（环境 {}，设备组 {}，目标 {:?}，attempt {}，状态 {:?}）",
+                stored.batch_id,
+                stored.env_id,
+                stored.device_group,
+                stored.targets,
+                stored.attempt,
+                stored.state
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutBatch(stored)
+    }
+
+    /// 13.1 批次状态迁移：core 迁移表拒绝非法迁移且不落盘；同态幂等；Frozen→Active
+    /// 由 core 将 attempt + 1（回滚复测后重投同批次的重试游标）。
+    fn rollout_batch_state(
+        &mut self,
+        batch_id: &str,
+        state: BatchState,
+        reason: Option<String>,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveOpsGate;
+        let target = format!("rollout-batch-state:{batch_id}");
+        let batch = match self.rollouts.batches.get(batch_id) {
+            Some(batch) => batch.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 发布批次不存在: {batch_id}"),
+                );
+            }
+        };
+        let plan = match self.rollouts.plans.get(&batch.plan_id) {
+            Some(plan) => plan.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 发布计划不存在: {}", batch.plan_id),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &plan.organization,
+            &plan.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let op = FactoryWalOp::RolloutBatchState {
+            batch_id: batch_id.to_string(),
+            state,
+            reason: reason.clone(),
+        };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_ROLLOUT_BATCH,
+            "批次状态迁移",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.rollouts.set_batch_state(batch_id, state, reason.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("发布批次状态落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let updated = match self.rollouts.batches.get(batch_id).cloned() {
+            Some(batch) => batch,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("发布批次落盘后读取失败（内部不一致）: {batch_id}"),
+                };
+            }
+        };
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_BATCH}: 批次状态迁移（13.1）：{actor} 将批次 {batch_id} 迁为 {state:?}（原因 {}，attempt {}，计划 {}）",
+                reason.as_deref().unwrap_or("-"),
+                updated.attempt,
+                updated.plan_id
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutBatch(updated)
+    }
+
+    /// 13.1 记录实际设备回执：core 校验（批次存在、offline&&healthy 拒绝、完全相同幂等）；
+    /// 落盘后若批次仍为 Active，按 `batch_verdict` 自动迁移（Expand→Completed / Freeze→Frozen /
+    /// Pause→Paused）；非 Active 批次只落回执不迁移（防止违规迁移与重复冻结）。
+    fn rollout_receipt_record(
+        &mut self,
+        receipt: RolloutReceipt,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveOpsGate;
+        let target = format!("rollout-receipt:{}:{}", receipt.batch_id, receipt.device_id);
+        let batch = match self.rollouts.batches.get(&receipt.batch_id) {
+            Some(batch) => batch.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_ROLLOUT_RECEIPT}: 发布批次不存在: {}",
+                        receipt.batch_id
+                    ),
+                );
+            }
+        };
+        let plan = match self.rollouts.plans.get(&batch.plan_id) {
+            Some(plan) => plan.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_RECEIPT}: 发布计划不存在: {}", batch.plan_id),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &plan.organization,
+            &plan.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let op_receipt = FactoryWalOp::RolloutReceiptRecord { receipt: receipt.clone() };
+        if let Err(resp) = self.rollout_commit(
+            &op_receipt,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_ROLLOUT_RECEIPT,
+            "记录回执",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.rollouts.record_receipt(receipt.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("回执落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let before = match self.rollouts.batches.get(&receipt.batch_id).cloned() {
+            Some(batch) => batch,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!(
+                        "回执落盘后读取批次失败（内部不一致）: {}",
+                        receipt.batch_id
+                    ),
+                };
+            }
+        };
+        let verdict = batch_verdict(&before, &plan, &self.rollouts.receipts, now_ms());
+        let mut final_batch = before.clone();
+        if before.state == BatchState::Active {
+            let (next_state, next_reason) = match &verdict {
+                BatchVerdict::Expand => (BatchState::Completed, None),
+                BatchVerdict::Freeze(reason) => (BatchState::Frozen, Some(reason.clone())),
+                BatchVerdict::Pause(reason) => (BatchState::Paused, Some(reason.clone())),
+            };
+            let op_state = FactoryWalOp::RolloutBatchState {
+                batch_id: receipt.batch_id.clone(),
+                state: next_state,
+                reason: next_reason.clone(),
+            };
+            let mut snap = self.snapshot();
+            if let Err(msg) = snap.apply(&op_state) {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("回执落盘后批次状态迁移校验失败（内部不一致）: {msg}"),
+                };
+            }
+            if let Err(msg) = self.wal_append(snap, &op_state) {
+                return FactoryResponse::Err { code: abi::EIO, message: msg };
+            }
+            if let Err(msg) =
+                self.rollouts.set_batch_state(&receipt.batch_id, next_state, next_reason)
+            {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("回执裁定迁移落盘后内存写入失败（内部不一致）: {msg}"),
+                };
+            }
+            final_batch = match self.rollouts.batches.get(&receipt.batch_id).cloned() {
+                Some(batch) => batch,
+                None => {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!(
+                            "回执裁定迁移后读取批次失败（内部不一致）: {}",
+                            receipt.batch_id
+                        ),
+                    };
+                }
+            };
+        }
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_RECEIPT}: 记录实际回执（13.1）：{actor} 记录设备 {} 对批次 {} 的尝试 {} 回执（healthy {}，offline {}，版本 {}，计划摘要 {}）→ 裁定 {:?}，批次状态 {:?}（原因 {}）",
+                receipt.device_id,
+                receipt.batch_id,
+                receipt.attempt,
+                receipt.healthy,
+                receipt.offline,
+                receipt.version,
+                receipt.plan_digest,
+                verdict,
+                final_batch.state,
+                final_batch.reason.as_deref().unwrap_or("-")
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutReceipt { receipt, verdict, batch: final_batch }
+    }
+
+    /// 13.1 漂移核对：五维核对；有漂移且批次为 Active/Planned 时暂停批次并记录维度名；
+    /// 其他状态不迁移；实际状态环境不符由 core 拒绝。
+    fn rollout_drift_check(
+        &mut self,
+        plan_id: &str,
+        batch_id: &str,
+        actual: EnvState,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveOpsGate;
+        let target = format!("rollout-drift:{plan_id}:{batch_id}");
+        let plan = match self.rollouts.plans.get(plan_id) {
+            Some(plan) => plan.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_DRIFT}: 发布计划不存在: {plan_id}"),
+                );
+            }
+        };
+        let batch = match self.rollouts.batches.get(batch_id) {
+            Some(batch) => batch.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_DRIFT}: 发布批次不存在: {batch_id}"),
+                );
+            }
+        };
+        if batch.plan_id != plan_id {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!(
+                    "{AUDIT_LABEL_ROLLOUT_DRIFT}: 批次不属于该发布计划: {} != {plan_id}",
+                    batch.plan_id
+                ),
+            );
+        }
+        if let Some(denied) = self.provenance_scope_denial(
+            &plan.organization,
+            &plan.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let drift = match drift_check(&plan.target_state, &actual) {
+            Ok(drift) => drift,
+            Err(msg) => {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_DRIFT}: 漂移核对未通过校验，未落盘: {msg}"),
+                );
+            }
+        };
+        let mut final_batch = batch.clone();
+        let dimensions = drift
+            .iter()
+            .map(|item| item.dimension.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !drift.is_empty() && matches!(batch.state, BatchState::Active | BatchState::Planned) {
+            let reason = format!("drift: {dimensions}");
+            let op = FactoryWalOp::RolloutBatchState {
+                batch_id: batch_id.to_string(),
+                state: BatchState::Paused,
+                reason: Some(reason.clone()),
+            };
+            if let Err(resp) = self.rollout_commit(
+                &op,
+                ACTION,
+                target.clone(),
+                AUDIT_LABEL_ROLLOUT_DRIFT,
+                "漂移暂停批次",
+                actor,
+                role,
+            ) {
+                return resp;
+            }
+            if let Err(msg) =
+                self.rollouts.set_batch_state(batch_id, BatchState::Paused, Some(reason))
+            {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("漂移暂停落盘后内存写入失败（内部不一致）: {msg}"),
+                };
+            }
+            final_batch = match self.rollouts.batches.get(batch_id).cloned() {
+                Some(batch) => batch,
+                None => {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("漂移暂停落盘后读取批次失败（内部不一致）: {batch_id}"),
+                    };
+                }
+            };
+        }
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_DRIFT}: 漂移核对（13.1）：{actor} 核对计划 {plan_id} 批次 {batch_id}——漂移 {} 项{}{}；批次状态 {:?}（原因 {}）",
+                drift.len(),
+                if dimensions.is_empty() { String::new() } else { format!("（{dimensions}）") },
+                if drift.is_empty() {
+                    ""
+                } else if matches!(batch.state, BatchState::Active | BatchState::Planned) {
+                    "，已暂停批次"
+                } else {
+                    "，批次状态不迁移"
+                },
+                final_batch.state,
+                final_batch.reason.as_deref().unwrap_or("-")
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutDrift { drift, batch: final_batch }
+    }
+
+    /// 13.1 授权回退：core 校验回退点已验证/环境相符/批次归属/批次状态；授权者=调用方；
+    /// 已 RolledBack 的同计划/批次幂等返回（回退点校验仍先于幂等）。
+    fn rollout_rollback(
+        &mut self,
+        plan_id: &str,
+        batch_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveOpsGate;
+        let target = format!("rollout-rollback:{plan_id}:{batch_id}");
+        let plan = match self.rollouts.plans.get(plan_id) {
+            Some(plan) => plan.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_ROLLBACK}: 发布计划不存在: {plan_id}"),
+                );
+            }
+        };
+        let batch = match self.rollouts.batches.get(batch_id) {
+            Some(batch) => batch.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_ROLLBACK}: 发布批次不存在: {batch_id}"),
+                );
+            }
+        };
+        if batch.plan_id != plan_id {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!(
+                    "{AUDIT_LABEL_ROLLOUT_ROLLBACK}: 批次不属于该发布计划: {} != {plan_id}",
+                    batch.plan_id
+                ),
+            );
+        }
+        if let Some(denied) = self.provenance_scope_denial(
+            &plan.organization,
+            &plan.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at_ms = now_ms();
+        let op = FactoryWalOp::RolloutRollback {
+            plan_id: plan_id.to_string(),
+            batch_id: batch_id.to_string(),
+            authorized_by: actor.to_string(),
+            at_ms,
+        };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_ROLLOUT_ROLLBACK,
+            "授权回退",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.rollouts.apply_rollback(plan_id, batch_id, actor, at_ms) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("授权回退落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let plan_now = match self.rollouts.plans.get(plan_id).cloned() {
+            Some(plan) => plan,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("授权回退后读取计划失败（内部不一致）: {plan_id}"),
+                };
+            }
+        };
+        let batch_now = match self.rollouts.batches.get(batch_id).cloned() {
+            Some(batch) => batch,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("授权回退后读取批次失败（内部不一致）: {batch_id}"),
+                };
+            }
+        };
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_ROLLBACK}: 授权回退（13.1）：{actor} 授权回退计划 {plan_id} 批次 {batch_id}（回退点 {}，计划状态 {:?}，批次状态 {:?}，原因 {}）",
+                plan_now.rollback_point_id,
+                plan_now.state,
+                batch_now.state,
+                batch_now.reason.as_deref().unwrap_or("-")
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutRollback(RolloutRollbackOutcome { plan: plan_now, batch: batch_now })
+    }
+
+    /// 13.1 发布批次清单：按计划 ID 过滤，batch_id 字典序；可见域按 `list_scope`。
+    fn rollout_batch_list(
+        &mut self,
+        plan_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("rollout-batches:{plan_id}");
+        let plan = match self.rollouts.plans.get(plan_id) {
+            Some(plan) => plan.clone(),
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 发布计划不存在: {plan_id}"),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &plan.organization,
+            &plan.space_id,
+            action,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = &visible {
+            if plan.space_id.is_empty() || !visible.contains(&plan.space_id) {
+                return self.deny_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含发布计划 {plan_id} 的所属空间 {}（批次清单不在可见域内）",
+                        plan.space_id
+                    ),
+                );
+            }
+        }
+        let mut batches: Vec<BatchRecord> = self
+            .rollouts
+            .batches
+            .values()
+            .filter(|batch| batch.plan_id == plan_id)
+            .cloned()
+            .collect();
+        batches.sort_by(|left, right| left.batch_id.cmp(&right.batch_id));
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "{AUDIT_LABEL_ROLLOUT_BATCH}: 发布批次清单（13.1）：{actor} 列出计划 {plan_id} 的 {} 个发布批次",
+                batches.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::RolloutBatches(batches)
     }
 
     /// 08.3 流水线故障登记：构建/运行须存在且归属一致；登记人 = 认证调用方。WAL-first。
