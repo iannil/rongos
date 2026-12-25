@@ -136,6 +136,8 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
         local_model: None,
         route: gateway::route::Route::RemoteOnly,
         remote_configured: true,
+        embedding_url: None,
+        embedding_model: None,
     };
     let gw_sock_t = gw_sock.clone();
     let proc_dir_t = proc_dir.clone();

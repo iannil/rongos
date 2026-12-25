@@ -130,6 +130,11 @@ pub fn resolve_embedding_upstream(file: &FileConfig, env: &dyn Fn(&str) -> Optio
     nonempty(env("RONGOS_EMBEDDING_UPSTREAM")).or_else(|| nonempty(file.get("RONGOS_EMBEDDING_UPSTREAM")))
 }
 
+/// 解析 Embedding 模型名（`RONGOS_EMBEDDING_MODEL` 环境变量优先于 env 文件，未配置返回 `None`）。
+pub fn resolve_embedding_model(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    nonempty(env("RONGOS_EMBEDDING_MODEL")).or_else(|| nonempty(file.get("RONGOS_EMBEDDING_MODEL")))
+}
+
 /// 装配一份 Config。`env` 只读进程环境;`file` 是 env 文件的内容(没有文件就传 `FileConfig::default()`)。
 pub fn load_from(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Config {
     // 路由三键:文件里有就用文件,没有才看环境变量(L2-10)
@@ -168,7 +173,21 @@ pub fn load_from(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Con
     // 且没有任何 key 时同样按未配置处理(终审修订 F-1:它必然 401,而 401 不回落)
     let remote_configured =
         api_key.is_some() || (upstream_set.is_some() && upstream_url != FACTORY_DEFAULT_UPSTREAM);
-    Config { provider, upstream_url, api_key, model, probe, local_url, local_model, route, remote_configured }
+    let embedding_url = resolve_embedding_upstream(file, env);
+    let embedding_model = resolve_embedding_model(file, env);
+    Config {
+        provider,
+        upstream_url,
+        api_key,
+        model,
+        probe,
+        local_url,
+        local_model,
+        route,
+        remote_configured,
+        embedding_url,
+        embedding_model,
+    }
 }
 
 /// 启动与重载的入口:进程环境 + env 文件。

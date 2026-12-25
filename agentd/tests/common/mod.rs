@@ -165,6 +165,8 @@ pub fn boot_gateway(tmp: &std::path::Path, sock: &std::path::Path) {
         local_model: None,
         route: gateway::route::Route::RemoteOnly,
         remote_configured: true,
+        embedding_url: None,
+        embedding_model: None,
     };
     let pd = proc_dir.clone();
     let led = ledger.clone();

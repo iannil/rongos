@@ -283,6 +283,17 @@ pub enum GatewayRequest {
         aid: Aid,
         request_id: u64,
     },
+    /// 15.2:Embedding 调用(OpenAI 兼容 /embeddings);inputs 1..=64 条,每条非空且 <=8192 字节,
+    /// dimensions 若给必须 1..=8192,max_tokens 1..=1_000_000 作为预扣上限;model 缺省用 Config.embedding_model。
+    Embedding {
+        aid: Aid,
+        #[serde(default)]
+        model: Option<String>,
+        inputs: Vec<String>,
+        #[serde(default)]
+        dimensions: Option<u32>,
+        max_tokens: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -314,6 +325,16 @@ pub enum GatewayResponse {
     },
     Ok,
     Err { code: u16, message: String },
+    /// 15.2:Embedding 结果;input_tokens 为已结算 usage token(未知用量时为 0),
+    /// reconciliation_id 为未知用量已登记待对账的编号。
+    EmbeddingResult {
+        ok: bool,
+        vectors: Vec<Vec<f32>>,
+        dimensions: u32,
+        input_tokens: u64,
+        #[serde(default)]
+        reconciliation_id: Option<u64>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -602,5 +623,68 @@ mod tests {
             too_many.insert(format!("k{i}"), "v".into());
         }
         assert!(validate_labels(&too_many).is_err());
+    }
+
+    #[test]
+    fn embedding_request_and_result_frames_roundtrip() {
+        // 15.2:Embedding 请求变体 serde_json 往返
+        let req = GatewayRequest::Embedding {
+            aid: 9,
+            model: Some("emb-1".into()),
+            inputs: vec!["hello".into(), "world".into()],
+            dimensions: Some(3),
+            max_tokens: 256,
+        };
+        let json = serde_json::to_vec(&req).unwrap();
+        let back: GatewayRequest = serde_json::from_slice(&json).unwrap();
+        assert!(matches!(
+            back,
+            GatewayRequest::Embedding { aid: 9, ref model, ref inputs, dimensions: Some(3), max_tokens: 256 }
+                if model.as_deref() == Some("emb-1")
+                    && inputs == &vec!["hello".to_string(), "world".to_string()]
+        ));
+
+        // UDS 帧往返(write_msg/read_msg)
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &req).unwrap();
+        let back: GatewayRequest = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(
+            back,
+            GatewayRequest::Embedding { aid: 9, dimensions: Some(3), max_tokens: 256, .. }
+        ));
+
+        // 旧帧形态(缺省 model/dimensions)兼容反序列化
+        let legacy = br#"{"Embedding":{"aid":4,"inputs":["x"],"max_tokens":20}}"#;
+        let back: GatewayRequest = serde_json::from_slice(legacy).unwrap();
+        assert!(matches!(
+            back,
+            GatewayRequest::Embedding { aid: 4, ref inputs, model: None, dimensions: None, max_tokens: 20 }
+                if inputs.len() == 1
+        ));
+
+        // EmbeddingResult 响应往返
+        let resp = GatewayResponse::EmbeddingResult {
+            ok: true,
+            vectors: vec![vec![0.5, -1.25], vec![0.0, 2.0]],
+            dimensions: 2,
+            input_tokens: 17,
+            reconciliation_id: Some(3),
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &resp).unwrap();
+        let back: GatewayResponse = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(
+            back,
+            GatewayResponse::EmbeddingResult { ok: true, ref vectors, dimensions: 2, input_tokens: 17, reconciliation_id: Some(3) }
+                if vectors == &vec![vec![0.5, -1.25], vec![0.0, 2.0]]
+        ));
+
+        // 旧帧形态(缺省 reconciliation_id)兼容反序列化
+        let legacy_resp = br#"{"EmbeddingResult":{"ok":true,"vectors":[[1.0]],"dimensions":1,"input_tokens":5}}"#;
+        let back: GatewayResponse = serde_json::from_slice(legacy_resp).unwrap();
+        assert!(matches!(
+            back,
+            GatewayResponse::EmbeddingResult { ok: true, dimensions: 1, input_tokens: 5, reconciliation_id: None, .. }
+        ));
     }
 }

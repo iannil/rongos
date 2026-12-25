@@ -474,6 +474,88 @@ pub fn call_openai_url_ext(
     }
 }
 
+/// 15.2:Embedding 上游响应(向量 + 可选用量)
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmbeddingReply {
+    pub vectors: Vec<Vec<f32>>,
+    pub usage_tokens: Option<u64>,
+}
+
+/// 15.2:Embedding 上游失败分类——已确认未消费(4xx/未外发) vs 已可能发出、用量未知
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmbeddingFailure {
+    Unconsumed(String),
+    Unknown(String),
+}
+
+/// 15.2:OpenAI 兼容 `/embeddings` 调用(单次,不重试、不换边;失败分类交由网关记账)。
+/// 请求体 `{"model":..., "input":[...]}`(给 dimensions 时加 `"dimensions"`);用量取
+/// `usage.total_tokens`,缺则 `usage.prompt_tokens`,两者都缺为未知(`None`)。
+pub fn call_embedding(
+    cfg: &Config,
+    model: &str,
+    inputs: &[String],
+    dimensions: Option<u32>,
+) -> Result<EmbeddingReply, EmbeddingFailure> {
+    let Some(url) = cfg.embedding_url.as_deref() else {
+        return Err(EmbeddingFailure::Unconsumed("embedding 上游未配置".into()));
+    };
+    let agent = build_agent_with(Timeouts::LOCAL_NONSTREAM);
+    let mut payload = serde_json::json!({ "model": model, "input": inputs });
+    if let Some(d) = dimensions {
+        payload["dimensions"] = serde_json::json!(d);
+    }
+    let body = payload.to_string();
+    let mut req = agent.post(url).header("content-type", "application/json");
+    if let Some(k) = cfg.api_key.as_deref() {
+        req = req.header("authorization", &format!("Bearer {k}"));
+    }
+    match req.send(&body) {
+        Ok(mut resp) => {
+            let text = match resp.body_mut().read_to_string() {
+                Ok(t) => t,
+                Err(e) => return Err(EmbeddingFailure::Unknown(e.to_string())),
+            };
+            let v: serde_json::Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => return Err(EmbeddingFailure::Unknown(format!("响应非 JSON: {e}"))),
+            };
+            let vectors: Vec<Vec<f32>> = v["data"]
+                .as_array()
+                .map(|arr| arr.iter().map(parse_embedding_vector).collect())
+                .unwrap_or_default();
+            let usage_tokens = v["usage"]["total_tokens"]
+                .as_u64()
+                .or_else(|| v["usage"]["prompt_tokens"].as_u64());
+            Ok(EmbeddingReply { vectors, usage_tokens })
+        }
+        Err(ureq::Error::StatusCode(code)) => {
+            let msg = format!("http {code}");
+            if (400..500).contains(&code) {
+                Err(EmbeddingFailure::Unconsumed(msg))
+            } else {
+                Err(EmbeddingFailure::Unknown(msg))
+            }
+        }
+        Err(e) => Err(EmbeddingFailure::Unknown(e.to_string())),
+    }
+}
+
+/// 15.2:解析单条向量;`embedding` 缺项、非数组或含非数值分量时按空向量处理(由网关维度校验拒绝)
+fn parse_embedding_vector(item: &serde_json::Value) -> Vec<f32> {
+    let Some(arr) = item["embedding"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for x in arr {
+        match x.as_f64() {
+            Some(n) => out.push(n as f32),
+            None => return Vec::new(),
+        }
+    }
+    out
+}
+
 /// 探针自检(spec §3.7):无凭据外发(单次无重试),401/403 = DNS+TCP+TLS+HTTP 全通。
 pub fn probe(cfg: &Config) -> i32 {
     let res = match cfg.provider {
@@ -1081,6 +1163,8 @@ mod tests {
             local_model: Some("8b".into()),
             route: crate::route::Route::LocalOnly,
             remote_configured: true,
+            embedding_url: None,
+            embedding_model: None,
         };
         let (text, it, ot, _) = call_openai_ext(&cfg, "s", "p", &[], &[], Some("caller-model"), 16).unwrap();
         let body = server.join().unwrap();

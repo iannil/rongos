@@ -54,6 +54,10 @@ pub struct Config {
     pub route: Route,
     /// 线 2:外网是否配置过(显式写了上游地址或有 key);没配置等同远端不可用(L2-9)
     pub remote_configured: bool,
+    /// 15.2:Embedding 上游地址(RONGOS_EMBEDDING_UPSTREAM;未配置时 Embedding 请求拒绝)
+    pub embedding_url: Option<String>,
+    /// 15.2:Embedding 缺省模型(RONGOS_EMBEDDING_MODEL);请求未给 model 时使用
+    pub embedding_model: Option<String>,
 }
 
 /// 线 2:当前生效的配置(规格 §6.5)。每条连接进来时取一份快照;重载只替换这里,在途请求继续用旧快照。
@@ -378,6 +382,39 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                             }
                         }
                         _ => {}
+                    }
+                    let _ = write_msg(&mut s, &resp);
+                }
+                GatewayRequest::Embedding { aid, model, inputs, dimensions, max_tokens } => {
+                    let resp = ledger::handle_embedding(
+                        &ledger,
+                        &proc_dir,
+                        peer_pid,
+                        &ledger_path,
+                        &cfg,
+                        &upstream::call_embedding,
+                        aid,
+                        model.as_deref(),
+                        &inputs,
+                        dimensions,
+                        max_tokens,
+                        1,
+                    );
+                    if let Some(a) = audit.as_ref() {
+                        match &resp {
+                            abi::GatewayResponse::EmbeddingResult { input_tokens, .. } => {
+                                a.record(aid, "ok", *input_tokens, 0, ledger::EMBEDDING_UPSTREAM_STR);
+                            }
+                            abi::GatewayResponse::Err { code, .. } => {
+                                let status = match *code {
+                                    abi::EAGAIN => "quota_denied",
+                                    abi::EPERM => "auth_denied",
+                                    _ => "error",
+                                };
+                                a.record(aid, status, 0, 0, ledger::EMBEDDING_UPSTREAM_STR);
+                            }
+                            _ => {}
+                        }
                     }
                     let _ = write_msg(&mut s, &resp);
                 }

@@ -4,6 +4,22 @@
 //! 2. 写前日志(ledger.jsonl, O_APPEND + sync_data) + 原子快照(ledger.json, tmp+sync_all+rename),
 //!    崩溃窗口内已提交账目在重启 load() 时经 journal 重放完整恢复;
 //! 3. 上游 HTTP I/O 期间不持账本锁,彻底消除单线程阻塞。
+//!
+//! ## 15.2 Embedding 网关协议摘要
+//! - 请求:`Embedding { aid, model?, inputs, dimensions?, max_tokens }`。inputs 1..=64 条,每条非空且
+//!   UTF-8 字节长 <=8192;dimensions 若给必须 1..=8192;max_tokens 1..=1_000_000;model 显式给出
+//!   必须非空且 <=128 字节,省略时用 `Config.embedding_model`;`Config.embedding_url` 必须配置。
+//! - 预扣与调用:SO_PEERCRED(aid 与对端 pid 相符)→ 输入/配置校验(失败 EINVAL,不预扣)→ reserve
+//!   → 锁外调用上游恰好一次(失败不降级/不重试/不换边)→ 向量维度/条数/有限性校验。
+//! - 用量与失败分类:
+//!   * 用量已知(响应带 usage,`total_tokens` 缺则 `prompt_tokens`):无论成功还是维度校验失败,
+//!     都按实际 usage 结算(`settle_from(aid, held, tokens, "embedding")`)并写 `JournalOp::Debit`。
+//!   * 已确认未消费(`Unconsumed`:未外发或上游 4xx 拒绝):全额 `release`,不扣账、不写 journal。
+//!   * 用量未知(`Unknown`:上游 5xx/网络/响应解析失败,或成功响应缺 usage):不释放预扣,
+//!     登记 `Reconciliation` + `JournalOp::EmbeddingUnknown`,响应携带编号;成功向量仍返回
+//!     `EmbeddingResult { input_tokens: 0, reconciliation_id: Some(id) }`,否则 `Err` 消息含
+//!     「已登记对账 #<id>」。运维对账用 `resolve_embedding_reconciliation`(写 `ReconcileResolved`)。
+//! - 权限边界:网关只做 SO_PEERCRED、预算/配额与计账;不解释任何知识库权限(`labels` 不参与判定)。
 
 use crate::route::{self, CallMeta, Failure, Route, Sides, Upstream};
 use crate::upstream::{CircuitBreaker, StreamChunk, StreamOutcome};
@@ -52,6 +68,30 @@ impl StreamRegistry {
 
 pub const LEDGER_PATH: &str = "/var/lib/rongos/gateway/ledger.json";
 
+/// 15.2:Embedding 计账上游名(写入上游字段、journal 与 reconciliation)
+pub const EMBEDDING_UPSTREAM_STR: &str = "embedding";
+/// 15.2:单次 Embedding 请求允许的输入条数上界
+pub const EMBEDDING_MAX_INPUTS: usize = 64;
+/// 15.2:单条输入 UTF-8 字节长上界
+pub const EMBEDDING_MAX_INPUT_BYTES: usize = 8192;
+/// 15.2:向量维度上界(请求 dimensions 与响应向量长度同界)
+pub const EMBEDDING_MAX_DIMENSIONS: u32 = 8192;
+/// 15.2:max_tokens 预扣上限上界
+pub const EMBEDDING_MAX_TOKENS: u32 = 1_000_000;
+/// 15.2:显式 model 的字节长上界
+const EMBEDDING_MAX_MODEL_BYTES: usize = 128;
+
+/// 15.2:未知用量待对账记录(预扣 held 未释放,等待运维/账务解决)
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Reconciliation {
+    pub id: u64,
+    pub aid: Aid,
+    pub held: u64,
+    pub upstream: String,
+    pub model: String,
+    pub reason: String,
+}
+
 /// remaining:None = 不限(declared 0);Some(i64) = 余额,末笔透支可为负
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Account {
@@ -86,6 +126,23 @@ pub enum JournalOp {
         #[serde(default = "default_upstream")]
         upstream: String,
     },
+    /// 15.2:用量未知的 Embedding 请求登记对账(预扣保留)
+    EmbeddingUnknown {
+        id: u64,
+        aid: Aid,
+        held: u64,
+        upstream: String,
+        model: String,
+        reason: String,
+    },
+    /// 15.2:对账解决(移除记录、释放预扣、按实际 token 扣账)
+    ReconcileResolved {
+        id: u64,
+        aid: Aid,
+        held: u64,
+        tokens: u64,
+        upstream: String,
+    },
 }
 
 /// 线 2:旧 journal 行缺 upstream 时的缺省值
@@ -105,6 +162,9 @@ pub struct Ledger {
     /// 自上次快照以来的 journal 追加次数
     #[serde(skip)]
     journal_ops: usize,
+    /// 15.2:未知用量的 Embedding 请求待对账记录(预扣保留)
+    #[serde(default)]
+    pub reconciliations: Vec<Reconciliation>,
 }
 
 impl Ledger {
@@ -259,6 +319,23 @@ impl Ledger {
                 let _ = self.unregister(*aid);
             }
             JournalOp::Debit { aid, tokens, upstream } => {
+                let _ = self.debit_from(*aid, *tokens, upstream);
+            }
+            JournalOp::EmbeddingUnknown { id, aid, held, upstream, model, reason } => {
+                if !self.reconciliations.iter().any(|r| r.id == *id) {
+                    self.reconciliations.push(Reconciliation {
+                        id: *id,
+                        aid: *aid,
+                        held: *held,
+                        upstream: upstream.clone(),
+                        model: model.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            JournalOp::ReconcileResolved { id, aid, held, tokens, upstream } => {
+                self.reconciliations.retain(|r| r.id != *id);
+                self.release(*aid, *held);
                 let _ = self.debit_from(*aid, *tokens, upstream);
             }
         }
@@ -586,6 +663,10 @@ pub fn handle_concurrent_ext(
             code: abi::EINVAL,
             message: "流式与取消请求须经流式分发通道处理".into(),
         },
+        GatewayRequest::Embedding { .. } => GatewayResponse::Err {
+            code: abi::EINVAL,
+            message: "Embedding 请求须经 handle_embedding 处理".into(),
+        },
     }
 }
 
@@ -792,6 +873,307 @@ where
     resp
 }
 
+/// 15.2:校验 Embedding 请求输入(预扣前;失败 EINVAL 且不预扣)
+fn validate_embedding_inputs(inputs: &[String], dimensions: Option<u32>, max_tokens: u32) -> Result<(), String> {
+    if inputs.is_empty() {
+        return Err("embedding 输入为空".into());
+    }
+    if inputs.len() > EMBEDDING_MAX_INPUTS {
+        return Err(format!("embedding 输入条数超限: {} > {EMBEDDING_MAX_INPUTS}", inputs.len()));
+    }
+    for (i, input) in inputs.iter().enumerate() {
+        if input.is_empty() {
+            return Err(format!("embedding 第 {} 条输入为空串", i + 1));
+        }
+        if input.len() > EMBEDDING_MAX_INPUT_BYTES {
+            return Err(format!(
+                "embedding 第 {} 条输入超长: {} > {EMBEDDING_MAX_INPUT_BYTES} 字节",
+                i + 1,
+                input.len()
+            ));
+        }
+    }
+    if let Some(d) = dimensions {
+        if d == 0 || d > EMBEDDING_MAX_DIMENSIONS {
+            return Err(format!("embedding dimensions 超出范围 1..={EMBEDDING_MAX_DIMENSIONS}: {d}"));
+        }
+    }
+    if max_tokens == 0 || max_tokens > EMBEDDING_MAX_TOKENS {
+        return Err(format!("embedding max_tokens 超出范围 1..={EMBEDDING_MAX_TOKENS}: {max_tokens}"));
+    }
+    Ok(())
+}
+
+/// 15.2:校验上游返回的向量(条数、非空、有限性、等长、请求 dimensions、1..=8192)。
+/// 成功返回向量维度;失败消息含「维度」或「条数」。
+fn validate_embedding_vectors(
+    vectors: &[Vec<f32>],
+    expected_count: usize,
+    requested_dimensions: Option<u32>,
+) -> Result<u32, String> {
+    if vectors.len() != expected_count {
+        return Err(format!(
+            "embedding 向量条数不符: 期望 {expected_count} 条, 收到 {} 条",
+            vectors.len()
+        ));
+    }
+    let mut len: Option<usize> = None;
+    for (i, v) in vectors.iter().enumerate() {
+        if v.is_empty() {
+            return Err(format!("embedding 第 {} 条向量维度为空", i + 1));
+        }
+        if let Some(pos) = v.iter().position(|x| !x.is_finite()) {
+            return Err(format!("embedding 第 {} 条向量维度非法: 第 {} 个分量非有限", i + 1, pos + 1));
+        }
+        match len {
+            None => len = Some(v.len()),
+            Some(prev) if prev != v.len() => {
+                return Err(format!("embedding 向量维度不一致: 第 1 条 {prev} 维, 第 {} 条 {} 维", i + 1, v.len()));
+            }
+            Some(_) => {}
+        }
+    }
+    let len = len.unwrap_or(0);
+    if len == 0 || len > EMBEDDING_MAX_DIMENSIONS as usize {
+        return Err(format!("embedding 响应维度超出范围 1..={EMBEDDING_MAX_DIMENSIONS}: {len}"));
+    }
+    if let Some(want) = requested_dimensions {
+        if len != want as usize {
+            return Err(format!("embedding 响应维度不符: 期望 {want} 维, 实际 {len} 维"));
+        }
+    }
+    Ok(len as u32)
+}
+
+/// 15.2:登记未知用量对账(不释放预扣、不扣账,写 `JournalOp::EmbeddingUnknown`)。
+/// 返回 (新编号, 含「已登记对账 #<id>」的消息)。
+fn register_embedding_reconciliation(
+    l: &mut Ledger,
+    ledger_path: &Path,
+    aid: Aid,
+    held: u64,
+    model: &str,
+    reason: String,
+    compact_every: usize,
+) -> (u64, String) {
+    let id = l.reconciliations.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+    l.reconciliations.push(Reconciliation {
+        id,
+        aid,
+        held,
+        upstream: EMBEDDING_UPSTREAM_STR.to_string(),
+        model: model.to_string(),
+        reason: reason.clone(),
+    });
+    persist_op(
+        ledger_path,
+        l,
+        &JournalOp::EmbeddingUnknown {
+            id,
+            aid,
+            held,
+            upstream: EMBEDDING_UPSTREAM_STR.to_string(),
+            model: model.to_string(),
+            reason: reason.clone(),
+        },
+        compact_every,
+    );
+    (id, format!("{reason}; 已登记对账 #{id}"))
+}
+
+/// 15.2:Embedding 请求处理本体(SO_PEERCRED → 输入/配置校验 → reserve → 锁外调用一次
+/// → 维度/条数校验 → 按协议结算/释放/登记对账)。
+#[allow(clippy::too_many_arguments)]
+pub fn handle_embedding(
+    ledger: &Arc<Mutex<Ledger>>,
+    proc_dir: &Path,
+    peer_pid: Option<u32>,
+    ledger_path: &Path,
+    cfg: &crate::Config,
+    call: &dyn Fn(
+        &crate::Config,
+        &str,
+        &[String],
+        Option<u32>,
+    ) -> Result<crate::upstream::EmbeddingReply, crate::upstream::EmbeddingFailure>,
+    aid: Aid,
+    model: Option<&str>,
+    inputs: &[String],
+    dimensions: Option<u32>,
+    max_tokens: u32,
+    compact_every: usize,
+) -> GatewayResponse {
+    // ① SO_PEERCRED 验身
+    let verified = peer_pid.is_some_and(|p| crate::cred::aid_for_pid_retry(proc_dir, p, aid));
+    if !verified {
+        return GatewayResponse::Err {
+            code: abi::EPERM,
+            message: format!("SO_PEERCRED 校验失败: aid={aid} 与对端进程不符"),
+        };
+    }
+    // ② 输入参数校验(预扣前,失败 EINVAL 不预扣)
+    if let Err(message) = validate_embedding_inputs(inputs, dimensions, max_tokens) {
+        return GatewayResponse::Err { code: abi::EINVAL, message };
+    }
+    // ③ 解析 model / 校验上游配置(预扣前)
+    let model = match model {
+        Some(m) => {
+            if m.is_empty() || m.len() > EMBEDDING_MAX_MODEL_BYTES {
+                return GatewayResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("embedding model 非法: 必须非空且 <= {EMBEDDING_MAX_MODEL_BYTES} 字节"),
+                };
+            }
+            m.to_string()
+        }
+        None => match cfg.embedding_model.as_deref() {
+            Some(m) if !m.is_empty() => m.to_string(),
+            _ => {
+                return GatewayResponse::Err { code: abi::EINVAL, message: "embedding 模型未配置".into() };
+            }
+        },
+    };
+    if cfg.embedding_url.as_deref().is_none_or(|u| u.is_empty()) {
+        return GatewayResponse::Err { code: abi::EINVAL, message: "embedding 上游未配置".into() };
+    }
+    // ④ 预扣(短持锁)
+    let held = {
+        let mut l = ledger.lock().unwrap();
+        match l.reserve(aid, max_tokens as u64) {
+            Ok(h) => h,
+            Err(abi::EPERM) => {
+                return GatewayResponse::Err {
+                    code: abi::EPERM,
+                    message: format!("aid={aid} 无户头(记账缺席)"),
+                };
+            }
+            Err(code) => {
+                return GatewayResponse::Err { code, message: "quota exceeded".into() };
+            }
+        }
+    };
+    // ⑤ 上游调用:完全不持账本锁,恰好一次(不重试、不换边)
+    let called = call(cfg, &model, inputs, dimensions);
+    // ⑥ 校验响应并按协议结算/释放/登记对账(持锁)
+    let mut l = ledger.lock().unwrap();
+    let resp = match called {
+        Ok(crate::upstream::EmbeddingReply { vectors, usage_tokens }) => {
+            match validate_embedding_vectors(&vectors, inputs.len(), dimensions) {
+                Ok(dims) => match usage_tokens {
+                    Some(tokens) => {
+                        let _ = l.settle_from(aid, held, tokens, EMBEDDING_UPSTREAM_STR);
+                        persist_op(
+                            ledger_path,
+                            &mut l,
+                            &JournalOp::Debit { aid, tokens, upstream: EMBEDDING_UPSTREAM_STR.into() },
+                            compact_every,
+                        );
+                        GatewayResponse::EmbeddingResult {
+                            ok: true,
+                            vectors,
+                            dimensions: dims,
+                            input_tokens: tokens,
+                            reconciliation_id: None,
+                        }
+                    }
+                    None => {
+                        let (id, _) = register_embedding_reconciliation(
+                            &mut l,
+                            ledger_path,
+                            aid,
+                            held,
+                            &model,
+                            "响应缺 usage".into(),
+                            compact_every,
+                        );
+                        GatewayResponse::EmbeddingResult {
+                            ok: true,
+                            vectors,
+                            dimensions: dims,
+                            input_tokens: 0,
+                            reconciliation_id: Some(id),
+                        }
+                    }
+                },
+                Err(dim_msg) => match usage_tokens {
+                    // 上游已计费(响应带 usage):即使维度校验失败也按实际 usage 结算
+                    Some(tokens) => {
+                        let _ = l.settle_from(aid, held, tokens, EMBEDDING_UPSTREAM_STR);
+                        persist_op(
+                            ledger_path,
+                            &mut l,
+                            &JournalOp::Debit { aid, tokens, upstream: EMBEDDING_UPSTREAM_STR.into() },
+                            compact_every,
+                        );
+                        GatewayResponse::Err { code: abi::EINVAL, message: dim_msg }
+                    }
+                    None => {
+                        let (_, message) = register_embedding_reconciliation(
+                            &mut l,
+                            ledger_path,
+                            aid,
+                            held,
+                            &model,
+                            format!("{dim_msg}; 响应缺 usage"),
+                            compact_every,
+                        );
+                        GatewayResponse::Err { code: abi::EINVAL, message }
+                    }
+                },
+            }
+        }
+        Err(crate::upstream::EmbeddingFailure::Unconsumed(reason)) => {
+            l.release(aid, held);
+            GatewayResponse::Err { code: abi::EINVAL, message: reason }
+        }
+        Err(crate::upstream::EmbeddingFailure::Unknown(reason)) => {
+            let (_, message) = register_embedding_reconciliation(
+                &mut l,
+                ledger_path,
+                aid,
+                held,
+                &model,
+                reason,
+                compact_every,
+            );
+            GatewayResponse::Err { code: abi::EINVAL, message }
+        }
+    };
+    drop(l);
+    resp
+}
+
+/// 15.2:解决一条未知用量对账记录:移除记录、释放预扣、按实际 token 扣账并写 journal。
+/// 找不到编号返回 Err(不修改账本)。
+pub fn resolve_embedding_reconciliation(
+    ledger: &Arc<Mutex<Ledger>>,
+    ledger_path: &Path,
+    id: u64,
+    actual_tokens: u64,
+    compact_every: usize,
+) -> Result<(), String> {
+    let mut l = ledger.lock().unwrap();
+    let Some(idx) = l.reconciliations.iter().position(|r| r.id == id) else {
+        return Err(format!("对账记录 #{id} 不存在"));
+    };
+    let rec = l.reconciliations.remove(idx);
+    l.release(rec.aid, rec.held);
+    let _ = l.debit_from(rec.aid, actual_tokens, &rec.upstream);
+    persist_op(
+        ledger_path,
+        &mut l,
+        &JournalOp::ReconcileResolved {
+            id: rec.id,
+            aid: rec.aid,
+            held: rec.held,
+            tokens: actual_tokens,
+            upstream: rec.upstream.clone(),
+        },
+        compact_every,
+    );
+    Ok(())
+}
+
 /// 兼容 M6 测试签名的薄委托
 pub fn handle_concurrent(
     ledger: &Arc<Mutex<Ledger>>,
@@ -863,6 +1245,8 @@ mod tests {
             local_model: None,
             route: Route::RemoteFirst,
             remote_configured: true,
+            embedding_url: None,
+            embedding_model: None,
         }
     }
     /// 每次调用一个独立的临时目录:同名目录会被后面的调用 remove_dir_all 掉,
@@ -1235,6 +1619,8 @@ mod tests {
             local_model: Some("8b".into()),
             route: Route::LocalFirst,
             remote_configured: true,
+            embedding_url: None,
+            embedding_model: None,
         };
         // 未指定就绪文件:保持兼容
         assert!(local_available_with_ready_file(&c, None));
@@ -1475,6 +1861,461 @@ mod tests {
         assert!(matches!(resp, GatewayResponse::Err { code: 0, .. }));
         assert!(chunks.is_empty());
         assert!(!meta.fell_back);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    // ---- 15.2 Embedding 网关协议 ----
+
+    type EmbResult = Result<crate::upstream::EmbeddingReply, crate::upstream::EmbeddingFailure>;
+    type EmbFn<'a> = dyn Fn(&Config, &str, &[String], Option<u32>) -> EmbResult + 'a;
+
+    fn embedding_cfg() -> Config {
+        Config {
+            embedding_url: Some("http://127.0.0.1:9/v1/embeddings".into()),
+            embedding_model: Some("emb-model".into()),
+            ..cfg()
+        }
+    }
+
+    /// aid=1(pid=5001) 的临时环境:agents/1 与 ledger.json 都在返回目录里。
+    fn emb_fixture(tag: &str, balance: u64, labels: BTreeMap<String, String>) -> (std::path::PathBuf, Arc<Mutex<Ledger>>) {
+        let d = tmp_dir(tag);
+        let agents = d.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("1"), "aid=1\nparent=0\nname=x\nstate=Running\npid=5001\n").unwrap();
+        let mut l = Ledger::default();
+        l.register_with_labels(1, 0, balance, labels);
+        (d, Arc::new(Mutex::new(l)))
+    }
+
+    fn emb_handle(
+        d: &std::path::Path,
+        shared: &Arc<Mutex<Ledger>>,
+        cfg: &Config,
+        call: &EmbFn<'_>,
+        aid: Aid,
+        model: Option<&str>,
+        inputs: &[String],
+        dimensions: Option<u32>,
+        max_tokens: u32,
+    ) -> GatewayResponse {
+        handle_embedding(
+            shared,
+            &d.join("agents"),
+            Some(5001),
+            &d.join("ledger.json"),
+            cfg,
+            call,
+            aid,
+            model,
+            inputs,
+            dimensions,
+            max_tokens,
+            1,
+        )
+    }
+
+    #[test]
+    fn embedding_success_settles_usage_and_persists() {
+        let mut labels = BTreeMap::new();
+        labels.insert("rongos.space".into(), "rel-emb".into());
+        let (d, shared) = emb_fixture("emb-ok", 100, labels);
+        let call = |_c: &Config, model: &str, inputs: &[String], dims: Option<u32>| -> EmbResult {
+            assert_eq!(model, "emb-model", "省略 model 时用 Config.embedding_model");
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0], "hello");
+            assert_eq!(dims, Some(2));
+            Ok(crate::upstream::EmbeddingReply { vectors: vec![vec![0.5, 0.25]], usage_tokens: Some(5) })
+        };
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &call, 1, None, &["hello".into()], Some(2), 20);
+        match resp {
+            GatewayResponse::EmbeddingResult { ok, vectors, dimensions, input_tokens, reconciliation_id } => {
+                assert!(ok);
+                assert_eq!(vectors, vec![vec![0.5, 0.25]]);
+                assert_eq!(dimensions, 2);
+                assert_eq!(input_tokens, 5);
+                assert_eq!(reconciliation_id, None);
+            }
+            other => panic!("期望 EmbeddingResult, 得到 {other:?}"),
+        }
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.balance(1), Some(Some(95)));
+            assert_eq!(l.available(1), Some(Some(95)), "预扣已释放");
+            assert_eq!(l.space_used_tokens("rel-emb"), 5);
+            assert_eq!(l.accounts.get(&1).unwrap().upstream.as_deref(), Some("embedding"));
+            assert_eq!(l.accounts.get(&1).unwrap().used_tokens, 5);
+            assert!(l.reconciliations.is_empty());
+        }
+        let back = load(&d.join("ledger.json"));
+        assert_eq!(back.balance(1), Some(Some(95)));
+        assert_eq!(back.space_used_tokens("rel-emb"), 5);
+        assert_eq!(back.accounts.get(&1).unwrap().upstream.as_deref(), Some("embedding"));
+        assert_eq!(back.accounts.get(&1).unwrap().used_tokens, 5);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_dimension_mismatch_with_known_usage_still_settles() {
+        let mut labels = BTreeMap::new();
+        labels.insert("rongos.space".into(), "rel-dim".into());
+        let (d, shared) = emb_fixture("emb-dimfail", 100, labels);
+        let call = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            Ok(crate::upstream::EmbeddingReply { vectors: vec![vec![0.1, 0.2]], usage_tokens: Some(5) })
+        };
+        // 请求 3 维,上游只返回 2 维;上游已计费,仍按 usage 结算
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &call, 1, None, &["hello".into()], Some(3), 20);
+        match resp {
+            GatewayResponse::Err { code, message } => {
+                assert_eq!(code, abi::EINVAL);
+                assert!(message.contains("维度") || message.contains("条数"), "{message}");
+            }
+            other => panic!("期望 EINVAL, 得到 {other:?}"),
+        }
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.balance(1), Some(Some(95)));
+            assert_eq!(l.available(1), Some(Some(95)));
+            assert_eq!(l.space_used_tokens("rel-dim"), 5);
+            assert_eq!(l.accounts.get(&1).unwrap().upstream.as_deref(), Some("embedding"));
+            assert_eq!(l.accounts.get(&1).unwrap().used_tokens, 5);
+            assert!(l.reconciliations.is_empty());
+        }
+        let back = load(&d.join("ledger.json"));
+        assert_eq!(back.balance(1), Some(Some(95)));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_unknown_usage_registers_and_resolves_reconciliation() {
+        let (d, shared) = emb_fixture("emb-unknown-usage", 100, BTreeMap::new());
+        let call = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            Ok(crate::upstream::EmbeddingReply { vectors: vec![vec![0.5, 0.5]], usage_tokens: None })
+        };
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &call, 1, None, &["hi".into()], Some(2), 20);
+        match resp {
+            GatewayResponse::EmbeddingResult { ok, vectors, dimensions, input_tokens, reconciliation_id } => {
+                assert!(ok);
+                assert_eq!(vectors, vec![vec![0.5, 0.5]]);
+                assert_eq!(dimensions, 2);
+                assert_eq!(input_tokens, 0, "未知用量时 input_tokens=0");
+                assert_eq!(reconciliation_id, Some(1));
+            }
+            other => panic!("期望 EmbeddingResult, 得到 {other:?}"),
+        }
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.balance(1), Some(Some(100)), "未知用量不结算,余额不动");
+            assert_eq!(l.available(1), Some(Some(80)), "预扣 20 未释放");
+            assert_eq!(l.reconciliations.len(), 1);
+            let r = &l.reconciliations[0];
+            assert_eq!(r.id, 1);
+            assert_eq!(r.aid, 1);
+            assert_eq!(r.held, 20);
+            assert_eq!(r.upstream, "embedding");
+            assert_eq!(r.model, "emb-model");
+            assert!(!r.reason.is_empty());
+        }
+        let back = load(&d.join("ledger.json"));
+        assert_eq!(back.reconciliations.len(), 1, "落盘 load 后 reconciliation 仍在");
+        assert_eq!(back.reconciliations[0].id, 1);
+        assert_eq!(back.balance(1), Some(Some(100)));
+
+        assert_eq!(resolve_embedding_reconciliation(&shared, &d.join("ledger.json"), 1, 7, 1), Ok(()));
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.balance(1), Some(Some(93)));
+            assert_eq!(l.available(1), Some(Some(93)));
+            assert!(l.reconciliations.is_empty());
+            assert_eq!(l.accounts.get(&1).unwrap().used_tokens, 7);
+            assert_eq!(l.accounts.get(&1).unwrap().upstream.as_deref(), Some("embedding"));
+        }
+        let back = load(&d.join("ledger.json"));
+        assert_eq!(back.balance(1), Some(Some(93)));
+        assert!(back.reconciliations.is_empty());
+        assert_eq!(back.accounts.get(&1).unwrap().used_tokens, 7);
+        assert!(resolve_embedding_reconciliation(&shared, &d.join("ledger.json"), 99, 1, 1).is_err());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_unconsumed_failure_releases_hold_without_debit() {
+        let (d, shared) = emb_fixture("emb-unconsumed", 100, BTreeMap::new());
+        let call = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            Err(crate::upstream::EmbeddingFailure::Unconsumed("http 400".into()))
+        };
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &call, 1, None, &["x".into()], None, 20);
+        match resp {
+            GatewayResponse::Err { code, message } => {
+                assert_eq!(code, abi::EINVAL);
+                assert!(message.contains("http 400"), "{message}");
+            }
+            other => panic!("期望 EINVAL, 得到 {other:?}"),
+        }
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.balance(1), Some(Some(100)));
+            assert_eq!(l.available(1), Some(Some(100)));
+            assert_eq!(l.accounts.get(&1).unwrap().used_tokens, 0);
+            assert!(l.reconciliations.is_empty());
+        }
+        assert!(!journal_path(&d.join("ledger.json")).exists(), "Unconsumed 不写 journal");
+        assert!(!d.join("ledger.json").exists(), "未调用 persist_op,不落盘快照");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_unknown_failure_keeps_hold_and_numbers_reconciliations() {
+        let (d, shared) = emb_fixture("emb-unknown-fail", 100, BTreeMap::new());
+        let call = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            Err(crate::upstream::EmbeddingFailure::Unknown("connection reset".into()))
+        };
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &call, 1, None, &["x".into()], None, 20);
+        match resp {
+            GatewayResponse::Err { code, message } => {
+                assert_eq!(code, abi::EINVAL);
+                assert!(message.contains("已登记对账 #1"), "{message}");
+            }
+            other => panic!("期望 EINVAL, 得到 {other:?}"),
+        }
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.balance(1), Some(Some(100)));
+            assert_eq!(l.available(1), Some(Some(80)), "未知用量保留预扣");
+            assert_eq!(l.reconciliations.len(), 1);
+            let r = &l.reconciliations[0];
+            assert_eq!((r.id, r.aid, r.held), (1, 1, 20));
+            assert_eq!(r.upstream, "embedding");
+            assert_eq!(r.model, "emb-model");
+            assert!(r.reason.contains("connection reset"), "{}", r.reason);
+        }
+        // 第二次未知 → id=2
+        let resp2 = emb_handle(&d, &shared, &embedding_cfg(), &call, 1, None, &["x".into()], None, 20);
+        assert!(matches!(
+            resp2,
+            GatewayResponse::Err { code, ref message, .. }
+                if code == abi::EINVAL && message.contains("已登记对账 #2")
+        ), "{resp2:?}");
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.reconciliations.len(), 2);
+            assert_eq!(l.reconciliations[0].id, 1);
+            assert_eq!(l.reconciliations[1].id, 2);
+            assert_eq!(l.available(1), Some(Some(60)));
+        }
+        let back = load(&d.join("ledger.json"));
+        assert_eq!(back.reconciliations.len(), 2);
+        assert_eq!(back.reconciliations[1].id, 2);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_enforces_quota_and_identity() {
+        let (d, shared) = emb_fixture("emb-quota", 10, BTreeMap::new());
+        let agents = d.join("agents");
+        std::fs::write(agents.join("2"), "aid=2\npid=5002\n").unwrap();
+        let led_path = d.join("ledger.json");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let unknown = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(crate::upstream::EmbeddingFailure::Unknown("timeout".into()))
+        };
+        // 第一笔 Unknown 占住全部 10
+        let r1 = handle_embedding(&shared, &agents, Some(5001), &led_path, &embedding_cfg(), &unknown, 1, None, &["x".into()], None, 10, 1);
+        assert!(matches!(r1, GatewayResponse::Err { code, .. } if code == abi::EINVAL));
+        // 第二笔 max_tokens=5:可用 0 → EAGAIN,不调上游
+        let r2 = handle_embedding(&shared, &agents, Some(5001), &led_path, &embedding_cfg(), &unknown, 1, None, &["x".into()], None, 5, 1);
+        assert!(matches!(r2, GatewayResponse::Err { code, .. } if code == abi::EAGAIN));
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "超额应在预扣阶段拒绝");
+
+        let never = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            panic!("不该调用上游")
+        };
+        // 无户头(aid=2 有可信 pid 但账本无户头)→ EPERM
+        let r_unreg = handle_embedding(&shared, &agents, Some(5002), &led_path, &embedding_cfg(), &never, 2, None, &["x".into()], None, 5, 1);
+        assert!(matches!(r_unreg, GatewayResponse::Err { code, .. } if code == abi::EPERM));
+        // peer pid 不匹配 → EPERM
+        let r_peer = handle_embedding(&shared, &agents, Some(9999), &led_path, &embedding_cfg(), &never, 1, None, &["x".into()], None, 5, 1);
+        assert!(matches!(r_peer, GatewayResponse::Err { code, .. } if code == abi::EPERM));
+        // 取不到 peer pid → EPERM
+        let r_none = handle_embedding(&shared, &agents, None, &led_path, &embedding_cfg(), &never, 1, None, &["x".into()], None, 5, 1);
+        assert!(matches!(r_none, GatewayResponse::Err { code, .. } if code == abi::EPERM));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_validates_inputs_before_reserving() {
+        let (d, shared) = emb_fixture("emb-validate", 100, BTreeMap::new());
+        let never = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            panic!("校验失败应在预扣前返回,不得调用上游")
+        };
+        let ok = vec!["hello".to_string()];
+        let cfg = embedding_cfg();
+        let check = |cfg: &Config, model: Option<&str>, inputs: &[String], dims: Option<u32>, max_tokens: u32, expect: &str| {
+            let resp = emb_handle(&d, &shared, cfg, &never, 1, model, inputs, dims, max_tokens);
+            match resp {
+                GatewayResponse::Err { code, message } => {
+                    assert_eq!(code, abi::EINVAL, "{expect}: {message}");
+                    if !expect.is_empty() {
+                        assert!(message.contains(expect), "消息应含「{expect}」: {message}");
+                    }
+                }
+                other => panic!("{expect}: 期望 EINVAL, 得到 {other:?}"),
+            }
+            let l = shared.lock().unwrap();
+            assert_eq!(l.available(1), Some(Some(100)), "{expect}: 校验失败不得预扣");
+            assert_eq!(l.balance(1), Some(Some(100)), "{expect}: 校验失败不得扣账");
+            assert!(l.reconciliations.is_empty());
+        };
+        check(&cfg, None, &[], None, 10, "输入为空");
+        let many: Vec<String> = (0..65).map(|i| format!("i{i}")).collect();
+        check(&cfg, None, &many, None, 10, "条数");
+        check(&cfg, None, &["".to_string()], None, 10, "空串");
+        let huge = "a".repeat(8193);
+        check(&cfg, None, std::slice::from_ref(&huge), None, 10, "8192");
+        check(&cfg, None, &ok, Some(0), 10, "dimensions");
+        check(&cfg, None, &ok, Some(8193), 10, "dimensions");
+        check(&cfg, None, &ok, None, 0, "max_tokens");
+        check(&cfg, None, &ok, None, 1_000_001, "max_tokens");
+        let no_url = Config { embedding_url: None, ..embedding_cfg() };
+        check(&no_url, None, &ok, None, 10, "embedding 上游未配置");
+        let no_model = Config { embedding_model: None, ..embedding_cfg() };
+        check(&no_model, None, &ok, None, 10, "embedding 模型未配置");
+        // 显式给出的空 model / 超长 model 同样在预扣前 EINVAL
+        check(&cfg, Some(""), &ok, None, 10, "model");
+        let long_model = "m".repeat(129);
+        check(&cfg, Some(&long_model), &ok, None, 10, "model");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_accepts_boundary_inputs_and_dimensions() {
+        let (d, shared) = emb_fixture("emb-boundary", 100, BTreeMap::new());
+        let big = "a".repeat(8192);
+        let call = |_c: &Config, _m: &str, inputs: &[String], dims: Option<u32>| -> EmbResult {
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].len(), 8192);
+            assert_eq!(dims, Some(8192));
+            Ok(crate::upstream::EmbeddingReply { vectors: vec![vec![0.0f32; 8192]], usage_tokens: Some(1) })
+        };
+        // max_tokens=1_000_000、dimensions=8192、输入 8192 字节都是闭区间上界
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &call, 1, None, &[big], Some(8192), 1_000_000);
+        match resp {
+            GatewayResponse::EmbeddingResult { ok, dimensions, input_tokens, reconciliation_id, .. } => {
+                assert!(ok);
+                assert_eq!(dimensions, 8192);
+                assert_eq!(input_tokens, 1);
+                assert_eq!(reconciliation_id, None);
+            }
+            other => panic!("期望 EmbeddingResult, 得到 {other:?}"),
+        }
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.balance(1), Some(Some(99)));
+            assert_eq!(l.available(1), Some(Some(99)));
+        }
+        std::fs::remove_dir_all(&d).ok();
+
+        // 64 条输入上界
+        let (d, shared) = emb_fixture("emb-boundary64", 100, BTreeMap::new());
+        let call64 = |_c: &Config, _m: &str, inputs: &[String], _d: Option<u32>| -> EmbResult {
+            assert_eq!(inputs.len(), 64);
+            Ok(crate::upstream::EmbeddingReply { vectors: vec![vec![1.0]; 64], usage_tokens: Some(2) })
+        };
+        let inputs: Vec<String> = (0..64).map(|i| format!("i{i}")).collect();
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &call64, 1, None, &inputs, Some(1), 10);
+        assert!(matches!(resp, GatewayResponse::EmbeddingResult { ok: true, dimensions: 1, input_tokens: 2, .. }));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_ignores_kb_labels_and_never_retries() {
+        let mut labels = BTreeMap::new();
+        labels.insert("kb.allow".into(), "deny".into());
+        labels.insert("rongos.role".into(), "rag".into());
+        let (d, shared) = emb_fixture("emb-labels", 100, labels);
+        let ok = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            Ok(crate::upstream::EmbeddingReply { vectors: vec![vec![1.0]], usage_tokens: Some(1) })
+        };
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &ok, 1, None, &["x".into()], None, 10);
+        assert!(
+            matches!(resp, GatewayResponse::EmbeddingResult { ok: true, dimensions: 1, input_tokens: 1, .. }),
+            "网关不解释知识库权限标签: {resp:?}"
+        );
+        std::fs::remove_dir_all(&d).ok();
+
+        for (tag, mode) in [("emb-once-unconsumed", 0u8), ("emb-once-unknown", 1), ("emb-once-dimfail", 2)] {
+            let (d, shared) = emb_fixture(tag, 100, BTreeMap::new());
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let call = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+                calls.fetch_add(1, Ordering::Relaxed);
+                match mode {
+                    0 => Err(crate::upstream::EmbeddingFailure::Unconsumed("http 400".into())),
+                    1 => Err(crate::upstream::EmbeddingFailure::Unknown("http 500".into())),
+                    _ => Ok(crate::upstream::EmbeddingReply { vectors: vec![vec![1.0, 2.0]], usage_tokens: Some(3) }),
+                }
+            };
+            // mode 2:请求 1 维,上游给 2 维 → 维度失败
+            let _ = emb_handle(&d, &shared, &embedding_cfg(), &call, 1, None, &["x".into()], Some(1), 10);
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "{tag}: 不得重试或换边");
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    #[test]
+    fn embedding_rejects_wrong_count_and_non_finite_vectors() {
+        let (d, shared) = emb_fixture("emb-count", 100, BTreeMap::new());
+        let one_vec = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            Ok(crate::upstream::EmbeddingReply { vectors: vec![vec![0.5]], usage_tokens: Some(2) })
+        };
+        let inputs = ["a".to_string(), "b".to_string()];
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &one_vec, 1, None, &inputs, Some(1), 20);
+        match resp {
+            GatewayResponse::Err { code, message } => {
+                assert_eq!(code, abi::EINVAL);
+                assert!(message.contains("条数"), "{message}");
+            }
+            other => panic!("期望 EINVAL, 得到 {other:?}"),
+        }
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.balance(1), Some(Some(98)), "条数不符但用量已知仍结算");
+            assert_eq!(l.available(1), Some(Some(98)));
+        }
+        std::fs::remove_dir_all(&d).ok();
+
+        // 非有限分量 → 维度失败(用量已知,照常结算)
+        let (d, shared) = emb_fixture("emb-nan", 100, BTreeMap::new());
+        let nan = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            Ok(crate::upstream::EmbeddingReply { vectors: vec![vec![f32::NAN, 1.0]], usage_tokens: Some(2) })
+        };
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &nan, 1, None, &["x".into()], Some(2), 20);
+        match resp {
+            GatewayResponse::Err { code, message } => {
+                assert_eq!(code, abi::EINVAL);
+                assert!(message.contains("维度"), "{message}");
+            }
+            other => panic!("期望 EINVAL, 得到 {other:?}"),
+        }
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.balance(1), Some(Some(98)));
+            assert_eq!(l.available(1), Some(Some(98)));
+        }
+        std::fs::remove_dir_all(&d).ok();
+
+        // 空向量 → 维度失败
+        let (d, shared) = emb_fixture("emb-emptyvec", 100, BTreeMap::new());
+        let empty = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            Ok(crate::upstream::EmbeddingReply { vectors: vec![vec![]], usage_tokens: Some(0) })
+        };
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &empty, 1, None, &["x".into()], None, 20);
+        assert!(matches!(resp, GatewayResponse::Err { code, ref message, .. } if code == abi::EINVAL && message.contains("维度")));
+        {
+            let l = shared.lock().unwrap();
+            assert_eq!(l.balance(1), Some(Some(100)));
+            assert_eq!(l.available(1), Some(Some(100)));
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 }

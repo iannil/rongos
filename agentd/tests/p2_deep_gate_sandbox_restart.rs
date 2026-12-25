@@ -159,6 +159,8 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
         local_model: None,
         route: gateway::route::Route::RemoteOnly,
         remote_configured: true,
+        embedding_url: None,
+        embedding_model: None,
     };
     let gw_sock_t = gw_sock.clone();
     let proc_dir_t = proc_dir.clone();

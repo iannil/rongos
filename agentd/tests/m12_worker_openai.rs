@@ -159,6 +159,8 @@ fn m12_worker_openai_tool_loop_and_budget_stop() {
         local_model: None,
         route: gateway::route::Route::RemoteOnly,
         remote_configured: true,
+        embedding_url: None,
+        embedding_model: None,
     };
     let gw_sock_t = gw_sock.clone();
     let proc_dir_t = dir.join("agents");

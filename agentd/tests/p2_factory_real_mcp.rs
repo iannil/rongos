@@ -177,6 +177,8 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
         local_model: None,
         route: gateway::route::Route::RemoteOnly,
         remote_configured: true,
+        embedding_url: None,
+        embedding_model: None,
     };
     let gw_sock_t = gw_sock.clone();
     let proc_dir_t = proc_dir.clone();
