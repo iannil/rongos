@@ -3780,6 +3780,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             blueprints: self.blueprints.clone(),
             previews: self.previews.clone(),
             firmware: self.firmware.clone(),
+            // 14.2 调度域：daemon 接线留给 Task 4，当前快照为空集合。
+            nodes: Default::default(),
+            teams: Default::default(),
+            tasks: Default::default(),
+            leases: Default::default(),
+            task_results: Default::default(),
         }
     }
 

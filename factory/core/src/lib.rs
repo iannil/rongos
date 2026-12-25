@@ -48,6 +48,7 @@ pub mod revocation;
 pub mod requirements;
 pub mod review_scope;
 pub mod runtime;
+pub mod scheduler;
 pub mod space;
 pub mod standards;
 pub mod tickets;

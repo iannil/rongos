@@ -38,6 +38,9 @@ use crate::release::{PipelineFailure, ReleaseRecord, ReleaseStore};
 use crate::requirements::{
     AdjudicationOutcome, ItemPlan, ReportRecord, RequirementSetRecord, RequirementStore,
 };
+use crate::scheduler::{
+    LeaseRecord, LeaseState, NodeRecord, NodeState, TaskRecord, TaskResult, TaskState, TeamProfile,
+};
 use crate::space::{Space, SpaceKind, SpaceStore};
 use crate::standards::{
     Adjudication, Clause, ClauseSignoff, EvidenceRecord, ExportTemplate, StandardRecord,
@@ -165,6 +168,21 @@ pub struct FactoryStateSnapshot {
     /// 11 册嵌入式产线：固件构建/仿真/实板证据与授权试验板；旧快照没有这个字段。
     #[serde(default)]
     pub firmware: FirmwareStore,
+    /// 14.2 调度域：节点登记记录（按 node_id）；旧快照没有这个字段。
+    #[serde(default)]
+    pub nodes: BTreeMap<String, NodeRecord>,
+    /// 14.2 调度域：团队资质（按 team）；旧快照没有这个字段。
+    #[serde(default)]
+    pub teams: BTreeMap<String, TeamProfile>,
+    /// 14.2 调度域：任务记录（按 task_id）；旧快照没有这个字段。
+    #[serde(default)]
+    pub tasks: BTreeMap<String, TaskRecord>,
+    /// 14.2 调度域：租约记录（追加式，同任务至多一个 Held）；旧快照没有这个字段。
+    #[serde(default)]
+    pub leases: Vec<LeaseRecord>,
+    /// 14.2 调度域：结项结果（按 task_id，仅当前最大尝试号可写）；旧快照没有这个字段。
+    #[serde(default)]
+    pub task_results: BTreeMap<String, TaskResult>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -892,6 +910,29 @@ pub enum FactoryWalOp {
     FirmwareApply {
         op: FirmwareWalOp,
     },
+    /// 14.2 调度域：节点注册（同 node_id 重注册整体替换，token_sha256 更新）
+    NodeRegister { node: NodeRecord },
+    /// 14.2 调度域：节点状态转换（Active/Suspended/Revoked）
+    NodeState { node_id: String, state: NodeState },
+    /// 14.2 调度域：团队资质设置（同 team 覆盖）
+    TeamProfileSet { profile: TeamProfile },
+    /// 14.2 调度域：任务提交（同 task_id 已存在则幂等跳过，不覆盖进度）
+    TaskSubmit { task: TaskRecord },
+    /// 14.2 调度域：落租约（同任务旧 Held 先置 Released，同 task+attempt 重放幂等跳过）
+    TaskLease { lease: LeaseRecord },
+    /// 14.2 调度域：结果提交（仅当前最大尝试号且 Held 租约生效，记录结果摘要；
+    /// 旧尝试号/已提交租约幂等拒绝，不得覆盖新结果）
+    TaskSettled {
+        task_id: String,
+        attempt: u64,
+        node_id: String,
+        digest: String,
+        summary: String,
+        at_ms: u64,
+    },
+    /// 14.2 调度域：任务取消（Queued/Dispatched → Cancelled，Held 租约置 Released；
+    /// 已完成/已取消任务幂等跳过）
+    TaskCancelled { task_id: String, reason: String },
 }
 
 impl FactoryStateSnapshot {
@@ -1799,6 +1840,129 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::FirmwareApply { op } => {
                 self.firmware.apply_op(op)?;
+            }
+            FactoryWalOp::NodeRegister { node } => {
+                if node.node_id.is_empty() {
+                    return Err("节点 ID 不能为空".into());
+                }
+                if node.token_sha256.is_empty() {
+                    return Err(format!("节点 {} 缺少 token 摘要", node.node_id));
+                }
+                if node.capacity == 0 {
+                    return Err(format!("节点 {} 的容量必须不小于 1", node.node_id));
+                }
+                if node.teams.is_empty() {
+                    return Err(format!("节点 {} 的团队列表不能为空", node.node_id));
+                }
+                self.nodes.insert(node.node_id.clone(), node.clone());
+            }
+            FactoryWalOp::NodeState { node_id, state } => {
+                let Some(node) = self.nodes.get_mut(node_id) else {
+                    return Err(format!("节点不存在，拒绝状态转换: {node_id}"));
+                };
+                node.state = *state;
+            }
+            FactoryWalOp::TeamProfileSet { profile } => {
+                if profile.team.is_empty() {
+                    return Err("团队名不能为空".into());
+                }
+                self.teams.insert(profile.team.clone(), profile.clone());
+            }
+            FactoryWalOp::TaskSubmit { task } => {
+                if task.task_id.is_empty() {
+                    return Err("任务 ID 不能为空".into());
+                }
+                // 同 task_id 已存在（重放或进度已推进）：不覆盖进度，幂等跳过。
+                if !self.tasks.contains_key(&task.task_id) {
+                    self.tasks.insert(task.task_id.clone(), task.clone());
+                }
+            }
+            FactoryWalOp::TaskLease { lease } => {
+                if lease.attempt == 0 {
+                    return Err(format!("任务 {} 的租约尝试号必须从 1 起", lease.task_id));
+                }
+                let Some(task) = self.tasks.get(&lease.task_id) else {
+                    return Err(format!("任务不存在，拒绝落租约: {}", lease.task_id));
+                };
+                if matches!(task.state, TaskState::Completed | TaskState::Cancelled) {
+                    return Err(format!("任务 {} 已结束，拒绝新租约", lease.task_id));
+                }
+                let duplicate = self
+                    .leases
+                    .iter()
+                    .any(|l| l.task_id == lease.task_id && l.attempt == lease.attempt);
+                if !duplicate {
+                    // 一个任务同时至多一个 Held：同任务旧 Held 租约先置 Released。
+                    for l in self.leases.iter_mut() {
+                        if l.task_id == lease.task_id && l.state == LeaseState::Held {
+                            l.state = LeaseState::Released;
+                        }
+                    }
+                    self.leases.push(lease.clone());
+                    if let Some(task) = self.tasks.get_mut(&lease.task_id) {
+                        task.state = TaskState::Dispatched;
+                    }
+                }
+            }
+            FactoryWalOp::TaskSettled { task_id, attempt, node_id, digest, summary, at_ms } => {
+                let max_attempt = self
+                    .leases
+                    .iter()
+                    .filter(|l| l.task_id == *task_id)
+                    .map(|l| l.attempt)
+                    .max()
+                    .unwrap_or(0);
+                if *attempt == 0 || *attempt != max_attempt {
+                    return Err(format!(
+                        "旧尝试号结果，幂等拒绝: task={task_id} attempt={attempt} max={max_attempt}"
+                    ));
+                }
+                let Some(idx) = self.leases.iter().rposition(|l| {
+                    l.task_id == *task_id && l.attempt == *attempt && l.node_id == *node_id
+                }) else {
+                    return Err(format!(
+                        "租约不存在或节点不符，拒绝结果: task={task_id} attempt={attempt} node={node_id}"
+                    ));
+                };
+                if self.leases[idx].state != LeaseState::Held {
+                    return Err(format!(
+                        "租约已非 Held，拒绝重复提交: task={task_id} attempt={attempt} state={:?}",
+                        self.leases[idx].state
+                    ));
+                }
+                let Some(task) = self.tasks.get_mut(task_id) else {
+                    return Err(format!("任务不存在，拒绝结果: {task_id}"));
+                };
+                if matches!(task.state, TaskState::Completed | TaskState::Cancelled) {
+                    return Err(format!("任务已结束，拒绝结果: {task_id}"));
+                }
+                task.state = TaskState::Completed;
+                self.leases[idx].state = LeaseState::Committed;
+                self.task_results.insert(
+                    task_id.clone(),
+                    TaskResult {
+                        task_id: task_id.clone(),
+                        attempt: *attempt,
+                        node_id: node_id.clone(),
+                        digest: digest.clone(),
+                        summary: summary.clone(),
+                        at_ms: *at_ms,
+                    },
+                );
+            }
+            FactoryWalOp::TaskCancelled { task_id, .. } => {
+                let Some(task) = self.tasks.get_mut(task_id) else {
+                    return Err(format!("任务不存在，拒绝取消: {task_id}"));
+                };
+                if matches!(task.state, TaskState::Completed | TaskState::Cancelled) {
+                    return Ok(());
+                }
+                task.state = TaskState::Cancelled;
+                for l in self.leases.iter_mut() {
+                    if l.task_id == *task_id && l.state == LeaseState::Held {
+                        l.state = LeaseState::Released;
+                    }
+                }
             }
         }
         Ok(())
@@ -4806,5 +4970,325 @@ mod tests {
         assert!(err.starts_with("wrong-target"), "{err}");
         assert_eq!(snap, before, "被拒的重放不得改变状态");
         assert!(!snap.firmware.builds.contains_key("build-wrong"));
+    }
+
+    fn sched_node(id: &str, token: &str) -> NodeRecord {
+        NodeRecord {
+            node_id: id.into(),
+            token_sha256: token.into(),
+            capacity: 2,
+            teams: vec!["team-a".into()],
+            sandbox_active: true,
+            state: NodeState::Active,
+        }
+    }
+
+    fn sched_team(team: &str) -> TeamProfile {
+        TeamProfile {
+            team: team.into(),
+            spaces: vec!["proj-a".into()],
+            lines: vec!["main".into()],
+            department: "dept-a".into(),
+        }
+    }
+
+    fn sched_task(id: &str, team: &str) -> TaskRecord {
+        TaskRecord {
+            task_id: id.into(),
+            space_id: "proj-a".into(),
+            line: "main".into(),
+            title: "构建任务".into(),
+            priority: 5,
+            team: team.into(),
+            sandbox_required: true,
+            state: TaskState::Queued,
+        }
+    }
+
+    fn sched_lease(task_id: &str, attempt: u64, node_id: &str, expires_at_ms: u64) -> LeaseRecord {
+        LeaseRecord {
+            task_id: task_id.into(),
+            attempt,
+            node_id: node_id.into(),
+            expires_at_ms,
+            state: LeaseState::Held,
+        }
+    }
+
+    fn write_sched_wal(dir: &std::path::Path, ops: &[FactoryWalOp]) -> std::path::PathBuf {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let snap_path = dir.join("factory.state.json");
+        let wal = FactoryWal::new(snap_path.clone(), 100);
+        let mut lines = String::new();
+        for op in ops {
+            lines.push_str(&serde_json::to_string(op).unwrap());
+            lines.push('\n');
+        }
+        std::fs::write(wal.wal_path(), lines).unwrap();
+        snap_path
+    }
+
+    #[test]
+    fn scheduler_wal_ops_round_trip_and_replay() {
+        let ops = vec![
+            FactoryWalOp::NodeRegister { node: sched_node("n1", "sha256:aa") },
+            FactoryWalOp::TeamProfileSet { profile: sched_team("team-a") },
+            FactoryWalOp::TaskSubmit { task: sched_task("t1", "team-a") },
+            FactoryWalOp::TaskLease { lease: sched_lease("t1", 1, "n1", 1_500) },
+            FactoryWalOp::NodeState { node_id: "n1".into(), state: NodeState::Suspended },
+            FactoryWalOp::TaskSettled {
+                task_id: "t1".into(),
+                attempt: 1,
+                node_id: "n1".into(),
+                digest: "sha256:res".into(),
+                summary: "ok".into(),
+                at_ms: 1_400,
+            },
+            FactoryWalOp::TaskCancelled { task_id: "t1".into(), reason: "已完成".into() },
+        ];
+
+        for op in &ops {
+            let json = serde_json::to_string(op).unwrap();
+            let back: FactoryWalOp = serde_json::from_str(&json).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{op:?}"), "WAL 记录往返必须稳定");
+        }
+
+        let mut snap = FactoryStateSnapshot::default();
+        for op in &ops {
+            snap.apply(op).expect("合法调度 op 必须可应用");
+        }
+        assert_eq!(snap.nodes["n1"].state, NodeState::Suspended);
+        assert_eq!(snap.teams["team-a"], sched_team("team-a"));
+        assert_eq!(snap.tasks["t1"].state, TaskState::Completed, "已完成任务 Cancel 被跳过");
+        assert_eq!(snap.leases.len(), 1);
+        assert_eq!(snap.leases[0].state, LeaseState::Committed);
+        assert_eq!(snap.task_results["t1"].digest, "sha256:res");
+        assert_eq!(snap.task_results["t1"].summary, "ok");
+        assert_eq!(snap.task_results["t1"].at_ms, 1_400);
+        assert_eq!(snap.task_results["t1"].node_id, "n1");
+
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-sched-rt-{}", std::process::id()));
+        let snap_path = write_sched_wal(&dir, &ops);
+        let loaded = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(loaded, snap, "WAL 重放结果必须与直接落账一致");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_settled_rejects_old_attempt_replay() {
+        let ops = vec![
+            FactoryWalOp::TaskSubmit { task: sched_task("t1", "team-a") },
+            FactoryWalOp::TaskLease { lease: sched_lease("t1", 1, "n1", 200) },
+            FactoryWalOp::TaskLease { lease: sched_lease("t1", 2, "n2", 300) },
+            // 旧尝试号结果：在租约切换后到达，必须被拒
+            FactoryWalOp::TaskSettled {
+                task_id: "t1".into(),
+                attempt: 1,
+                node_id: "n1".into(),
+                digest: "sha256:old".into(),
+                summary: "旧结果".into(),
+                at_ms: 250,
+            },
+            // 当前尝试号结果：生效
+            FactoryWalOp::TaskSettled {
+                task_id: "t1".into(),
+                attempt: 2,
+                node_id: "n2".into(),
+                digest: "sha256:new".into(),
+                summary: "新结果".into(),
+                at_ms: 280,
+            },
+            // 已成 Committed 的租约再次提交（即使正文不同）也不得覆盖
+            FactoryWalOp::TaskSettled {
+                task_id: "t1".into(),
+                attempt: 2,
+                node_id: "n2".into(),
+                digest: "sha256:tampered".into(),
+                summary: "篡改".into(),
+                at_ms: 290,
+            },
+        ];
+
+        let mut snap = FactoryStateSnapshot::default();
+        snap.apply(&ops[0]).unwrap();
+        snap.apply(&ops[1]).unwrap();
+        snap.apply(&ops[2]).unwrap();
+        assert_eq!(snap.leases[0].state, LeaseState::Released);
+        assert_eq!(snap.leases[1].state, LeaseState::Held);
+
+        let old = snap.apply(&ops[3]).unwrap_err();
+        assert!(old.contains("旧"), "旧尝试号应被幂等拒绝: {old}");
+        assert_eq!(snap.tasks["t1"].state, TaskState::Dispatched);
+        assert_eq!(snap.leases[0].state, LeaseState::Released);
+        assert_eq!(snap.leases[1].state, LeaseState::Held);
+        assert!(!snap.task_results.contains_key("t1"), "旧结果不得落账");
+
+        snap.apply(&ops[4]).unwrap();
+        assert_eq!(snap.tasks["t1"].state, TaskState::Completed);
+        assert_eq!(snap.leases[1].state, LeaseState::Committed);
+        assert_eq!(snap.task_results["t1"].attempt, 2);
+        assert_eq!(snap.task_results["t1"].digest, "sha256:new");
+
+        assert!(snap.apply(&ops[5]).is_err(), "已提交租约不可再次提交");
+        assert_eq!(snap.task_results["t1"].digest, "sha256:new", "旧/重复结果不得覆盖新结果");
+        assert_eq!(snap.task_results["t1"].summary, "新结果");
+
+        // 旧结果行落进 WAL 后重放同样跳过，全程结果以新尝试号为准
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-sched-old-{}", std::process::id()));
+        let snap_path = write_sched_wal(&dir, &ops);
+        let loaded = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
+        assert_eq!(loaded.tasks["t1"].state, TaskState::Completed);
+        assert_eq!(loaded.task_results["t1"].digest, "sha256:new");
+        assert_eq!(loaded.task_results["t1"].summary, "新结果");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_lease_keeps_at_most_one_held_lease_per_task() {
+        let mut snap = FactoryStateSnapshot::default();
+        snap.apply(&FactoryWalOp::TaskSubmit { task: sched_task("t1", "team-a") }).unwrap();
+        snap.apply(&FactoryWalOp::TaskLease { lease: sched_lease("t1", 1, "n1", 200) }).unwrap();
+        assert_eq!(snap.tasks["t1"].state, TaskState::Dispatched, "落租约即转派发态");
+
+        // 同任务同尝试号重放不追加第二条
+        snap.apply(&FactoryWalOp::TaskLease { lease: sched_lease("t1", 1, "n1", 200) }).unwrap();
+        assert_eq!(snap.leases.len(), 1, "重放同一租约必须幂等");
+
+        // 新尝试号落租约：旧 Held 先置 Released，绝不会同时存在两个 Held
+        snap.apply(&FactoryWalOp::TaskLease { lease: sched_lease("t1", 2, "n2", 300) }).unwrap();
+        assert_eq!(snap.leases.len(), 2);
+        assert_eq!(
+            snap.leases.iter().filter(|l| l.state == LeaseState::Held).count(),
+            1,
+            "一个任务同时至多一个 Held"
+        );
+        assert_eq!(snap.leases[0].state, LeaseState::Released);
+        assert_eq!(snap.leases[1].state, LeaseState::Held);
+        assert_eq!(snap.leases[1].attempt, 2);
+        assert_eq!(snap.leases[1].node_id, "n2");
+
+        // 未注册任务的租约被拒
+        assert!(snap.apply(&FactoryWalOp::TaskLease { lease: sched_lease("missing", 1, "n1", 1) }).is_err());
+    }
+
+    #[test]
+    fn task_cancelled_skips_completed_task_and_releases_held_lease() {
+        let mut snap = FactoryStateSnapshot::default();
+
+        // 已完成任务：取消跳过，租约保持 Committed
+        snap.apply(&FactoryWalOp::TaskSubmit { task: sched_task("t-done", "team-a") }).unwrap();
+        snap.apply(&FactoryWalOp::TaskLease { lease: sched_lease("t-done", 1, "n1", 200) }).unwrap();
+        snap.apply(&FactoryWalOp::TaskSettled {
+            task_id: "t-done".into(),
+            attempt: 1,
+            node_id: "n1".into(),
+            digest: "sha256:done".into(),
+            summary: "完成".into(),
+            at_ms: 100,
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::TaskCancelled { task_id: "t-done".into(), reason: "x".into() }).unwrap();
+        assert_eq!(snap.tasks["t-done"].state, TaskState::Completed, "已完成任务取消必须跳过");
+        assert_eq!(snap.leases[0].state, LeaseState::Committed);
+
+        // 已派发任务：取消 → Cancelled，Held 租约置 Released
+        snap.apply(&FactoryWalOp::TaskSubmit { task: sched_task("t-run", "team-a") }).unwrap();
+        snap.apply(&FactoryWalOp::TaskLease { lease: sched_lease("t-run", 1, "n2", 500) }).unwrap();
+        snap.apply(&FactoryWalOp::TaskCancelled { task_id: "t-run".into(), reason: "中止".into() }).unwrap();
+        assert_eq!(snap.tasks["t-run"].state, TaskState::Cancelled);
+        assert_eq!(snap.leases[1].state, LeaseState::Released);
+
+        // 排队任务：直接取消
+        snap.apply(&FactoryWalOp::TaskSubmit { task: sched_task("t-q", "team-a") }).unwrap();
+        snap.apply(&FactoryWalOp::TaskCancelled { task_id: "t-q".into(), reason: "撤销".into() }).unwrap();
+        assert_eq!(snap.tasks["t-q"].state, TaskState::Cancelled);
+
+        // 幂等：再次取消不报错不改状态；未知任务报错
+        snap.apply(&FactoryWalOp::TaskCancelled { task_id: "t-run".into(), reason: "再次".into() }).unwrap();
+        assert_eq!(snap.tasks["t-run"].state, TaskState::Cancelled);
+        assert!(snap
+            .apply(&FactoryWalOp::TaskCancelled { task_id: "missing".into(), reason: "x".into() })
+            .is_err());
+    }
+
+    #[test]
+    fn node_register_replaces_record_and_updates_token() {
+        let mut snap = FactoryStateSnapshot::default();
+        snap.apply(&FactoryWalOp::NodeRegister { node: sched_node("n1", "sha-old") }).unwrap();
+        let mut updated = sched_node("n1", "sha-new");
+        updated.capacity = 4;
+        updated.teams = vec!["team-b".into()];
+        updated.state = NodeState::Suspended;
+        snap.apply(&FactoryWalOp::NodeRegister { node: updated.clone() }).unwrap();
+        assert_eq!(snap.nodes["n1"], updated, "同 id 重注册为整体替换");
+        assert_eq!(snap.nodes["n1"].token_sha256, "sha-new", "token 摘要必须更新");
+
+        // NodeState 仅改状态
+        snap.apply(&FactoryWalOp::NodeState { node_id: "n1".into(), state: NodeState::Revoked }).unwrap();
+        assert_eq!(snap.nodes["n1"].state, NodeState::Revoked);
+        assert!(snap
+            .apply(&FactoryWalOp::NodeState { node_id: "missing".into(), state: NodeState::Active })
+            .is_err());
+
+        // 不变量校验：空 token / 空团队 / 容量 0 拒绝
+        let mut bad = sched_node("n2", "");
+        assert!(snap.apply(&FactoryWalOp::NodeRegister { node: bad.clone() }).is_err());
+        bad = sched_node("n2", "sha");
+        bad.teams.clear();
+        assert!(snap.apply(&FactoryWalOp::NodeRegister { node: bad.clone() }).is_err());
+        bad = sched_node("n2", "sha");
+        bad.capacity = 0;
+        assert!(snap.apply(&FactoryWalOp::NodeRegister { node: bad }).is_err());
+        assert!(!snap.nodes.contains_key("n2"));
+    }
+
+    #[test]
+    fn a_snapshot_without_scheduler_fields_loads_as_empty() {
+        let mut value = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        for key in ["nodes", "teams", "tasks", "leases", "task_results"] {
+            assert!(value.get(key).is_some(), "快照必须序列化 {key}");
+            value.as_object_mut().unwrap().remove(key);
+        }
+        let snap: FactoryStateSnapshot = serde_json::from_value(value).unwrap();
+        assert!(snap.nodes.is_empty());
+        assert!(snap.teams.is_empty());
+        assert!(snap.tasks.is_empty());
+        assert!(snap.leases.is_empty());
+        assert!(snap.task_results.is_empty());
+
+        // 旧快照文件（无调度字段）+ 仅含旧 op 的 WAL 经 load 可读
+        let dir = std::env::temp_dir().join(format!("rongos-fwal-sched-old-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("factory.state.json");
+        let mut old_value = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        for key in ["nodes", "teams", "tasks", "leases", "task_results"] {
+            old_value.as_object_mut().unwrap().remove(key);
+        }
+        std::fs::write(&snap_path, serde_json::to_string(&old_value).unwrap()).unwrap();
+        let wal = FactoryWal::new(snap_path.clone(), 100);
+        let sp = Space {
+            id: "dept-old".into(),
+            name: "旧部门".into(),
+            parent_id: None,
+            kind: SpaceKind::Department,
+            quota: Quota { tokens: 10_000, ..Quota::unspecified() },
+            shared_assets: vec![],
+            allowed_slots: vec![],
+        };
+        std::fs::write(
+            wal.wal_path(),
+            format!("{}\n", serde_json::to_string(&FactoryWalOp::SpaceCreate(sp)).unwrap()),
+        )
+        .unwrap();
+        let loaded = FactoryWal::new(snap_path, 100).load().expect("旧快照与旧 WAL 必须可加载");
+        assert!(loaded.spaces.get("dept-old").is_some(), "旧 op 重放不受影响");
+        assert!(loaded.nodes.is_empty());
+        assert!(loaded.teams.is_empty());
+        assert!(loaded.tasks.is_empty());
+        assert!(loaded.leases.is_empty());
+        assert!(loaded.task_results.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
