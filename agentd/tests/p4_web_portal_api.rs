@@ -40,11 +40,100 @@ fn http_call(
     (status, body_out)
 }
 
+/// 最小真实 Portal Bundle 夹具：启用后 daemon 从 bundle 的 web 资源提供 GET / 页面。
+fn write_portal_fixture(root: &std::path::Path, html: &str) -> (std::path::PathBuf, String) {
+    use factoryd::rongos_app::{AppPaths, AppRecord, AppRegistry, Bundle};
+    let app_id = "org.example.portal";
+    let version = "1.0.0";
+    let paths = AppPaths::for_id(root, app_id).unwrap();
+    let bundle = paths.bundle.clone();
+    let contents = bundle.join("Contents");
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    std::fs::create_dir_all(contents.join("Resources")).unwrap();
+    let executable = contents.join("MacOS/server");
+    std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).unwrap();
+    }
+    std::fs::write(contents.join("Resources/index.html"), html).unwrap();
+    let arch = std::env::consts::ARCH;
+    std::fs::write(
+        contents.join("Info.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{app_id}</string>
+<key>CFBundleName</key><string>Portal</string>
+<key>CFBundleVersion</key><string>{version}</string>
+<key>CFBundlePackageType</key><string>RAPP</string>
+<key>RongOSArchitectures</key><array><string>{arch}</string></array>
+<key>RongOSMainExecutable</key><string>Contents/MacOS/server</string>
+<key>RongOSCapabilities</key><array/>
+<key>RongOSWebResources</key><array><string>Contents/Resources/index.html</string></array>
+</dict></plist>"#
+        ),
+    )
+    .unwrap();
+    let opened = Bundle::open(&bundle).unwrap();
+    let digest = opened.content_digest().unwrap();
+    let registry_path = root.join("var/lib/rongos/apps/registry.json");
+    std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
+    let mut registry = AppRegistry::default();
+    registry
+        .register(AppRecord {
+            app_id: app_id.into(),
+            bundle_path: paths.bundle,
+            version: version.into(),
+            architecture: arch.into(),
+            enabled: true,
+            service_state: "running".into(),
+            digest,
+            signature_status: "unsigned".into(),
+            installed_at: 0,
+            updated_at: 0,
+            data_path: paths.data,
+            config_path: paths.config,
+            cache_path: paths.cache,
+            log_path: paths.log,
+            runtime_path: paths.runtime,
+        })
+        .unwrap();
+    registry.save_atomic(&registry_path).unwrap();
+    (registry_path, format!("{app_id}@{version}:"))
+}
+
+/// GET 请求的完整响应：状态码、响应头（含状态行）与正文。
+fn http_get_headers(port: u16, path: &str) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or((response.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head.to_string(), body.to_string())
+}
+
 #[test]
 fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
     let dir = std::env::temp_dir().join(format!("rongos-p4-http-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+
+    let portal_html = "<!doctype html><html><head><title>RongOS 软件工厂</title></head><body>p4 portal fixture</body></html>";
+    let (registry_path, version_prefix) = write_portal_fixture(&dir, portal_html);
 
     let fake_ledger = dir.join("ledger.json");
     std::fs::write(&fake_ledger, r#"{"accounts":{},"space_tokens":{"dept-web":40000}}"#).unwrap();
@@ -57,6 +146,11 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
         dir.clone(),
     )
     .expect("测试目录状态可加载");
+    svc.app_registry_path = registry_path;
+    let reload = svc
+        .reload_enabled_apps()
+        .expect("加载 Portal fixture Bundle");
+    assert_eq!(reload.loaded_apps, vec!["org.example.portal".to_string()]);
     svc.gateway_ledger_path = fake_ledger;
     svc.tokens = factoryd::auth::TokenStore::from_entries(vec![
         (
@@ -105,10 +199,23 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
     factoryd::http::spawn_portal_server(format!("127.0.0.1:{port}"), shared).expect("HTTP 门户应启动");
     std::thread::sleep(Duration::from_millis(50));
 
-    // 1. GET / 返回真实 Web 门户 HTML
-    let (st, html) = http_call(port, "GET", "/", None, None);
+    // 1. GET / 返回已启用 Portal Bundle 的真实页面 HTML 与版本头（未安装为 404）
+    let (st, headers, html) = http_get_headers(port, "/");
     assert_eq!(st, 200);
     assert!(html.contains("RongOS 软件工厂"), "应返回门户 HTML");
+    assert_eq!(html, portal_html);
+    let version_header = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("X-Rongos-Portal-Version")
+                .then(|| value.trim().to_string())
+        })
+        .expect("应返回 Portal 版本头");
+    assert!(version_header.starts_with(&version_prefix), "{version_header}");
+    assert_eq!(version_header.len(), version_prefix.len() + 16);
+    let (alias_st, _, alias_html) = http_get_headers(port, "/index.html");
+    assert_eq!((alias_st, alias_html.as_str()), (200, portal_html));
 
     // 2. POST /api/v1/spaces：Developer 越权返回 403 Forbidden
     let space_json = r#"{"id":"dept-web","name":"Web部门","parent_id":null,"kind":"department","quota":{"cpu_ms":0,"mem_bytes":0,"wall_ms":0,"tokens":100000,"pids_max":0,"disk_bytes":0},"shared_assets":[],"allowed_slots":[]}"#;

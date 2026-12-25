@@ -317,3 +317,44 @@ fn rejects_option_shaped_service_names() {
         remove(&root);
     }
 }
+
+#[test]
+fn parses_web_resources_from_plist_and_defaults_to_empty() {
+    let root = temp_bundle(
+        "web-resources.app",
+        &valid_plist(r#"<key>RongOSWebResources</key><array><string>Contents/Resources/index.html</string></array>"#),
+        b"app",
+    );
+    fs::create_dir_all(root.join("Contents/Resources")).unwrap();
+    fs::write(root.join("Contents/Resources/index.html"), b"<html></html>").unwrap();
+    let bundle = Bundle::open(&root).unwrap();
+    assert_eq!(
+        bundle.manifest().web_resources,
+        vec!["Contents/Resources/index.html".to_string()]
+    );
+    remove(&root);
+
+    let empty_root = temp_bundle("no-web-resources.app", &valid_plist(""), b"app");
+    let empty = Bundle::open(&empty_root).unwrap();
+    assert!(empty.manifest().web_resources.is_empty());
+    remove(&empty_root);
+}
+
+#[test]
+fn rejects_unsafe_web_resource_paths() {
+    for path in ["/etc/passwd", "../escape.html", "Contents/../secret.html", ""] {
+        let root = temp_bundle(
+            "unsafe-web-resource.app",
+            &valid_plist(&format!(
+                r#"<key>RongOSWebResources</key><array><string>{path}</string></array>"#
+            )),
+            b"app",
+        );
+        let error = Bundle::open(&root).unwrap_err();
+        assert!(
+            matches!(error, AppError::UnsafePath { ref field, .. } if field == "RongOSWebResources"),
+            "{path}: {error:?}"
+        );
+        remove(&root);
+    }
+}

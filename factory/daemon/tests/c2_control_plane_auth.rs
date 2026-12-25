@@ -335,7 +335,12 @@ fn http_requires_a_valid_token_and_enforces_its_role() {
     let space_json = r#"{"id":"dept-web","name":"Web","parent_id":null,"kind":"department","quota":{"cpu_ms":0,"mem_bytes":0,"wall_ms":0,"tokens":100000,"pids_max":0,"disk_bytes":0},"shared_assets":[],"allowed_slots":[]}"#;
 
     assert_eq!(http_call(port, "GET", "/healthz", None, None).0, 200, "/healthz 免令牌");
-    assert_eq!(http_call(port, "GET", "/", None, None).0, 200, "门户页面免令牌");
+    assert_eq!(http_call(port, "GET", "/", None, None).0, 404, "未安装 Portal 时门户页面免令牌 404");
+    assert_eq!(
+        http_call(port, "GET", "/", Some("wrong"), None).0,
+        404,
+        "带无效令牌也不触发 401/403，未安装 Portal 仍为 404"
+    );
     assert_eq!(http_call(port, "GET", "/api/v1/spaces", None, None).0, 401, "无令牌");
     assert_eq!(http_call(port, "GET", "/api/v1/spaces", Some("wrong"), None).0, 401, "错令牌");
     assert_eq!(http_call(port, "GET", "/metrics", None, None).0, 401, "/metrics 需要令牌");

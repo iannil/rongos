@@ -28,6 +28,7 @@ fn manifest_with_capabilities(capabilities: &[(&str, CapabilityAuthorization)]) 
         skills: Vec::new(),
         rules: Vec::new(),
         factory_lines: Vec::new(),
+        web_resources: Vec::new(),
         config_schema: None,
         health_check: None,
         default_quota: None,

@@ -93,6 +93,55 @@ pub struct AppResource {
     pub id: String,
     pub path: String,
     pub slots: Vec<String>,
+    /// 仅 web 资源使用的文件内容摘要（`sha256:<hex>`）；其它资源种类为空串。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub digest: String,
+}
+
+/// 已启用 Portal Bundle 的受控页面快照：运行时从 web 资源文件读取的内容与摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortalPage {
+    pub html: String,
+    pub app_id: String,
+    pub version: String,
+    /// 页面文件内容的 `sha256:<hex>` 摘要
+    pub digest: String,
+}
+
+impl PortalPage {
+    /// 重连一致版本头：`<app_id>@<version>:<digest 前 16 个 hex 字符>`。
+    pub fn version_header(&self) -> String {
+        let hex = self.digest.strip_prefix("sha256:").unwrap_or(&self.digest);
+        let prefix: String = hex.chars().take(16).collect();
+        format!("{}@{}:{}", self.app_id, self.version, prefix)
+    }
+}
+
+/// 取已启用 App 的第一个 web 资源；多个 App 时按 app_id 升序取第一个，保持确定性。
+pub fn portal_page(apps: &[EnabledApp]) -> Result<Option<PortalPage>, AppError> {
+    let mut ordered: Vec<&EnabledApp> = apps.iter().collect();
+    ordered.sort_by(|a, b| a.id.cmp(&b.id));
+    for app in ordered {
+        if app.manifest.web_resources.is_empty() {
+            continue;
+        }
+        let resources =
+            rongos_app::bundle::resolve_web_resources(&app.bundle_path, &app.manifest.web_resources)?;
+        let Some(resource) = resources.into_iter().next() else {
+            continue;
+        };
+        let html = String::from_utf8(resource.bytes).map_err(|_| AppError::InvalidField {
+            field: "RongOSWebResources".to_string(),
+            reason: format!("{}: web resource is not valid UTF-8", resource.path),
+        })?;
+        return Ok(Some(PortalPage {
+            html,
+            app_id: app.id.clone(),
+            version: app.version.clone(),
+            digest: resource.digest,
+        }));
+    }
+    Ok(None)
 }
 
 #[derive(serde::Deserialize)]
@@ -189,9 +238,56 @@ pub fn load_resources(
                     id,
                     path: path.clone(),
                     slots,
+                    digest: String::new(),
                 });
             }
         }
+        let web_resources =
+            rongos_app::bundle::resolve_web_resources(&app.bundle_path, &manifest.web_resources)?;
+        for (index, resource) in web_resources.iter().enumerate() {
+            let id = Path::new(&resource.path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|stem| factory_core::ids::is_safe_id(stem, 96))
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("web-{index}"));
+            if !ids.insert((&app.id, "web", id.clone())) {
+                return Err(invalid_record(
+                    &app.id,
+                    "web",
+                    "invalid or duplicate Bundle resource",
+                ));
+            }
+            resources.push(AppResource {
+                app_id: app.id.clone(),
+                version: app.version.clone(),
+                kind: "web".into(),
+                id,
+                path: resource.path.clone(),
+                slots: Vec::new(),
+                digest: resource.digest.clone(),
+            });
+        }
     }
     Ok(resources)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PortalPage;
+
+    #[test]
+    fn portal_version_header_uses_app_version_and_first_16_digest_hex_chars() {
+        let page = PortalPage {
+            html: String::new(),
+            app_id: "org.rongos.portal".into(),
+            version: "1.0.0".into(),
+            digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .into(),
+        };
+        assert_eq!(
+            page.version_header(),
+            "org.rongos.portal@1.0.0:0123456789abcdef"
+        );
+    }
 }

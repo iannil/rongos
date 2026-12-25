@@ -177,6 +177,7 @@ pub mod cred;
 pub mod http;
 pub mod limits;
 pub use apps::{AppDiscovery, EnabledApp};
+pub use rongos_app;
 
 pub const FACTORY_SOCK_PATH: &str = "/run/rongos/factoryd.sock";
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/rongos/factory/factory.state.json";
@@ -3060,6 +3061,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub tools_dir: PathBuf,
     pub app_registry_path: PathBuf,
     app_resources: Vec<apps::AppResource>,
+    /// 已启用 Portal Bundle 的页面快照；仅随 reload_enabled_apps 成功替换（失败保持旧值）。
+    portal: Option<apps::PortalPage>,
     pub shared_root: PathBuf,
     pub workspaces_root: PathBuf,
     pub tool_proxy_sock: Option<String>,
@@ -3293,6 +3296,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
         let app_resources = apps::load_resources(&apps, &tools)
             .map_err(|e| format!("加载 App 资源失败: {e}"))?;
+        let portal = apps::portal_page(&apps)
+            .map_err(|e| format!("加载 Portal 页面失败: {e}"))?;
         // 恢复工具授权：只认工单——当前阶段 Agent 仍在 Running / AwaitingApproval 且没有已记录的退出。
         // 直接 DispatchTask 的授权与孤儿授权一律作废。
         let live_aids = live_stage_aids(&recovered.workflows);
@@ -3355,6 +3360,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             tools,
             app_registry_path,
             app_resources,
+            portal,
             proxy,
             runtime: Arc::new(runtime),
             spaces_root,
@@ -6027,6 +6033,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
     }
 
+    /// GET / 的受控页面快照：仅来自已启用 Portal Bundle 的 web 资源。
+    pub fn portal_page(&self) -> Option<&apps::PortalPage> {
+        self.portal.as_ref()
+    }
+
     /// 把待取的工具审计逐条落盘。任一条失败即停机并返回 `EIO`。
     pub fn persist_tool_audit(&mut self) -> Option<FactoryResponse> {
         for entry in self.proxy.drain_new_audit() {
@@ -6048,6 +6059,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let mut next = ToolRegistry::load_sources(&self.tools_dir, managed).map_err(ToolError::Registry)?;
         next.load_checked_apps_with_prior(&apps, managed, &seeds.contracts)?;
         let resources = apps::load_resources(&apps, &next)?;
+        let portal = apps::portal_page(&apps)?;
         for plugin in next.list() {
             let Some(metadata) = next.app_metadata_for_slot(&plugin.slot) else {
                 continue;
@@ -6072,6 +6084,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         factory_toolbus::baseline::save_baseline(&baseline_path, &merged)
             .map_err(ToolError::Registry)?;
         self.app_resources = resources;
+        self.portal = portal;
         self.tools = next;
         Ok(AppReloadReport {
             loaded_apps: apps.into_iter().map(|app| app.id).collect(),
@@ -6275,6 +6288,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::ToolReload => match ToolRegistry::load_dir(&self.tools_dir) {
                 Ok(reg) => {
                     self.app_resources.clear();
+                    self.portal = None;
                     self.tools = reg;
                     FactoryResponse::Ok
                 }
@@ -22642,7 +22656,7 @@ mod tests {
             package_type: "RAPP".into(), architectures: vec![std::env::consts::ARCH.into()],
             main_executable: "Contents/mock".into(), capabilities: vec![], dependencies: vec![],
             conflicts: vec![], services: vec![], tools: vec![], agents: vec![], skills: vec![],
-            rules: vec![], factory_lines: vec![], config_schema: None, health_check: None,
+            rules: vec![], factory_lines: vec![], web_resources: Vec::new(), config_schema: None, health_check: None,
             default_quota: None, content_digest: None, signature: None,
         };
         for mut plugin in embedded_line_plugins().into_iter().chain(component_line_plugins()) {

@@ -22,6 +22,7 @@ pub struct AppManifest {
     pub skills: Vec<String>,
     pub rules: Vec<String>,
     pub factory_lines: Vec<String>,
+    pub web_resources: Vec<String>,
     pub config_schema: Option<String>,
     pub health_check: Option<String>,
     pub default_quota: Option<Quota>,
@@ -119,6 +120,7 @@ impl AppManifest {
             skills: optional_strings(dictionary, "RongOSSkills")?,
             rules: optional_strings(dictionary, "RongOSRules")?,
             factory_lines: optional_strings(dictionary, "RongOSFactoryLines")?,
+            web_resources: parse_web_resources(dictionary)?,
             config_schema: optional_string(dictionary, "RongOSConfigSchema")?,
             health_check: parse_health_check(dictionary.get("RongOSHealthCheck"))?,
             default_quota: parse_quota(dictionary.get("RongOSDefaultQuota"))?,
@@ -196,6 +198,20 @@ fn optional_strings(dictionary: &Dictionary, field: &str) -> Result<Vec<String>,
                 })
         })
         .collect()
+}
+
+fn parse_web_resources(dictionary: &Dictionary) -> Result<Vec<String>, AppError> {
+    let resources = optional_strings(dictionary, "RongOSWebResources")?;
+    for resource in &resources {
+        let relative = RelativePath::parse("RongOSWebResources", resource)?;
+        if relative.as_path() == Path::new(".") {
+            return Err(AppError::UnsafePath {
+                field: "RongOSWebResources".to_string(),
+                path: resource.clone(),
+            });
+        }
+    }
+    Ok(resources)
 }
 
 fn parse_architectures(dictionary: &Dictionary) -> Result<Vec<String>, AppError> {

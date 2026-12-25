@@ -36,6 +36,14 @@ pub struct VerifiedBundle {
     pub executable: PathBuf,
 }
 
+/// 已解析并校验通过的 web 资源：bundle 内相对路径、文件内容与 `sha256:<hex>` 摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebResource {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub digest: String,
+}
+
 impl Bundle {
     pub fn open(path: &Path) -> Result<Self, AppError> {
         let metadata = fs::symlink_metadata(path).map_err(|source| AppError::io(path, source))?;
@@ -67,6 +75,7 @@ impl Bundle {
             });
         }
         let manifest = AppManifest::from_plist(&resolved_manifest)?;
+        resolve_web_resources(&root, &manifest.web_resources)?;
         validate_bundle_tree(&root)?;
         let bundle = Self { root, manifest };
         bundle.executable_path()?;
@@ -152,6 +161,10 @@ impl Bundle {
         Self::resolve_executable_path(&self.root, &self.manifest.main_executable)
     }
 
+    pub fn web_resources(&self) -> Result<Vec<WebResource>, AppError> {
+        resolve_web_resources(&self.root, &self.manifest.web_resources)
+    }
+
     pub fn declared_executable_path(root: &Path, declared: &str) -> Result<PathBuf, AppError> {
         let declared = RelativePath::parse("RongOSMainExecutable", declared)?;
         let components: Vec<_> = declared.as_path().components().collect();
@@ -224,6 +237,7 @@ impl Bundle {
             });
         }
         validate_bundle_tree(&self.root)?;
+        self.web_resources()?;
         let executable = self.executable_path()?;
         verify_digests(
             &self.root,
@@ -373,6 +387,57 @@ fn canonical_value(value: &plist::Value) -> plist::Value {
 
 fn validate_bundle_tree(root: &Path) -> Result<(), AppError> {
     visit_regular_files(root, &mut |_| {})
+}
+
+/// 解析并校验 `RongOSWebResources`：每项必须是 bundle 内普通文件，拒绝符号链接与越界，
+/// 读内容并计算 `sha256:<hex>` 摘要。任何违规都是硬错误（fail-closed），不静默忽略。
+pub fn resolve_web_resources(root: &Path, declared: &[String]) -> Result<Vec<WebResource>, AppError> {
+    let root = fs::canonicalize(root).map_err(|source| AppError::io(root, source))?;
+    let mut resources = Vec::with_capacity(declared.len());
+    for declared_path in declared {
+        let relative = RelativePath::parse("RongOSWebResources", declared_path)?;
+        let path = root.join(relative.as_path());
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AppError::MissingDeclaredFile {
+                    path: declared_path.clone(),
+                })
+            }
+            Err(error) => return Err(AppError::io(&path, error)),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(AppError::InvalidField {
+                field: "RongOSWebResources".to_string(),
+                reason: format!("{declared_path}: web resource must not be a symlink"),
+            });
+        }
+        if !metadata.is_file() {
+            return Err(AppError::InvalidField {
+                field: "RongOSWebResources".to_string(),
+                reason: format!("{declared_path}: web resource must be a regular file"),
+            });
+        }
+        let resolved = fs::canonicalize(&path).map_err(|source| AppError::io(&path, source))?;
+        if !resolved.starts_with(&root) {
+            return Err(AppError::UnsafePath {
+                field: "RongOSWebResources".to_string(),
+                path: declared_path.clone(),
+            });
+        }
+        let bytes = fs::read(&resolved).map_err(|source| AppError::io(&resolved, source))?;
+        let digest = Sha256::digest(&bytes);
+        let digest = format!(
+            "sha256:{}",
+            digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        );
+        resources.push(WebResource {
+            path: declared_path.clone(),
+            bytes,
+            digest,
+        });
+    }
+    Ok(resources)
 }
 
 fn visit_regular_files(root: &Path, visit: &mut impl FnMut(PathBuf)) -> Result<(), AppError> {

@@ -1,5 +1,5 @@
 //! 生产级 HTTP 门户与 REST 控制面服务（P4）：零外部依赖纯 std TcpListener
-//! - GET  /                     -> 内嵌 Web 可视化门户与大盘（factory/web/index.html）
+//! - GET  /                     -> 已启用 Portal Bundle 的 web 资源页面（未安装/禁用 404）
 //! - GET  /healthz              -> 200 ok
 //! - GET  /metrics              -> Prometheus 文本指标
 //! - GET/POST /api/v1/...       -> 全部经 Bearer 令牌认证 + 强制 RBAC 鉴权与审计落盘
@@ -17,7 +17,6 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const PORTAL_HTML: &str = include_str!("../../web/index.html");
 const VALID_MODEL_ROUTES: &[&str] = &["remote-first", "remote-only", "local-first", "local-only"];
 const VALID_TASK_MODELS: &[&str] = &["8b", "30b", "test", "none"];
 
@@ -186,10 +185,28 @@ fn read_http(stream: &mut TcpStream, budget: Duration) -> Result<HttpRequest, Re
 }
 
 fn write_http(stream: &mut std::net::TcpStream, status: &str, ctype: &str, body: &str) {
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    write_http_with_headers(stream, status, ctype, &[], body);
+}
+
+fn write_http_with_headers(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    ctype: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) {
+    let mut resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
+    for (name, value) in headers {
+        resp.push_str(name);
+        resp.push_str(": ");
+        resp.push_str(value);
+        resp.push_str("\r\n");
+    }
+    resp.push_str("\r\n");
+    resp.push_str(body);
     let _ = stream.write_all(resp.as_bytes());
 }
 
@@ -378,11 +395,28 @@ where
                 };
                 match (method.as_str(), path.as_str()) {
                     ("GET", "/") | ("GET", "/index.html") => {
-                        let halted = svc.lock().unwrap().is_halted();
+                        let (halted, page) = {
+                            let guard = svc.lock().unwrap();
+                            (guard.is_halted(), guard.portal_page().cloned())
+                        };
                         if halted {
                             write_http(&mut s, "503 Service Unavailable", "text/plain; charset=utf-8", "halted\n");
+                        } else if let Some(page) = page {
+                            let version = page.version_header();
+                            write_http_with_headers(
+                                &mut s,
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                &[("X-Rongos-Portal-Version", &version)],
+                                &page.html,
+                            );
                         } else {
-                            write_http(&mut s, "200 OK", "text/html; charset=utf-8", PORTAL_HTML);
+                            write_http(
+                                &mut s,
+                                "404 Not Found",
+                                "text/plain; charset=utf-8",
+                                "portal page is not installed or enabled\n",
+                            );
                         }
                         exit_if_halted(&svc);
                         return;
@@ -834,7 +868,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback, parse_budget_request, parse_model_route, parse_model_upstream, parse_model_use, read_http, status_for_resp, ReadError, PORTAL_HTML};
+    use super::{is_loopback, parse_budget_request, parse_model_route, parse_model_upstream, parse_model_use, read_http, status_for_resp, ReadError};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
@@ -1016,19 +1050,83 @@ mod tests {
 
     #[test]
     fn portal_page_uses_bearer_token_and_escapes_api_data() {
-        assert!(PORTAL_HTML.contains("type=\"password\""), "应有令牌输入框");
-        assert!(PORTAL_HTML.contains("'Authorization'"), "应发送 Authorization 头");
-        assert!(!PORTAL_HTML.contains("X-Rongos-Role"));
-        assert!(!PORTAL_HTML.contains("X-Rongos-Actor"));
-        assert!(!PORTAL_HTML.contains("localStorage"), "令牌不得写入本地存储");
-        for v in [
+        let mut fixture = String::from(
+            "<!doctype html><html><body><input type=\"password\"><script>fetch('/api/v1/spaces',{headers:{'Authorization':'Bearer '+t}});\n",
+        );
+        let escaped = [
             "s.id", "s.kind", "s.parent_id || '-'", "s.quota.tokens",
             "w.id", "w.space_id", "w.line", "w.current_stage", "JSON.stringify(w.status)",
             "t.slot", "t.id", "t.detail",
             "k.id", "k.space_id", "k.title", "JSON.stringify(k.status)",
-        ] {
-            assert!(PORTAL_HTML.contains(&format!("${{esc({v})}}")), "{v} 未转义");
+        ];
+        for v in escaped {
+            fixture.push_str(&format!("out += `<p>${{esc({v})}}</p>`;\n"));
         }
+        fixture.push_str("</script></body></html>");
+
+        let root = std::env::temp_dir().join(format!(
+            "rongos-http-portal-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bundle_dir = root.join("portal.app");
+        let contents = bundle_dir.join("Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::create_dir_all(contents.join("Resources")).unwrap();
+        let executable = contents.join("MacOS/portal");
+        std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&executable, permissions).unwrap();
+        }
+        std::fs::write(contents.join("Resources/index.html"), &fixture).unwrap();
+        let arch = std::env::consts::ARCH;
+        std::fs::write(
+            contents.join("Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.example.portal</string>
+<key>CFBundleName</key><string>Portal</string>
+<key>CFBundleVersion</key><string>1.0.0</string>
+<key>CFBundlePackageType</key><string>RAPP</string>
+<key>RongOSArchitectures</key><array><string>{arch}</string></array>
+<key>RongOSMainExecutable</key><string>Contents/MacOS/portal</string>
+<key>RongOSCapabilities</key><array/>
+<key>RongOSWebResources</key><array><string>Contents/Resources/index.html</string></array>
+</dict></plist>"#
+            ),
+        )
+        .unwrap();
+
+        let bundle = rongos_app::Bundle::open(&bundle_dir).unwrap();
+        let verified = bundle.verify(arch).unwrap();
+        let enabled = factory_toolbus::apps::EnabledApp {
+            id: verified.manifest.id.clone(),
+            version: verified.manifest.version.clone(),
+            architecture: arch.into(),
+            digest: bundle.content_digest().unwrap(),
+            bundle_path: verified.root,
+            manifest: verified.manifest,
+        };
+        let page = crate::apps::portal_page(&[enabled]).unwrap().expect("应解析 Portal 页面");
+        let html = page.html;
+        assert_eq!(html, fixture, "页面必须来自 bundle 内真实文件");
+        assert!(html.contains("type=\"password\""), "应有令牌输入框");
+        assert!(html.contains("'Authorization'"), "应发送 Authorization 头");
+        assert!(!html.contains("X-Rongos-Role"));
+        assert!(!html.contains("X-Rongos-Actor"));
+        assert!(!html.contains("localStorage"), "令牌不得写入本地存储");
+        for v in escaped {
+            assert!(html.contains(&format!("${{esc({v})}}")), "{v} 未转义");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 一对已连接的 loopback TCP 套接字：（服务端，客户端）。
