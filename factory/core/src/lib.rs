@@ -30,6 +30,7 @@ pub mod firmware;
 pub mod firmware_proof;
 pub mod governance;
 pub mod ids;
+pub mod incident;
 pub mod lease_guard;
 pub mod line_access;
 pub mod lines;

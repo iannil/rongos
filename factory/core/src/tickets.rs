@@ -100,6 +100,10 @@ impl TicketStore {
         Ok(t)
     }
 
+    pub fn get(&self, id: &str) -> Option<&Ticket> {
+        self.tickets.get(id)
+    }
+
     pub fn list(&self) -> Vec<&Ticket> {
         self.tickets.values().collect()
     }

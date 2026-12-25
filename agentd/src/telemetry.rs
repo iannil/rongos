@@ -2,6 +2,7 @@
 //! 零外部依赖(纯 std::net::TcpListener),与 musl 全静态构建完全兼容。
 
 use abi::{Aid, AgentState};
+use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -45,8 +46,76 @@ impl StateCounts {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertLevel {
+    Info,
+    Warning,
+    Critical,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TelemetryAlert {
+    pub level: AlertLevel,
+    pub kind: String,
+    /// 聚合告警暂无单 aid，写 ""（泊车：真实 per-aid 告警）
+    pub aid: String,
+    pub detail: String,
+    pub trace_id: String,
+    pub at_ms: u64,
+}
+
+/// 调用链关联键：agentd 审计条目按 (aid, event) 关联同一 trace
+pub fn trace_id_for(aid: Aid, event: &str) -> String {
+    format!("trace:agentd:{aid}:{event}")
+}
+
+/// 由指标/状态派生告警（确定性顺序：critical → warning → info）
+pub fn evaluate_alerts(counts: StateCounts, m: &AgentdMetrics, at_ms: u64) -> Vec<TelemetryAlert> {
+    let mut alerts = Vec::new();
+    if counts.zombie > 0 {
+        alerts.push(TelemetryAlert {
+            level: AlertLevel::Critical,
+            kind: "zombie-agents".into(),
+            aid: String::new(),
+            detail: format!("zombie_agents={}", counts.zombie),
+            trace_id: "trace:agentd:alert:zombie-agents".into(),
+            at_ms,
+        });
+    }
+    let auth_denied = m.auth_denied.load(Ordering::Relaxed);
+    if auth_denied > 0 {
+        alerts.push(TelemetryAlert {
+            level: AlertLevel::Warning,
+            kind: "auth-denied".into(),
+            aid: String::new(),
+            detail: format!("auth_denied={auth_denied}"),
+            trace_id: "trace:agentd:alert:auth-denied".into(),
+            at_ms,
+        });
+    }
+    if counts.suspended_deep > 0 {
+        alerts.push(TelemetryAlert {
+            level: AlertLevel::Info,
+            kind: "deep-suspended".into(),
+            aid: String::new(),
+            detail: format!("suspended_deep={}", counts.suspended_deep),
+            trace_id: "trace:agentd:alert:deep-suspended".into(),
+            at_ms,
+        });
+    }
+    alerts
+}
+
+fn now_ms_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub fn render_prometheus(counts: StateCounts, m: &AgentdMetrics) -> String {
-    format!(
+    let mut out = format!(
         "# HELP rongos_agents_total Current number of managed agents by state\n\
          # TYPE rongos_agents_total gauge\n\
          rongos_agents_total{{state=\"running\"}} {}\n\
@@ -73,7 +142,20 @@ pub fn render_prometheus(counts: StateCounts, m: &AgentdMetrics) -> String {
         m.kills.load(Ordering::Relaxed),
         m.checkpoints.load(Ordering::Relaxed),
         m.auth_denied.load(Ordering::Relaxed),
-    )
+    );
+    let alerts = evaluate_alerts(counts, m, 0);
+    let count_level = |level: AlertLevel| alerts.iter().filter(|a| a.level == level).count();
+    out.push_str(&format!(
+        "# HELP rongos_alerts_active Current active alerts derived from agent metrics and state\n\
+         # TYPE rongos_alerts_active gauge\n\
+         rongos_alerts_active{{level=\"info\"}} {}\n\
+         rongos_alerts_active{{level=\"warning\"}} {}\n\
+         rongos_alerts_active{{level=\"critical\"}} {}\n",
+        count_level(AlertLevel::Info),
+        count_level(AlertLevel::Warning),
+        count_level(AlertLevel::Critical),
+    ));
+    out
 }
 
 /// 带大小轮转的结构化 JSONL 审计日志
@@ -156,6 +238,13 @@ where
                 ("200 OK", "text/plain", "ok\n".to_string())
             } else if first_line.starts_with("GET /metrics") {
                 ("200 OK", "text/plain; version=0.0.4", render_prometheus(counts_fn(), &metrics))
+            } else if first_line.starts_with("GET /alerts") {
+                (
+                    "200 OK",
+                    "application/json",
+                    serde_json::to_string(&evaluate_alerts(counts_fn(), &metrics, now_ms_millis()))
+                        .unwrap_or_else(|_| "[]".to_string()),
+                )
             } else {
                 ("404 Not Found", "text/plain", "not found\n".to_string())
             };
@@ -193,5 +282,71 @@ mod tests {
         assert!(rotated.exists(), "超过阈值必须轮转出 .1 文件");
         assert!(std::fs::read_to_string(&log_path).unwrap().contains("\"event\":\"kill\""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alerts_derived_from_metrics_and_state() {
+        let m = AgentdMetrics::default();
+        assert!(evaluate_alerts(StateCounts::default(), &m, 42).is_empty());
+
+        m.auth_denied.fetch_add(2, Ordering::Relaxed);
+        let counts = StateCounts { running: 0, suspended_light: 0, suspended_deep: 1, zombie: 1 };
+        let alerts = evaluate_alerts(counts, &m, 42);
+        assert_eq!(alerts.len(), 3, "按 critical → warning → info 确定性顺序");
+        assert_eq!(
+            alerts[0],
+            TelemetryAlert {
+                level: AlertLevel::Critical,
+                kind: "zombie-agents".into(),
+                aid: String::new(),
+                detail: "zombie_agents=1".into(),
+                trace_id: "trace:agentd:alert:zombie-agents".into(),
+                at_ms: 42,
+            }
+        );
+        assert_eq!(
+            alerts[1],
+            TelemetryAlert {
+                level: AlertLevel::Warning,
+                kind: "auth-denied".into(),
+                aid: String::new(),
+                detail: "auth_denied=2".into(),
+                trace_id: "trace:agentd:alert:auth-denied".into(),
+                at_ms: 42,
+            }
+        );
+        assert_eq!(
+            alerts[2],
+            TelemetryAlert {
+                level: AlertLevel::Info,
+                kind: "deep-suspended".into(),
+                aid: String::new(),
+                detail: "suspended_deep=1".into(),
+                trace_id: "trace:agentd:alert:deep-suspended".into(),
+                at_ms: 42,
+            }
+        );
+        let json = serde_json::to_string(&alerts).unwrap();
+        assert!(json.contains("\"level\":\"critical\""), "{json}");
+        assert!(json.contains("\"level\":\"warning\""), "{json}");
+        assert!(json.contains("\"level\":\"info\""), "{json}");
+        assert!(json.contains("\"trace_id\":\"trace:agentd:alert:zombie-agents\""), "{json}");
+
+        let text = render_prometheus(counts, &m);
+        assert!(text.contains("# HELP rongos_alerts_active Current active alerts derived from agent metrics and state"));
+        assert!(text.contains("# TYPE rongos_alerts_active gauge"));
+        assert!(text.contains("rongos_alerts_active{level=\"info\"} 1"));
+        assert!(text.contains("rongos_alerts_active{level=\"warning\"} 1"));
+        assert!(text.contains("rongos_alerts_active{level=\"critical\"} 1"));
+
+        let zero_counts = StateCounts { running: 1, suspended_light: 1, suspended_deep: 0, zombie: 0 };
+        let clean_metrics = AgentdMetrics::default();
+        let clean = render_prometheus(zero_counts, &clean_metrics);
+        assert!(clean.contains("rongos_alerts_active{level=\"info\"} 0"));
+        assert!(clean.contains("rongos_alerts_active{level=\"warning\"} 0"));
+        assert!(clean.contains("rongos_alerts_active{level=\"critical\"} 0"));
+
+        assert_eq!(trace_id_for(7, "spawn"), "trace:agentd:7:spawn");
+        assert_eq!(trace_id_for(7, "spawn"), trace_id_for(7, "spawn"));
     }
 }

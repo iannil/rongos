@@ -40,6 +40,8 @@ pub enum Action {
     MetricsRead,
     /// 成员关系与身份源治理（撤权、注销；仅 Admin）
     MembershipManage,
+    /// 13.3 修复版本用户复核（EndUser/Admin）
+    IncidentReview,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -85,7 +87,9 @@ pub fn authorize(role: ActorRole, action: Action) -> Result<(), String> {
         // 05.3 保留 EndUser 的 MetricsRead 可达性：全部只读目录（空间/工单/资产/审计/绩效）
         // 统一经 MetricsRead，并在派发层按成员可见域过滤（无成员关系即空集），写动作各自受
         // RBAC 约束；收紧动作级可达性会连带剥夺工单提交方的只读目录能力，故保留并在过滤层收口。
-        ActorRole::EndUser => matches!(action, Action::TicketOpen | Action::MetricsRead),
+        ActorRole::EndUser => {
+            matches!(action, Action::TicketOpen | Action::MetricsRead | Action::IncidentReview)
+        }
     };
     if ok {
         Ok(())
@@ -112,5 +116,17 @@ mod tests {
         assert!(authorize(ActorRole::Developer, Action::TokenManage).is_err());
         assert!(authorize(ActorRole::Admin, Action::MembershipManage).is_ok());
         assert!(authorize(ActorRole::Architect, Action::MembershipManage).is_err());
+    }
+
+    #[test]
+    fn incident_review_reaches_end_user_and_admin_only() {
+        assert!(authorize(ActorRole::Admin, Action::IncidentReview).is_ok());
+        assert!(authorize(ActorRole::EndUser, Action::IncidentReview).is_ok());
+        assert!(authorize(ActorRole::Developer, Action::IncidentReview).is_err());
+        assert!(authorize(ActorRole::OpsEngineer, Action::IncidentReview).is_err());
+        assert!(authorize(ActorRole::Architect, Action::IncidentReview).is_err());
+        // 既有动作边界不变
+        assert!(authorize(ActorRole::EndUser, Action::WorkflowCreate).is_err());
+        assert!(authorize(ActorRole::Developer, Action::TicketOpen).is_err());
     }
 }

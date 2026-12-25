@@ -1,6 +1,9 @@
 //! Factory operations use the caller's Unix socket identity. Local utilities run as the caller.
 use abi::{read_msg, write_msg};
 use factory_core::governance::ActorRole;
+use factory_core::incident::{
+    FixRecord, IncidentEvent, IncidentEvidence, IncidentReport, KnowledgeEntry,
+};
 use factory_core::lines::LineKind;
 use factory_core::metrics::{Complexity, PricingRequest};
 use factory_core::rollout::{
@@ -37,7 +40,16 @@ const USAGE: &str = "factoryctl [--jsonl] <command>
   rollout batch state --batch-id <id> --state <planned|active|paused|frozen|completed|rolled_back> [--reason <text>]
   rollout batch list --plan-id <id> | rollout receipt record --json <json>
   rollout drift check --plan-id <id> --batch-id <id> --json <json>
-  rollout rollback --plan-id <id> --batch-id <id>";
+  rollout rollback --plan-id <id> --batch-id <id>
+  incident open --json <json>
+  incident evidence add --incident-id <id> --json <json>
+  incident report record --json <json>
+  incident recovery record --incident-id <id> --attempt <N> --succeeded <true|false>
+  incident fix register --json <json>
+  incident fix review --fix-id <id> --accepted <true|false>
+  incident knowledge publish --json <json>
+  incident timeline record --incident-id <id> --stage <stage> --at-ms <N>
+  incident view --incident-id <id>";
 
 fn call(req: Request) -> Result<Response, String> {
     let sock = factory_sock_path();
@@ -341,10 +353,87 @@ fn parse_rollout(args: &[&str]) -> Result<Request, String> {
     }
 }
 
+/// 13.3 事件聚合 / AI 诊断报告 / 修复版本与知识回流子命令解析。
+fn parse_incident(args: &[&str]) -> Result<Request, String> {
+    match args {
+        ["open", rest @ ..] => {
+            let flags = parse_flags(rest, &["json"])?;
+            Ok(Request::IncidentOpen {
+                incident: parse_json_arg::<IncidentEvent>(&flags, "IncidentEvent")?,
+            })
+        }
+        ["evidence", "add", rest @ ..] => {
+            let flags = parse_flags(rest, &["incident-id", "json"])?;
+            Ok(Request::IncidentEvidenceAdd {
+                incident_id: required_flag(&flags, "incident-id")?.to_string(),
+                evidence: parse_json_arg::<IncidentEvidence>(&flags, "IncidentEvidence")?,
+            })
+        }
+        ["report", "record", rest @ ..] => {
+            let flags = parse_flags(rest, &["json"])?;
+            Ok(Request::IncidentReportRecord {
+                report: parse_json_arg::<IncidentReport>(&flags, "IncidentReport")?,
+            })
+        }
+        ["recovery", "record", rest @ ..] => {
+            let flags = parse_flags(rest, &["incident-id", "attempt", "succeeded"])?;
+            let incident_id = required_flag(&flags, "incident-id")?.to_string();
+            let attempt = required_flag(&flags, "attempt")?
+                .parse::<u32>()
+                .map_err(|_| USAGE.to_string())?;
+            let succeeded = match required_flag(&flags, "succeeded")? {
+                "true" => true,
+                "false" => false,
+                _ => return Err(USAGE.into()),
+            };
+            Ok(Request::IncidentRecoveryRecord { incident_id, attempt, succeeded })
+        }
+        ["fix", "register", rest @ ..] => {
+            let flags = parse_flags(rest, &["json"])?;
+            Ok(Request::IncidentFixRegister {
+                fix: parse_json_arg::<FixRecord>(&flags, "FixRecord")?,
+            })
+        }
+        ["fix", "review", rest @ ..] => {
+            let flags = parse_flags(rest, &["fix-id", "accepted"])?;
+            let fix_id = required_flag(&flags, "fix-id")?.to_string();
+            let accepted = match required_flag(&flags, "accepted")? {
+                "true" => true,
+                "false" => false,
+                _ => return Err(USAGE.into()),
+            };
+            Ok(Request::IncidentFixReview { fix_id, accepted })
+        }
+        ["knowledge", "publish", rest @ ..] => {
+            let flags = parse_flags(rest, &["json"])?;
+            Ok(Request::IncidentKnowledgePublish {
+                entry: parse_json_arg::<KnowledgeEntry>(&flags, "KnowledgeEntry")?,
+            })
+        }
+        ["timeline", "record", rest @ ..] => {
+            let flags = parse_flags(rest, &["incident-id", "stage", "at-ms"])?;
+            let incident_id = required_flag(&flags, "incident-id")?.to_string();
+            let stage = required_flag(&flags, "stage")?.to_string();
+            let at_ms = required_flag(&flags, "at-ms")?
+                .parse::<u64>()
+                .map_err(|_| USAGE.to_string())?;
+            Ok(Request::IncidentTimelineRecord { incident_id, stage, at_ms })
+        }
+        ["view", rest @ ..] => {
+            let flags = parse_flags(rest, &["incident-id"])?;
+            Ok(Request::IncidentView {
+                incident_id: required_flag(&flags, "incident-id")?.to_string(),
+            })
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
 fn execute(args: &[&str]) -> Result<Value, String> {
     let req = match args {
         ["model", rest @ ..] => return model(rest),
         ["rollout", rest @ ..] => parse_rollout(rest)?,
+        ["incident", rest @ ..] => parse_incident(rest)?,
         ["compliance", "desensitize"] => {
             use std::io::Read;
             let mut text = String::new();
@@ -620,6 +709,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_core::incident::EvidenceKind;
     use factory_core::rollout::{EnvStage, PlanState};
 
     const ENV_JSON: &str = r#"{"env_id":"env1","organization":"alpha","space_id":"proj","name":"测试环境","stage":"test"}"#;
@@ -743,5 +833,127 @@ mod tests {
         assert!(parse_rollout(&["plan", "approve", "--plan-id", "p"]).is_err());
         assert!(parse_rollout(&["plan", "list", "--org", "a", "--space", "s", "--extra", "x"]).is_err());
         assert!(parse_rollout(&["nope"]).is_err());
+    }
+
+    const INCIDENT_JSON: &str = r#"{"incident_id":"inc1","organization":"alpha","space_id":"proj","ticket_id":"tk1","release_id":"rel1","version_diff":"v1->v2","affected_services":["svc-a"],"recovery_attempts":0,"recovery_succeeded":false,"created_at_ms":1000,"evidence":[],"timeline":[]}"#;
+    const EVIDENCE_JSON: &str = r#"{"evidence_id":"ev1","kind":"alert","ref_id":"alert-1","summary":"告警","at_ms":10}"#;
+    const REPORT_JSON: &str = r#"{"report_id":"rep1","incident_id":"inc1","reported_by":"ops","evidence_refs":["ev1"],"candidate_causes":[{"cause":"配置漂移","confidence":70,"evidence_refs":["ev1"]}],"recap":"复盘","at_ms":20}"#;
+    const FIX_JSON: &str = r#"{"fix_id":"fix1","incident_id":"inc1","version_label":"v2","artifact_digest":"sha256:fix","submitted_by":"dev","reviewed":false,"reviewed_by":"","review_accepted":false,"reviewed_at_ms":0}"#;
+    const KNOWLEDGE_JSON: &str = r#"{"entry_id":"kn1","incident_id":"inc1","fix_id":"fix1","title":"回退","handling_steps":["停止扩批"],"published_by":"dev","at_ms":30}"#;
+
+    #[test]
+    fn incident_subcommands_parse_to_expected_requests() {
+        match parse_incident(&["open", "--json", INCIDENT_JSON]).unwrap() {
+            Request::IncidentOpen { incident } => {
+                assert_eq!(incident.incident_id, "inc1");
+                assert_eq!(incident.ticket_id, "tk1");
+                assert_eq!(incident.affected_services, vec!["svc-a".to_string()]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_incident(&["evidence", "add", "--incident-id", "inc1", "--json", EVIDENCE_JSON])
+            .unwrap()
+        {
+            Request::IncidentEvidenceAdd { incident_id, evidence } => {
+                assert_eq!(incident_id, "inc1");
+                assert_eq!(evidence.evidence_id, "ev1");
+                assert_eq!(evidence.kind, EvidenceKind::Alert);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_incident(&["report", "record", "--json", REPORT_JSON]).unwrap() {
+            Request::IncidentReportRecord { report } => {
+                assert_eq!(report.report_id, "rep1");
+                assert_eq!(report.candidate_causes[0].confidence, 70);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_incident(&[
+            "recovery", "record", "--incident-id", "inc1", "--attempt", "2", "--succeeded",
+            "false",
+        ])
+        .unwrap()
+        {
+            Request::IncidentRecoveryRecord { incident_id, attempt, succeeded } => {
+                assert_eq!(incident_id, "inc1");
+                assert_eq!(attempt, 2);
+                assert!(!succeeded);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_incident(&["fix", "register", "--json", FIX_JSON]).unwrap() {
+            Request::IncidentFixRegister { fix } => {
+                assert_eq!(fix.fix_id, "fix1");
+                assert!(!fix.reviewed);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_incident(&["fix", "review", "--fix-id=fix1", "--accepted", "true"]).unwrap() {
+            Request::IncidentFixReview { fix_id, accepted } => {
+                assert_eq!(fix_id, "fix1");
+                assert!(accepted);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_incident(&["knowledge", "publish", "--json", KNOWLEDGE_JSON]).unwrap() {
+            Request::IncidentKnowledgePublish { entry } => {
+                assert_eq!(entry.entry_id, "kn1");
+                assert_eq!(entry.handling_steps, vec!["停止扩批".to_string()]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_incident(&[
+            "timeline", "record", "--incident-id", "inc1", "--stage", "triaged", "--at-ms",
+            "1600",
+        ])
+        .unwrap()
+        {
+            Request::IncidentTimelineRecord { incident_id, stage, at_ms } => {
+                assert_eq!(incident_id, "inc1");
+                assert_eq!(stage, "triaged");
+                assert_eq!(at_ms, 1600);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_incident(&["view", "--incident-id", "inc1"]).unwrap() {
+            Request::IncidentView { incident_id } => assert_eq!(incident_id, "inc1"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn incident_subcommands_reject_bad_input() {
+        assert!(parse_incident(&["open"]).is_err());
+        assert!(parse_incident(&["open", "--json", "{bad"]).is_err());
+        assert!(parse_incident(&["evidence", "add", "--json", EVIDENCE_JSON]).is_err());
+        assert!(parse_incident(&["evidence", "add", "--incident-id", "inc1"]).is_err());
+        assert!(parse_incident(&["report", "record", "--json", "{bad"]).is_err());
+        assert!(parse_incident(&[
+            "recovery", "record", "--incident-id", "inc1", "--attempt", "two", "--succeeded",
+            "false",
+        ])
+        .is_err());
+        assert!(parse_incident(&[
+            "recovery", "record", "--incident-id", "inc1", "--attempt", "1", "--succeeded", "yes",
+        ])
+        .is_err());
+        assert!(parse_incident(&["recovery", "record", "--attempt", "1", "--succeeded", "true"])
+            .is_err());
+        assert!(parse_incident(&["fix", "register", "--json", "{}"]).is_err());
+        assert!(parse_incident(&["fix", "review", "--fix-id", "fix1", "--accepted", "maybe"])
+            .is_err());
+        assert!(parse_incident(&["fix", "review", "--accepted", "true"]).is_err());
+        assert!(parse_incident(&["knowledge", "publish", "--json", "{bad"]).is_err());
+        assert!(parse_incident(&[
+            "timeline", "record", "--incident-id", "inc1", "--stage", "reported", "--at-ms", "x",
+        ])
+        .is_err());
+        assert!(parse_incident(&[
+            "timeline", "record", "--incident-id", "inc1", "--at-ms", "100",
+        ])
+        .is_err());
+        assert!(parse_incident(&["view"]).is_err());
+        assert!(parse_incident(&["view", "--incident-id", "inc1", "--extra", "x"]).is_err());
+        assert!(parse_incident(&["nope"]).is_err());
     }
 }

@@ -39,6 +39,10 @@ use crate::rollout::{
     BatchRecord, BatchState, EnvironmentRecord, PlanRecord, RollbackPoint, RolloutReceipt,
     RolloutStore,
 };
+use crate::incident::{
+    FixRecord, IncidentEvent, IncidentEvidence, IncidentReport, IncidentStore, KnowledgeEntry,
+    TimelineEntry,
+};
 use crate::requirements::{
     AdjudicationOutcome, ItemPlan, ReportRecord, RequirementSetRecord, RequirementStore,
 };
@@ -190,6 +194,9 @@ pub struct FactoryStateSnapshot {
     /// 13.1 交付与运维：环境 / 回退点 / 发布计划 / 发布批次 / 实际回执；旧快照没有这个字段。
     #[serde(default)]
     pub rollouts: RolloutStore,
+    /// 13.3 事件聚合 / AI 诊断报告 / 修复版本与知识回流；旧快照没有这个字段。
+    #[serde(default)]
+    pub incidents: IncidentStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -981,6 +988,30 @@ pub enum FactoryWalOp {
         authorized_by: String,
         at_ms: u64,
     },
+    /// 13.3 交付与运维：事件聚合开启/上报（关联工单须已存在；同 incident_id 幂等忽略；
+    /// 重放走 `IncidentStore::open_incident` 同一校验）
+    IncidentOpen { incident: IncidentEvent },
+    /// 13.3 交付与运维：追加告警/日志/调用链/版本差异/手册引用（同 evidence_id 同内容幂等、
+    /// 异内容拒绝；重放走 `IncidentStore::add_evidence` 同一校验）
+    IncidentEvidenceAdd { incident_id: String, evidence: IncidentEvidence },
+    /// 13.3 交付与运维：AI 诊断报告（证据/候选原因与置信度/复盘分列；同 report_id 幂等忽略；
+    /// 重放走 `IncidentStore::record_report` 同一校验）
+    IncidentReportRecord { report: IncidentReport },
+    /// 13.3 交付与运维：恢复尝试记录（尝试号连续、同尝试号同结果幂等；恢复失败转研发由调用方
+    /// 据结果编排；重放走 `IncidentStore::record_recovery` 同一校验）
+    IncidentRecoveryRecord { incident_id: String, attempt: u32, succeeded: bool },
+    /// 13.3 交付与运维：修复版本登记（提交人绑定调用方；初始未复核；同 fix_id 幂等忽略；
+    /// 重放走 `IncidentStore::register_fix` 同一校验）
+    IncidentFixRegister { fix: FixRecord },
+    /// 13.3 交付与运维：修复版本用户复核（提交者不可自审、已复核同结论幂等；重放走
+    /// `IncidentStore::review_fix` 同一校验）
+    IncidentFixReview { fix_id: String, reviewer: String, accepted: bool, at_ms: u64 },
+    /// 13.3 交付与运维：修复版本经用户复核后入知识库（同 entry_id 幂等、同 fix 仅一条；
+    /// 重放走 `IncidentStore::publish_knowledge` 同一校验）
+    IncidentKnowledgePublish { entry: KnowledgeEntry },
+    /// 13.3 交付与运维：事件时间线打点（顺序单调、同末项幂等；重放走
+    /// `IncidentStore::record_timeline` 同一校验）
+    IncidentTimelineRecord { incident_id: String, entry: TimelineEntry },
 }
 
 impl FactoryStateSnapshot {
@@ -2067,6 +2098,33 @@ impl FactoryStateSnapshot {
             } => {
                 self.rollouts
                     .apply_rollback(plan_id, batch_id, authorized_by, *at_ms)?;
+            }
+            FactoryWalOp::IncidentOpen { incident } => {
+                let ticket_exists = self.tickets.get(&incident.ticket_id).is_some();
+                self.incidents.open_incident(incident.clone(), ticket_exists)?;
+            }
+            FactoryWalOp::IncidentEvidenceAdd { incident_id, evidence } => {
+                self.incidents.add_evidence(incident_id, evidence.clone())?;
+            }
+            FactoryWalOp::IncidentReportRecord { report } => {
+                self.incidents.record_report(report.clone())?;
+            }
+            FactoryWalOp::IncidentRecoveryRecord { incident_id, attempt, succeeded } => {
+                self.incidents
+                    .record_recovery(incident_id, *attempt, *succeeded)?;
+            }
+            FactoryWalOp::IncidentFixRegister { fix } => {
+                self.incidents.register_fix(fix.clone())?;
+            }
+            FactoryWalOp::IncidentFixReview { fix_id, reviewer, accepted, at_ms } => {
+                self.incidents
+                    .review_fix(fix_id, reviewer, *accepted, *at_ms)?;
+            }
+            FactoryWalOp::IncidentKnowledgePublish { entry } => {
+                self.incidents.publish_knowledge(entry.clone())?;
+            }
+            FactoryWalOp::IncidentTimelineRecord { incident_id, entry } => {
+                self.incidents.record_timeline(incident_id, entry.clone())?;
             }
         }
         Ok(())
@@ -5744,5 +5802,225 @@ mod tests {
         assert!(loaded.rollouts.receipts.is_empty());
         let _ = std::fs::remove_dir_all(&old_dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_incident_ops_round_trip_and_apply_idempotent() {
+        use crate::incident::{
+            CandidateCause, EvidenceKind, FixRecord, IncidentEvent, IncidentEvidence,
+            IncidentReport, KnowledgeEntry, TimelineEntry,
+        };
+        use crate::tickets::{TicketParty, TicketStatus};
+
+        let ticket = Ticket {
+            id: "tk-1".into(),
+            space_id: "space-proj".into(),
+            reporter: "user".into(),
+            reporter_party: TicketParty::EndUser,
+            title: "边缘节点故障".into(),
+            detail: "心跳超时".into(),
+            status: TicketStatus::Open,
+        };
+        let ev1 = IncidentEvidence {
+            evidence_id: "ev-1".into(),
+            kind: EvidenceKind::Alert,
+            ref_id: "alert-1".into(),
+            summary: "告警带出 v1 -> v2 发布差异".into(),
+            at_ms: 1000,
+        };
+        let ev2 = IncidentEvidence {
+            evidence_id: "ev-2".into(),
+            kind: EvidenceKind::Log,
+            ref_id: "/var/log/agent.log:42".into(),
+            summary: "重试耗尽".into(),
+            at_ms: 1100,
+        };
+        let incident = IncidentEvent {
+            incident_id: "inc-1".into(),
+            organization: "org-alpha".into(),
+            space_id: "space-proj".into(),
+            ticket_id: "tk-1".into(),
+            release_id: "rel-1".into(),
+            version_diff: "v1 -> v2".into(),
+            affected_services: vec!["svc-a".into()],
+            recovery_attempts: 0,
+            recovery_succeeded: false,
+            created_at_ms: 1000,
+            evidence: vec![ev1.clone()],
+            timeline: vec![],
+        };
+        let report = IncidentReport {
+            report_id: "rep-1".into(),
+            incident_id: "inc-1".into(),
+            reported_by: "ops".into(),
+            evidence_refs: vec!["ev-1".into(), "ev-2".into()],
+            candidate_causes: vec![CandidateCause {
+                cause: "配置漂移".into(),
+                confidence: 70,
+                evidence_refs: vec!["ev-1".into()],
+            }],
+            recap: "回退并复测".into(),
+            at_ms: 1400,
+        };
+        let fix = FixRecord {
+            fix_id: "fix-1".into(),
+            incident_id: "inc-1".into(),
+            version_label: "v2.0.1".into(),
+            artifact_digest: "sha256:fix".into(),
+            submitted_by: "dev".into(),
+            reviewed: false,
+            reviewed_by: String::new(),
+            review_accepted: false,
+            reviewed_at_ms: 0,
+        };
+        let entry = KnowledgeEntry {
+            entry_id: "kn-1".into(),
+            incident_id: "inc-1".into(),
+            fix_id: "fix-1".into(),
+            title: "回退并复测".into(),
+            handling_steps: vec!["停止扩批".into(), "授权回退".into()],
+            published_by: "dev".into(),
+            at_ms: 1800,
+        };
+        let timeline_reported = TimelineEntry { stage: "reported".into(), at_ms: 1000 };
+        let timeline_triaged = TimelineEntry { stage: "triaged".into(), at_ms: 1600 };
+        let ops = vec![
+            FactoryWalOp::TicketOpen(ticket.clone()),
+            FactoryWalOp::IncidentOpen { incident: incident.clone() },
+            FactoryWalOp::IncidentEvidenceAdd {
+                incident_id: "inc-1".into(),
+                evidence: ev2.clone(),
+            },
+            FactoryWalOp::IncidentReportRecord { report: report.clone() },
+            FactoryWalOp::IncidentRecoveryRecord {
+                incident_id: "inc-1".into(),
+                attempt: 1,
+                succeeded: false,
+            },
+            FactoryWalOp::IncidentFixRegister { fix: fix.clone() },
+            FactoryWalOp::IncidentFixReview {
+                fix_id: "fix-1".into(),
+                reviewer: "user".into(),
+                accepted: true,
+                at_ms: 500,
+            },
+            FactoryWalOp::IncidentKnowledgePublish { entry: entry.clone() },
+            FactoryWalOp::IncidentTimelineRecord {
+                incident_id: "inc-1".into(),
+                entry: timeline_reported.clone(),
+            },
+            FactoryWalOp::IncidentTimelineRecord {
+                incident_id: "inc-1".into(),
+                entry: timeline_triaged.clone(),
+            },
+        ];
+        for op in &ops {
+            let json = serde_json::to_string(op).unwrap();
+            let back: FactoryWalOp = serde_json::from_str(&json).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{op:?}"), "incident WAL 记录往返必须稳定");
+        }
+
+        let mut snap = FactoryStateSnapshot::default();
+        for (idx, op) in ops.iter().enumerate() {
+            snap.apply(op).unwrap_or_else(|e| panic!("op {idx} 应可应用: {e}"));
+        }
+        assert_eq!(snap.incidents.incidents["inc-1"].evidence.len(), 2);
+        assert!(snap.incidents.reports.contains_key("rep-1"));
+        assert_eq!(snap.incidents.incidents["inc-1"].recovery_attempts, 1);
+        assert!(!snap.incidents.incidents["inc-1"].recovery_succeeded);
+        assert!(snap.incidents.fixes["fix-1"].reviewed);
+        assert!(snap.incidents.fixes["fix-1"].review_accepted);
+        assert_eq!(snap.incidents.fixes["fix-1"].reviewed_by, "user");
+        assert_eq!(snap.incidents.knowledge["kn-1"], entry);
+        assert_eq!(snap.incidents.incidents["inc-1"].timeline.len(), 2);
+
+        // 幂等重放：open / 同内容 evidence / report / 同 attempt recovery / fix / 同结果 review / knowledge / 末项 timeline
+        let before = snap.clone();
+        for idx in [1usize, 2, 3, 4, 5, 6, 7, 9] {
+            snap.apply(&ops[idx])
+                .unwrap_or_else(|e| panic!("幂等重放 op {idx} 应可应用: {e}"));
+        }
+        assert_eq!(snap, before, "幂等 op 重放不得改变状态");
+
+        // 非法迁移：recovery 乱序拒绝
+        let err = snap
+            .apply(&FactoryWalOp::IncidentRecoveryRecord {
+                incident_id: "inc-1".into(),
+                attempt: 3,
+                succeeded: false,
+            })
+            .unwrap_err();
+        assert!(err.contains("recovery-attempt"), "{err}");
+        // 自审拒绝（review 非受审者）与未知 fix
+        let err = snap
+            .apply(&FactoryWalOp::IncidentFixReview {
+                fix_id: "fix-1".into(),
+                reviewer: "dev".into(),
+                accepted: true,
+                at_ms: 600,
+            })
+            .unwrap_err();
+        assert!(err.contains("separation"), "{err}");
+        let err = snap
+            .apply(&FactoryWalOp::IncidentFixReview {
+                fix_id: "fix-missing".into(),
+                reviewer: "user".into(),
+                accepted: true,
+                at_ms: 600,
+            })
+            .unwrap_err();
+        assert!(err.contains("fix"), "{err}");
+        // 未复核修复版本入知识库拒绝
+        snap.apply(&FactoryWalOp::IncidentFixRegister {
+            fix: FixRecord {
+                fix_id: "fix-2".into(),
+                incident_id: "inc-1".into(),
+                version_label: "v2.0.2".into(),
+                artifact_digest: "sha256:fix2".into(),
+                submitted_by: "dev".into(),
+                reviewed: false,
+                reviewed_by: String::new(),
+                review_accepted: false,
+                reviewed_at_ms: 0,
+            },
+        })
+        .unwrap();
+        let err = snap
+            .apply(&FactoryWalOp::IncidentKnowledgePublish {
+                entry: KnowledgeEntry {
+                    entry_id: "kn-2".into(),
+                    incident_id: "inc-1".into(),
+                    fix_id: "fix-2".into(),
+                    title: "t".into(),
+                    handling_steps: vec!["s".into()],
+                    published_by: "dev".into(),
+                    at_ms: 1900,
+                },
+            })
+            .unwrap_err();
+        assert!(err.contains("user-review"), "{err}");
+
+        // 旧快照（无 incidents 字段）兼容
+        let mut value = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        assert!(value.get("incidents").is_some(), "快照必须序列化 incidents");
+        value.as_object_mut().unwrap().remove("incidents");
+        let old: FactoryStateSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(old.incidents, crate::incident::IncidentStore::default());
+        let old_dir =
+            std::env::temp_dir().join(format!("rongos-fwal-incident-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&old_dir);
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_snap_path = old_dir.join("factory.state.json");
+        let mut old_value = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        old_value.as_object_mut().unwrap().remove("incidents");
+        std::fs::write(&old_snap_path, serde_json::to_string(&old_value).unwrap()).unwrap();
+        let loaded = FactoryWal::new(old_snap_path, 100)
+            .load()
+            .expect("旧快照无 incidents 字段必须可加载");
+        assert!(loaded.incidents.incidents.is_empty());
+        assert!(loaded.incidents.reports.is_empty());
+        assert!(loaded.incidents.fixes.is_empty());
+        assert!(loaded.incidents.knowledge.is_empty());
+        let _ = std::fs::remove_dir_all(&old_dir);
     }
 }

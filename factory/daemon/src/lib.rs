@@ -154,6 +154,10 @@ use factory_core::release::{
     AUDIT_LABEL_RELEASE_COVERAGE, AUDIT_LABEL_RELEASE_GATE, AUDIT_LABEL_RELEASE_PROMOTION,
     AUDIT_LABEL_RELEASE_RECORD, AUDIT_LABEL_RELEASE_TRACE,
 };
+use factory_core::incident::{
+    must_escalate_to_dev, release_durations, DurationSegment, FixRecord, IncidentEvent,
+    IncidentEvidence, IncidentReport, IncidentStore, KnowledgeEntry, TimelineEntry,
+};
 use factory_core::rollout::{
     batch_verdict, drift_check, may_execute, plan_digest_of, BatchRecord, BatchState, BatchVerdict,
     DriftItem, EnvState, EnvironmentRecord, PlanRecord, PlanState, RollbackPoint, RolloutReceipt,
@@ -1984,6 +1988,25 @@ pub enum FactoryRequest {
     RolloutRollback { plan_id: String, batch_id: String },
     /// 发布批次清单（按计划 ID，batch_id 字典序；可见域按成员关系过滤）
     RolloutBatchList { plan_id: String },
+    // —— 13.3 事件聚合 / AI 诊断报告 / 恢复失败转研发 / 修复版本用户复核入知识库 / 发布耗时 ——
+    /// 事件聚合开启（关联工单须已存在且同空间；创建时刻/恢复初态/时间线归一化）
+    IncidentOpen { incident: IncidentEvent },
+    /// 追加告警/日志/调用链/版本差异/手册引用证据
+    IncidentEvidenceAdd { incident_id: String, evidence: IncidentEvidence },
+    /// AI 诊断报告（证据/候选原因与置信度/复盘分列；提交人=调用方、时间=daemon now_ms）
+    IncidentReportRecord { report: IncidentReport },
+    /// 恢复尝试记录（失败时响应 escalate_to_dev 交调用方走工单转研发）
+    IncidentRecoveryRecord { incident_id: String, attempt: u32, succeeded: bool },
+    /// 研发登记修复版本（提交人=调用方；初始未复核）
+    IncidentFixRegister { fix: FixRecord },
+    /// 用户复核修复版本（复核人=调用方、时间=daemon now_ms；提交者不可自审）
+    IncidentFixReview { fix_id: String, accepted: bool },
+    /// 修复版本经用户复核后入知识库
+    IncidentKnowledgePublish { entry: KnowledgeEntry },
+    /// 事件时间线打点（阶段与毫秒时间戳）
+    IncidentTimelineRecord { incident_id: String, stage: String, at_ms: u64 },
+    /// 事件视图（事件/报告/修复/知识条目/发布耗时）
+    IncidentView { incident_id: String },
 }
 
 fn default_true() -> bool {
@@ -2853,6 +2876,46 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::MetricsRead,
             format!("rollout-batches:{plan_id}"),
         )),
+        // —— 13.3 事件聚合 / AI 诊断报告 / 修复版本与知识回流（穷举，无兜底臂） ——
+        FactoryRequest::IncidentOpen { incident } => Some((
+            Action::TicketOpen,
+            format!(
+                "incident:{}:{}:{}",
+                incident.organization, incident.space_id, incident.incident_id
+            ),
+        )),
+        FactoryRequest::IncidentEvidenceAdd { incident_id, .. } => Some((
+            Action::TicketTriage,
+            format!("incident-evidence:{incident_id}"),
+        )),
+        FactoryRequest::IncidentReportRecord { report } => Some((
+            Action::TicketTriage,
+            format!("incident-report:{}", report.incident_id),
+        )),
+        FactoryRequest::IncidentRecoveryRecord { incident_id, .. } => Some((
+            Action::ApproveOpsGate,
+            format!("incident-recovery:{incident_id}"),
+        )),
+        FactoryRequest::IncidentFixRegister { fix } => Some((
+            Action::WorkflowCreate,
+            format!("incident-fix:{}", fix.fix_id),
+        )),
+        FactoryRequest::IncidentFixReview { fix_id, .. } => Some((
+            Action::IncidentReview,
+            format!("incident-review:{fix_id}"),
+        )),
+        FactoryRequest::IncidentKnowledgePublish { entry } => Some((
+            Action::WorkflowCreate,
+            format!("incident-knowledge:{}", entry.fix_id),
+        )),
+        FactoryRequest::IncidentTimelineRecord { incident_id, .. } => Some((
+            Action::TicketTriage,
+            format!("incident-timeline:{incident_id}"),
+        )),
+        FactoryRequest::IncidentView { incident_id } => Some((
+            Action::MetricsRead,
+            format!("incident-view:{incident_id}"),
+        )),
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -3200,6 +3263,14 @@ pub enum FactoryResponse {
     },
     RolloutRollback(RolloutRollbackOutcome),
     RolloutBatches(Vec<BatchRecord>),
+    // —— 13.3 事件聚合 / AI 诊断报告 / 修复版本与知识回流 ——
+    Incident(IncidentEvent),
+    IncidentReport(IncidentReport),
+    IncidentRecovery(IncidentRecoveryOutcome),
+    IncidentFix(FixRecord),
+    IncidentFixReview(FixRecord),
+    IncidentKnowledge(KnowledgeEntry),
+    IncidentView(IncidentView),
 }
 
 /// 13.1 发布计划视图：计划本身 + 目标环境与回退点（查表，缺失时 None）
@@ -3215,6 +3286,23 @@ pub struct RolloutPlanView {
 pub struct RolloutRollbackOutcome {
     pub plan: PlanRecord,
     pub batch: BatchRecord,
+}
+
+/// 13.3 恢复尝试结果：更新后的事件 + 是否应转研发（恢复尝试失败）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IncidentRecoveryOutcome {
+    pub incident: IncidentEvent,
+    pub escalate_to_dev: bool,
+}
+
+/// 13.3 事件视图：事件本身 + 报告/修复/知识条目（按各自 ID 字典序）+ 时间线相邻阶段耗时
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IncidentView {
+    pub incident: IncidentEvent,
+    pub reports: Vec<IncidentReport>,
+    pub fixes: Vec<FixRecord>,
+    pub knowledge: Vec<KnowledgeEntry>,
+    pub durations: Vec<DurationSegment>,
 }
 
 /// 14.2 调度域：节点注册回执（一次性明文 token 仅此处可见）。
@@ -3298,6 +3386,15 @@ const AUDIT_LABEL_ROLLOUT_BATCH: &str = "rollout-batch";
 const AUDIT_LABEL_ROLLOUT_RECEIPT: &str = "rollout-receipt";
 const AUDIT_LABEL_ROLLOUT_DRIFT: &str = "rollout-drift";
 const AUDIT_LABEL_ROLLOUT_ROLLBACK: &str = "rollout-rollback";
+const AUDIT_LABEL_INCIDENT_OPEN: &str = "incident-open";
+const AUDIT_LABEL_INCIDENT_EVIDENCE: &str = "incident-evidence";
+const AUDIT_LABEL_INCIDENT_REPORT: &str = "incident-report";
+const AUDIT_LABEL_INCIDENT_RECOVERY: &str = "incident-recovery";
+const AUDIT_LABEL_INCIDENT_FIX: &str = "incident-fix";
+const AUDIT_LABEL_INCIDENT_REVIEW: &str = "incident-review";
+const AUDIT_LABEL_INCIDENT_KNOWLEDGE: &str = "incident-knowledge";
+const AUDIT_LABEL_INCIDENT_TIMELINE: &str = "incident-timeline";
+const AUDIT_LABEL_INCIDENT_VIEW: &str = "incident-view";
 
 pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor> {
     pub spaces: SpaceStore,
@@ -3350,6 +3447,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub releases: ReleaseStore,
     /// 13.1 交付与运维中心：环境 / 回退点 / 发布计划 / 批次 / 实际回执（WAL/快照侧）
     pub rollouts: RolloutStore,
+    /// 13.3 交付与运维中心：事件聚合 / AI 诊断报告 / 修复版本与知识回流（WAL/快照侧）
+    pub incidents: IncidentStore,
     /// 10.1 构件市场：版本 / 授权 / 使用 / 验收 / 旧资产补录 / 封装记录（WAL/快照侧）
     pub market: MarketStore,
     /// 10.2 蓝图：草稿 / 撤销栈 / 修订 / 验证戳 / 物化记录与候选推荐提案（WAL/快照侧）
@@ -3688,6 +3787,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             builds: recovered.builds,
             releases: recovered.releases,
             rollouts: recovered.rollouts,
+            incidents: recovered.incidents,
             market: recovered.market,
             blueprints: recovered.blueprints,
             previews: recovered.previews,
@@ -4153,6 +4253,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             leases: self.leases.clone(),
             task_results: self.task_results.clone(),
             rollouts: self.rollouts.clone(),
+            incidents: self.incidents.clone(),
         }
     }
 
@@ -5545,6 +5646,76 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::RolloutPlanView { .. }
             | FactoryRequest::RolloutPlans { .. }
             | FactoryRequest::RolloutBatchList { .. } => None,
+            // —— 13.3 事件聚合 / AI 诊断报告 / 修复版本与知识回流：写请求按事件所属空间
+            // 校验成员可见性；未知对象显式 ESRCH；视图可见性由处理器按 `list_scope` 过滤 ——
+            FactoryRequest::IncidentOpen { incident } => self
+                .scope_check_space(actor, &incident.space_id, now)
+                .err()
+                .map(|(code, message)| {
+                    (
+                        code,
+                        message,
+                        format!(
+                            "incident:{}:{}:{}",
+                            incident.organization, incident.space_id, incident.incident_id
+                        ),
+                    )
+                }),
+            FactoryRequest::IncidentEvidenceAdd { incident_id, .. } => self.incident_scope_denial(
+                actor,
+                incident_id,
+                format!("incident-evidence:{incident_id}"),
+                now,
+            ),
+            FactoryRequest::IncidentReportRecord { report } => self.incident_scope_denial(
+                actor,
+                &report.incident_id,
+                format!("incident-report:{}", report.incident_id),
+                now,
+            ),
+            FactoryRequest::IncidentRecoveryRecord { incident_id, .. } => self
+                .incident_scope_denial(
+                    actor,
+                    incident_id,
+                    format!("incident-recovery:{incident_id}"),
+                    now,
+                ),
+            FactoryRequest::IncidentFixRegister { fix } => self.incident_scope_denial(
+                actor,
+                &fix.incident_id,
+                format!("incident-fix:{}", fix.fix_id),
+                now,
+            ),
+            FactoryRequest::IncidentFixReview { fix_id, .. } => {
+                let target = format!("incident-review:{fix_id}");
+                match self.incidents.fixes.get(fix_id) {
+                    Some(fix) => {
+                        self.incident_scope_denial(actor, &fix.incident_id, target, now)
+                    }
+                    None => Some((abi::ESRCH, format!("修复记录不存在: {fix_id}"), target)),
+                }
+            }
+            FactoryRequest::IncidentKnowledgePublish { entry } => {
+                let target = format!("incident-knowledge:{}", entry.fix_id);
+                match self.incidents.fixes.get(&entry.fix_id) {
+                    Some(fix) => {
+                        self.incident_scope_denial(actor, &fix.incident_id, target, now)
+                    }
+                    None => Some((
+                        abi::ESRCH,
+                        format!("修复记录不存在: {}", entry.fix_id),
+                        target,
+                    )),
+                }
+            }
+            FactoryRequest::IncidentTimelineRecord { incident_id, .. } => self
+                .incident_scope_denial(
+                    actor,
+                    incident_id,
+                    format!("incident-timeline:{incident_id}"),
+                    now,
+                ),
+            FactoryRequest::IncidentView { .. } => None,
             _ => None,
         }
     }
@@ -5578,6 +5749,23 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return Some((abi::ESRCH, format!("发布批次不存在: {batch_id}"), target));
         };
         self.rollout_plan_scope_denial(actor, &batch.plan_id, target, now)
+    }
+
+    /// 13.3 事件→空间校验（非 Admin 成员可见性）：未知事件显式 ESRCH
+    fn incident_scope_denial(
+        &self,
+        actor: &str,
+        incident_id: &str,
+        target: String,
+        now: u64,
+    ) -> Option<(u16, String, String)> {
+        match self.incidents.incidents.get(incident_id) {
+            Some(incident) => self
+                .scope_check_space(actor, &incident.space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, target)),
+            None => Some((abi::ESRCH, format!("事件不存在: {incident_id}"), target)),
+        }
     }
 
     /// 成员与对象两层校验。对象所属空间必须存在，且（挂组织时）在调用方
@@ -8697,6 +8885,32 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             FactoryRequest::RolloutBatchList { plan_id } => {
                 self.rollout_batch_list(&plan_id, actor, role)
+            }
+            // —— 13.3 事件聚合 / AI 诊断报告 / 修复版本与知识回流 ——
+            FactoryRequest::IncidentOpen { incident } => self.incident_open(incident, actor, role),
+            FactoryRequest::IncidentEvidenceAdd { incident_id, evidence } => {
+                self.incident_evidence_add(&incident_id, evidence, actor, role)
+            }
+            FactoryRequest::IncidentReportRecord { report } => {
+                self.incident_report_record(report, actor, role)
+            }
+            FactoryRequest::IncidentRecoveryRecord { incident_id, attempt, succeeded } => {
+                self.incident_recovery_record(&incident_id, attempt, succeeded, actor, role)
+            }
+            FactoryRequest::IncidentFixRegister { fix } => {
+                self.incident_fix_register(fix, actor, role)
+            }
+            FactoryRequest::IncidentFixReview { fix_id, accepted } => {
+                self.incident_fix_review(&fix_id, accepted, actor, role)
+            }
+            FactoryRequest::IncidentKnowledgePublish { entry } => {
+                self.incident_knowledge_publish(entry, actor, role)
+            }
+            FactoryRequest::IncidentTimelineRecord { incident_id, stage, at_ms } => {
+                self.incident_timeline_record(&incident_id, &stage, at_ms, actor, role)
+            }
+            FactoryRequest::IncidentView { incident_id } => {
+                self.incident_view(&incident_id, actor, role)
             }
             // —— 10.1 构件市场 ——
             FactoryRequest::MarketVersionRegister {
@@ -22958,6 +23172,840 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return resp;
         }
         FactoryResponse::RolloutBatches(batches)
+    }
+
+    /// 13.3 开启事件：关联工单须存在且同空间；归一化创建时刻/恢复初始态/空时间线；
+    /// 重复 id 幂等返回已存记录（归属组织/空间不一致显式拒绝）。
+    fn incident_open(
+        &mut self,
+        incident: IncidentEvent,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::TicketOpen;
+        let target = format!(
+            "incident:{}:{}:{}",
+            incident.organization, incident.space_id, incident.incident_id
+        );
+        let ticket = match self.tickets.get(&incident.ticket_id).cloned() {
+            Some(ticket) => ticket,
+            None => {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_INCIDENT_OPEN}: 事件关联工单不存在（incident-ticket）: {}",
+                        incident.ticket_id
+                    ),
+                );
+            }
+        };
+        if ticket.space_id != incident.space_id {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target,
+                format!(
+                    "{AUDIT_LABEL_INCIDENT_OPEN}: 工单 {} 所属空间 {} 与事件空间 {} 不一致（incident-ticket-space），未落盘",
+                    ticket.id, ticket.space_id, incident.space_id
+                ),
+            );
+        }
+        if let Some(denied) = self.provenance_scope_denial(
+            &incident.organization,
+            &incident.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        if let Some(existing) = self.incidents.incidents.get(&incident.incident_id) {
+            if existing.organization != incident.organization
+                || existing.space_id != incident.space_id
+            {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_INCIDENT_OPEN}: 事件 {} 已存在且归属组织 {} 空间 {}，未落盘",
+                        incident.incident_id, existing.organization, existing.space_id
+                    ),
+                );
+            }
+        }
+        let mut normalized = incident;
+        normalized.created_at_ms = now_ms();
+        normalized.recovery_attempts = 0;
+        normalized.recovery_succeeded = false;
+        normalized.timeline = Vec::new();
+        let incident_id = normalized.incident_id.clone();
+        let op = FactoryWalOp::IncidentOpen { incident: normalized.clone() };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_INCIDENT_OPEN,
+            "事件开启",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.incidents.open_incident(normalized, true) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("事件落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let stored = match self.incidents.incidents.get(&incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("事件落盘后读取失败（内部不一致）: {incident_id}"),
+                };
+            }
+        };
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_INCIDENT_OPEN}: 开启事件（13.3）：{actor} 登记事件 {}（组织 {} 空间 {}，关联工单 {}，发布 {}，版本差异 {}，受影响服务 {:?}，证据 {} 条）",
+                stored.incident_id,
+                stored.organization,
+                stored.space_id,
+                stored.ticket_id,
+                stored.release_id,
+                stored.version_diff,
+                stored.affected_services,
+                stored.evidence.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::Incident(stored)
+    }
+
+    /// 13.3 追加事件证据（告警/日志/调用链/版本差异/手册引用）：同 id 同内容幂等，冲突拒绝。
+    fn incident_evidence_add(
+        &mut self,
+        incident_id: &str,
+        evidence: IncidentEvidence,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::TicketTriage;
+        let target = format!("incident-evidence:{incident_id}");
+        let incident = match self.incidents.incidents.get(incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_EVIDENCE}: 事件不存在: {incident_id}"),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &incident.organization,
+            &incident.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let evidence_id = evidence.evidence_id.clone();
+        let evidence_kind = evidence.kind;
+        let op = FactoryWalOp::IncidentEvidenceAdd {
+            incident_id: incident_id.to_string(),
+            evidence: evidence.clone(),
+        };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_INCIDENT_EVIDENCE,
+            "证据追加",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.incidents.add_evidence(incident_id, evidence) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("事件证据落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let stored = match self.incidents.incidents.get(incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("事件落盘后读取失败（内部不一致）: {incident_id}"),
+                };
+            }
+        };
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_INCIDENT_EVIDENCE}: 追加事件证据（13.3）：{actor} 为事件 {incident_id} 追加证据 {evidence_id}（类型 {evidence_kind:?}，现有证据 {} 条）",
+                stored.evidence.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::Incident(stored)
+    }
+
+    /// 13.3 AI 诊断报告入库：提交人与时间归一化为认证调用方与 now_ms；
+    /// 证据引用、候选原因置信度与复盘由 core 校验。
+    fn incident_report_record(
+        &mut self,
+        report: IncidentReport,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::TicketTriage;
+        let target = format!("incident-report:{}", report.incident_id);
+        let incident = match self.incidents.incidents.get(&report.incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_REPORT}: 事件不存在: {}", report.incident_id),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &incident.organization,
+            &incident.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        if let Some(existing) = self.incidents.reports.get(&report.report_id) {
+            if existing.incident_id != report.incident_id {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_INCIDENT_REPORT}: 报告 {} 已存在且归属事件 {}，未落盘",
+                        report.report_id, existing.incident_id
+                    ),
+                );
+            }
+        }
+        let mut normalized = report;
+        normalized.reported_by = actor.to_string();
+        normalized.at_ms = now_ms();
+        let report_id = normalized.report_id.clone();
+        let op = FactoryWalOp::IncidentReportRecord { report: normalized.clone() };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_INCIDENT_REPORT,
+            "AI 诊断报告",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.incidents.record_report(normalized.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("报告落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_INCIDENT_REPORT}: 记录 AI 诊断报告（13.3）：{actor} 为事件 {} 记录报告 {report_id}（证据引用 {} 条、候选原因 {} 条、复盘已填）",
+                normalized.incident_id,
+                normalized.evidence_refs.len(),
+                normalized.candidate_causes.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::IncidentReport(normalized)
+    }
+
+    /// 13.3 记录恢复尝试：恢复尝试失败由 `must_escalate_to_dev` 标出转研发信号
+    /// （不自动建工单/工作流，调用方据信号走既有工单转研发）。
+    fn incident_recovery_record(
+        &mut self,
+        incident_id: &str,
+        attempt: u32,
+        succeeded: bool,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::ApproveOpsGate;
+        let target = format!("incident-recovery:{incident_id}");
+        let incident = match self.incidents.incidents.get(incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_RECOVERY}: 事件不存在: {incident_id}"),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &incident.organization,
+            &incident.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let op = FactoryWalOp::IncidentRecoveryRecord {
+            incident_id: incident_id.to_string(),
+            attempt,
+            succeeded,
+        };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_INCIDENT_RECOVERY,
+            "恢复记录",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.incidents.record_recovery(incident_id, attempt, succeeded) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("恢复记录落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let stored = match self.incidents.incidents.get(incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("事件落盘后读取失败（内部不一致）: {incident_id}"),
+                };
+            }
+        };
+        let escalate_to_dev =
+            must_escalate_to_dev(stored.recovery_attempts, stored.recovery_succeeded);
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_INCIDENT_RECOVERY}: 记录恢复尝试（13.3）：{actor} 为事件 {incident_id} 记录恢复尝试 {attempt}（结果 {succeeded}，当前尝试号 {}，当前结果 {}，转研发信号 {escalate_to_dev}）",
+                stored.recovery_attempts, stored.recovery_succeeded
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::IncidentRecovery(IncidentRecoveryOutcome {
+            incident: stored,
+            escalate_to_dev,
+        })
+    }
+
+    /// 13.3 登记修复版本：提交人绑定调用方、复核态归一化为未复核；
+    /// 用户复核通过后方可发布知识条目。
+    fn incident_fix_register(
+        &mut self,
+        fix: FixRecord,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("incident-fix:{}", fix.fix_id);
+        let incident = match self.incidents.incidents.get(&fix.incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_FIX}: 事件不存在: {}", fix.incident_id),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &incident.organization,
+            &incident.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        if let Some(existing) = self.incidents.fixes.get(&fix.fix_id) {
+            if existing.incident_id != fix.incident_id {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_INCIDENT_FIX}: 修复记录 {} 已存在且归属事件 {}，未落盘",
+                        fix.fix_id, existing.incident_id
+                    ),
+                );
+            }
+        }
+        let mut normalized = fix;
+        normalized.submitted_by = actor.to_string();
+        normalized.reviewed = false;
+        normalized.reviewed_by = String::new();
+        normalized.review_accepted = false;
+        normalized.reviewed_at_ms = 0;
+        let op = FactoryWalOp::IncidentFixRegister { fix: normalized.clone() };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_INCIDENT_FIX,
+            "修复登记",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.incidents.register_fix(normalized.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("修复记录落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_INCIDENT_FIX}: 登记修复版本（13.3）：{actor} 为事件 {} 登记修复 {}（版本 {}，制品 {}，待用户复核）",
+                normalized.incident_id,
+                normalized.fix_id,
+                normalized.version_label,
+                normalized.artifact_digest
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::IncidentFix(normalized)
+    }
+
+    /// 13.3 用户复核修复版本：复核人与时间绑定调用方/now_ms；core 拒绝自审与
+    /// 已复核不同结论（同复核幂等）。
+    fn incident_fix_review(
+        &mut self,
+        fix_id: &str,
+        accepted: bool,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::IncidentReview;
+        let target = format!("incident-review:{fix_id}");
+        let fix = match self.incidents.fixes.get(fix_id).cloned() {
+            Some(fix) => fix,
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_REVIEW}: 修复记录不存在: {fix_id}"),
+                );
+            }
+        };
+        let incident = match self.incidents.incidents.get(&fix.incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_REVIEW}: 事件不存在: {}", fix.incident_id),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &incident.organization,
+            &incident.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let at_ms = now_ms();
+        let op = FactoryWalOp::IncidentFixReview {
+            fix_id: fix_id.to_string(),
+            reviewer: actor.to_string(),
+            accepted,
+            at_ms,
+        };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_INCIDENT_REVIEW,
+            "修复复核",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.incidents.review_fix(fix_id, actor, accepted, at_ms) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("修复复核落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let stored = match self.incidents.fixes.get(fix_id).cloned() {
+            Some(fix) => fix,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("修复记录落盘后读取失败（内部不一致）: {fix_id}"),
+                };
+            }
+        };
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_INCIDENT_REVIEW}: 用户复核修复版本（13.3）：{actor} 复核修复 {fix_id}（版本 {}，结论 accepted={}，复核时间 {}）",
+                stored.version_label, stored.review_accepted, stored.reviewed_at_ms
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::IncidentFixReview(stored)
+    }
+
+    /// 13.3 发布知识条目：修复版本须经用户复核通过；同修复版本仅一条知识条目；
+    /// 发布人与时间绑定调用方/now_ms。
+    fn incident_knowledge_publish(
+        &mut self,
+        entry: KnowledgeEntry,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::WorkflowCreate;
+        let target = format!("incident-knowledge:{}", entry.fix_id);
+        let fix = match self.incidents.fixes.get(&entry.fix_id).cloned() {
+            Some(fix) => fix,
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_KNOWLEDGE}: 修复记录不存在: {}", entry.fix_id),
+                );
+            }
+        };
+        let incident = match self.incidents.incidents.get(&fix.incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_KNOWLEDGE}: 事件不存在: {}", fix.incident_id),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &incident.organization,
+            &incident.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        if let Some(existing) = self.incidents.knowledge.get(&entry.entry_id) {
+            if existing.fix_id != entry.fix_id || existing.incident_id != entry.incident_id {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_INCIDENT_KNOWLEDGE}: 知识条目 {} 已存在且归属事件 {} 修复 {}，未落盘",
+                        entry.entry_id, existing.incident_id, existing.fix_id
+                    ),
+                );
+            }
+        }
+        let mut normalized = entry;
+        normalized.published_by = actor.to_string();
+        normalized.at_ms = now_ms();
+        let op = FactoryWalOp::IncidentKnowledgePublish { entry: normalized.clone() };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_INCIDENT_KNOWLEDGE,
+            "知识发布",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.incidents.publish_knowledge(normalized.clone()) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("知识条目落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_INCIDENT_KNOWLEDGE}: 发布知识条目（13.3）：{actor} 为事件 {} 修复 {} 发布知识 {}（标题 {}，处置步骤 {} 步）",
+                normalized.incident_id,
+                normalized.fix_id,
+                normalized.entry_id,
+                normalized.title,
+                normalized.handling_steps.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::IncidentKnowledge(normalized)
+    }
+
+    /// 13.3 记录事件时间线打点：阶段非空、时间戳非 0 且单调不减；重复末项同值幂等。
+    fn incident_timeline_record(
+        &mut self,
+        incident_id: &str,
+        stage: &str,
+        at_ms: u64,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::TicketTriage;
+        let target = format!("incident-timeline:{incident_id}");
+        let incident = match self.incidents.incidents.get(incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_TIMELINE}: 事件不存在: {incident_id}"),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &incident.organization,
+            &incident.space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let entry = TimelineEntry { stage: stage.to_string(), at_ms };
+        let op = FactoryWalOp::IncidentTimelineRecord {
+            incident_id: incident_id.to_string(),
+            entry: entry.clone(),
+        };
+        if let Err(resp) = self.rollout_commit(
+            &op,
+            ACTION,
+            target.clone(),
+            AUDIT_LABEL_INCIDENT_TIMELINE,
+            "时间线打点",
+            actor,
+            role,
+        ) {
+            return resp;
+        }
+        if let Err(msg) = self.incidents.record_timeline(incident_id, entry) {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("时间线落盘后内存写入失败（内部不一致）: {msg}"),
+            };
+        }
+        let stored = match self.incidents.incidents.get(incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("事件落盘后读取失败（内部不一致）: {incident_id}"),
+                };
+            }
+        };
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            ACTION,
+            target,
+            format!(
+                "{AUDIT_LABEL_INCIDENT_TIMELINE}: 记录事件时间线（13.3）：{actor} 为事件 {incident_id} 记录阶段 {stage} @ {at_ms}ms（时间线 {} 项）",
+                stored.timeline.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::Incident(stored)
+    }
+
+    /// 13.3 事件视图：事件 + 报告/修复/知识条目（按各自 ID 字典序）+ 发布耗时分段；
+    /// 组织↔空间一致性与成员可见域同 rollout 计划视图。
+    fn incident_view(
+        &mut self,
+        incident_id: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        let action = Action::MetricsRead;
+        let target = format!("incident-view:{incident_id}");
+        let incident = match self.incidents.incidents.get(incident_id).cloned() {
+            Some(incident) => incident,
+            None => {
+                return self.reject_not_found_with_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_VIEW}: 事件不存在: {incident_id}"),
+                );
+            }
+        };
+        if let Some(denied) = self.provenance_scope_denial(
+            &incident.organization,
+            &incident.space_id,
+            action,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Some(visible) = &visible {
+            if incident.space_id.is_empty() || !visible.contains(&incident.space_id) {
+                return self.deny_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!(
+                        "成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 主体 {actor} 的可见空间不含事件 {incident_id} 的所属空间 {}（事件视图不在可见域内）",
+                        incident.space_id
+                    ),
+                );
+            }
+        }
+        let durations = match release_durations(&incident.timeline) {
+            Ok(durations) => durations,
+            Err(msg) => {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    action,
+                    target,
+                    format!("{AUDIT_LABEL_INCIDENT_VIEW}: 发布耗时计算失败，未输出视图: {msg}"),
+                );
+            }
+        };
+        let mut reports: Vec<IncidentReport> = self
+            .incidents
+            .reports
+            .values()
+            .filter(|report| report.incident_id == incident.incident_id)
+            .cloned()
+            .collect();
+        reports.sort_by(|left, right| left.report_id.cmp(&right.report_id));
+        let mut fixes: Vec<FixRecord> = self
+            .incidents
+            .fixes
+            .values()
+            .filter(|fix| fix.incident_id == incident.incident_id)
+            .cloned()
+            .collect();
+        fixes.sort_by(|left, right| left.fix_id.cmp(&right.fix_id));
+        let mut knowledge: Vec<KnowledgeEntry> = self
+            .incidents
+            .knowledge
+            .values()
+            .filter(|entry| entry.incident_id == incident.incident_id)
+            .cloned()
+            .collect();
+        knowledge.sort_by(|left, right| left.entry_id.cmp(&right.entry_id));
+        if let Err(resp) = self.rollout_ok_audit(
+            actor,
+            role,
+            action,
+            target,
+            format!(
+                "{AUDIT_LABEL_INCIDENT_VIEW}: 事件视图（13.3）：{actor} 查看事件 {incident_id}（证据 {} 条、恢复尝试 {} 次、报告 {} 份、修复 {} 个、知识 {} 条、耗时分段 {} 段）",
+                incident.evidence.len(),
+                incident.recovery_attempts,
+                reports.len(),
+                fixes.len(),
+                knowledge.len(),
+                durations.len()
+            ),
+        ) {
+            return resp;
+        }
+        FactoryResponse::IncidentView(IncidentView { incident, reports, fixes, knowledge, durations })
     }
 
     /// 08.3 流水线故障登记：构建/运行须存在且归属一致；登记人 = 认证调用方。WAL-first。
