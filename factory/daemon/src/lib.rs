@@ -3159,6 +3159,25 @@ fn managed_kb() -> bool {
     std::env::var_os("RONGOS_MANAGED_KB").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
+/// OpenAPI 契约基线路径：与 AppRegistry 同目录。
+fn openapi_baseline_path(app_registry_path: &Path) -> PathBuf {
+    app_registry_path
+        .parent()
+        .map(|parent| parent.join(factory_toolbus::baseline::OPENAPI_BASELINE_FILE))
+        .unwrap_or_else(|| PathBuf::from(factory_toolbus::baseline::OPENAPI_BASELINE_FILE))
+}
+
+/// 合并新基线时保留已禁用 App 的旧条目（slot 不在新注册表中的原样保留）。
+fn merge_baseline_with_disabled(
+    mut updated: factory_toolbus::baseline::OpenApiBaseline,
+    seeds: factory_toolbus::baseline::OpenApiBaseline,
+) -> factory_toolbus::baseline::OpenApiBaseline {
+    for (slot, entry) in seeds.contracts {
+        updated.contracts.entry(slot).or_insert(entry);
+    }
+    updated
+}
+
 /// `grant_tools` 的两类失败：校验不过（本次请求不合法，未落盘、不停机）与落盘失败（服务已停机）。
 enum GrantFailure {
     Invalid(String),
@@ -3238,8 +3257,42 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_PROC_DIR));
-        let tools = ToolRegistry::load_sources(&tools_dir, managed_kb())
+        let app_registry_path = std::env::var("RONGOS_APP_REGISTRY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_APP_REGISTRY_PATH));
+        let baseline_path = openapi_baseline_path(&app_registry_path);
+        // 注册表缺失等价空集合（AppRegistry::load 的缺文件语义），也避免对不存在的路径做目录校验。
+        let apps = match std::fs::symlink_metadata(&app_registry_path) {
+            Ok(_) => AppDiscovery::load_registry(&app_registry_path)
+                .map_err(|e| format!("加载 App 注册表 {} 失败: {e}", app_registry_path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                return Err(format!(
+                    "检查 App 注册表 {} 失败: {error}",
+                    app_registry_path.display()
+                ))
+            }
+        };
+        let seeds = factory_toolbus::baseline::load_baseline(&baseline_path)
+            .map_err(|e| format!("加载 OpenAPI 契约基线 {} 失败: {e}", baseline_path.display()))?;
+        let managed = managed_kb();
+        let mut tools = ToolRegistry::load_sources(&tools_dir, managed)
             .map_err(|e| format!("加载工具目录 {} 失败: {e}", tools_dir.display()))?;
+        tools
+            .load_checked_apps_with_prior(&apps, managed, &seeds.contracts)
+            .map_err(|e| format!("加载 App 工具契约失败: {e}"))?;
+        let merged = merge_baseline_with_disabled(
+            factory_toolbus::baseline::baseline_from_registry(&tools),
+            seeds,
+        );
+        if !merged.contracts.is_empty() || baseline_path.exists() {
+            factory_toolbus::baseline::save_baseline(&baseline_path, &merged)
+                .map_err(|e| format!("写入 OpenAPI 契约基线 {} 失败: {e}", baseline_path.display()))?;
+        }
+        let app_resources = apps::load_resources(&apps, &tools)
+            .map_err(|e| format!("加载 App 资源失败: {e}"))?;
         // 恢复工具授权：只认工单——当前阶段 Agent 仍在 Running / AwaitingApproval 且没有已记录的退出。
         // 直接 DispatchTask 的授权与孤儿授权一律作废。
         let live_aids = live_stage_aids(&recovered.workflows);
@@ -3262,11 +3315,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let worker_bundle_override = std::env::var("RONGOS_WORKER_BUNDLE")
             .ok()
             .filter(|s| !s.is_empty());
-        let app_registry_path = std::env::var("RONGOS_APP_REGISTRY")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_APP_REGISTRY_PATH));
         for id in budget::departments_without_pool(&recovered.spaces, &recovered.budgets) {
             eprintln!("factoryd: 部门空间 {id} 没有预算池，token 消耗没有总量上限");
         }
@@ -3306,7 +3354,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
-            app_resources: Vec::new(),
+            app_resources,
             proxy,
             runtime: Arc::new(runtime),
             spaces_root,
@@ -5994,8 +6042,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     pub fn reload_enabled_apps(&mut self) -> Result<AppReloadReport, FactoryError> {
         let apps = AppDiscovery::load_registry(&self.app_registry_path)?;
         let managed = managed_kb();
+        let baseline_path = openapi_baseline_path(&self.app_registry_path);
+        let seeds = factory_toolbus::baseline::load_baseline(&baseline_path)
+            .map_err(ToolError::Registry)?;
         let mut next = ToolRegistry::load_sources(&self.tools_dir, managed).map_err(ToolError::Registry)?;
-        next.load_checked_apps_with_prior(&apps, managed, &self.tools.openapi)?;
+        next.load_checked_apps_with_prior(&apps, managed, &seeds.contracts)?;
         let resources = apps::load_resources(&apps, &next)?;
         for plugin in next.list() {
             let Some(metadata) = next.app_metadata_for_slot(&plugin.slot) else {
@@ -6014,6 +6065,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 return Err(FactoryError::Audit(error));
             }
         }
+        let merged = merge_baseline_with_disabled(
+            factory_toolbus::baseline::baseline_from_registry(&next),
+            seeds,
+        );
+        factory_toolbus::baseline::save_baseline(&baseline_path, &merged)
+            .map_err(ToolError::Registry)?;
         self.app_resources = resources;
         self.tools = next;
         Ok(AppReloadReport {
@@ -23094,6 +23151,268 @@ additionalProperties = false
         assert_eq!(plugin.version, "rev2");
         let create = plugin.methods.iter().find(|m| m.name == "create_widget").unwrap();
         assert_eq!(create.args_schema["properties"]["color"]["type"], json!("string"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn app_reload_baseline_persists_across_restart_and_disable() {
+        use factory_toolbus::openapi::{contract_spec_digest, ApprovalState};
+        use rongos_app::{AppPaths, AppRecord, AppRegistry, Bundle};
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rongos-app-reload-baseline-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools.d")).unwrap();
+        std::fs::create_dir_all(dir.join("var/lib/rongos/apps")).unwrap();
+        let bundle = dir.join("Applications/org.example.widgets.app");
+        let contents = bundle.join("Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::create_dir_all(contents.join("MCP")).unwrap();
+        std::fs::write(contents.join("MacOS/server"), b"#!/bin/sh\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(contents.join("MacOS/server")).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(contents.join("MacOS/server"), permissions).unwrap();
+        }
+        std::fs::write(
+            contents.join("MCP/widgets.toml"),
+            r#"
+id = "widgets-mcp"
+name = "Widgets MCP"
+stage = "dev_build"
+slot = "mcp.widgets"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_stdio"
+command = "Contents/MacOS/server"
+root = "workspace"
+
+[[methods]]
+name = "list_widgets"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+
+[[methods]]
+name = "create_widget"
+kind = "write"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+"#,
+        )
+        .unwrap();
+        let doc = |extra_color: bool, version: &str| {
+            let mut body_props = serde_json::Map::new();
+            body_props.insert("name".into(), json!({ "type": "string" }));
+            if extra_color {
+                body_props.insert("color".into(), json!({ "type": "string" }));
+            }
+            json!({
+                "openapi": "3.0.3",
+                "info": { "title": "widgets", "version": version },
+                "servers": [{ "url": "https://api.example.test/v1" }],
+                "paths": {
+                    "/widgets": {
+                        "get": {
+                            "operationId": "list_widgets",
+                            "x-timeout-ms": 2000,
+                            "x-idempotent": true
+                        },
+                        "post": {
+                            "operationId": "create_widget",
+                            "x-timeout-ms": 5000,
+                            "x-idempotent": false,
+                            "requestBody": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["name"],
+                                            "additionalProperties": false,
+                                            "properties": body_props
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let write_doc = |value: &serde_json::Value| {
+            std::fs::write(
+                contents.join("MCP/widgets.openapi.json"),
+                serde_json::to_vec_pretty(value).unwrap(),
+            )
+            .unwrap();
+        };
+        let write_approval = |approval: &serde_json::Value| {
+            std::fs::write(
+                contents.join("MCP/widgets.approval.json"),
+                serde_json::to_vec_pretty(approval).unwrap(),
+            )
+            .unwrap();
+        };
+        let info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.example.widgets</string>
+<key>CFBundleName</key><string>Widgets</string>
+<key>CFBundleVersion</key><string>1.0.0</string>
+<key>CFBundlePackageType</key><string>RAPP</string>
+<key>RongOSArchitectures</key><array><string>aarch64</string></array>
+<key>RongOSMainExecutable</key><string>Contents/MacOS/server</string>
+<key>RongOSCapabilities</key><array/>
+<key>RongOSTools</key><array><string>Contents/MCP/widgets.toml</string></array>
+<key>RongOSServices</key><array/>
+</dict></plist>"#;
+        std::fs::write(
+            contents.join("Info.plist"),
+            info.replace("aarch64", std::env::consts::ARCH),
+        )
+        .unwrap();
+        let d1 = doc(false, "1.0.0");
+        write_doc(&d1);
+        write_approval(&json!({
+            "service": "widgets",
+            "methods": ["list_widgets", "create_widget"]
+        }));
+
+        let registry_path = dir.join("var/lib/rongos/apps/registry.json");
+        let baseline_path = dir.join("var/lib/rongos/apps/openapi-contracts.json");
+        let save_registry = |registry_path: &Path, enabled: bool| {
+            let opened = Bundle::open(&bundle).unwrap();
+            let app_id = opened.manifest().id.clone();
+            let version = opened.manifest().version.clone();
+            let paths = AppPaths::for_id(&dir, &app_id).unwrap();
+            let mut registry = AppRegistry::default();
+            registry
+                .register(AppRecord {
+                    app_id,
+                    bundle_path: paths.bundle.clone(),
+                    version,
+                    architecture: std::env::consts::ARCH.into(),
+                    enabled,
+                    service_state: if enabled { "running" } else { "stopped" }.into(),
+                    digest: opened.content_digest().unwrap(),
+                    signature_status: "unsigned".into(),
+                    installed_at: 0,
+                    updated_at: 0,
+                    data_path: paths.data.clone(),
+                    config_path: paths.config.clone(),
+                    cache_path: paths.cache.clone(),
+                    log_path: paths.log.clone(),
+                    runtime_path: paths.runtime.clone(),
+                })
+                .unwrap();
+            registry.save_atomic(registry_path).unwrap();
+        };
+        save_registry(&registry_path, true);
+        let new_svc = || {
+            let mut svc = mk_svc(&dir);
+            svc.app_registry_path = registry_path.clone();
+            svc.tools_dir = dir.join("tools.d");
+            svc
+        };
+
+        // 首次装载 rev1：基线必须写入磁盘
+        let mut svc1 = new_svc();
+        svc1.reload_enabled_apps().unwrap();
+        let first = svc1.tools.contract_for_slot("mcp.widgets").unwrap();
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.state, ApprovalState::Approved);
+        assert!(first.admit("list_widgets"));
+
+        // (a) 改文档 + approval 仍 approved 无摘要；重启为新 svc 实例后重载仍须阻断
+        let d2 = doc(true, "1.0.0");
+        write_doc(&d2);
+        write_approval(&json!({
+            "service": "widgets",
+            "methods": ["list_widgets", "create_widget"]
+        }));
+        save_registry(&registry_path, true);
+        let baseline_before = std::fs::read(&baseline_path).ok();
+        let mut svc2 = new_svc();
+        let svc2_before = svc2.tools.clone();
+        let err = svc2.reload_enabled_apps().unwrap_err().to_string();
+        assert!(err.contains("changed-schema:"), "{err}");
+        assert_eq!(svc2.tools, svc2_before, "失败的 reload 不得改动 tools");
+        assert_eq!(
+            std::fs::read(&baseline_path).ok(),
+            baseline_before,
+            "失败的 reload 不得写回基线"
+        );
+        {
+            let saved = factory_toolbus::baseline::load_baseline(&baseline_path).unwrap();
+            let entry = saved.contracts.get("mcp.widgets").expect("基线应含 mcp.widgets");
+            assert_eq!(entry.app_id, "org.example.widgets");
+            assert_eq!(entry.contract.revision, 1);
+        }
+        let kept = svc1.tools.contract_for_slot("mcp.widgets").unwrap();
+        assert_eq!(kept.revision, 1);
+        assert!(kept.admit("list_widgets"), "旧契约方法仍可放行");
+
+        // (b) 重审：reapproved 绑定新文档摘要 + revision 2 → 新实例 reload 成功
+        write_approval(&json!({
+            "service": "widgets",
+            "methods": ["list_widgets", "create_widget"],
+            "state": "reapproved",
+            "spec_digest": contract_spec_digest(&d2).unwrap(),
+            "revision": 2
+        }));
+        save_registry(&registry_path, true);
+        let mut svc3 = new_svc();
+        svc3.reload_enabled_apps().unwrap();
+        let second = svc3.tools.contract_for_slot("mcp.widgets").unwrap();
+        assert_eq!(second.revision, 2);
+        assert_eq!(second.state, ApprovalState::Reapproved);
+        assert!(second.admit("list_widgets"));
+        assert_eq!(svc3.tools.get_slot("mcp.widgets").unwrap().version, "rev2");
+        {
+            let saved = factory_toolbus::baseline::load_baseline(&baseline_path).unwrap();
+            let entry = saved.contracts.get("mcp.widgets").unwrap();
+            assert_eq!(entry.app_id, "org.example.widgets");
+            assert_eq!(entry.contract.revision, 2);
+        }
+
+        // (c) 禁用：AppRegistry enabled=false → reload 成功、槽位清空，但基线保留
+        save_registry(&registry_path, false);
+        let mut svc4 = new_svc();
+        let report = svc4.reload_enabled_apps().unwrap();
+        assert!(report.loaded_apps.is_empty());
+        assert!(svc4.tools.get_slot("mcp.widgets").is_none());
+        assert!(svc4.tools.contract_for_slot("mcp.widgets").is_none());
+        {
+            let saved = factory_toolbus::baseline::load_baseline(&baseline_path).unwrap();
+            let entry = saved.contracts.get("mcp.widgets").expect("禁用 App 的基线不得丢失");
+            assert_eq!(entry.app_id, "org.example.widgets");
+            assert_eq!(entry.contract.revision, 2);
+        }
+
+        // 重新启用 + 未重审改文档 → 仍被旧基线阻断
+        let d3 = doc(true, "2.0.0");
+        write_doc(&d3);
+        write_approval(&json!({
+            "service": "widgets",
+            "methods": ["list_widgets", "create_widget"]
+        }));
+        save_registry(&registry_path, true);
+        let err = svc4.reload_enabled_apps().unwrap_err().to_string();
+        assert!(err.contains("changed-schema:"), "{err}");
+        assert!(svc4.tools.get_slot("mcp.widgets").is_none(), "阻断后不得注册未重审插件");
         let _ = std::fs::remove_dir_all(dir);
     }
 

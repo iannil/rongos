@@ -403,6 +403,13 @@ pub fn load(path: &Path) -> Ledger {
             }
         }
     }
+    // 对账未决记录在重启后仍占用预扣：按 records 重建 reserved，
+    // 不持久化 reserved 本身（避免崩溃的在途请求预扣泄漏）。
+    for r in &ledger.reconciliations {
+        if r.held > 0 {
+            *ledger.reserved.entry(r.aid).or_insert(0) += r.held as i64;
+        }
+    }
     ledger
 }
 
@@ -2322,6 +2329,127 @@ mod tests {
             assert_eq!(l.balance(1), Some(Some(100)));
             assert_eq!(l.available(1), Some(Some(100)));
         }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_reconciliation_hold_is_restored_after_restart() {
+        let (d, shared) = emb_fixture("emb-restart-hold", 100, BTreeMap::new());
+        let unknown = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            Err(crate::upstream::EmbeddingFailure::Unknown("connection reset".into()))
+        };
+        let ledger_path = d.join("ledger.json");
+        // 限额 100、max_tokens=80、usage 未知 → 预扣 80 保留待对账
+        let resp = emb_handle(&d, &shared, &embedding_cfg(), &unknown, 1, None, &["hi".into()], None, 80);
+        assert!(
+            matches!(resp, GatewayResponse::Err { code: abi::EINVAL, ref message, .. }
+                if message.contains("已登记对账 #1")),
+            "{resp:?}"
+        );
+        assert_eq!(shared.lock().unwrap().reserved.get(&1).copied(), Some(80));
+
+        // 重启（重新 load）后对账未决仍占用预扣，available 不得恢复满额
+        let back = load(&ledger_path);
+        assert_eq!(back.balance(1), Some(Some(100)));
+        assert_eq!(back.available(1), Some(Some(20)), "held=80 重启后仍占用预扣");
+        assert_eq!(back.reserved.get(&1).copied(), Some(80));
+        assert_eq!(back.reconciliations.len(), 1);
+
+        // 用重建后的账本执行对账：释放 80、按实际 7 token 扣账
+        let restarted = Arc::new(Mutex::new(back));
+        resolve_embedding_reconciliation(&restarted, &ledger_path, 1, 7, 1).unwrap();
+        let after = load(&ledger_path);
+        assert_eq!(after.balance(1), Some(Some(93)));
+        assert_eq!(after.available(1), Some(Some(93)));
+        assert!(after.reconciliations.is_empty());
+        assert_eq!(after.reserved.get(&1).copied(), None, "reserved 无残留");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_reconciliation_holds_sum_across_restarts_and_clear_one_by_one() {
+        let (d, shared) = emb_fixture("emb-restart-two-holds", 100, BTreeMap::new());
+        let unknown = |_c: &Config, _m: &str, _i: &[String], _d: Option<u32>| -> EmbResult {
+            Err(crate::upstream::EmbeddingFailure::Unknown("timeout".into()))
+        };
+        let ledger_path = d.join("ledger.json");
+        // 两次未知调用：max_tokens=30 与 20 → 预扣 30+20=50
+        let r1 = emb_handle(&d, &shared, &embedding_cfg(), &unknown, 1, None, &["a".into()], None, 30);
+        assert!(matches!(r1, GatewayResponse::Err { ref message, .. } if message.contains("已登记对账 #1")), "{r1:?}");
+        let r2 = emb_handle(&d, &shared, &embedding_cfg(), &unknown, 1, None, &["b".into()], None, 20);
+        assert!(matches!(r2, GatewayResponse::Err { ref message, .. } if message.contains("已登记对账 #2")), "{r2:?}");
+
+        let back = load(&ledger_path);
+        assert_eq!(back.reconciliations.len(), 2);
+        assert_eq!(back.reserved.get(&1).copied(), Some(50), "多条对账 hold 相加");
+        assert_eq!(back.available(1), Some(Some(50)));
+
+        // 逐条对账（每次都从重新 load 的账本继续，模拟每步重启）
+        let restarted = Arc::new(Mutex::new(back));
+        resolve_embedding_reconciliation(&restarted, &ledger_path, 1, 3, 1).unwrap();
+        let back = load(&ledger_path);
+        assert_eq!(back.balance(1), Some(Some(97)));
+        assert_eq!(back.reserved.get(&1).copied(), Some(20));
+        assert_eq!(back.available(1), Some(Some(77)));
+        assert_eq!(back.reconciliations.len(), 1);
+
+        let restarted = Arc::new(Mutex::new(back));
+        resolve_embedding_reconciliation(&restarted, &ledger_path, 2, 4, 1).unwrap();
+        let after = load(&ledger_path);
+        assert_eq!(after.balance(1), Some(Some(93)));
+        assert_eq!(after.available(1), Some(Some(93)));
+        assert!(after.reconciliations.is_empty());
+        assert_eq!(after.reserved.get(&1).copied(), None);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn embedding_reconciliation_holds_are_restored_from_journal_without_snapshot() {
+        let d = tmp_dir("emb-restart-journal");
+        let ledger_path = d.join("ledger.json");
+        // 无快照，仅有 journal：开户 + 两条对账记录
+        append_journal(
+            &ledger_path,
+            &JournalOp::Register { aid: 1, parent: 0, declared: 100, labels: BTreeMap::new() },
+        )
+        .unwrap();
+        append_journal(
+            &ledger_path,
+            &JournalOp::EmbeddingUnknown {
+                id: 1,
+                aid: 1,
+                held: 30,
+                upstream: EMBEDDING_UPSTREAM_STR.into(),
+                model: "emb-model".into(),
+                reason: "x".into(),
+            },
+        )
+        .unwrap();
+        append_journal(
+            &ledger_path,
+            &JournalOp::EmbeddingUnknown {
+                id: 2,
+                aid: 1,
+                held: 25,
+                upstream: EMBEDDING_UPSTREAM_STR.into(),
+                model: "emb-model".into(),
+                reason: "y".into(),
+            },
+        )
+        .unwrap();
+        assert!(!ledger_path.exists(), "仅有 journal 无快照");
+        let back = load(&ledger_path);
+        assert_eq!(back.balance(1), Some(Some(100)));
+        assert_eq!(back.reserved.get(&1).copied(), Some(55));
+        assert_eq!(back.available(1), Some(Some(45)));
+
+        // 解决一条后剩余预扣仍由另一条 hold 重建
+        let restarted = Arc::new(Mutex::new(back));
+        resolve_embedding_reconciliation(&restarted, &ledger_path, 1, 5, 1).unwrap();
+        let after = load(&ledger_path);
+        assert_eq!(after.balance(1), Some(Some(95)));
+        assert_eq!(after.reserved.get(&1).copied(), Some(25));
+        assert_eq!(after.available(1), Some(Some(70)));
         std::fs::remove_dir_all(&d).ok();
     }
 }

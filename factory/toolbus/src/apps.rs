@@ -1,3 +1,4 @@
+use crate::baseline;
 use crate::openapi::{self, ApprovedMethod, OpenApiApproval, OpenApiContract, SyncOutcome};
 use crate::{ToolPlugin, ToolRegistry, ToolRoot, ToolTransport};
 use rongos_app::manifest::{AppManifest, AppService};
@@ -184,6 +185,16 @@ fn load_openapi_contract(
     previous: &BTreeMap<String, OpenApiContract>,
 ) -> Result<Option<OpenApiContract>, ToolError> {
     let Some(openapi_path) = resolve_sibling_contract_file(app, path, bundle, "openapi.json")? else {
+        if previous.contains_key(&plugin.slot) {
+            return Err(invalid_declaration(
+                app,
+                &path.to_string_lossy(),
+                &format!(
+                    "contract-removed: 契约文件缺失，已有契约的槽位不得退回无契约插件: {}",
+                    plugin.slot
+                ),
+            ));
+        }
         return Ok(None);
     };
     let Some(approval_path) = resolve_sibling_contract_file(app, path, bundle, "approval.json")? else {
@@ -407,19 +418,32 @@ impl ToolRegistry {
     }
 
     pub fn load_checked_apps(&mut self, apps: &[EnabledApp], managed: bool) -> Result<(), ToolError> {
-        let prior = self.openapi.clone();
-        self.load_checked_apps_with_prior(apps, managed, &prior)
+        let seeds: BTreeMap<String, baseline::BaselineEntry> = self
+            .openapi
+            .iter()
+            .filter_map(|(slot, contract)| {
+                let metadata = self.app_metadata.get(slot)?;
+                Some((
+                    slot.clone(),
+                    baseline::BaselineEntry {
+                        app_id: metadata.app_id.clone(),
+                        contract: contract.clone(),
+                    },
+                ))
+            })
+            .collect();
+        self.load_checked_apps_with_prior(apps, managed, &seeds)
     }
 
     pub fn load_checked_apps_with_prior(
         &mut self,
         apps: &[EnabledApp],
         managed: bool,
-        prior_seeds: &BTreeMap<String, OpenApiContract>,
+        prior_seeds: &BTreeMap<String, baseline::BaselineEntry>,
     ) -> Result<(), ToolError> {
         let mut next = self.clone();
         // 上一份已加载契约作为同步基线：既支持同一注册表实例连续重载，
-        // 也支持 daemon 从 `load_sources` 新建注册表时传入 self.tools.openapi。
+        // 也支持 daemon 从 `load_sources` 新建注册表时传入持久基线/self.tools 契约。
         let mut prior = prior_seeds.clone();
         for slot in &next.app_slots {
             next.active_by_slot.remove(slot);
@@ -428,8 +452,29 @@ impl ToolRegistry {
         }
         next.app_slots.clear();
         for app in apps {
-            for (plugin, contract) in plugins_for_app_with(app, &prior)? {
+            // 基线按 app_id 作用域参与比较：跨 App 换槽按新接入处理。
+            let scoped: BTreeMap<String, OpenApiContract> = prior
+                .iter()
+                .filter(|(_, entry)| entry.app_id == app.id)
+                .map(|(slot, entry)| (slot.clone(), entry.contract.clone()))
+                .collect();
+            for (plugin, contract) in plugins_for_app_with(app, &scoped)? {
                 let slot = plugin.slot.clone();
+                if contract.is_none() {
+                    if let Some(entry) = prior.get(&slot) {
+                        if entry.app_id == app.id {
+                            return Err(ToolError::InvalidAppPlugin {
+                                app_id: app.id.clone(),
+                                path: app.bundle_path.clone(),
+                                message: format!(
+                                    "contract-removed: 无契约声明覆盖本 App 已有契约的槽位: {slot}"
+                                ),
+                            });
+                        }
+                        // 跨 App 换槽：旧 App 基线不再参与后续比较（9.04 语义）。
+                        prior.remove(&slot);
+                    }
+                }
                 if managed && slot == "kb.docs"
                     && (app.id != "org.rongos.toolsvc" || next.get_slot(&slot).is_some())
                 {
@@ -445,7 +490,13 @@ impl ToolRegistry {
                     message,
                 })?;
                 if let Some(contract) = contract {
-                    prior.insert(slot.clone(), contract.clone());
+                    prior.insert(
+                        slot.clone(),
+                        baseline::BaselineEntry {
+                            app_id: app.id.clone(),
+                            contract: contract.clone(),
+                        },
+                    );
                     next.openapi.insert(slot.clone(), contract);
                 }
                 next.app_slots.insert(slot.clone());
@@ -717,6 +768,7 @@ additionalProperties = false
         // 新注册表（模拟 load_sources 后的空注册表）：传入上一份契约作为 prior
         let mut registry_b = ToolRegistry::default();
         let before = registry_b.clone();
+        let seeds = baseline::baseline_from_registry(&registry_a);
         let changed = widgets_doc(true);
         std::fs::write(
             app.bundle_path.join("Contents/MCP/widgets.openapi.json"),
@@ -724,7 +776,7 @@ additionalProperties = false
         )
         .unwrap();
         let err = registry_b
-            .load_checked_apps_with_prior(std::slice::from_ref(&app), false, &registry_a.openapi)
+            .load_checked_apps_with_prior(std::slice::from_ref(&app), false, &seeds.contracts)
             .unwrap_err()
             .to_string();
         assert!(err.contains("changed-schema:"), "{err}");
@@ -745,7 +797,7 @@ additionalProperties = false
         )
         .unwrap();
         registry_b
-            .load_checked_apps_with_prior(std::slice::from_ref(&app), false, &registry_a.openapi)
+            .load_checked_apps_with_prior(std::slice::from_ref(&app), false, &seeds.contracts)
             .unwrap();
         let contract = registry_b.contract_for_slot("mcp.widgets").unwrap();
         assert_eq!(contract.revision, 2);
@@ -910,6 +962,292 @@ additionalProperties = false
         assert!(err.contains("changed-schema:"), "{err}");
         assert!(err.contains("spec-digest 变化"), "{err}");
         assert!(!err.contains("()"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn removing_contract_file_is_rejected_and_keeps_registry() {
+        let root = temp_root();
+        let app = write_bundle(&root, &widgets_doc(false), None);
+        let mut registry = ToolRegistry::default();
+        registry.load_checked_apps(std::slice::from_ref(&app), false).unwrap();
+        let before = registry.clone();
+        assert!(registry.contract_for_slot("mcp.widgets").unwrap().admit("list_widgets"));
+
+        // 删除 openapi.json：已有契约的槽位不得静默退回无契约插件
+        std::fs::remove_file(app.bundle_path.join("Contents/MCP/widgets.openapi.json")).unwrap();
+        let err = registry
+            .load_checked_apps(std::slice::from_ref(&app), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("contract-removed:"), "{err}");
+        assert!(err.contains("mcp.widgets"), "{err}");
+        assert_eq!(registry, before, "失败后注册表不变");
+        assert!(registry.contract_for_slot("mcp.widgets").unwrap().admit("list_widgets"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn add_second_tool_declaration(app: &EnabledApp, second_file: &str) -> EnabledApp {
+        let mcp = app.bundle_path.join("Contents/MCP");
+        std::fs::write(
+            mcp.join(second_file),
+            r#"
+id = "widgets-mcp-dup"
+name = "Widgets MCP Duplicate"
+stage = "dev_build"
+slot = "mcp.widgets"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_stdio"
+command = "Contents/MacOS/server"
+root = "workspace"
+
+[[methods]]
+name = "list_widgets"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+
+[[methods]]
+name = "create_widget"
+kind = "write"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+"#,
+        )
+        .unwrap();
+        let info_path = app.bundle_path.join("Contents/Info.plist");
+        let info = std::fs::read_to_string(&info_path).unwrap();
+        let updated = info.replace(
+            "<string>Contents/MCP/widgets.toml</string></array>",
+            &format!(
+                "<string>Contents/MCP/widgets.toml</string><string>Contents/MCP/{second_file}</string></array>"
+            ),
+        );
+        assert_ne!(updated, info, "Info.plist 必须加入第二份工具声明");
+        std::fs::write(&info_path, updated).unwrap();
+        let reopened = Bundle::open(&app.bundle_path).unwrap();
+        EnabledApp {
+            id: reopened.manifest().id.clone(),
+            version: reopened.manifest().version.clone(),
+            architecture: std::env::consts::ARCH.into(),
+            digest: reopened.content_digest().unwrap(),
+            bundle_path: app.bundle_path.clone(),
+            manifest: reopened.manifest().clone(),
+        }
+    }
+
+    #[test]
+    fn same_app_contractless_duplicate_slot_is_rejected() {
+        let root = temp_root();
+        let app = write_bundle(&root, &widgets_doc(false), None);
+        // 同 App 第二份声明同 slot 但没有 openapi/approval 文件
+        let app = add_second_tool_declaration(&app, "widgets_nocontract.toml");
+        let mut registry = ToolRegistry::default();
+        let before = registry.clone();
+        let err = registry
+            .load_checked_apps(std::slice::from_ref(&app), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("contract-removed:"), "{err}");
+        assert!(err.contains("mcp.widgets"), "{err}");
+        assert_eq!(registry, before, "失败后注册表不变");
+        assert!(registry.contract_for_slot("mcp.widgets").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn write_foreign_bundle(
+        root: &Path,
+        dir_name: &str,
+        app_id: &str,
+        doc: Option<&Value>,
+    ) -> EnabledApp {
+        let bundle = root.join(dir_name);
+        let contents = bundle.join("Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::create_dir_all(contents.join("MCP")).unwrap();
+        std::fs::write(contents.join("MacOS/server"), b"#!/bin/sh\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(contents.join("MacOS/server")).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(contents.join("MacOS/server"), permissions).unwrap();
+        }
+        std::fs::write(
+            contents.join("MCP/widgets.toml"),
+            r#"
+id = "widgets-mcp"
+name = "Widgets MCP"
+stage = "dev_build"
+slot = "mcp.widgets"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_stdio"
+command = "Contents/MacOS/server"
+root = "workspace"
+
+[[methods]]
+name = "list_widgets"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+
+[[methods]]
+name = "create_widget"
+kind = "write"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+"#,
+        )
+        .unwrap();
+        if let Some(doc) = doc {
+            std::fs::write(
+                contents.join("MCP/widgets.openapi.json"),
+                serde_json::to_vec_pretty(doc).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                contents.join("MCP/widgets.approval.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "service": "widgets",
+                    "methods": ["list_widgets", "create_widget"]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let info = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{app_id}</string>
+<key>CFBundleName</key><string>Other</string>
+<key>CFBundleVersion</key><string>1.0.0</string>
+<key>CFBundlePackageType</key><string>RAPP</string>
+<key>RongOSArchitectures</key><array><string>aarch64</string></array>
+<key>RongOSMainExecutable</key><string>Contents/MacOS/server</string>
+<key>RongOSCapabilities</key><array/>
+<key>RongOSTools</key><array><string>Contents/MCP/widgets.toml</string></array>
+<key>RongOSServices</key><array/>
+</dict></plist>"#
+        )
+        .replace("aarch64", std::env::consts::ARCH);
+        std::fs::write(contents.join("Info.plist"), info).unwrap();
+        let opened = Bundle::open(&bundle).unwrap();
+        EnabledApp {
+            id: opened.manifest().id.clone(),
+            version: opened.manifest().version.clone(),
+            architecture: std::env::consts::ARCH.into(),
+            digest: opened.content_digest().unwrap(),
+            bundle_path: bundle,
+            manifest: opened.manifest().clone(),
+        }
+    }
+
+    #[test]
+    fn baseline_seeds_are_scoped_by_app_id_and_survive_restart_and_disable() {
+        let root = temp_root();
+        let app = write_bundle(&root, &widgets_doc(false), None);
+        let mut registry_a = ToolRegistry::default();
+        registry_a.load_checked_apps(std::slice::from_ref(&app), false).unwrap();
+        let seeds = baseline::baseline_from_registry(&registry_a);
+        assert_eq!(seeds.contracts["mcp.widgets"].app_id, "org.example.widgets");
+        assert_eq!(seeds.contracts["mcp.widgets"].contract.revision, 1);
+
+        // 跨实例（模拟重启）+ 持久种子：改文档 + approved 无摘要 → 阻断且新注册表不变
+        let changed = widgets_doc(true);
+        std::fs::write(
+            app.bundle_path.join("Contents/MCP/widgets.openapi.json"),
+            serde_json::to_vec_pretty(&changed).unwrap(),
+        )
+        .unwrap();
+        let mut registry_b = ToolRegistry::default();
+        let before = registry_b.clone();
+        let err = registry_b
+            .load_checked_apps_with_prior(std::slice::from_ref(&app), false, &seeds.contracts)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed-schema:"), "{err}");
+        assert_eq!(registry_b, before);
+        assert!(registry_a.contract_for_slot("mcp.widgets").unwrap().admit("list_widgets"));
+
+        // 禁用（apps 空）不丢 seed；重新启用到未重审变更仍阻断
+        let mut registry_disabled = ToolRegistry::default();
+        registry_disabled
+            .load_checked_apps_with_prior(&[], false, &seeds.contracts)
+            .unwrap();
+        assert!(registry_disabled.contract_for_slot("mcp.widgets").is_none());
+        let err = registry_disabled
+            .load_checked_apps_with_prior(std::slice::from_ref(&app), false, &seeds.contracts)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed-schema:"), "{err}");
+
+        // app_id 不匹配的 seed 不参与比较：同一份变更文档按全新接入
+        let mut foreign_seeds = seeds.clone();
+        foreign_seeds.contracts.get_mut("mcp.widgets").unwrap().app_id = "org.example.other".into();
+        let mut registry_c = ToolRegistry::default();
+        registry_c
+            .load_checked_apps_with_prior(std::slice::from_ref(&app), false, &foreign_seeds.contracts)
+            .unwrap();
+        let contract = registry_c.contract_for_slot("mcp.widgets").unwrap();
+        assert_eq!(contract.revision, 1);
+        assert_eq!(contract.state, ApprovalState::Approved);
+        assert!(contract.admit("list_widgets"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cross_app_slot_replacement_without_contract_is_treated_as_fresh() {
+        let root = temp_root();
+        let app_a = write_bundle(&root, &widgets_doc(false), None);
+        let app_b = write_foreign_bundle(&root, "Other.app", "org.example.other", None);
+        let mut registry_a = ToolRegistry::default();
+        registry_a.load_checked_apps(std::slice::from_ref(&app_a), false).unwrap();
+        let seeds = baseline::baseline_from_registry(&registry_a);
+        assert_eq!(seeds.contracts["mcp.widgets"].app_id, "org.example.widgets");
+
+        // App A 不在重载集合、App B 同 slot 无契约 → 允许注册，契约槽位为空
+        let mut registry_b = ToolRegistry::default();
+        registry_b
+            .load_checked_apps_with_prior(std::slice::from_ref(&app_b), false, &seeds.contracts)
+            .unwrap();
+        assert!(registry_b.get_slot("mcp.widgets").is_some());
+        assert!(registry_b.contract_for_slot("mcp.widgets").is_none());
+        assert_eq!(
+            registry_b.app_metadata_for_slot("mcp.widgets").unwrap().app_id,
+            "org.example.other"
+        );
+
+        // B 后续带契约版本（文档与 A 不同）按全新接入，不与 A 旧契约比较
+        let app_b_contract = write_foreign_bundle(
+            &root,
+            "Other2.app",
+            "org.example.other",
+            Some(&widgets_doc(true)),
+        );
+        let mut registry_c = ToolRegistry::default();
+        registry_c
+            .load_checked_apps_with_prior(std::slice::from_ref(&app_b_contract), false, &seeds.contracts)
+            .unwrap();
+        let contract = registry_c.contract_for_slot("mcp.widgets").unwrap();
+        assert_eq!(contract.revision, 1);
+        assert_eq!(contract.state, ApprovalState::Approved);
+        assert!(contract.admit("list_widgets"));
+        assert_eq!(
+            registry_c.app_metadata_for_slot("mcp.widgets").unwrap().app_id,
+            "org.example.other"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

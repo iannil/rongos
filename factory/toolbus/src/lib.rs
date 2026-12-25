@@ -11,6 +11,7 @@ use std::path::Path;
 pub mod adapters;
 pub mod apps;
 pub use apps::{AppPluginMetadata, EnabledApp, ToolError};
+pub mod baseline;
 pub mod lines;
 pub mod method_binding;
 pub mod mcp_http;
