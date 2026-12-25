@@ -48,6 +48,7 @@ pub mod roles;
 pub mod revocation;
 pub mod requirements;
 pub mod review_scope;
+pub mod rollout;
 pub mod runtime;
 pub mod scheduler;
 pub mod snapshot;
