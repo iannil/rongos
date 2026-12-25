@@ -22,6 +22,7 @@ use crate::design::{
 };
 use crate::revocation::{RevocationKey, RevocationWatermark};
 use crate::compliance::ReqSpecialist;
+use crate::firmware::{FirmwareStore, FirmwareWalOp};
 use crate::planning::{DispatchAction, DraftSection, PlanStore};
 use crate::preview::{PreviewStore, PreviewWalOp, RevocationNotice};
 use crate::promotion::{
@@ -161,6 +162,9 @@ pub struct FactoryStateSnapshot {
     /// 10.3 沙箱预览与发布：预览记录 / 发布记录 / 撤回通知；旧快照没有这个字段。
     #[serde(default)]
     pub previews: PreviewStore,
+    /// 11 册嵌入式产线：固件构建/仿真/实板证据与授权试验板；旧快照没有这个字段。
+    #[serde(default)]
+    pub firmware: FirmwareStore,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -882,6 +886,11 @@ pub enum FactoryWalOp {
     /// `PreviewStore::apply_op`（与写路径同一实现）。
     PreviewApply {
         op: PreviewWalOp,
+    },
+    /// 11 册嵌入式产线：固件证据登记，单一变体镜像 store 方法；重放走
+    /// `FirmwareStore::apply_op`（与写路径同一实现）。
+    FirmwareApply {
+        op: FirmwareWalOp,
     },
 }
 
@@ -1787,6 +1796,9 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::PreviewApply { op } => {
                 self.previews.apply_op(op)?;
+            }
+            FactoryWalOp::FirmwareApply { op } => {
+                self.firmware.apply_op(op)?;
             }
         }
         Ok(())
@@ -4684,5 +4696,115 @@ mod tests {
         );
         assert_eq!(snap.previews.notices.len(), 1);
         assert!(snap.previews.notices.contains_key("rnotice-1"));
+    }
+
+    /// 11 册 11.1：旧快照没有 `firmware` 字段必须可读（`serde(default)`）；
+    /// 四类 `FirmwareApply` 依次重放后 store 齐全；错架构经 apply 被拒且状态不变。
+    #[test]
+    fn firmware_snapshot_default_and_replay() {
+        use crate::firmware::{
+            FirmwareArch, FirmwareBoard, FirmwareBuild, FirmwareSim, FirmwareStore, TestBoard,
+        };
+
+        // (a) 旧快照 JSON（无 firmware 键）能反序列化且 firmware 为空
+        let mut v = serde_json::to_value(FactoryStateSnapshot::default()).unwrap();
+        v.as_object_mut().unwrap().remove("firmware");
+        let old: FactoryStateSnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(old.firmware, FirmwareStore::default());
+        assert!(old.firmware.test_boards.is_empty());
+        assert!(old.firmware.builds.is_empty());
+        assert!(old.firmware.sims.is_empty());
+        assert!(old.firmware.boards.is_empty());
+
+        let tool = |vendor: &str, tool_id: &str, version: &str| ToolIdentity {
+            vendor: vendor.into(),
+            tool_id: tool_id.into(),
+            version: version.into(),
+        };
+        let board = TestBoard {
+            board_serial: "board-a1".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            model: "device-a1".into(),
+            authorized_by: "root".into(),
+            at_ms: 10,
+        };
+        let build = FirmwareBuild {
+            build_id: "build-1".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            model_digest: "sha256:model-1".into(),
+            generator: tool("rongos", "rongos-mcp-tools", "0.1.0"),
+            source_commit: "abc123".into(),
+            toolchain: tool("gcc", "aarch64-linux-gnu-gcc", "12.1.0"),
+            compile_args: vec!["-O2".into()],
+            target_arch: FirmwareArch::Aarch64,
+            elf_arch: FirmwareArch::Aarch64,
+            image_digest: "sha256:image-1".into(),
+            by: "alice".into(),
+            at_ms: 20,
+        };
+        let sim = FirmwareSim {
+            sim_id: "sim-1".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            image_digest: "sha256:image-1".into(),
+            emulator: tool("qemu", "qemu-system-aarch64", "8.0.0"),
+            scenario: "boot-to-shell".into(),
+            passed: true,
+            evidence_digest: "sha256:evidence-1".into(),
+            by: "alice".into(),
+            at_ms: 30,
+        };
+        let record = FirmwareBoard {
+            record_id: "rec-1".into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            image_digest: "sha256:image-1".into(),
+            board_serial: "board-a1".into(),
+            unit_passed: true,
+            integration_passed: true,
+            device_receipt: "receipt-1".into(),
+            by: "alice".into(),
+            at_ms: 40,
+        };
+
+        // (b) 四条 FirmwareApply 依次重放
+        let mut snap = FactoryStateSnapshot::default();
+        snap.apply(&FactoryWalOp::FirmwareApply {
+            op: FirmwareWalOp::RecordTestBoard(board.clone()),
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::FirmwareApply {
+            op: FirmwareWalOp::RecordBuild(build.clone()),
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::FirmwareApply {
+            op: FirmwareWalOp::RecordSim(sim.clone()),
+        })
+        .unwrap();
+        snap.apply(&FactoryWalOp::FirmwareApply {
+            op: FirmwareWalOp::RecordBoard(record.clone()),
+        })
+        .unwrap();
+        assert_eq!(snap.firmware.test_boards.len(), 1);
+        assert_eq!(snap.firmware.builds.len(), 1);
+        assert_eq!(snap.firmware.sims.len(), 1);
+        assert_eq!(snap.firmware.boards.len(), 1);
+
+        // 错架构构建经 apply 被拒且状态不变
+        let before = snap.clone();
+        let mut wrong = build.clone();
+        wrong.build_id = "build-wrong".into();
+        wrong.target_arch = FirmwareArch::X86_64;
+        wrong.elf_arch = FirmwareArch::Aarch64;
+        let err = snap
+            .apply(&FactoryWalOp::FirmwareApply {
+                op: FirmwareWalOp::RecordBuild(wrong),
+            })
+            .expect_err("错架构重放必须被拒");
+        assert!(err.starts_with("wrong-target"), "{err}");
+        assert_eq!(snap, before, "被拒的重放不得改变状态");
+        assert!(!snap.firmware.builds.contains_key("build-wrong"));
     }
 }

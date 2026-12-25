@@ -26,6 +26,7 @@ pub mod design;
 pub mod dsl;
 pub mod event_receipt;
 pub mod event_subscriber;
+pub mod firmware;
 pub mod firmware_proof;
 pub mod governance;
 pub mod ids;

@@ -359,11 +359,11 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     // —— 1. 特色分厂 (A) 嵌入式生产线 ——
     assert!(matches!(
         svc.handle_uds(UdsCaller::root(None), FactoryRequest::LineLoadPack { kind: LineKind::Embedded }),
-        FactoryResponse::LineLoaded { kind: LineKind::Embedded, loaded_plugins: 2 }
+        FactoryResponse::LineLoaded { kind: LineKind::Embedded, loaded_plugins: 6 }
     ));
     match svc.handle_uds(UdsCaller::root(None), FactoryRequest::ToolHealthCheck) {
         FactoryResponse::ToolHealth(reports) => {
-            assert_eq!(reports.len(), 2);
+            assert_eq!(reports.len(), 6);
             for r in &reports {
                 assert!(r.healthy, "嵌入式插件 {} 探活失败: {}", r.id, r.detail);
             }

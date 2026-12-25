@@ -1,18 +1,27 @@
-//! 五态 MCP Server：`rongos-mcp-tools`
+//! MCP Server：`rongos-mcp-tools`
 //! 完整实现 MCP JSON-RPC 2.0 (initialize / notifications/initialized / tools/list / tools/call)。
 //! 不执行任何子进程：宿主侧没有命令执行能力，测试由 worker 在沙箱内用 run_cmd 完成。
-//! 1. 项目管理态 (kb.docs):       kb_search（全文检索）
-//! 2. 架构设计态 (arch.model):    arch_validate（4A 章节与 Mermaid 语法校验）
-//! 3. 开发构建态 (sec.scan):      secret_scan（硬编码密钥/私钥扫描）
-//! 4. 运行维护态 (obs.telemetry): health_probe（HTTP /healthz /metrics 探测）
-//! 5. 嵌入式分厂 (emb.sim):       emb_package_firmware（ELF 校验与 A/B 固件打包）
+//! 1. 项目管理态 (kb.docs):           kb_search（全文检索）
+//! 2. 架构设计态 (arch.model):        arch_validate（4A 章节与 Mermaid 语法校验）
+//! 3. 开发构建态 (sec.scan):          secret_scan（硬编码密钥/私钥扫描）
+//! 4. 运行维护态 (obs.telemetry):     health_probe（HTTP /healthz /metrics 探测）
+//! 5. 嵌入式分厂 (emb.sim):           emb_package_firmware（ELF 校验与 A/B 固件打包）
+//! 6. 嵌入式分厂 (emb.model):         emb_model_codegen（模型生成与元素映射）
+//! 7. 嵌入式分厂 (emb.cross_compile): emb_cross_compile_record（交叉编译记录与目标架构校验）
+//! 8. 嵌入式分厂 (emb.simulate):      emb_simulate_record（仿真执行记录）
+//! 9. 嵌入式分厂 (emb.hil):           emb_board_test_record（授权试验板单元与集成验收记录）
 
 use factory_toolbus::pathconf::confine_path;
 use factory_toolbus::sha256::sha256_hex;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+const GENERATOR_VENDOR: &str = "rongos";
+const GENERATOR_TOOL_ID: &str = "rongos-mcp-tools";
+const GENERATOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn send(val: &Value) {
     let mut out = io::stdout().lock();
@@ -230,6 +239,503 @@ fn tool_emb_package_firmware(root: &Path, args: &Value) -> Value {
     })
 }
 
+fn fail(msg: impl Into<String>) -> Value {
+    json!({ "ok": false, "error": msg.into() })
+}
+
+fn sha256_digest(bytes: &[u8]) -> String {
+    format!("sha256:{}", sha256_hex(bytes))
+}
+
+fn required_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
+    match args.get(name).and_then(Value::as_str) {
+        Some(s) if !s.is_empty() => Ok(s),
+        _ => Err(format!("缺少或非法参数: {name}")),
+    }
+}
+
+fn check_nonempty_max(name: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("{name} 不能为空"));
+    }
+    if value.len() > max {
+        return Err(format!("{name} 超过 {max} 字节上限"));
+    }
+    Ok(())
+}
+
+/// 与 `factory_core::ids::is_safe_id(_, 64)` 同一规则：首字节 `[a-z0-9]`，其余 `[a-z0-9._-]`，
+/// 不含 `..`，长度 1..=64。
+fn is_safe_generated_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 64 {
+        return false;
+    }
+    if !(b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) {
+        return false;
+    }
+    if !b[1..]
+        .iter()
+        .copied()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    !s.contains("..")
+}
+
+fn valid_board_serial(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 128 || s.contains("..") {
+        return false;
+    }
+    b.iter()
+        .copied()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+fn elf_arch_of(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 20 || &bytes[0..4] != b"\x7fELF" {
+        return None;
+    }
+    match u16::from_le_bytes([bytes[18], bytes[19]]) {
+        183 => Some("aarch64"),
+        62 => Some("x86_64"),
+        _ => None,
+    }
+}
+
+fn tool_emb_model_codegen(root: &Path, args: &Value) -> Value {
+    let model_arg = match required_str(args, "model_path") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let out_arg = match required_str(args, "output_dir") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let src = match confine_path(root, model_arg) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("model_path 被拒绝: {e}")),
+    };
+    let out_dir = match confine_path(root, out_arg) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("output_dir 被拒绝: {e}")),
+    };
+    let bytes = match std::fs::read(&src) {
+        Ok(b) => b,
+        Err(e) => return fail(format!("模型文件非法: 无法读取 {model_arg}: {e}")),
+    };
+    let parsed: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("模型文件非法: JSON 解析失败: {e}")),
+    };
+    let Some(obj) = parsed.as_object() else {
+        return fail("模型文件非法: 顶层必须是 JSON 对象");
+    };
+    let Some(elements) = obj.get("elements").and_then(Value::as_array) else {
+        return fail("模型文件非法: elements 必须是数组");
+    };
+    if elements.is_empty() {
+        return fail("模型文件非法: elements 不能为空");
+    }
+    let mut entries: Vec<(String, String)> = Vec::with_capacity(elements.len());
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for element in elements {
+        let Some(obj) = element.as_object() else {
+            return fail("模型文件非法: 元素必须是 JSON 对象");
+        };
+        let Some(id) = obj.get("id").and_then(Value::as_str) else {
+            return fail("模型文件非法: 元素缺少字符串 id");
+        };
+        let Some(kind) = obj.get("kind").and_then(Value::as_str) else {
+            return fail("模型文件非法: 元素缺少字符串 kind");
+        };
+        if !is_safe_generated_id(id) {
+            return fail(format!("模型文件非法: 元素 id 非法: {id:?}"));
+        }
+        if !is_safe_generated_id(kind) {
+            return fail(format!("模型文件非法: 元素 kind 非法: {kind:?}"));
+        }
+        if !seen.insert(id.to_string()) {
+            return fail(format!("模型文件非法: 元素 id 重复: {id}"));
+        }
+        entries.push((id.to_string(), kind.to_string()));
+    }
+    let model_digest = sha256_digest(&bytes);
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        return fail(format!("创建输出目录失败: {e}"));
+    }
+    let mut written: Vec<String> = Vec::new();
+    let mut unchanged: Vec<String> = Vec::new();
+    let mut element_map: BTreeMap<String, Value> = BTreeMap::new();
+    for (id, kind) in &entries {
+        let content = format!(
+            "// generated from model element {id} (kind {kind})\npub const ELEMENT_ID: &str = \"{id}\";\npub const ELEMENT_KIND: &str = \"{kind}\";\n"
+        );
+        let file = format!("{id}.rs");
+        element_map.insert(
+            id.clone(),
+            json!({
+                "file": file,
+                "kind": kind,
+                "digest": sha256_digest(content.as_bytes()),
+            }),
+        );
+        let target = out_dir.join(&file);
+        let same = std::fs::read(&target)
+            .map(|read_back: Vec<u8>| read_back == content.as_bytes())
+            .unwrap_or(false);
+        if same {
+            unchanged.push(id.clone());
+        } else {
+            if let Err(e) = std::fs::write(&target, content.as_bytes()) {
+                return fail(format!("写入生成代码失败 {file}: {e}"));
+            }
+            written.push(id.clone());
+        }
+    }
+    let generator = json!({
+        "vendor": GENERATOR_VENDOR,
+        "tool_id": GENERATOR_TOOL_ID,
+        "version": GENERATOR_VERSION,
+    });
+    let model_map = json!({
+        "model_digest": model_digest.clone(),
+        "generator": generator.clone(),
+        "elements": element_map,
+    });
+    let model_map_bytes = match serde_json::to_string_pretty(&model_map) {
+        Ok(text) => text.into_bytes(),
+        Err(e) => return fail(format!("序列化模型映射失败: {e}")),
+    };
+    let model_map_digest = sha256_digest(&model_map_bytes);
+    let map_path = out_dir.join("model-map.json");
+    let map_same = std::fs::read(&map_path)
+        .map(|read_back: Vec<u8>| read_back == model_map_bytes)
+        .unwrap_or(false);
+    if !map_same {
+        if let Err(e) = std::fs::write(&map_path, &model_map_bytes) {
+            return fail(format!("写入模型映射失败: {e}"));
+        }
+    }
+    json!({
+        "ok": true,
+        "model_digest": model_digest,
+        "model_map_digest": model_map_digest,
+        "output_dir": out_dir,
+        "written": written,
+        "unchanged": unchanged,
+        "generator": generator,
+    })
+}
+
+fn tool_emb_cross_compile_record(root: &Path, args: &Value) -> Value {
+    let bin_arg = match required_str(args, "binary_path") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let out_arg = match required_str(args, "output_dir") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let source_commit = match required_str(args, "source_commit") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let toolchain_vendor = match required_str(args, "toolchain_vendor") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let toolchain_tool_id = match required_str(args, "toolchain_tool_id") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let toolchain_version = match required_str(args, "toolchain_version") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let target_arch = match required_str(args, "target_arch") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let target_arch = match target_arch {
+        "aarch64" | "x86_64" => target_arch,
+        other => return fail(format!("不支持的 target_arch: {other}")),
+    };
+    if let Err(e) = check_nonempty_max("source_commit", source_commit, 128) {
+        return fail(e);
+    }
+    for (name, value) in [
+        ("toolchain_vendor", toolchain_vendor),
+        ("toolchain_tool_id", toolchain_tool_id),
+        ("toolchain_version", toolchain_version),
+    ] {
+        if let Err(e) = check_nonempty_max(name, value, 256) {
+            return fail(e);
+        }
+    }
+    let compile_args_value = match args.get("compile_args").and_then(Value::as_array) {
+        Some(items) => items,
+        None => return fail("缺少或非法参数: compile_args"),
+    };
+    if compile_args_value.len() > 64 {
+        return fail(format!(
+            "compile_args 最多 64 项（实为 {} 项）",
+            compile_args_value.len()
+        ));
+    }
+    let mut compile_args: Vec<String> = Vec::with_capacity(compile_args_value.len());
+    for (idx, item) in compile_args_value.iter().enumerate() {
+        let Some(arg) = item.as_str() else {
+            return fail(format!("compile_args[{idx}] 必须是字符串"));
+        };
+        if let Err(e) = check_nonempty_max(&format!("compile_args[{idx}]"), arg, 256) {
+            return fail(e);
+        }
+        compile_args.push(arg.to_string());
+    }
+    let src = match confine_path(root, bin_arg) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("binary_path 被拒绝: {e}")),
+    };
+    let out_dir = match confine_path(root, out_arg) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("output_dir 被拒绝: {e}")),
+    };
+    let bytes = match std::fs::read(&src) {
+        Ok(b) => b,
+        Err(e) => return fail(format!("无法读取嵌入式产物 {bin_arg}: {e}")),
+    };
+    if bytes.len() < 20 || &bytes[0..4] != b"\x7fELF" {
+        return fail(format!("产物非合法 ELF 二进制: {bin_arg}"));
+    }
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    let elf_arch = match e_machine {
+        183 => "aarch64",
+        62 => "x86_64",
+        other => return fail(format!("不支持的 ELF 架构号 e_machine={other}")),
+    };
+    if elf_arch != target_arch {
+        return fail(format!(
+            "wrong-target: ELF 架构 {elf_arch} 与声明目标架构 {target_arch} 不符"
+        ));
+    }
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        return fail(format!("创建输出目录失败: {e}"));
+    }
+    let image_digest = sha256_digest(&bytes);
+    let fname = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("firmware.bin");
+    let record = json!({
+        "source_commit": source_commit,
+        "toolchain": {
+            "vendor": toolchain_vendor,
+            "tool_id": toolchain_tool_id,
+            "version": toolchain_version,
+        },
+        "compile_args": compile_args,
+        "target_arch": target_arch,
+        "elf_arch": elf_arch,
+        "image_digest": image_digest.clone(),
+        "size_bytes": bytes.len(),
+        "file": fname,
+    });
+    let record_bytes = match serde_json::to_string_pretty(&record) {
+        Ok(text) => text,
+        Err(e) => return fail(format!("序列化构建记录失败: {e}")),
+    };
+    if let Err(e) = std::fs::write(out_dir.join("build-record.json"), record_bytes) {
+        return fail(format!("写入构建记录失败: {e}"));
+    }
+    json!({
+        "ok": true,
+        "arch": elf_arch,
+        "elf_arch": elf_arch,
+        "target_arch": target_arch,
+        "image_digest": image_digest,
+        "build_record": "build-record.json",
+        "output_dir": out_dir,
+    })
+}
+
+fn tool_emb_simulate_record(root: &Path, args: &Value) -> Value {
+    let fw_arg = match required_str(args, "firmware_path") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let out_arg = match required_str(args, "output_dir") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let declared_digest = args
+        .get("firmware_digest")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let src = match confine_path(root, fw_arg) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("firmware_path 被拒绝: {e}")),
+    };
+    let out_dir = match confine_path(root, out_arg) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("output_dir 被拒绝: {e}")),
+    };
+    let bytes = match std::fs::read(&src) {
+        Ok(b) => b,
+        Err(e) => return fail(format!("无法读取固件 {fw_arg}: {e}")),
+    };
+    let computed_digest = sha256_digest(&bytes);
+    if declared_digest != computed_digest {
+        return fail(format!(
+            "firmware-mismatch: 固件摘要与文件不符（声明 {declared_digest}，实测 {computed_digest}）"
+        ));
+    }
+    let emulator_vendor = match required_str(args, "emulator_vendor") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let emulator_tool_id = match required_str(args, "emulator_tool_id") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let emulator_version = match required_str(args, "emulator_version") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let scenario = match required_str(args, "scenario") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let evidence_digest = match required_str(args, "evidence_digest") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    for (name, value) in [
+        ("emulator_vendor", emulator_vendor),
+        ("emulator_tool_id", emulator_tool_id),
+        ("emulator_version", emulator_version),
+        ("scenario", scenario),
+        ("evidence_digest", evidence_digest),
+    ] {
+        if let Err(e) = check_nonempty_max(name, value, 256) {
+            return fail(e);
+        }
+    }
+    let passed = match args.get("passed").and_then(Value::as_bool) {
+        Some(b) => b,
+        None => return fail("缺少或非法参数: passed"),
+    };
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        return fail(format!("创建输出目录失败: {e}"));
+    }
+    let record = json!({
+        "image_digest": declared_digest,
+        "emulator": {
+            "vendor": emulator_vendor,
+            "tool_id": emulator_tool_id,
+            "version": emulator_version,
+        },
+        "scenario": scenario,
+        "passed": passed,
+        "evidence_digest": evidence_digest,
+        "elf_arch": elf_arch_of(&bytes),
+        "size_bytes": bytes.len(),
+    });
+    let record_bytes = match serde_json::to_string_pretty(&record) {
+        Ok(text) => text,
+        Err(e) => return fail(format!("序列化仿真记录失败: {e}")),
+    };
+    if let Err(e) = std::fs::write(out_dir.join("sim-record.json"), record_bytes) {
+        return fail(format!("写入仿真记录失败: {e}"));
+    }
+    json!({
+        "ok": true,
+        "image_digest": declared_digest,
+        "sim_record": "sim-record.json",
+        "output_dir": out_dir,
+    })
+}
+
+fn tool_emb_board_test_record(root: &Path, args: &Value) -> Value {
+    let fw_arg = match required_str(args, "firmware_path") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let out_arg = match required_str(args, "output_dir") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let declared_digest = args
+        .get("firmware_digest")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let src = match confine_path(root, fw_arg) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("firmware_path 被拒绝: {e}")),
+    };
+    let out_dir = match confine_path(root, out_arg) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("output_dir 被拒绝: {e}")),
+    };
+    let bytes = match std::fs::read(&src) {
+        Ok(b) => b,
+        Err(e) => return fail(format!("无法读取固件 {fw_arg}: {e}")),
+    };
+    let computed_digest = sha256_digest(&bytes);
+    if declared_digest != computed_digest {
+        return fail(format!(
+            "firmware-mismatch: 固件摘要与文件不符（声明 {declared_digest}，实测 {computed_digest}）"
+        ));
+    }
+    let board_serial = match args.get("board_serial").and_then(Value::as_str) {
+        Some(s) if valid_board_serial(s) => s,
+        Some(s) => return fail(format!("board_serial 非法: {s:?}")),
+        None => return fail("缺少或非法参数: board_serial"),
+    };
+    let device_receipt = match required_str(args, "device_receipt") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    if let Err(e) = check_nonempty_max("device_receipt", device_receipt, 256) {
+        return fail(e);
+    }
+    let unit_passed = match args.get("unit_passed").and_then(Value::as_bool) {
+        Some(b) => b,
+        None => return fail("缺少或非法参数: unit_passed"),
+    };
+    let integration_passed = match args.get("integration_passed").and_then(Value::as_bool) {
+        Some(b) => b,
+        None => return fail("缺少或非法参数: integration_passed"),
+    };
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        return fail(format!("创建输出目录失败: {e}"));
+    }
+    let record = json!({
+        "image_digest": declared_digest,
+        "board_serial": board_serial,
+        "unit_passed": unit_passed,
+        "integration_passed": integration_passed,
+        "device_receipt": device_receipt,
+        "size_bytes": bytes.len(),
+    });
+    let record_bytes = match serde_json::to_string_pretty(&record) {
+        Ok(text) => text,
+        Err(e) => return fail(format!("序列化实板验收记录失败: {e}")),
+    };
+    if let Err(e) = std::fs::write(out_dir.join("board-record.json"), record_bytes) {
+        return fail(format!("写入实板验收记录失败: {e}"));
+    }
+    json!({
+        "ok": true,
+        "image_digest": declared_digest,
+        "board_serial": board_serial,
+        "board_record": "board-record.json",
+        "output_dir": out_dir,
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root: Option<PathBuf> = args
@@ -308,6 +814,85 @@ fn main() {
                                             "output_dir": { "type": "string" }
                                         }
                                     }
+                                },
+                                {
+                                    "name": "emb_model_codegen",
+                                    "description": "Generate deterministic Rust element files and model map from a model JSON",
+                                    "inputSchema": {
+                                        "type": "object", "required": ["model_path", "output_dir"], "additionalProperties": false,
+                                        "properties": {
+                                            "model_path": { "type": "string" },
+                                            "output_dir": { "type": "string" }
+                                        }
+                                    }
+                                },
+                                {
+                                    "name": "emb_cross_compile_record",
+                                    "description": "Record cross-compile inputs and validate ELF target architecture",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "required": [
+                                            "binary_path", "output_dir", "source_commit",
+                                            "toolchain_vendor", "toolchain_tool_id", "toolchain_version",
+                                            "target_arch", "compile_args"
+                                        ],
+                                        "additionalProperties": false,
+                                        "properties": {
+                                            "binary_path": { "type": "string" },
+                                            "output_dir": { "type": "string" },
+                                            "source_commit": { "type": "string" },
+                                            "toolchain_vendor": { "type": "string" },
+                                            "toolchain_tool_id": { "type": "string" },
+                                            "toolchain_version": { "type": "string" },
+                                            "target_arch": { "type": "string", "enum": ["aarch64", "x86_64"] },
+                                            "compile_args": { "type": "array", "items": { "type": "string" } }
+                                        }
+                                    }
+                                },
+                                {
+                                    "name": "emb_simulate_record",
+                                    "description": "Record emulator run evidence bound to a firmware digest",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "required": [
+                                            "firmware_path", "output_dir", "firmware_digest",
+                                            "emulator_vendor", "emulator_tool_id", "emulator_version",
+                                            "scenario", "passed", "evidence_digest"
+                                        ],
+                                        "additionalProperties": false,
+                                        "properties": {
+                                            "firmware_path": { "type": "string" },
+                                            "output_dir": { "type": "string" },
+                                            "firmware_digest": { "type": "string" },
+                                            "emulator_vendor": { "type": "string" },
+                                            "emulator_tool_id": { "type": "string" },
+                                            "emulator_version": { "type": "string" },
+                                            "scenario": { "type": "string" },
+                                            "passed": { "type": "boolean" },
+                                            "evidence_digest": { "type": "string" }
+                                        }
+                                    }
+                                },
+                                {
+                                    "name": "emb_board_test_record",
+                                    "description": "Record authorized test-board unit and integration acceptance evidence",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "required": [
+                                            "firmware_path", "output_dir", "firmware_digest",
+                                            "board_serial", "unit_passed", "integration_passed", "device_receipt"
+                                        ],
+                                        "additionalProperties": false,
+                                        "properties": {
+                                            "firmware_path": { "type": "string" },
+                                            "output_dir": { "type": "string" },
+                                            "firmware_digest": { "type": "string" },
+                                            "board_serial": { "type": "string" },
+                                            "unit_passed": { "type": "boolean" },
+                                            "integration_passed": { "type": "boolean" },
+                                            "device_receipt": { "type": "string" }
+                                        }
+                                    }
                                 }
                             ]
                         }
@@ -324,8 +909,22 @@ fn main() {
                         ("arch_validate", Some(root)) => tool_arch_validate(root, &arguments),
                         ("secret_scan", Some(root)) => tool_secret_scan(root, &arguments),
                         ("emb_package_firmware", Some(root)) => tool_emb_package_firmware(root, &arguments),
+                        ("emb_model_codegen", Some(root)) => tool_emb_model_codegen(root, &arguments),
+                        ("emb_cross_compile_record", Some(root)) => tool_emb_cross_compile_record(root, &arguments),
+                        ("emb_simulate_record", Some(root)) => tool_emb_simulate_record(root, &arguments),
+                        ("emb_board_test_record", Some(root)) => tool_emb_board_test_record(root, &arguments),
                         ("health_probe", _) => tool_health_probe(&arguments),
-                        ("kb_search" | "arch_validate" | "secret_scan" | "emb_package_firmware", None) => {
+                        (
+                            "kb_search"
+                            | "arch_validate"
+                            | "secret_scan"
+                            | "emb_package_firmware"
+                            | "emb_model_codegen"
+                            | "emb_cross_compile_record"
+                            | "emb_simulate_record"
+                            | "emb_board_test_record",
+                            None,
+                        ) => {
                             json!({ "error": "缺少 --root" })
                         }
                         (other, _) => json!({ "error": format!("unknown tool: {other}") }),

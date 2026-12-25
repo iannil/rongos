@@ -44,6 +44,7 @@ fn stdio(command: String) -> ToolTransport {
 /// 特色分厂 (A) — ② 嵌入式生产线标准工具包
 pub fn embedded_line_plugins() -> Vec<ToolPlugin> {
     let tools_bin = bin_path("rongos-mcp-tools");
+    let tools_bin_extra = tools_bin.clone();
     vec![
         ToolPlugin {
             id: "emb-arch-validate".into(),
@@ -82,6 +83,133 @@ pub fn embedded_line_plugins() -> Vec<ToolPlugin> {
                 serde_json::json!({
                     "type": "object", "required": ["binary_path", "output_dir"], "additionalProperties": false,
                     "properties": { "binary_path": { "type": "string" }, "output_dir": { "type": "string" } }
+                }),
+            )],
+        },
+        ToolPlugin {
+            id: "emb-model-codegen".into(),
+            name: "模型生成与元素映射".into(),
+            stage: Stage::ArchDesign,
+            slot: "emb.model".into(),
+            version: "0.3.0".into(),
+            transport: stdio(tools_bin_extra.clone()),
+            policy: ToolPolicy { read_only: false, default_wall_ms: 60_000, ..ToolPolicy::default() },
+            methods: vec![method(
+                "emb_model_codegen",
+                MethodKind::Write,
+                &["model_path", "output_dir"],
+                &[],
+                &[],
+                serde_json::json!({
+                    "type": "object", "required": ["model_path", "output_dir"], "additionalProperties": false,
+                    "properties": {
+                        "model_path": { "type": "string" },
+                        "output_dir": { "type": "string" }
+                    }
+                }),
+            )],
+        },
+        ToolPlugin {
+            id: "emb-cross-compile".into(),
+            name: "交叉编译记录与目标架构校验".into(),
+            stage: Stage::DevBuild,
+            slot: "emb.cross_compile".into(),
+            version: "0.3.0".into(),
+            transport: stdio(tools_bin_extra.clone()),
+            policy: ToolPolicy { read_only: false, default_wall_ms: 60_000, ..ToolPolicy::default() },
+            methods: vec![method(
+                "emb_cross_compile_record",
+                MethodKind::Write,
+                &["binary_path", "output_dir"],
+                &[],
+                &[],
+                serde_json::json!({
+                    "type": "object",
+                    "required": [
+                        "binary_path", "output_dir", "source_commit",
+                        "toolchain_vendor", "toolchain_tool_id", "toolchain_version",
+                        "target_arch", "compile_args"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                        "binary_path": { "type": "string" },
+                        "output_dir": { "type": "string" },
+                        "source_commit": { "type": "string" },
+                        "toolchain_vendor": { "type": "string" },
+                        "toolchain_tool_id": { "type": "string" },
+                        "toolchain_version": { "type": "string" },
+                        "target_arch": { "type": "string", "enum": ["aarch64", "x86_64"] },
+                        "compile_args": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+            )],
+        },
+        ToolPlugin {
+            id: "emb-simulate".into(),
+            name: "仿真执行记录".into(),
+            stage: Stage::QualityVerify,
+            slot: "emb.simulate".into(),
+            version: "0.3.0".into(),
+            transport: stdio(tools_bin_extra.clone()),
+            policy: ToolPolicy { read_only: false, default_wall_ms: 60_000, ..ToolPolicy::default() },
+            methods: vec![method(
+                "emb_simulate_record",
+                MethodKind::Write,
+                &["firmware_path", "output_dir"],
+                &[],
+                &[],
+                serde_json::json!({
+                    "type": "object",
+                    "required": [
+                        "firmware_path", "output_dir", "firmware_digest",
+                        "emulator_vendor", "emulator_tool_id", "emulator_version",
+                        "scenario", "passed", "evidence_digest"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                        "firmware_path": { "type": "string" },
+                        "output_dir": { "type": "string" },
+                        "firmware_digest": { "type": "string" },
+                        "emulator_vendor": { "type": "string" },
+                        "emulator_tool_id": { "type": "string" },
+                        "emulator_version": { "type": "string" },
+                        "scenario": { "type": "string" },
+                        "passed": { "type": "boolean" },
+                        "evidence_digest": { "type": "string" }
+                    }
+                }),
+            )],
+        },
+        ToolPlugin {
+            id: "emb-board-test".into(),
+            name: "授权试验板单元与集成验收记录".into(),
+            stage: Stage::QualityVerify,
+            slot: "emb.hil".into(),
+            version: "0.3.0".into(),
+            transport: stdio(tools_bin_extra),
+            policy: ToolPolicy { read_only: false, default_wall_ms: 60_000, ..ToolPolicy::default() },
+            methods: vec![method(
+                "emb_board_test_record",
+                MethodKind::Write,
+                &["firmware_path", "output_dir"],
+                &[],
+                &[],
+                serde_json::json!({
+                    "type": "object",
+                    "required": [
+                        "firmware_path", "output_dir", "firmware_digest",
+                        "board_serial", "unit_passed", "integration_passed", "device_receipt"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                        "firmware_path": { "type": "string" },
+                        "output_dir": { "type": "string" },
+                        "firmware_digest": { "type": "string" },
+                        "board_serial": { "type": "string" },
+                        "unit_passed": { "type": "boolean" },
+                        "integration_passed": { "type": "boolean" },
+                        "device_receipt": { "type": "string" }
+                    }
                 }),
             )],
         },
@@ -162,8 +290,19 @@ mod tests {
         }
         assert!(reg.get_slot("emb.codegen").is_some());
         assert!(reg.get_slot("emb.sim").is_some());
-        assert!(reg.get_slot("emb.cross_compile").is_none());
+        assert!(reg.get_slot("emb.model").is_some());
+        assert!(reg.get_slot("emb.cross_compile").is_some());
+        assert!(reg.get_slot("emb.simulate").is_some());
+        assert!(reg.get_slot("emb.hil").is_some());
         assert!(reg.get_slot("emb.ut").is_none());
+        assert_eq!(reg.get_slot("emb.model").unwrap().id, "emb-model-codegen");
+        assert_eq!(reg.get_slot("emb.model").unwrap().stage, Stage::ArchDesign);
+        assert_eq!(reg.get_slot("emb.cross_compile").unwrap().id, "emb-cross-compile");
+        assert_eq!(reg.get_slot("emb.cross_compile").unwrap().stage, Stage::DevBuild);
+        assert_eq!(reg.get_slot("emb.simulate").unwrap().id, "emb-simulate");
+        assert_eq!(reg.get_slot("emb.simulate").unwrap().stage, Stage::QualityVerify);
+        assert_eq!(reg.get_slot("emb.hil").unwrap().id, "emb-board-test");
+        assert_eq!(reg.get_slot("emb.hil").unwrap().stage, Stage::QualityVerify);
 
         for p in plugins_for_line(LineKind::Component) {
             reg.register(p).unwrap();
