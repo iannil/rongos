@@ -46,10 +46,17 @@ pub(crate) fn plugins_for_app_with(
 ) -> Result<Vec<(ToolPlugin, Option<OpenApiContract>)>, ToolError> {
     let bundle = canonical_bundle_root(app)?;
     let mut plugins = Vec::new();
+    // 同 App 内每加载出一份契约就更新本地基线，后续同槽声明必须与它比较，
+    // 不能都拿整批开始前的旧 previous。
+    let mut seen = previous.clone();
     for declared in &app.manifest.tools {
         let path = resolve_declaration(&bundle, declared, ["Contents/Tools", "Contents/MCP"])
             .ok_or_else(|| invalid_declaration(app, declared, "工具声明路径不在 Bundle 内或文件不存在"))?;
-        plugins.push(load_plugin(app, &bundle, &path, previous)?);
+        let (plugin, contract) = load_plugin(app, &bundle, &path, &seen)?;
+        if let Some(contract) = &contract {
+            seen.insert(plugin.slot.clone(), contract.clone());
+        }
+        plugins.push((plugin, contract));
     }
     for service in &app.manifest.services {
         let Some(declared) = service_plugin_path(service) else {
@@ -57,7 +64,11 @@ pub(crate) fn plugins_for_app_with(
         };
         let path = resolve_declaration(&bundle, &declared, ["Contents/MCP", "Contents/Tools"])
             .ok_or_else(|| invalid_declaration(app, &declared, &format!("服务 {} 的插件文件不存在或越界", service.name)))?;
-        plugins.push(load_plugin(app, &bundle, &path, previous)?);
+        let (plugin, contract) = load_plugin(app, &bundle, &path, &seen)?;
+        if let Some(contract) = &contract {
+            seen.insert(plugin.slot.clone(), contract.clone());
+        }
+        plugins.push((plugin, contract));
     }
     Ok(plugins)
 }
@@ -108,7 +119,7 @@ fn load_plugin(
     plugin
         .validate()
         .map_err(|message| invalid_declaration(app, &path.to_string_lossy(), &message))?;
-    let Some(contract) = load_openapi_contract(app, path, &plugin, previous)? else {
+    let Some(contract) = load_openapi_contract(app, bundle, path, &plugin, previous)? else {
         return Ok((plugin, None));
     };
     let plugin = openapi::apply_contract(plugin, &contract)
@@ -121,28 +132,69 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> Option<PathBuf> {
     Some(path.with_file_name(format!("{stem}.{suffix}")))
 }
 
+fn resolve_sibling_contract_file(
+    app: &EnabledApp,
+    declaration: &Path,
+    bundle: &Path,
+    suffix: &str,
+) -> Result<Option<PathBuf>, ToolError> {
+    let Some(candidate) = sibling_with_suffix(declaration, suffix) else {
+        return Ok(None);
+    };
+    let metadata = match std::fs::symlink_metadata(&candidate) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(invalid_declaration(
+                app,
+                &declaration.to_string_lossy(),
+                &format!("契约文件不可访问 {}: {error}", candidate.display()),
+            ))
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(invalid_declaration(
+            app,
+            &declaration.to_string_lossy(),
+            &format!("契约文件必须是 Bundle 内的普通文件: {}", candidate.display()),
+        ));
+    }
+    let resolved = std::fs::canonicalize(&candidate).map_err(|error| {
+        invalid_declaration(
+            app,
+            &declaration.to_string_lossy(),
+            &format!("契约文件不可访问 {}: {error}", candidate.display()),
+        )
+    })?;
+    if !resolved.starts_with(bundle) {
+        return Err(invalid_declaration(
+            app,
+            &declaration.to_string_lossy(),
+            &format!("契约文件越出 Bundle: {}", candidate.display()),
+        ));
+    }
+    Ok(Some(resolved))
+}
+
 fn load_openapi_contract(
     app: &EnabledApp,
+    bundle: &Path,
     path: &Path,
     plugin: &ToolPlugin,
     previous: &BTreeMap<String, OpenApiContract>,
 ) -> Result<Option<OpenApiContract>, ToolError> {
-    let Some(openapi_path) = sibling_with_suffix(path, "openapi.json") else {
+    let Some(openapi_path) = resolve_sibling_contract_file(app, path, bundle, "openapi.json")? else {
         return Ok(None);
     };
-    if !openapi_path.is_file() {
-        return Ok(None);
-    }
-    let Some(approval_path) = sibling_with_suffix(path, "approval.json") else {
-        return Ok(None);
-    };
-    if !approval_path.is_file() {
+    let Some(approval_path) = resolve_sibling_contract_file(app, path, bundle, "approval.json")? else {
+        let expected = sibling_with_suffix(path, "approval.json")
+            .unwrap_or_else(|| path.to_path_buf());
         return Err(invalid_declaration(
             app,
             &path.to_string_lossy(),
-            &format!("unapproved-service: 缺少审批文件 {}", approval_path.display()),
+            &format!("unapproved-service: 缺少审批文件 {}", expected.display()),
         ));
-    }
+    };
     let doc_bytes = std::fs::read(&openapi_path).map_err(|error| {
         invalid_declaration(
             app,
@@ -178,10 +230,15 @@ fn load_openapi_contract(
             SyncOutcome::Unchanged(contract) | SyncOutcome::Reapproved(contract) => contract,
             SyncOutcome::ChangedSchema(contract) => {
                 let changed = changed_operation_ids(prev, &contract);
+                let detail = if changed.is_empty() {
+                    "spec-digest 变化".to_string()
+                } else {
+                    changed.join(", ")
+                };
                 return Err(invalid_declaration(
                     app,
                     &path.to_string_lossy(),
-                    &format!("changed-schema: 契约变更未重审 ({})", changed.join(", ")),
+                    &format!("changed-schema: 契约变更未重审 ({detail})"),
                 ));
             }
         },
@@ -350,10 +407,20 @@ impl ToolRegistry {
     }
 
     pub fn load_checked_apps(&mut self, apps: &[EnabledApp], managed: bool) -> Result<(), ToolError> {
+        let prior = self.openapi.clone();
+        self.load_checked_apps_with_prior(apps, managed, &prior)
+    }
+
+    pub fn load_checked_apps_with_prior(
+        &mut self,
+        apps: &[EnabledApp],
+        managed: bool,
+        prior_seeds: &BTreeMap<String, OpenApiContract>,
+    ) -> Result<(), ToolError> {
         let mut next = self.clone();
-        // 旧 App 槽位的契约保留在 prior 中用于同步比较；清理后仍按 slot 查找旧契约，
-        // 这样同槽重载时能识别 schema 变更并阻断。
-        let mut prior = next.openapi.clone();
+        // 上一份已加载契约作为同步基线：既支持同一注册表实例连续重载，
+        // 也支持 daemon 从 `load_sources` 新建注册表时传入 self.tools.openapi。
+        let mut prior = prior_seeds.clone();
         for slot in &next.app_slots {
             next.active_by_slot.remove(slot);
             next.app_metadata.remove(slot);
@@ -611,13 +678,15 @@ additionalProperties = false
         assert!(old.admit("list_widgets"));
         assert_eq!(old.revision, 1);
 
-        // 重审后版本递增并替换旧契约
+        // 重审后版本递增并替换旧契约（reapproved 必须绑定新文档摘要）
         std::fs::write(
             app.bundle_path.join("Contents/MCP/widgets.approval.json"),
             serde_json::to_vec_pretty(&json!({
                 "service": "widgets",
                 "methods": ["list_widgets", "create_widget"],
-                "state": "reapproved"
+                "state": "reapproved",
+                "spec_digest": openapi::contract_spec_digest(&widgets_doc(true)).unwrap(),
+                "revision": 2
             }))
             .unwrap(),
         )
@@ -631,6 +700,216 @@ additionalProperties = false
         assert_eq!(plugin.version, "rev2");
         let create = plugin.methods.iter().find(|m| m.name == "create_widget").unwrap();
         assert_eq!(create.args_schema["properties"]["color"]["type"], json!("string"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reload_with_prior_enforces_changed_schema_and_restores_reapproved() {
+        let root = temp_root();
+        let app = write_bundle(&root, &widgets_doc(false), None);
+        let mut registry_a = ToolRegistry::default();
+        registry_a.load_checked_apps(std::slice::from_ref(&app), false).unwrap();
+        assert_eq!(
+            registry_a.contract_for_slot("mcp.widgets").unwrap().revision,
+            1
+        );
+
+        // 新注册表（模拟 load_sources 后的空注册表）：传入上一份契约作为 prior
+        let mut registry_b = ToolRegistry::default();
+        let before = registry_b.clone();
+        let changed = widgets_doc(true);
+        std::fs::write(
+            app.bundle_path.join("Contents/MCP/widgets.openapi.json"),
+            serde_json::to_vec_pretty(&changed).unwrap(),
+        )
+        .unwrap();
+        let err = registry_b
+            .load_checked_apps_with_prior(std::slice::from_ref(&app), false, &registry_a.openapi)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed-schema:"), "{err}");
+        assert_eq!(registry_b, before);
+        assert!(registry_b.get_slot("mcp.widgets").is_none());
+
+        // 审批改为 reapproved + 绑定新文档摘要 + revision 2 → 重载成功
+        std::fs::write(
+            app.bundle_path.join("Contents/MCP/widgets.approval.json"),
+            serde_json::to_vec_pretty(&json!({
+                "service": "widgets",
+                "methods": ["list_widgets", "create_widget"],
+                "state": "reapproved",
+                "spec_digest": openapi::contract_spec_digest(&changed).unwrap(),
+                "revision": 2
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        registry_b
+            .load_checked_apps_with_prior(std::slice::from_ref(&app), false, &registry_a.openapi)
+            .unwrap();
+        let contract = registry_b.contract_for_slot("mcp.widgets").unwrap();
+        assert_eq!(contract.revision, 2);
+        assert_eq!(contract.state, ApprovalState::Reapproved);
+        assert_eq!(registry_b.get_slot("mcp.widgets").unwrap().version, "rev2");
+
+        // 再换一个空注册表（模拟进程重启）：reapproved + 摘要一致可直接导入
+        let mut registry_c = ToolRegistry::default();
+        registry_c.load_checked_apps(std::slice::from_ref(&app), false).unwrap();
+        let restored = registry_c.contract_for_slot("mcp.widgets").unwrap();
+        assert_eq!(restored.revision, 2);
+        assert_eq!(restored.state, ApprovalState::Reapproved);
+        assert_eq!(registry_c.get_slot("mcp.widgets").unwrap().version, "rev2");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_app_duplicate_slot_compares_second_contract_against_first() {
+        let root = temp_root();
+        let mut app = write_bundle(&root, &widgets_doc(false), None);
+        let mcp = app.bundle_path.join("Contents/MCP");
+        std::fs::write(
+            mcp.join("widgets_dup.toml"),
+            r#"
+id = "widgets-mcp-dup"
+name = "Widgets MCP Duplicate"
+stage = "dev_build"
+slot = "mcp.widgets"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_stdio"
+command = "Contents/MacOS/server"
+root = "workspace"
+
+[[methods]]
+name = "list_widgets"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+
+[[methods]]
+name = "create_widget"
+kind = "write"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mcp.join("widgets_dup.openapi.json"),
+            serde_json::to_vec_pretty(&widgets_doc(true)).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            mcp.join("widgets_dup.approval.json"),
+            serde_json::to_vec_pretty(&json!({
+                "service": "widgets",
+                "methods": ["list_widgets", "create_widget"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let info_path = app.bundle_path.join("Contents/Info.plist");
+        let info = std::fs::read_to_string(&info_path).unwrap();
+        let updated = info.replace(
+            "<string>Contents/MCP/widgets.toml</string></array>",
+            "<string>Contents/MCP/widgets.toml</string><string>Contents/MCP/widgets_dup.toml</string></array>",
+        );
+        assert_ne!(updated, info, "Info.plist 必须加入第二份工具声明");
+        std::fs::write(&info_path, updated).unwrap();
+        let reopened = Bundle::open(&app.bundle_path).unwrap();
+        app = EnabledApp {
+            id: reopened.manifest().id.clone(),
+            version: reopened.manifest().version.clone(),
+            architecture: std::env::consts::ARCH.into(),
+            digest: reopened.content_digest().unwrap(),
+            bundle_path: app.bundle_path.clone(),
+            manifest: reopened.manifest().clone(),
+        };
+
+        let mut registry = ToolRegistry::default();
+        let err = registry
+            .load_checked_apps(std::slice::from_ref(&app), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed-schema:"), "{err}");
+        assert!(registry.get_slot("mcp.widgets").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn contract_files_must_be_regular_files_inside_bundle() {
+        use std::os::unix::fs::symlink;
+        let outside_dir = temp_root();
+        let outside = outside_dir.join("outside.json");
+        std::fs::write(&outside, b"{}").unwrap();
+
+        // 悬空符号链接 openapi.json：不得静默按无契约加载
+        let root = temp_root();
+        let app = write_bundle(&root, &widgets_doc(false), None);
+        let openapi = app.bundle_path.join("Contents/MCP/widgets.openapi.json");
+        std::fs::remove_file(&openapi).unwrap();
+        symlink(root.join("missing-target.json"), &openapi).unwrap();
+        let err = plugins_for_app(&app).unwrap_err().to_string();
+        assert!(err.contains("契约文件必须是 Bundle 内的普通文件"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+
+        // openapi.json 为指向 Bundle 外的符号链接
+        let root = temp_root();
+        let app = write_bundle(&root, &widgets_doc(false), None);
+        let openapi = app.bundle_path.join("Contents/MCP/widgets.openapi.json");
+        std::fs::remove_file(&openapi).unwrap();
+        symlink(&outside, &openapi).unwrap();
+        let err = plugins_for_app(&app).unwrap_err().to_string();
+        assert!(err.contains("契约文件必须是 Bundle 内的普通文件"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+
+        // approval.json 为符号链接
+        let root = temp_root();
+        let app = write_bundle(&root, &widgets_doc(false), None);
+        let approval = app.bundle_path.join("Contents/MCP/widgets.approval.json");
+        std::fs::remove_file(&approval).unwrap();
+        symlink(&outside, &approval).unwrap();
+        let err = plugins_for_app(&app).unwrap_err().to_string();
+        assert!(err.contains("契约文件必须是 Bundle 内的普通文件"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+
+        // openapi.json 为目录
+        let root = temp_root();
+        let app = write_bundle(&root, &widgets_doc(false), None);
+        let openapi = app.bundle_path.join("Contents/MCP/widgets.openapi.json");
+        std::fs::remove_file(&openapi).unwrap();
+        std::fs::create_dir(&openapi).unwrap();
+        let err = plugins_for_app(&app).unwrap_err().to_string();
+        assert!(err.contains("契约文件必须是 Bundle 内的普通文件"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside_dir).unwrap();
+    }
+
+    #[test]
+    fn changed_schema_without_method_diff_reports_spec_digest_change() {
+        let root = temp_root();
+        let app = write_bundle(&root, &widgets_doc(false), None);
+        let mut registry = ToolRegistry::default();
+        registry.load_checked_apps(std::slice::from_ref(&app), false).unwrap();
+        let mut doc = widgets_doc(false);
+        doc["info"]["version"] = json!("2.0.0");
+        std::fs::write(
+            app.bundle_path.join("Contents/MCP/widgets.openapi.json"),
+            serde_json::to_vec_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+        let err = registry
+            .load_checked_apps(std::slice::from_ref(&app), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed-schema:"), "{err}");
+        assert!(err.contains("spec-digest 变化"), "{err}");
+        assert!(!err.contains("()"), "{err}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

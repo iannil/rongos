@@ -1,5 +1,7 @@
 //! OpenAPI 契约准入：只发布审批过的服务与方法，保存 schema 摘要、超时与幂等语义；
 //! 变更未重审标 `changed-schema` 并阻断，重审后 `reapproved` 且版本号递增。
+//! 首次导入只接受 `approved`；`reapproved` 必须绑定与文档一致的 `spec_digest` 才能导入，
+//! 这样重启或全新注册表也能恢复重审后的版本，且不会成为无摘要的常驻授权。
 
 use crate::{MethodKind, ToolMethod, ToolPlugin, ToolPolicy};
 use serde::{Deserialize, Serialize};
@@ -44,6 +46,10 @@ pub struct OpenApiApproval {
     pub methods: Vec<String>,
     #[serde(default)]
     pub state: ApprovalState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -103,6 +109,11 @@ fn digest_bytes(bytes: &[u8]) -> String {
 fn digest_value(value: &Value) -> Result<String, String> {
     let bytes = serde_json::to_vec(value).map_err(|e| format!("serialize-json: {e}"))?;
     Ok(digest_bytes(&bytes))
+}
+
+/// 公开助手：计算文档的规范摘要（与契约 `spec_digest` 同源），供审批绑定与测试使用。
+pub fn contract_spec_digest(document: &Value) -> Result<String, String> {
+    digest_value(document)
 }
 
 /// 从 path 模板中按出现顺序提取 `{name}`，去重保序。
@@ -445,20 +456,41 @@ fn build_contract(document: &Value, approval: &OpenApiApproval) -> Result<OpenAp
         methods.insert(method.operation_id.clone(), method);
     }
     let spec_digest = digest_value(document)?;
+    match approval.state {
+        ApprovalState::Reapproved => match approval.spec_digest.as_deref() {
+            Some(d) if d == spec_digest => {}
+            Some(d) => {
+                return Err(format!(
+                    "approval-digest: 重审批准摘要 {d} 与文档摘要不符，变更后须重新审批"
+                ))
+            }
+            None => return Err("approval-digest: reapproved 批准必须绑定 spec_digest".into()),
+        },
+        ApprovalState::Approved => {
+            if let Some(d) = approval.spec_digest.as_deref() {
+                if d != spec_digest {
+                    return Err(format!(
+                        "approval-digest: 批准摘要 {d} 与文档摘要不符，须更新审批或恢复文档"
+                    ));
+                }
+            }
+        }
+        ApprovalState::ChangedSchema => {}
+    }
     Ok(OpenApiContract {
         service: approval.service.clone(),
         spec_digest,
-        revision: 1,
-        state: ApprovalState::Approved,
+        revision: approval.revision.map_or(1, u64::from),
+        state: approval.state,
         methods: methods.into_values().collect(),
     })
 }
 
-/// 首次导入：只允许 `approval.state == approved`；重复 operationId 在导入阶段拒绝。
+/// 首次导入：接受 `approved`，以及摘要与文档一致、绑定 `spec_digest` 的 `reapproved`
+/// （重启/新注册表可恢复重审版本）；`changed-schema` 只能由同步生成，导入一律拒绝。
 pub fn import(document: &Value, approval: &OpenApiApproval) -> Result<OpenApiContract, String> {
     match approval.state {
-        ApprovalState::Approved => build_contract(document, approval),
-        ApprovalState::Reapproved => Err("approval-state: 首次批准须为 approved".into()),
+        ApprovalState::Approved | ApprovalState::Reapproved => build_contract(document, approval),
         ApprovalState::ChangedSchema => {
             Err("approval-state: changed-schema 只能由同步生成，首次批准须为 approved".into())
         }
@@ -675,6 +707,22 @@ mod tests {
             service: "widgets".into(),
             methods: methods.iter().map(|s| s.to_string()).collect(),
             state,
+            spec_digest: None,
+            revision: None,
+        }
+    }
+
+    fn reapproved_approval(
+        methods: &[&str],
+        document: &Value,
+        revision: Option<u32>,
+    ) -> OpenApiApproval {
+        OpenApiApproval {
+            service: "widgets".into(),
+            methods: methods.iter().map(|s| s.to_string()).collect(),
+            state: ApprovalState::Reapproved,
+            spec_digest: Some(contract_spec_digest(document).unwrap()),
+            revision,
         }
     }
 
@@ -831,10 +879,19 @@ mod tests {
 
     #[test]
     fn first_import_rejects_non_approved_states() {
-        for state in [ApprovalState::Reapproved, ApprovalState::ChangedSchema] {
-            let err = import(&base_doc(), &approval(&["list_widgets"], state)).unwrap_err();
-            assert!(err.starts_with("approval-state"), "{err}");
-        }
+        // 无摘要的 reapproved 不再被当成常驻授权，必被摘要绑定拒绝
+        let err = import(
+            &base_doc(),
+            &approval(&["list_widgets"], ApprovalState::Reapproved),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("approval-digest"), "{err}");
+        let err = import(
+            &base_doc(),
+            &approval(&["list_widgets"], ApprovalState::ChangedSchema),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("approval-state"), "{err}");
     }
 
     #[test]
@@ -890,7 +947,11 @@ mod tests {
         let reapproved = sync_contract(
             &prev,
             &changed_doc(),
-            &approval(&["list_widgets", "create_widget"], ApprovalState::Reapproved),
+            &reapproved_approval(
+                &["list_widgets", "create_widget"],
+                &changed_doc(),
+                None,
+            ),
         )
         .unwrap();
         let fresh = match reapproved {
@@ -976,7 +1037,7 @@ mod tests {
         let prev = import(&base_doc(), &approval(&["list_widgets"], ApprovalState::Approved)).unwrap();
         let mut other = changed_doc();
         other["info"]["title"] = json!("other");
-        let mut appr = approval(&["list_widgets"], ApprovalState::Reapproved);
+        let mut appr = reapproved_approval(&["list_widgets"], &other, None);
         appr.service = "other".into();
         let err = sync_contract(&prev, &other, &appr).unwrap_err();
         assert!(err.starts_with("service-changed"), "{err}");
@@ -989,5 +1050,63 @@ mod tests {
         broken.methods[0].schema_digest = "sha256:deadbeef".into();
         let err = validate_metering(&broken).unwrap_err();
         assert!(err.starts_with("metering-invalid"), "{err}");
+    }
+
+    #[test]
+    fn import_reapproved_requires_matching_spec_digest_and_restores_revision() {
+        let doc = changed_doc();
+        // 摘要一致 + revision 2 → 重启/新注册表可恢复重审版本
+        let contract = import(
+            &doc,
+            &reapproved_approval(&["list_widgets", "create_widget"], &doc, Some(2)),
+        )
+        .unwrap();
+        assert_eq!(contract.state, ApprovalState::Reapproved);
+        assert_eq!(contract.revision, 2);
+        assert_eq!(contract.spec_digest, contract_spec_digest(&doc).unwrap());
+        assert!(contract.admit("list_widgets"));
+        assert!(contract.admit("create_widget"));
+
+        // 摘要不符 → 拒绝
+        let mut stale = reapproved_approval(&["list_widgets", "create_widget"], &doc, Some(2));
+        stale.spec_digest = Some(contract_spec_digest(&base_doc()).unwrap());
+        let err = import(&doc, &stale).unwrap_err();
+        assert!(err.starts_with("approval-digest"), "{err}");
+
+        // 无摘要 → 拒绝（不得成为无摘要的常驻授权）
+        let mut unbound = reapproved_approval(&["list_widgets", "create_widget"], &doc, Some(2));
+        unbound.spec_digest = None;
+        let err = import(&doc, &unbound).unwrap_err();
+        assert!(err.starts_with("approval-digest"), "{err}");
+
+        // 未指定 revision 时缺省为 1
+        let mut default_rev = reapproved_approval(&["list_widgets"], &doc, None);
+        default_rev.methods = vec!["list_widgets".into()];
+        let contract = import(&doc, &default_rev).unwrap();
+        assert_eq!(contract.state, ApprovalState::Reapproved);
+        assert_eq!(contract.revision, 1);
+    }
+
+    #[test]
+    fn approved_bound_digest_rejects_changed_document_while_unbound_stays_changed_schema() {
+        let doc = base_doc();
+        let mut bound = approval(&["list_widgets", "create_widget"], ApprovalState::Approved);
+        bound.spec_digest = Some(contract_spec_digest(&doc).unwrap());
+        let unchanged = import(&doc, &bound).unwrap();
+        assert_eq!(unchanged.state, ApprovalState::Approved);
+        assert_eq!(unchanged.revision, 1);
+        let err = import(&changed_doc(), &bound).unwrap_err();
+        assert!(err.starts_with("approval-digest"), "{err}");
+
+        // approved 无摘要：首次变更仍走 changed-schema 阻断路径
+        let prev = import(&doc, &approval(&["list_widgets", "create_widget"], ApprovalState::Approved))
+            .unwrap();
+        let outcome = sync_contract(
+            &prev,
+            &changed_doc(),
+            &approval(&["list_widgets", "create_widget"], ApprovalState::Approved),
+        )
+        .unwrap();
+        assert!(matches!(outcome, SyncOutcome::ChangedSchema(_)), "{outcome:?}");
     }
 }

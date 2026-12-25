@@ -5995,7 +5995,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let apps = AppDiscovery::load_registry(&self.app_registry_path)?;
         let managed = managed_kb();
         let mut next = ToolRegistry::load_sources(&self.tools_dir, managed).map_err(ToolError::Registry)?;
-        next.load_checked_apps(&apps, managed)?;
+        next.load_checked_apps_with_prior(&apps, managed, &self.tools.openapi)?;
         let resources = apps::load_resources(&apps, &next)?;
         for plugin in next.list() {
             let Some(metadata) = next.app_metadata_for_slot(&plugin.slot) else {
@@ -22877,6 +22877,223 @@ mod tests {
         assert_eq!(report.loaded_plugins, 0);
         assert_eq!(svc.tools.get_slot("scm.git").unwrap().id, "static");
         assert!(svc.runtime.list().is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn app_reload_enforces_changed_schema_and_restores_reapproved_contract() {
+        use factory_toolbus::openapi::{contract_spec_digest, ApprovalState};
+        use rongos_app::{AppPaths, AppRecord, AppRegistry, Bundle};
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rongos-app-reload-openapi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools.d")).unwrap();
+        std::fs::create_dir_all(dir.join("var/lib/rongos/apps")).unwrap();
+        let bundle = dir.join("Applications/org.example.widgets.app");
+        let contents = bundle.join("Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::create_dir_all(contents.join("MCP")).unwrap();
+        std::fs::write(contents.join("MacOS/server"), b"#!/bin/sh\n").unwrap();
+        {
+            let mut permissions = std::fs::metadata(contents.join("MacOS/server"))
+                .unwrap()
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(contents.join("MacOS/server"), permissions).unwrap();
+        }
+        std::fs::write(
+            contents.join("MCP/widgets.toml"),
+            r#"
+id = "widgets-mcp"
+name = "Widgets MCP"
+stage = "dev_build"
+slot = "mcp.widgets"
+version = "0.1.0"
+
+[transport]
+kind = "mcp_stdio"
+command = "Contents/MacOS/server"
+root = "workspace"
+
+[[methods]]
+name = "list_widgets"
+kind = "read"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+
+[[methods]]
+name = "create_widget"
+kind = "write"
+
+[methods.args_schema]
+type = "object"
+additionalProperties = false
+"#,
+        )
+        .unwrap();
+        let doc = |extra_color: bool| {
+            let mut body_props = serde_json::Map::new();
+            body_props.insert("name".into(), json!({ "type": "string" }));
+            if extra_color {
+                body_props.insert("color".into(), json!({ "type": "string" }));
+            }
+            json!({
+                "openapi": "3.0.3",
+                "info": { "title": "widgets", "version": "1.0.0" },
+                "servers": [{ "url": "https://api.example.test/v1" }],
+                "paths": {
+                    "/widgets": {
+                        "get": {
+                            "operationId": "list_widgets",
+                            "x-timeout-ms": 2000,
+                            "x-idempotent": true
+                        },
+                        "post": {
+                            "operationId": "create_widget",
+                            "x-timeout-ms": 5000,
+                            "x-idempotent": false,
+                            "requestBody": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["name"],
+                                            "additionalProperties": false,
+                                            "properties": body_props
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        std::fs::write(
+            contents.join("MCP/widgets.openapi.json"),
+            serde_json::to_vec_pretty(&doc(false)).unwrap(),
+        )
+        .unwrap();
+        let write_approval = |approval: &serde_json::Value| {
+            std::fs::write(
+                contents.join("MCP/widgets.approval.json"),
+                serde_json::to_vec_pretty(approval).unwrap(),
+            )
+            .unwrap();
+        };
+        write_approval(&json!({
+            "service": "widgets",
+            "methods": ["list_widgets", "create_widget"]
+        }));
+        let info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.example.widgets</string>
+<key>CFBundleName</key><string>Widgets</string>
+<key>CFBundleVersion</key><string>1.0.0</string>
+<key>CFBundlePackageType</key><string>RAPP</string>
+<key>RongOSArchitectures</key><array><string>aarch64</string></array>
+<key>RongOSMainExecutable</key><string>Contents/MacOS/server</string>
+<key>RongOSCapabilities</key><array/>
+<key>RongOSTools</key><array><string>Contents/MCP/widgets.toml</string></array>
+<key>RongOSServices</key><array/>
+</dict></plist>"#;
+        std::fs::write(
+            contents.join("Info.plist"),
+            info.replace("aarch64", std::env::consts::ARCH),
+        )
+        .unwrap();
+
+        let registry_path = dir.join("var/lib/rongos/apps/registry.json");
+        let save_registry = |registry_path: &Path| {
+            let opened = Bundle::open(&bundle).unwrap();
+            let app_id = opened.manifest().id.clone();
+            let version = opened.manifest().version.clone();
+            let paths = AppPaths::for_id(&dir, &app_id).unwrap();
+            let mut registry = AppRegistry::default();
+            registry
+                .register(AppRecord {
+                    app_id,
+                    bundle_path: paths.bundle.clone(),
+                    version,
+                    architecture: std::env::consts::ARCH.into(),
+                    enabled: true,
+                    service_state: "running".into(),
+                    digest: opened.content_digest().unwrap(),
+                    signature_status: "unsigned".into(),
+                    installed_at: 0,
+                    updated_at: 0,
+                    data_path: paths.data.clone(),
+                    config_path: paths.config.clone(),
+                    cache_path: paths.cache.clone(),
+                    log_path: paths.log.clone(),
+                    runtime_path: paths.runtime.clone(),
+                })
+                .unwrap();
+            registry.save_atomic(registry_path).unwrap();
+        };
+        save_registry(&registry_path);
+
+        let mut svc = mk_svc(&dir);
+        svc.app_registry_path = registry_path.clone();
+        svc.tools_dir = dir.join("tools.d");
+
+        // 首次加载：契约 rev1 Approved
+        svc.reload_enabled_apps().unwrap();
+        let contract = svc.tools.contract_for_slot("mcp.widgets").unwrap();
+        assert_eq!(contract.revision, 1);
+        assert_eq!(contract.state, ApprovalState::Approved);
+        assert!(contract.admit("list_widgets"));
+        assert_eq!(svc.tools.get_slot("mcp.widgets").unwrap().version, "rev1");
+
+        // 文档变更 + approval 仍 approved 无摘要 → changed-schema 阻断，旧契约仍可放行
+        let changed = doc(true);
+        std::fs::write(
+            contents.join("MCP/widgets.openapi.json"),
+            serde_json::to_vec_pretty(&changed).unwrap(),
+        )
+        .unwrap();
+        write_approval(&json!({
+            "service": "widgets",
+            "methods": ["list_widgets", "create_widget"]
+        }));
+        save_registry(&registry_path);
+        let err = svc.reload_enabled_apps().unwrap_err().to_string();
+        assert!(err.contains("changed-schema:"), "{err}");
+        let kept = svc.tools.contract_for_slot("mcp.widgets").unwrap();
+        assert_eq!(kept.revision, 1);
+        assert_eq!(kept.state, ApprovalState::Approved);
+        assert!(kept.admit("list_widgets"));
+        assert_eq!(svc.tools.get_slot("mcp.widgets").unwrap().version, "rev1");
+
+        // 重审：reapproved 绑定新文档摘要 + revision 2 → 重载成功
+        write_approval(&json!({
+            "service": "widgets",
+            "methods": ["list_widgets", "create_widget"],
+            "state": "reapproved",
+            "spec_digest": contract_spec_digest(&changed).unwrap(),
+            "revision": 2
+        }));
+        save_registry(&registry_path);
+        svc.reload_enabled_apps().unwrap();
+        let contract = svc.tools.contract_for_slot("mcp.widgets").unwrap();
+        assert_eq!(contract.revision, 2);
+        assert_eq!(contract.state, ApprovalState::Reapproved);
+        assert!(contract.admit("list_widgets"));
+        let plugin = svc.tools.get_slot("mcp.widgets").unwrap();
+        assert_eq!(plugin.version, "rev2");
+        let create = plugin.methods.iter().find(|m| m.name == "create_widget").unwrap();
+        assert_eq!(create.args_schema["properties"]["color"]["type"], json!("string"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
