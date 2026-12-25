@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const MAX_MEMORY_CONTENT_BYTES: usize = 64 * 1024;
@@ -83,8 +84,15 @@ fn next_id(records: &BTreeMap<String, Vec<MemoryRecord>>, now_ms: u64) -> String
 }
 
 impl MemoryStore {
+    /// 不触碰文件系统的空存储：不探测、不加载根目录。生产构造必须随后经
+    /// `open`（或 daemon 的 `with_memory_root`）显式打开配置根。
+    pub fn unopened(root: &Path) -> Self {
+        Self { root: root.to_path_buf(), records: BTreeMap::new() }
+    }
+
     /// 打开记忆存储：根目录不存在视为空（懒建）；已有 JSON 文件逐个加载，
     /// 损坏 JSON、非法主体名、主体自证不一致或摘要不符一律返回 `Err`。
+    /// 已存在的根目录收紧为仅属主可访问（`0700`）。
     pub fn open(root: &Path) -> Result<Self, String> {
         match std::fs::symlink_metadata(root) {
             Ok(meta) => {
@@ -94,6 +102,8 @@ impl MemoryStore {
                 if !meta.is_dir() {
                     return Err(format!("记忆根路径不是目录: {}", root.display()));
                 }
+                std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("收紧记忆根目录 {} 权限失败: {e}", root.display()))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self { root: root.to_path_buf(), records: BTreeMap::new() });
@@ -236,8 +246,13 @@ impl MemoryStore {
     pub fn save(&self, principal: &str) -> Result<(), String> {
         let path = self.path_for(principal)?;
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder
+                .create(dir)
                 .map_err(|e| format!("创建记忆目录 {} 失败: {e}", dir.display()))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("收紧记忆目录 {} 权限失败: {e}", dir.display()))?;
         }
         let mut records = self.records.get(principal).cloned().unwrap_or_default();
         sort_records(&mut records);
@@ -249,7 +264,13 @@ impl MemoryStore {
             std::process::id()
         ));
         let write_result = (|| -> std::io::Result<()> {
-            let mut out = std::fs::File::create(&tmp)?;
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             out.write_all(&body)?;
             out.sync_all()?;
             Ok(())
@@ -456,5 +477,34 @@ mod tests {
         assert_eq!(reopened.list("alice").len(), 1);
         assert_eq!(reopened.list("bob").len(), 1);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn root_is_0700_and_files_are_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_dir("permissions").join("memory");
+        let mut store = MemoryStore::open(&root).unwrap();
+        assert!(!root.exists(), "open 目录懒建，不应立即创建根目录");
+        store.put("alice", "sensitive", 1).unwrap();
+        store.save("alice").unwrap();
+        let root_mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(root_mode, 0o700, "记忆根目录必须为 0700");
+        let file_mode = std::fs::metadata(root.join("alice.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "记忆文件必须为 0600");
+
+        // 既有的过宽根目录在 open 时收紧到 0700，文件仍可加载
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reopened = MemoryStore::open(&root).unwrap();
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "open 必须收紧已存在的记忆根目录"
+        );
+        assert_eq!(reopened.list("alice").len(), 1);
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 }

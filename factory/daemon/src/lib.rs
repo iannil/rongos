@@ -199,9 +199,10 @@ pub const DEFAULT_PROC_DIR: &str = "/proc/fs/agents";
 pub const DEFAULT_TOOLS_DIR: &str = "/etc/rongos/tools.d";
 pub const DEFAULT_SHARED_ROOT: &str = "/var/lib/rongos/shared";
 pub const DEFAULT_WORKSPACES_ROOT: &str = "/var/lib/rongos/workspaces";
-/// 14.3 个人记忆文件根目录（每主体一文件，默认值；测试构造可覆盖，不加环境变量）
+/// 14.3 个人记忆文件根目录默认值（每主体一文件；main 由 `RONGOS_MEMORY_ROOT` 接线，
+/// 缺省回到本值；构造字段 `with_memory_root` 负责打开，构造器本身不探测默认根）
 pub const DEFAULT_MEMORY_ROOT: &str = "/var/lib/rongos/memory";
-/// 14.3 工作区快照总字节上限（64 MiB，超限 fail-closed）
+/// 14.3 工作区快照与制品读取总字节上限（64 MiB，超限 fail-closed）
 pub const SNAPSHOT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_ACTORS_PATH: &str = "/etc/rongos/factory/actors.toml";
 pub const DEFAULT_TOKENS_PATH: &str = "/etc/rongos/factory/tokens.toml";
@@ -3230,7 +3231,7 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub task_snapshots: BTreeMap<String, SnapshotManifest>,
     /// 14.3 个人记忆存储（独立文件化，不进 WAL；每次变更即 save）
     pub memory: MemoryStore,
-    /// 14.3 记忆文件根目录（构造字段，默认 DEFAULT_MEMORY_ROOT）
+    /// 14.3 记忆文件根目录（构造字段；构造器不打开默认根，部署须经 `with_memory_root` 打开）
     pub memory_root: PathBuf,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
@@ -3506,8 +3507,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         for id in budget::departments_without_pool(&recovered.spaces, &recovered.budgets) {
             eprintln!("factoryd: 部门空间 {id} 没有预算池，token 消耗没有总量上限");
         }
+        // 构造器不打开默认记忆根（不探测/不加载）；部署由 main 经 `RONGOS_MEMORY_ROOT`
+        // 或测试经 `with_memory_root` 显式打开，打开失败即构造失败（fail-closed）。
         let memory_root = PathBuf::from(DEFAULT_MEMORY_ROOT);
-        let memory = MemoryStore::open(&memory_root)?;
+        let memory = MemoryStore::unopened(&memory_root);
         Ok(Self {
             spaces: recovered.spaces,
             workflows: recovered.workflows,
@@ -3587,7 +3590,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         self
     }
 
-    /// 14.3 构造字段覆盖记忆文件根目录（测试与部署夹具用；默认 DEFAULT_MEMORY_ROOT，不加环境变量）。
+    /// 14.3 设置并打开记忆文件根目录（main 由 `RONGOS_MEMORY_ROOT` 接线，缺省
+    /// `DEFAULT_MEMORY_ROOT`；测试与部署夹具可覆盖）。
     /// 打开失败（损坏 JSON、主体自证不符或符号链接）返回 `Err`，不降级。
     pub fn with_memory_root(mut self, memory_root: &Path) -> Result<Self, String> {
         self.memory = MemoryStore::open(memory_root)?;
@@ -9288,77 +9292,93 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Err(resp) = self.scheduler_suspend_lost_nodes() {
             return resp;
         }
+        // 14.3 结果回传：授权门先行——先按该任务当前 Held 租约做归属/尝试号/到期判定
+        // （commit_result 语义），不通过即 stale/no_lease 直接返回；不触碰任务 workspace，
+        // 也不做制品校验（防止非承租节点/旧尝试/无租约探测制品存在性与摘要）。
+        let held: Option<(String, u64, u64)> = self
+            .leases
+            .iter()
+            .rev()
+            .find(|l| l.task_id == task_id && l.state == LeaseState::Held)
+            .map(|l| (l.node_id.clone(), l.attempt, l.expires_at_ms));
+        let check = |now: u64| match &held {
+            Some((lease_node, lease_attempt, expires_at_ms)) => commit_result(
+                Some((lease_node.as_str(), *lease_attempt, *expires_at_ms)),
+                (node_id, attempt),
+                now,
+            ),
+            None => commit_result(None, (node_id, attempt), now),
+        };
+        let reject = |outcome: CommitOutcome| -> Option<FactoryResponse> {
+            match outcome {
+                CommitOutcome::Accepted => None,
+                CommitOutcome::Stale(reason) => Some(FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("stale: {reason}"),
+                }),
+                CommitOutcome::NoLease => Some(FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: "stale: no_lease（任务没有当前 Held 租约）".into(),
+                }),
+            }
+        };
+        if let Some(resp) = reject(check(now_ms())) {
+            return resp;
+        }
         if digest.trim().is_empty() {
             return FactoryResponse::Err {
                 code: abi::EINVAL,
                 message: "结果摘要 digest 不能为空".into(),
             };
         }
-        // 14.3 回传制品核摘要：有相对路径时先校验（路径 containment + 文件读取 + sha256），
-        // 通过后才进入既有 commit_result；失败不落盘、任务保持原状态（Dispatched 不结算）。
+        // 授权通过后才访问制品：路径 containment + fd 级核验 + 有界读取 + sha256；
+        // 失败不落盘、任务保持原状态（Dispatched 不结算），租约仍 Held。
         if let Some(rel) = artifact_rel_path {
             if let Err(resp) = self.verify_artifact_digest(task_id, rel, digest) {
                 return resp;
             }
         }
+        // 制品读取后重新按当前时刻核验一次租约（读大文件期间可能到期），仍以 commit_result 为闸门。
         let now = now_ms();
-        let held = self
-            .leases
-            .iter()
-            .rev()
-            .find(|l| l.task_id == task_id && l.state == LeaseState::Held);
-        let outcome = match held {
-            Some(l) => commit_result(
-                Some((l.node_id.as_str(), l.attempt, l.expires_at_ms)),
-                (node_id, attempt),
-                now,
-            ),
-            None => commit_result(None, (node_id, attempt), now),
+        if let Some(resp) = reject(check(now)) {
+            return resp;
+        }
+        let op = FactoryWalOp::TaskSettled {
+            task_id: task_id.into(),
+            attempt,
+            node_id: node_id.into(),
+            digest: digest.into(),
+            summary: summary.into(),
+            at_ms: now,
         };
-        match outcome {
-            CommitOutcome::Accepted => {
-                let op = FactoryWalOp::TaskSettled {
-                    task_id: task_id.into(),
-                    attempt,
-                    node_id: node_id.into(),
-                    digest: digest.into(),
-                    summary: summary.into(),
-                    at_ms: now,
-                };
-                if let Err(resp) = self.scheduler_commit(&op) {
-                    return resp;
-                }
-                match self.task_results.get(task_id).cloned() {
-                    Some(result) => FactoryResponse::TaskResult {
-                        status: TaskResultStatus::Accepted,
-                        result,
-                    },
-                    None => FactoryResponse::Err {
-                        code: abi::EINVAL,
-                        message: "结果提交后未找到结项记录（内部不一致）".into(),
-                    },
-                }
-            }
-            CommitOutcome::Stale(reason) => FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("stale: {reason}"),
+        if let Err(resp) = self.scheduler_commit(&op) {
+            return resp;
+        }
+        match self.task_results.get(task_id).cloned() {
+            Some(result) => FactoryResponse::TaskResult {
+                status: TaskResultStatus::Accepted,
+                result,
             },
-            CommitOutcome::NoLease => FactoryResponse::Err {
+            None => FactoryResponse::Err {
                 code: abi::EINVAL,
-                message: "stale: no_lease（任务没有当前 Held 租约）".into(),
+                message: "结果提交后未找到结项记录（内部不一致）".into(),
             },
         }
     }
 
     /// 14.3 回传制品核摘要：制品路径必须是任务 workspace 内的相对路径（禁绝对路径/`..`/
-    /// 越界符号链接），读文件算 sha256 与 `digest` 比对（接受裸 hex 或 `sha256:<hex>`）。
-    /// 文件缺失含 `artifact-missing`，摘要不符含 `digest-mismatch`，越界文案含 `path`。
+    /// 越界符号链接），经 fd 有界读取（上限 `SNAPSHOT_MAX_TOTAL_BYTES`）算 sha256 与
+    /// `digest` 比对（接受裸 hex 或 `sha256:<hex>`）。调用方必须先完成租约授权。
+    /// 文件缺失含 `artifact-missing`，摘要不符含 `digest-mismatch`（不回显实际摘要），
+    /// 越界/符号链接/超限文案含 `path` 与 `artifact`。
     fn verify_artifact_digest(
         &self,
         task_id: &str,
         rel: &str,
         digest: &str,
     ) -> Result<(), FactoryResponse> {
+        use std::io::Read as _;
+        use std::os::unix::fs::MetadataExt;
         let err = |code: u16, message: String| FactoryResponse::Err { code, message };
         let rel_path = Path::new(rel);
         if rel.is_empty()
@@ -9396,6 +9416,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             )
         })?;
         let target = workspace.join(rel_path);
+        // 路径级预检：拒绝符号链接末级与目录（不先跟随符号链接）。
+        let path_meta = std::fs::symlink_metadata(&target).map_err(|_| {
+            err(
+                abi::EINVAL,
+                format!("artifact-missing: 制品文件不存在或不可访问（path={rel}）"),
+            )
+        })?;
+        if path_meta.file_type().is_symlink() || !path_meta.is_file() {
+            return Err(err(
+                abi::EINVAL,
+                format!(
+                    "artifact 路径校验失败（path={rel}）: 制品必须为工作区内普通文件（拒绝符号链接/目录）"
+                ),
+            ));
+        }
         let canonical = target.canonicalize().map_err(|_| {
             err(
                 abi::EINVAL,
@@ -9408,29 +9443,88 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 format!("artifact 路径越界（path）: {rel} 不在任务工作区内"),
             ));
         }
-        let meta = std::fs::metadata(&canonical).map_err(|_| {
+        // fd 级核验：打开后以 fstat + 路径 lstat 双重确认普通文件且 (dev, ino) 一致，
+        // 并复检收敛路径仍在工作区内，关闭 canonicalize→open 的符号链接竞态。
+        let file = std::fs::File::open(&target).map_err(|_| {
             err(
                 abi::EINVAL,
                 format!("artifact-missing: 制品文件不可访问（path={rel}）"),
             )
         })?;
-        if !meta.is_file() {
-            return Err(err(
-                abi::EINVAL,
-                format!("artifact 路径越界（path）: {rel} 不是普通文件"),
-            ));
-        }
-        let bytes = std::fs::read(&canonical).map_err(|_| {
+        let after_meta = std::fs::symlink_metadata(&target).map_err(|_| {
             err(
                 abi::EINVAL,
-                format!("artifact-missing: 读取制品文件失败（path={rel}）"),
+                format!("artifact-missing: 制品文件不可访问（path={rel}）"),
             )
         })?;
+        let fd_meta = file.metadata().map_err(|_| {
+            err(
+                abi::EINVAL,
+                format!("artifact-missing: 制品文件不可访问（path={rel}）"),
+            )
+        })?;
+        if after_meta.file_type().is_symlink()
+            || !after_meta.is_file()
+            || !fd_meta.is_file()
+        {
+            return Err(err(
+                abi::EINVAL,
+                format!("artifact 路径校验失败（path={rel}）: 制品必须为普通文件（拒绝符号链接/目录）"),
+            ));
+        }
+        if (fd_meta.dev(), fd_meta.ino()) != (after_meta.dev(), after_meta.ino()) {
+            return Err(err(
+                abi::EINVAL,
+                format!("artifact 路径校验失败（path={rel}）: 制品在校验窗口内被替换"),
+            ));
+        }
+        let resolved = target.canonicalize().map_err(|_| {
+            err(
+                abi::EINVAL,
+                format!("artifact-missing: 制品文件不可访问（path={rel}）"),
+            )
+        })?;
+        if !resolved.starts_with(&workspace) {
+            return Err(err(
+                abi::EINVAL,
+                format!("artifact 路径越界（path）: {rel} 打开后不在任务工作区内"),
+            ));
+        }
+        let resolved_meta = std::fs::symlink_metadata(&resolved).map_err(|_| {
+            err(
+                abi::EINVAL,
+                format!("artifact-missing: 制品文件不可访问（path={rel}）"),
+            )
+        })?;
+        if (fd_meta.dev(), fd_meta.ino()) != (resolved_meta.dev(), resolved_meta.ino()) {
+            return Err(err(
+                abi::EINVAL,
+                format!("artifact 路径校验失败（path={rel}）: 制品在校验窗口内被替换"),
+            ));
+        }
+        // 有界读取：只经已核验的 fd，最多读 limit + 1 字节判断是否超限。
+        let limit = SNAPSHOT_MAX_TOTAL_BYTES;
+        let mut bytes = Vec::new();
+        {
+            let mut reader = (&file).take(limit.saturating_add(1));
+            reader.read_to_end(&mut bytes).map_err(|_| {
+                err(
+                    abi::EINVAL,
+                    format!("artifact-missing: 读取制品文件失败（path={rel}）"),
+                )
+            })?;
+        }
+        if bytes.len() as u64 > limit {
+            return Err(err(
+                abi::EINVAL,
+                format!("artifact 大小超过上限 {limit} 字节（path={rel}）"),
+            ));
+        }
         let actual = sha256_hex(&bytes);
         if digest != actual && digest != format!("sha256:{actual}") {
             return Err(err(
                 abi::EINVAL,
-                format!("digest-mismatch: 制品摘要不符（path={rel}, digest={digest}, 实际={actual}）"),
+                format!("digest-mismatch: 制品摘要不符（path={rel}）"),
             ));
         }
         Ok(())

@@ -98,6 +98,7 @@ cmp "$VAR/factory/factory.state.json" "$fac/legacy-backups/"*/legacy/factory/fac
 cmp "$repo/deploy/tools.d/stage1-kb-docs.toml" "$fac/legacy-backups/"*/managed/tools.d/stage1-kb-docs.toml
 grep -Fxq 'RONGOS_FACTORY_SOCK=/run/rongos/apps/org.rongos.factory/factoryd.sock' "$config"
 grep -Fxq 'RONGOS_GATEWAY_LEDGER=/var/lib/rongos/apps/org.rongos.factory/gateway-ledger.json' "$config"
+grep -Fxq 'RONGOS_MEMORY_ROOT=/var/lib/rongos/apps/org.rongos.factory/memory' "$config"
 grep -Fxq 'RONGOS_FACTORY_METRICS_ADDR=127.0.0.1:9110' "$config"
 grep -Fxq 'RONGOS_MANAGED_KB=1' "$config"
 test -f "$fac/.legacy-imported"

@@ -940,6 +940,207 @@ fn artifact_digest_and_containment_checks_gate_result_submission() {
 }
 
 #[test]
+fn artifact_probe_requires_lease_ownership_and_hides_actual_digest() {
+    let rig = Rig::new("probe", 60_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let n1 = register(&rig, "n1", 2, &["team-a"], true);
+    let n2 = register(&rig, "n2", 2, &["team-a"], true);
+
+    let ws_root = rig.dir.join("workspaces");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let ws = ws_root.join("ws-probe");
+    std::fs::create_dir_all(ws.join("out")).unwrap();
+    let secret = b"secret artifact for probe";
+    std::fs::write(ws.join("out/secret.txt"), secret).unwrap();
+    let actual = factory_toolbus::sha256::sha256_hex(secret);
+    let probe = factory_toolbus::sha256::sha256_hex(b"not the artifact");
+
+    assert!(matches!(
+        submit(&rig.root, task_in("t1", "team-a", 5, true, &ws)),
+        Response::Ok
+    ));
+    let c1 = claimed(claim(&rig.root, "n1", &n1));
+    assert_eq!(c1.task.task_id, "t1");
+
+    // 非承租节点（n2）带真实存在的制品路径 + 错误摘要探测 → 必须先判 stale，
+    // 不得进入制品校验，也不得泄露存在性/实际摘要。
+    let (code, msg) = err(call(
+        &rig.root,
+        result_req_artifact("n2", &n2, "t1", c1.attempt, &probe, Some("out/secret.txt")),
+    ));
+    assert_eq!(code, abi::EINVAL);
+    assert!(msg.contains("stale"), "非承租节点探测必须 stale: {msg}");
+    assert!(!msg.contains("digest-mismatch"), "授权失败不得做摘要校验: {msg}");
+    assert!(!msg.contains("artifact-missing"), "授权失败不得探测制品存在性: {msg}");
+    assert!(!msg.contains(&actual), "错误文案不得回显实际摘要: {msg}");
+    assert!(ws.join("out/secret.txt").exists(), "探测不得产生文件访问副作用");
+    assert_eq!(std::fs::read(ws.join("out/secret.txt")).unwrap(), secret);
+
+    // 旧尝试号（0 < 当前租约 1）同样 stale，不触碰制品
+    let (code, msg) = err(call(
+        &rig.root,
+        result_req_artifact(
+            "n1",
+            &n1,
+            "t1",
+            c1.attempt.saturating_sub(1),
+            &probe,
+            Some("out/secret.txt"),
+        ),
+    ));
+    assert_eq!(code, abi::EINVAL);
+    assert!(msg.contains("stale"), "旧尝试号探测必须 stale: {msg}");
+    assert!(!msg.contains("digest-mismatch"), "旧尝试号不得做摘要校验: {msg}");
+    assert!(!msg.contains("artifact-missing"), "旧尝试号不得探测制品存在性: {msg}");
+    assert!(!msg.contains(&actual), "错误文案不得回显实际摘要: {msg}");
+
+    // 无 Held 租约（任务未领取）同样 stale/no_lease，不触碰制品
+    assert!(matches!(
+        submit(&rig.root, task_in("t2", "team-a", 4, true, &ws)),
+        Response::Ok
+    ));
+    let (_, msg) = err(call(
+        &rig.root,
+        result_req_artifact("n1", &n1, "t2", 1, &probe, Some("out/secret.txt")),
+    ));
+    assert!(msg.contains("stale") && msg.contains("no_lease"), "无租约必须 stale/no_lease: {msg}");
+    assert!(!msg.contains("digest-mismatch") && !msg.contains("artifact-missing"), "{msg}");
+    assert!(!msg.contains(&actual), "错误文案不得回显实际摘要: {msg}");
+
+    let snap = rig.snapshot();
+    assert_eq!(snap.tasks["t1"].state, TaskState::Dispatched, "探测不得结算任务");
+    assert_eq!(snap.tasks["t2"].state, TaskState::Queued, "无租约探测不得改变任务状态");
+    assert!(
+        snap.leases.iter().any(|l| l.task_id == "t1" && l.state == LeaseState::Held),
+        "探测不得终结当前租约"
+    );
+    assert!(!snap.task_results.contains_key("t1"));
+
+    // 当前承租者通过授权后做摘要校验：digest-mismatch 不得回显实际摘要
+    let (code, msg) = err(call(
+        &rig.root,
+        result_req_artifact("n1", &n1, "t1", c1.attempt, &probe, Some("out/secret.txt")),
+    ));
+    assert_eq!(code, abi::EINVAL);
+    assert!(msg.contains("digest-mismatch"), "摘要不符必须点名 digest-mismatch: {msg}");
+    assert!(!msg.contains(&actual), "digest-mismatch 文案不得回显实际摘要: {msg}");
+    assert_eq!(rig.snapshot().tasks["t1"].state, TaskState::Dispatched);
+
+    // 正确摘要仍可正常结算
+    match call(
+        &rig.root,
+        result_req_artifact("n1", &n1, "t1", c1.attempt, &actual, Some("out/secret.txt")),
+    ) {
+        Response::TaskResult { status, .. } => assert_eq!(status, TaskResultStatus::Accepted),
+        other => panic!("正确摘要应接受，得到 {other:?}"),
+    }
+    assert_eq!(rig.snapshot().tasks["t1"].state, TaskState::Completed);
+}
+
+#[test]
+fn artifact_read_is_bounded_and_rejects_symlinked_files() {
+    let rig = Rig::new("artifact-bounds", 60_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let token = register(&rig, "n1", 2, &["team-a"], true);
+
+    let ws_root = rig.dir.join("workspaces");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let ws = ws_root.join("ws-bounds");
+    std::fs::create_dir_all(ws.join("out")).unwrap();
+    let body = b"ok artifact";
+    std::fs::write(ws.join("out/ok.txt"), body).unwrap();
+    let digest = factory_toolbus::sha256::sha256_hex(body);
+
+    assert!(matches!(
+        submit(&rig.root, task_in("t1", "team-a", 5, true, &ws)),
+        Response::Ok
+    ));
+    let c1 = claimed(claim(&rig.root, "n1", &token));
+    assert_eq!(c1.attempt, 1);
+
+    // 提交后植入（与真实场景一致）：超上限制品（稀疏文件，仅设置长度 > 64 MiB）与
+    // 工作区内/外符号链接。提交期快照校验不覆盖提交后新出现的文件。
+    let big = ws.join("big.bin");
+    let big_file = std::fs::File::create(&big).unwrap();
+    big_file.set_len(factoryd::SNAPSHOT_MAX_TOTAL_BYTES + 1).unwrap();
+    drop(big_file);
+    std::os::unix::fs::symlink(ws.join("out/ok.txt"), ws.join("link-in.txt")).unwrap();
+    let outside = rig.dir.join("outside-bounds.txt");
+    std::fs::write(&outside, body).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("link-out.txt")).unwrap();
+
+    // 超上限 → Err 文案含上限值；不结算，任务保持 Dispatched、租约仍 Held
+    let (code, msg) = err(call(
+        &rig.root,
+        result_req_artifact("n1", &token, "t1", c1.attempt, &digest, Some("big.bin")),
+    ));
+    assert_eq!(code, abi::EINVAL);
+    assert!(msg.contains("上限"), "超限必须说明上限: {msg}");
+    assert!(
+        msg.contains(&factoryd::SNAPSHOT_MAX_TOTAL_BYTES.to_string()),
+        "超限文案必须给出上限字节数: {msg}"
+    );
+    let snap = rig.snapshot();
+    assert_eq!(snap.tasks["t1"].state, TaskState::Dispatched, "超限制品不得结算任务");
+    assert!(
+        snap.leases.iter().any(|l| l.task_id == "t1" && l.state == LeaseState::Held),
+        "超限失败不得终结租约"
+    );
+
+    // 符号链接（无论指向工作区内还是外）→ Err 文案含 artifact 与 path
+    for link in ["link-in.txt", "link-out.txt"] {
+        let (code, msg) = err(call(
+            &rig.root,
+            result_req_artifact("n1", &token, "t1", c1.attempt, &digest, Some(link)),
+        ));
+        assert_eq!(code, abi::EINVAL, "符号链接制品必须拒绝: {link}");
+        assert!(msg.contains("artifact"), "符号链接文案必须含 artifact: {msg}");
+        assert!(msg.contains("path"), "符号链接文案必须含 path: {msg}");
+        assert_eq!(rig.snapshot().tasks["t1"].state, TaskState::Dispatched);
+    }
+
+    // 普通文件仍可正常结算
+    match call(
+        &rig.root,
+        result_req_artifact("n1", &token, "t1", c1.attempt, &digest, Some("out/ok.txt")),
+    ) {
+        Response::TaskResult { status, .. } => assert_eq!(status, TaskResultStatus::Accepted),
+        other => panic!("合法制品应接受，得到 {other:?}"),
+    }
+    assert_eq!(rig.snapshot().tasks["t1"].state, TaskState::Completed);
+}
+
+#[test]
+fn constructor_does_not_open_default_memory_root_and_bad_store_fails_closed() {
+    let dir = tmp_dir("mem-root");
+    let svc = FactoryService::new(
+        FakeRuntime,
+        dir.join("factory.state.json"),
+        dir.join("tools.d"),
+        dir.join("shared"),
+        dir.join("workspaces"),
+    )
+    .expect("构造器不应打开/探测默认记忆根");
+    assert_eq!(
+        svc.memory_root,
+        PathBuf::from(factoryd::DEFAULT_MEMORY_ROOT),
+        "构造字段仍记录默认根，直到 with_memory_root 显式覆盖"
+    );
+
+    // 损坏记忆根（坏 JSON）→ with_memory_root 构造失败 fail-closed
+    let bad = dir.join("bad-memory");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("bob.json"), "{ not json").unwrap();
+    assert!(
+        svc.with_memory_root(&bad).is_err(),
+        "损坏的记忆根必须在构造期 fail-closed"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn memory_is_isolated_per_principal_exportable_deletable_and_persistent() {
     let rig = Rig::new("memory", 60_000, 60_000);
     let dev_digest = factory_toolbus::sha256::sha256_hex(b"dev-memory-1");

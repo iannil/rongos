@@ -260,6 +260,7 @@ settings = {
     'RONGOS_GATEWAY_LEDGER': base + '/gateway-ledger.json',
     'RONGOS_SHARED_ROOT': base + '/shared',
     'RONGOS_WORKSPACES_ROOT': base + '/workspaces',
+    'RONGOS_MEMORY_ROOT': base + '/memory',
 }
 lines = [line for line in old.splitlines() if line.partition('=')[0].strip() not in settings]
 legacy = etc / 'factoryd.env'
