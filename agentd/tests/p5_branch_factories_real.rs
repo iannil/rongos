@@ -16,6 +16,7 @@ use factory_core::blueprint::BlueprintSource;
 use factory_core::build::{CaseResult, ContextSource, PerfMetric, RunKind, RunOutcome, WorkRef};
 use factory_core::design::{InterfaceDirection, InterfaceRef, Tradeoff, ViewKind};
 use factory_core::dsl::DslInterfaces;
+use factory_core::firmware::FirmwareArch;
 use factory_core::lines::{AssemblyPlan, DeployTarget, LineKind};
 use factory_core::market::{ComponentCategory, LicenseRef, QualityRef, SourceRef};
 use factory_core::provenance::ToolIdentity;
@@ -373,7 +374,13 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
 
     // 执行真实 ELF 架构校验 + A/B 固件打包（SHA256SUMS + ab-slot.json）
     std::fs::copy(&worker_elf, ws.join("worker")).unwrap();
-    svc.proxy.grant(1, ["emb.sim".to_string()], ws.clone());
+    svc.proxy.grant(
+        1,
+        ["emb.sim", "emb.model", "emb.cross_compile", "emb.simulate", "emb.hil"]
+            .map(String::from)
+            .to_vec(),
+        ws.clone(),
+    );
     let fw_out = match svc.handle_uds(
         UdsCaller::root(Some(std::process::id())),
         FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
@@ -397,6 +404,379 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     assert!(fw_dir.join("SHA256SUMS").is_file());
     let ab_json = std::fs::read_to_string(fw_dir.join("ab-slot.json")).unwrap();
     assert!(ab_json.contains("\"rollback_max_failures\": 3"), "ab-slot.json:\n{ab_json}");
+
+    // —— 1b. 11.2 嵌入式真实全链：模型生成 → 交叉编译 → ELF 架构检查 → 仿真 →
+    // 授权试验板单元/集成验收 → daemon 登记与资格判定（先待验、后通过）——
+    assert!(matches!(
+        svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceCreate(Space {
+                id: "dept-emb".into(),
+                name: "嵌入式部门".into(),
+                parent_id: None,
+                kind: SpaceKind::Department,
+                quota: abi::Quota { tokens: 100_000, ..abi::Quota::unspecified() },
+                shared_assets: vec![],
+                allowed_slots: vec![],
+            }),
+        ),
+        FactoryResponse::Ok
+    ));
+    assert!(matches!(
+        svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::SpaceCreate(Space {
+                id: "proj-emb".into(),
+                name: "嵌入式项目".into(),
+                parent_id: Some("dept-emb".into()),
+                kind: SpaceKind::Project,
+                quota: abi::Quota { tokens: 50_000, ..abi::Quota::unspecified() },
+                shared_assets: vec![],
+                allowed_slots: vec![],
+            }),
+        ),
+        FactoryResponse::Ok
+    ));
+
+    let invoke_tool = |svc: &mut P5Service,
+                       slot: &str,
+                       method: &str,
+                       arguments: serde_json::Value|
+     -> serde_json::Value {
+        match svc.handle_uds(
+            UdsCaller::root(Some(std::process::id())),
+            FactoryRequest::ToolProxy(ToolProxyRequest::Invoke {
+                aid: 1,
+                slot: slot.into(),
+                method: method.into(),
+                arguments,
+            }),
+        ) {
+            FactoryResponse::ToolProxy(ToolProxyResponse::Result { ok: true, output }) => output,
+            other => panic!("嵌入式工具调用 {slot}/{method} 失败: {other:?}"),
+        }
+    };
+
+    // (1) 模型生成：产出 blink.rs / uart.rs / model-map.json，再调一次验证增量更新
+    std::fs::write(
+        ws.join("model.json"),
+        r#"{"elements":[{"id":"blink","kind":"gpio"},{"id":"uart","kind":"serial"}]}"#,
+    )
+    .unwrap();
+    let model_out = invoke_tool(
+        &mut svc,
+        "emb.model",
+        "emb_model_codegen",
+        serde_json::json!({ "model_path": "model.json", "output_dir": "model-out" }),
+    );
+    assert_eq!(model_out["ok"], serde_json::json!(true), "model_out: {model_out}");
+    assert!(ws.join("model-out/blink.rs").is_file());
+    assert!(ws.join("model-out/uart.rs").is_file());
+    let map_path = ws.join("model-out/model-map.json");
+    assert!(map_path.is_file());
+    let model_map: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
+    let model_digest = model_map["model_digest"].as_str().expect("model_digest").to_string();
+    assert!(!model_digest.is_empty(), "model_map: {model_map}");
+    let elements = model_map["elements"].as_object().expect("elements 须为对象");
+    assert!(
+        elements.contains_key("blink") && elements.contains_key("uart"),
+        "model_map: {model_map}"
+    );
+    let model_out2 = invoke_tool(
+        &mut svc,
+        "emb.model",
+        "emb_model_codegen",
+        serde_json::json!({ "model_path": "model.json", "output_dir": "model-out" }),
+    );
+    assert_eq!(model_out2["ok"], serde_json::json!(true), "model_out2: {model_out2}");
+    assert_eq!(
+        model_out2["written"],
+        serde_json::json!([]),
+        "增量重跑不应重写: {model_out2}"
+    );
+    let unchanged: Vec<&str> = model_out2["unchanged"]
+        .as_array()
+        .expect("unchanged 须为数组")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        unchanged.contains(&"blink") && unchanged.contains(&"uart"),
+        "model_out2: {model_out2}"
+    );
+    // 生成器身份取自工具回传（crate 版本与插件声明版本不同源，不硬编码）
+    let generator = ToolIdentity {
+        vendor: model_out["generator"]["vendor"].as_str().expect("generator.vendor").into(),
+        tool_id: model_out["generator"]["tool_id"].as_str().expect("generator.tool_id").into(),
+        version: model_out["generator"]["version"].as_str().expect("generator.version").into(),
+    };
+
+    // (2) 交叉编译记录：目标架构取宿主；错架构在 ELF 检查处拒绝且无写入
+    #[cfg(target_arch = "aarch64")]
+    let (arch, other_arch, fw_arch, other_fw_arch) = (
+        "aarch64",
+        "x86_64",
+        FirmwareArch::Aarch64,
+        FirmwareArch::X86_64,
+    );
+    #[cfg(target_arch = "x86_64")]
+    let (arch, other_arch, fw_arch, other_fw_arch) = (
+        "x86_64",
+        "aarch64",
+        FirmwareArch::X86_64,
+        FirmwareArch::Aarch64,
+    );
+    let toolchain = ToolIdentity {
+        vendor: "rongos".into(),
+        tool_id: "rustc".into(),
+        version: "1.80.0".into(),
+    };
+    let build_out = invoke_tool(
+        &mut svc,
+        "emb.cross_compile",
+        "emb_cross_compile_record",
+        serde_json::json!({
+            "binary_path": "worker",
+            "output_dir": "build-rec",
+            "source_commit": "abc123",
+            "toolchain_vendor": "rongos",
+            "toolchain_tool_id": "rustc",
+            "toolchain_version": "1.80.0",
+            "target_arch": arch,
+            "compile_args": ["--release"]
+        }),
+    );
+    assert_eq!(build_out["ok"], serde_json::json!(true), "build_out: {build_out}");
+    assert_eq!(build_out["arch"], serde_json::json!(arch), "build_out: {build_out}");
+    let image_digest = build_out["image_digest"].as_str().expect("image_digest").to_string();
+    assert!(image_digest.starts_with("sha256:"), "image_digest: {image_digest}");
+    assert!(ws.join("build-rec/build-record.json").is_file());
+    let wrong_out = invoke_tool(
+        &mut svc,
+        "emb.cross_compile",
+        "emb_cross_compile_record",
+        serde_json::json!({
+            "binary_path": "worker",
+            "output_dir": "build-wrong",
+            "source_commit": "abc123",
+            "toolchain_vendor": "rongos",
+            "toolchain_tool_id": "rustc",
+            "toolchain_version": "1.80.0",
+            "target_arch": other_arch,
+            "compile_args": ["--release"]
+        }),
+    );
+    assert_eq!(wrong_out["ok"], serde_json::json!(false), "wrong_out: {wrong_out}");
+    assert!(
+        wrong_out["error"].as_str().unwrap_or("").contains("wrong-target"),
+        "wrong_out: {wrong_out}"
+    );
+    assert!(!ws.join("build-wrong").exists(), "错架构不得写入任何产物");
+
+    // (3) 仿真记录
+    let sim_out = invoke_tool(
+        &mut svc,
+        "emb.simulate",
+        "emb_simulate_record",
+        serde_json::json!({
+            "firmware_path": "worker",
+            "output_dir": "sim-rec",
+            "firmware_digest": image_digest.clone(),
+            "emulator_vendor": "rongos",
+            "emulator_tool_id": "qemu",
+            "emulator_version": "8.2.0",
+            "scenario": "boot-smoke",
+            "passed": true,
+            "evidence_digest": "sha256:sim-report-1"
+        }),
+    );
+    assert_eq!(sim_out["ok"], serde_json::json!(true), "sim_out: {sim_out}");
+    assert!(ws.join("sim-rec/sim-record.json").is_file());
+
+    // (4) 实板记录（授权试验板单元 + 集成验收）
+    let hil_out = invoke_tool(
+        &mut svc,
+        "emb.hil",
+        "emb_board_test_record",
+        serde_json::json!({
+            "firmware_path": "worker",
+            "output_dir": "hil-rec",
+            "firmware_digest": image_digest.clone(),
+            "board_serial": "board-test-1",
+            "unit_passed": true,
+            "integration_passed": true,
+            "device_receipt": "sha256:board-receipt-1"
+        }),
+    );
+    assert_eq!(hil_out["ok"], serde_json::json!(true), "hil_out: {hil_out}");
+    assert!(ws.join("hil-rec/board-record.json").is_file());
+
+    // (5) daemon 登记与资格判定（先待验、后通过）
+    let emulator = ToolIdentity {
+        vendor: "rongos".into(),
+        tool_id: "qemu".into(),
+        version: "8.2.0".into(),
+    };
+    assert!(matches!(
+        svc.handle_uds(
+            UdsCaller::root(None),
+            FactoryRequest::FirmwareTestBoardRegister {
+                organization: "alpha".into(),
+                space_id: "proj-emb".into(),
+                board_serial: "board-test-1".into(),
+                model: "rongos-board".into(),
+            },
+        ),
+        FactoryResponse::FirmwareTestBoard(_)
+    ));
+    let build_reg = svc.handle_uds(
+        UdsCaller::root(None),
+        FactoryRequest::FirmwareBuildRegister {
+            organization: "alpha".into(),
+            space_id: "proj-emb".into(),
+            build_id: "fw-build-1".into(),
+            model_digest: model_digest.clone(),
+            generator: generator.clone(),
+            source_commit: "abc123".into(),
+            toolchain: toolchain.clone(),
+            compile_args: vec!["--release".into()],
+            target_arch: fw_arch,
+            elf_arch: fw_arch,
+            image_digest: image_digest.clone(),
+        },
+    );
+    let FactoryResponse::FirmwareBuild(built) = build_reg else {
+        panic!("{build_reg:?}")
+    };
+    assert_eq!(built.build_id, "fw-build-1");
+    assert_eq!(built.image_digest, image_digest);
+    assert_eq!(built.model_digest, model_digest);
+    assert_eq!(built.target_arch, fw_arch);
+    assert_eq!(built.elf_arch, fw_arch);
+    let sim_reg = svc.handle_uds(
+        UdsCaller::root(None),
+        FactoryRequest::FirmwareSimRecord {
+            organization: "alpha".into(),
+            space_id: "proj-emb".into(),
+            sim_id: "sim-1".into(),
+            image_digest: image_digest.clone(),
+            emulator: emulator.clone(),
+            scenario: "boot-smoke".into(),
+            passed: true,
+            evidence_digest: "sha256:sim-report-1".into(),
+        },
+    );
+    let FactoryResponse::FirmwareSim(sim) = sim_reg else {
+        panic!("{sim_reg:?}")
+    };
+    assert_eq!(sim.sim_id, "sim-1");
+    assert_eq!(sim.image_digest, image_digest);
+
+    // 缺实板设备：任一设备缺席保持待验
+    let pending = svc.handle_uds(
+        UdsCaller::root(None),
+        FactoryRequest::FirmwareQualify {
+            organization: "alpha".into(),
+            space_id: "proj-emb".into(),
+            image_digest: image_digest.clone(),
+            board_serial: "board-test-1".into(),
+        },
+    );
+    let FactoryResponse::FirmwareQualification(v) = pending else {
+        panic!("{pending:?}")
+    };
+    assert!(!v.qualified && v.pending && v.fault.is_none(), "待验判定应为 pending: {v:?}");
+
+    let board_reg = svc.handle_uds(
+        UdsCaller::root(None),
+        FactoryRequest::FirmwareBoardRecord {
+            organization: "alpha".into(),
+            space_id: "proj-emb".into(),
+            record_id: "hil-1".into(),
+            image_digest: image_digest.clone(),
+            board_serial: "board-test-1".into(),
+            unit_passed: true,
+            integration_passed: true,
+            device_receipt: "sha256:board-receipt-1".into(),
+        },
+    );
+    let FactoryResponse::FirmwareBoard(board_rec) = board_reg else {
+        panic!("{board_reg:?}")
+    };
+    assert_eq!(board_rec.record_id, "hil-1");
+    assert_eq!(board_rec.image_digest, image_digest);
+
+    let qualified = svc.handle_uds(
+        UdsCaller::root(None),
+        FactoryRequest::FirmwareQualify {
+            organization: "alpha".into(),
+            space_id: "proj-emb".into(),
+            image_digest: image_digest.clone(),
+            board_serial: "board-test-1".into(),
+        },
+    );
+    let FactoryResponse::FirmwareQualification(v) = qualified else {
+        panic!("{qualified:?}")
+    };
+    assert!(v.qualified && !v.pending && v.fault.is_none(), "资格判定应通过: {v:?}");
+    assert_eq!(v.sim_evidence_id.as_deref(), Some("sim-1"));
+    assert_eq!(v.board_evidence_id.as_deref(), Some("hil-1"));
+
+    // 错架构拒绝无写入且不占位：同一 build_id 随后合法提交成功
+    let wrong_build = svc.handle_uds(
+        UdsCaller::root(None),
+        FactoryRequest::FirmwareBuildRegister {
+            organization: "alpha".into(),
+            space_id: "proj-emb".into(),
+            build_id: "fw-wrong".into(),
+            model_digest: model_digest.clone(),
+            generator: generator.clone(),
+            source_commit: "abc123".into(),
+            toolchain: toolchain.clone(),
+            compile_args: vec!["--release".into()],
+            target_arch: other_fw_arch,
+            elf_arch: fw_arch,
+            image_digest: "sha256:img-wrong".into(),
+        },
+    );
+    let FactoryResponse::Err { message, .. } = wrong_build else {
+        panic!("{wrong_build:?}")
+    };
+    assert!(message.starts_with("wrong-target"), "{message}");
+    let legal_again = svc.handle_uds(
+        UdsCaller::root(None),
+        FactoryRequest::FirmwareBuildRegister {
+            organization: "alpha".into(),
+            space_id: "proj-emb".into(),
+            build_id: "fw-wrong".into(),
+            model_digest: model_digest.clone(),
+            generator: generator.clone(),
+            source_commit: "abc123".into(),
+            toolchain: toolchain.clone(),
+            compile_args: vec!["--release".into()],
+            target_arch: fw_arch,
+            elf_arch: fw_arch,
+            image_digest: "sha256:img-wrong".into(),
+        },
+    );
+    assert!(matches!(legal_again, FactoryResponse::FirmwareBuild(_)), "{legal_again:?}");
+
+    let evidence = svc.handle_uds(
+        UdsCaller::root(None),
+        FactoryRequest::FirmwareEvidenceList {
+            organization: "alpha".into(),
+            space_id: "proj-emb".into(),
+            image_digest: image_digest.clone(),
+        },
+    );
+    let FactoryResponse::FirmwareEvidence(ev) = evidence else {
+        panic!("{evidence:?}")
+    };
+    assert_eq!(ev.image_digest, image_digest);
+    assert!(ev.build.is_some());
+    assert_eq!(ev.sims.len(), 1);
+    assert_eq!(ev.boards.len(), 1);
 
     // —— 2. 特色分厂 (B) 构件式生产线 + 公共资产跨项目复用 ——
     assert!(matches!(

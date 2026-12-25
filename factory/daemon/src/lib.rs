@@ -20,9 +20,10 @@ use factory_core::blueprint::{
     AUDIT_LABEL_BLUEPRINT_UNVALIDATED,
 };
 use factory_core::firmware::{
-    FirmwareArch, FirmwareBoard, FirmwareBuild, FirmwareSim, FirmwareStore, FirmwareWalOp,
-    TestBoard, AUDIT_LABEL_BOARD_UNAUTHORIZED, AUDIT_LABEL_FIRMWARE, AUDIT_LABEL_HIL,
-    AUDIT_LABEL_IMAGE_UNKNOWN, AUDIT_LABEL_WRONG_TARGET,
+    FirmwareArch, FirmwareBoard, FirmwareBuild, FirmwareEvidence, FirmwareQualification,
+    FirmwareSim, FirmwareStore, FirmwareWalOp, TestBoard, AUDIT_LABEL_BOARD_UNAUTHORIZED,
+    AUDIT_LABEL_FIRMWARE, AUDIT_LABEL_FIRMWARE_FAILED, AUDIT_LABEL_FIRMWARE_PENDING,
+    AUDIT_LABEL_HIL, AUDIT_LABEL_IMAGE_UNKNOWN, AUDIT_LABEL_WRONG_TARGET,
 };
 use factory_core::market::{
     AcceptanceRecord, AffectedReport, AssetLineage, ComponentCategory, ComponentVersion,
@@ -1845,6 +1846,19 @@ pub enum FactoryRequest {
         integration_passed: bool,
         device_receipt: String,
     },
+    /// 固件资格判定（11.2）：同一镜像 + 板号，仿真与实板分别出结果，任一设备缺席保持待验
+    FirmwareQualify {
+        organization: String,
+        space_id: String,
+        image_digest: String,
+        board_serial: String,
+    },
+    /// 固件证据清单（11.2）：按镜像摘要列出构建/仿真/实板记录（读）
+    FirmwareEvidenceList {
+        organization: String,
+        space_id: String,
+        image_digest: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -2622,6 +2636,14 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::WorkflowAdvance,
             format!("firmware-board:{organization}:{record_id}"),
         )),
+        FactoryRequest::FirmwareQualify { organization, space_id, .. } => Some((
+            Action::MetricsRead,
+            format!("firmware-qualify:{organization}:{space_id}"),
+        )),
+        FactoryRequest::FirmwareEvidenceList { organization, space_id, .. } => Some((
+            Action::MetricsRead,
+            format!("firmware-evidence:{organization}:{space_id}"),
+        )),
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -2920,6 +2942,9 @@ pub enum FactoryResponse {
     FirmwareBuild(FirmwareBuild),
     FirmwareSim(FirmwareSim),
     FirmwareBoard(FirmwareBoard),
+    // —— 11.2 嵌入式产线资格判定与证据清单 ——
+    FirmwareQualification(FirmwareQualification),
+    FirmwareEvidence(FirmwareEvidence),
 }
 
 /// 10.1 按（构件 ID, 版本）的查询回执：版本记录 + 使用记录 + 验收记录
@@ -4975,7 +5000,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::FirmwareTestBoardRegister { space_id, .. }
             | FactoryRequest::FirmwareBuildRegister { space_id, .. }
             | FactoryRequest::FirmwareSimRecord { space_id, .. }
-            | FactoryRequest::FirmwareBoardRecord { space_id, .. } => self
+            | FactoryRequest::FirmwareBoardRecord { space_id, .. }
+            | FactoryRequest::FirmwareQualify { space_id, .. }
+            | FactoryRequest::FirmwareEvidenceList { space_id, .. } => self
                 .scope_check_space(actor, space_id, now)
                 .err()
                 .map(|(code, message)| (code, message, format!("space:{space_id}"))),
@@ -5859,7 +5886,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 Some(proposal.space_id.clone())
             }
-            "blueprint-proposal-request" | "blueprint-list" | "preview-notice-list" => {
+            "blueprint-proposal-request" | "blueprint-list" | "preview-notice-list"
+            | "firmware-qualify" | "firmware-evidence" => {
                 // 形如 <kind>:<org>:<空间>：空间须真实存在且属于该组织（fail-closed）
                 let (organization, space_id) = id.split_once(':')?;
                 if organization.is_empty() || space_id.is_empty() || self.spaces.get(space_id).is_none() {
@@ -8478,6 +8506,24 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 actor,
                 role,
             ),
+            FactoryRequest::FirmwareQualify {
+                organization,
+                space_id,
+                image_digest,
+                board_serial,
+            } => self.firmware_qualify(
+                &organization,
+                &space_id,
+                &image_digest,
+                &board_serial,
+                actor,
+                role,
+            ),
+            FactoryRequest::FirmwareEvidenceList {
+                organization,
+                space_id,
+                image_digest,
+            } => self.firmware_evidence_list(&organization, &space_id, &image_digest, actor, role),
         }
     }
 
@@ -19631,6 +19677,99 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return FactoryResponse::Err { code: abi::EIO, message: e };
         }
         FactoryResponse::FirmwareBoard(stored)
+    }
+
+    /// 11.2 固件资格判定（只读，不写 WAL）：三种判定都是结果而非错误，审计按标签区分：
+    /// 通过 `hil`、任一设备缺席 `firmware-pending`、未通过 `firmware-failed`。
+    fn firmware_qualify(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        image_digest: &str,
+        board_serial: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::MetricsRead;
+        let target = format!("firmware-qualify:{organization}:{space_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let verdict = self.firmware.qualification(image_digest, board_serial);
+        let sim_id = verdict.sim_evidence_id.as_deref().unwrap_or("-");
+        let board_id = verdict.board_evidence_id.as_deref().unwrap_or("-");
+        let reason = if verdict.qualified {
+            format!(
+                "{AUDIT_LABEL_HIL}: 固件资格判定（11.2）：{actor} 判定镜像 {image_digest} 在授权试验板 {board_serial} 通过（仿真证据 {sim_id}，实板证据 {board_id}）"
+            )
+        } else if verdict.pending {
+            format!(
+                "{AUDIT_LABEL_FIRMWARE_PENDING}: 固件资格待验（11.2）：{actor} 判定镜像 {image_digest} 在授权试验板 {board_serial} 待验（仿真证据 {sim_id}，实板证据 {board_id}）；任一设备缺席保持待验"
+            )
+        } else {
+            format!(
+                "{AUDIT_LABEL_FIRMWARE_FAILED}: 固件资格未通过（11.2）：{actor} 判定镜像 {image_digest} 在授权试验板 {board_serial} 未通过：{}",
+                verdict.fault.as_deref().unwrap_or("证据未通过")
+            )
+        };
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason,
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::FirmwareQualification(verdict)
+    }
+
+    /// 11.2 固件证据清单（只读，不写 WAL）：只列该组织空间下同一镜像的构建 / 仿真 / 实板记录。
+    fn firmware_evidence_list(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        image_digest: &str,
+        actor: &str,
+        role: ActorRole,
+    ) -> FactoryResponse {
+        const ACTION: Action = Action::MetricsRead;
+        let target = format!("firmware-evidence:{organization}:{space_id}");
+        if let Some(denied) = self.provenance_scope_denial(
+            organization,
+            space_id,
+            ACTION,
+            target.clone(),
+            actor,
+            role,
+        ) {
+            return denied;
+        }
+        let ev = self.firmware.evidence(organization, space_id, image_digest);
+        if let Err(e) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
+            target,
+            allowed: true,
+            reason: format!(
+                "{AUDIT_LABEL_FIRMWARE}: 固件证据清单（11.2）：{actor} 查询镜像 {image_digest} 的证据（构建 {}，仿真 {} 条，实板 {} 条）",
+                if ev.build.is_some() { "有" } else { "无" },
+                ev.sims.len(),
+                ev.boards.len()
+            ),
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message: e };
+        }
+        FactoryResponse::FirmwareEvidence(ev)
     }
 
     // —— 08.3 覆盖缺口、报告闸门晋升、运维工单与发布反查 ——
@@ -43712,6 +43851,426 @@ role = "end_user"
                 "{kind}: 记录空间为空即 None"
             );
         }
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 11.2：资格闸门先待验（缺设备）→ 证据齐全通过（归档 `hil`）→ 失败（`firmware-failed`）
+    /// 与拒绝路径（成员跨空间 EPERM、组织不匹配 EINVAL、未知镜像未登记）。
+    #[test]
+    fn firmware_qualification_pending_then_hil_then_failures() {
+        fn gen() -> ToolIdentity {
+            ToolIdentity {
+                vendor: "rongos".into(),
+                tool_id: "rongos-mcp-tools".into(),
+                version: "0.1.0".into(),
+            }
+        }
+        fn toolchain() -> ToolIdentity {
+            ToolIdentity {
+                vendor: "gcc".into(),
+                tool_id: "aarch64-linux-gnu-gcc".into(),
+                version: "12.1.0".into(),
+            }
+        }
+        fn emu() -> ToolIdentity {
+            ToolIdentity {
+                vendor: "qemu".into(),
+                tool_id: "qemu-system-aarch64".into(),
+                version: "8.0.0".into(),
+            }
+        }
+        let build_req = |image: &str| FactoryRequest::FirmwareBuildRegister {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            build_id: "build-q1".into(),
+            model_digest: "sha256:model-1".into(),
+            generator: gen(),
+            source_commit: "abc123".into(),
+            toolchain: toolchain(),
+            compile_args: vec!["-O2".into()],
+            target_arch: FirmwareArch::Aarch64,
+            elf_arch: FirmwareArch::Aarch64,
+            image_digest: image.into(),
+        };
+        let sim_req = |id: &str, image: &str, passed: bool| FactoryRequest::FirmwareSimRecord {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            sim_id: id.into(),
+            image_digest: image.into(),
+            emulator: emu(),
+            scenario: "boot-to-shell".into(),
+            passed,
+            evidence_digest: "sha256:evidence-1".into(),
+        };
+        let board_req = |id: &str, image: &str, serial: &str| FactoryRequest::FirmwareBoardRecord {
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            record_id: id.into(),
+            image_digest: image.into(),
+            board_serial: serial.into(),
+            unit_passed: true,
+            integration_passed: true,
+            device_receipt: "receipt-1".into(),
+        };
+        let qualify_req = |org: &str, image: &str, serial: &str| FactoryRequest::FirmwareQualify {
+            organization: org.into(),
+            space_id: "proj-a".into(),
+            image_digest: image.into(),
+            board_serial: serial.into(),
+        };
+
+        let mut env = governed_env("firmware-q");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let root = UdsCaller::root(None);
+
+        // 授权试验板 board-a1 与备用 board-a2
+        for serial in ["board-a1", "board-a2"] {
+            let resp = env.svc.handle_uds(
+                root,
+                FactoryRequest::FirmwareTestBoardRegister {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    board_serial: serial.into(),
+                    model: "device-a1".into(),
+                },
+            );
+            assert!(
+                matches!(&resp, FactoryResponse::FirmwareTestBoard(_)),
+                "{resp:?}"
+            );
+        }
+
+        // 先只到 build：缺仿真与实板，保持待验
+        assert!(matches!(
+            env.svc.handle_uds(alice, build_req("sha256:img-1")),
+            FactoryResponse::FirmwareBuild(_)
+        ));
+        let only_build = env.svc.handle_uds(alice, qualify_req("alpha", "sha256:img-1", "board-a1"));
+        let FactoryResponse::FirmwareQualification(v) = only_build else {
+            panic!("{only_build:?}")
+        };
+        assert!(!v.qualified);
+        assert!(v.pending);
+        assert_eq!(v.fault, None);
+        assert_eq!(v.sim_evidence_id, None);
+        assert_eq!(v.board_evidence_id, None);
+        assert_eq!(v.image_digest, "sha256:img-1");
+        assert_eq!(v.board_serial, "board-a1");
+        let latest = env.svc.audits.iter().rev().find(|a| a.allowed).unwrap();
+        assert_eq!(latest.action, Action::MetricsRead);
+        assert_eq!(latest.target, "firmware-qualify:alpha:proj-a");
+        assert!(latest.reason.starts_with("firmware-pending"), "{}", latest.reason);
+
+        // 加通过仿真：仍缺实板设备，保持待验
+        assert!(matches!(
+            env.svc.handle_uds(alice, sim_req("s-1", "sha256:img-1", true)),
+            FactoryResponse::FirmwareSim(_)
+        ));
+        let sim_only = env.svc.handle_uds(alice, qualify_req("alpha", "sha256:img-1", "board-a1"));
+        let FactoryResponse::FirmwareQualification(v) = sim_only else {
+            panic!("{sim_only:?}")
+        };
+        assert!(!v.qualified);
+        assert!(v.pending);
+        assert_eq!(v.fault, None);
+        assert_eq!(v.sim_evidence_id.as_deref(), Some("s-1"));
+        assert_eq!(v.board_evidence_id, None);
+        let latest = env.svc.audits.iter().rev().find(|a| a.allowed).unwrap();
+        assert!(latest.reason.starts_with("firmware-pending"), "{}", latest.reason);
+
+        // 加 board-a1 通过实板记录：证据齐全，判定通过并归档 hil
+        assert!(matches!(
+            env.svc.handle_uds(alice, board_req("r-1", "sha256:img-1", "board-a1")),
+            FactoryResponse::FirmwareBoard(_)
+        ));
+        let passed = env.svc.handle_uds(alice, qualify_req("alpha", "sha256:img-1", "board-a1"));
+        let FactoryResponse::FirmwareQualification(v) = passed else {
+            panic!("{passed:?}")
+        };
+        assert!(v.qualified);
+        assert!(!v.pending);
+        assert_eq!(v.fault, None);
+        assert_eq!(v.sim_evidence_id.as_deref(), Some("s-1"));
+        assert_eq!(v.board_evidence_id.as_deref(), Some("r-1"));
+        let latest = env.svc.audits.iter().rev().find(|a| a.allowed).unwrap();
+        assert_eq!(latest.target, "firmware-qualify:alpha:proj-a");
+        assert!(latest.reason.starts_with("hil"), "{}", latest.reason);
+
+        // 备用板 board-a2 已授权但无实板记录：按板号关联，仍保持待验
+        let other_board = env.svc.handle_uds(alice, qualify_req("alpha", "sha256:img-1", "board-a2"));
+        let FactoryResponse::FirmwareQualification(v) = other_board else {
+            panic!("{other_board:?}")
+        };
+        assert!(!v.qualified);
+        assert!(v.pending);
+        assert_eq!(v.fault, None);
+        assert_eq!(v.sim_evidence_id.as_deref(), Some("s-1"));
+        assert_eq!(v.board_evidence_id, None);
+
+        // 新的失败仿真覆盖旧通过仿真：不再待验，未通过并归档 firmware-failed
+        assert!(matches!(
+            env.svc.handle_uds(alice, sim_req("s-2", "sha256:img-1", false)),
+            FactoryResponse::FirmwareSim(_)
+        ));
+        let failed = env.svc.handle_uds(alice, qualify_req("alpha", "sha256:img-1", "board-a1"));
+        let FactoryResponse::FirmwareQualification(v) = failed else {
+            panic!("{failed:?}")
+        };
+        assert!(!v.qualified);
+        assert!(!v.pending);
+        assert!(
+            v.fault
+                .as_deref()
+                .is_some_and(|f| f.starts_with("仿真 ")),
+            "{:?}",
+            v.fault
+        );
+        assert_eq!(v.sim_evidence_id.as_deref(), Some("s-2"));
+        assert_eq!(v.board_evidence_id.as_deref(), Some("r-1"));
+        let latest = env.svc.audits.iter().rev().find(|a| a.allowed).unwrap();
+        assert!(
+            latest.reason.starts_with("firmware-failed"),
+            "{}",
+            latest.reason
+        );
+
+        // 未知镜像：构建记录缺席，未通过且原因含「未登记」
+        let ghost = env.svc.handle_uds(alice, qualify_req("alpha", "sha256:img-ghost", "board-a1"));
+        let FactoryResponse::FirmwareQualification(v) = ghost else {
+            panic!("{ghost:?}")
+        };
+        assert!(!v.qualified);
+        assert!(!v.pending);
+        assert!(
+            v.fault.as_deref().is_some_and(|f| f.contains("未登记")),
+            "{:?}",
+            v.fault
+        );
+
+        // 普通成员跨空间查询：成员层拦截 EPERM
+        let bob_denied = env.svc.handle_uds(bob, qualify_req("alpha", "sha256:img-1", "board-a1"));
+        assert!(
+            matches!(&bob_denied, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_denied:?}"
+        );
+        // 组织与空间不一致（成员仍是 proj-a 的 alice）：数据一致性 EINVAL
+        let cross_org = env.svc.handle_uds(alice, qualify_req("beta", "sha256:img-1", "board-a1"));
+        assert!(
+            matches!(&cross_org, FactoryResponse::Err { code, message }
+                if *code == abi::EINVAL && message.contains("不一致")),
+            "{cross_org:?}"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 11.2：固件证据清单按组织空间限定、按 ID 升序，逐条镜像摘要相符；跨空间被成员层拦截。
+    #[test]
+    fn firmware_evidence_list_is_scoped_and_reports_counts() {
+        fn gen() -> ToolIdentity {
+            ToolIdentity {
+                vendor: "rongos".into(),
+                tool_id: "rongos-mcp-tools".into(),
+                version: "0.1.0".into(),
+            }
+        }
+        fn toolchain() -> ToolIdentity {
+            ToolIdentity {
+                vendor: "gcc".into(),
+                tool_id: "aarch64-linux-gnu-gcc".into(),
+                version: "12.1.0".into(),
+            }
+        }
+        fn emu() -> ToolIdentity {
+            ToolIdentity {
+                vendor: "qemu".into(),
+                tool_id: "qemu-system-aarch64".into(),
+                version: "8.0.0".into(),
+            }
+        }
+
+        let mut env = governed_env("firmware-ev");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let root = UdsCaller::root(None);
+
+        assert!(matches!(
+            env.svc.handle_uds(
+                root,
+                FactoryRequest::FirmwareTestBoardRegister {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    board_serial: "board-e1".into(),
+                    model: "device-a1".into(),
+                },
+            ),
+            FactoryResponse::FirmwareTestBoard(_)
+        ));
+        assert!(matches!(
+            env.svc.handle_uds(
+                alice,
+                FactoryRequest::FirmwareBuildRegister {
+                    organization: "alpha".into(),
+                    space_id: "proj-a".into(),
+                    build_id: "build-e1".into(),
+                    model_digest: "sha256:model-1".into(),
+                    generator: gen(),
+                    source_commit: "abc123".into(),
+                    toolchain: toolchain(),
+                    compile_args: vec!["-O2".into()],
+                    target_arch: FirmwareArch::Aarch64,
+                    elf_arch: FirmwareArch::Aarch64,
+                    image_digest: "sha256:img-1".into(),
+                },
+            ),
+            FactoryResponse::FirmwareBuild(_)
+        ));
+        // 故意倒序登记，输出仍须按 ID 升序
+        for id in ["s-2", "s-1"] {
+            assert!(matches!(
+                env.svc.handle_uds(
+                    alice,
+                    FactoryRequest::FirmwareSimRecord {
+                        organization: "alpha".into(),
+                        space_id: "proj-a".into(),
+                        sim_id: id.into(),
+                        image_digest: "sha256:img-1".into(),
+                        emulator: emu(),
+                        scenario: "boot-to-shell".into(),
+                        passed: true,
+                        evidence_digest: "sha256:evidence-1".into(),
+                    },
+                ),
+                FactoryResponse::FirmwareSim(_)
+            ));
+        }
+        for id in ["r-2", "r-1"] {
+            assert!(matches!(
+                env.svc.handle_uds(
+                    alice,
+                    FactoryRequest::FirmwareBoardRecord {
+                        organization: "alpha".into(),
+                        space_id: "proj-a".into(),
+                        record_id: id.into(),
+                        image_digest: "sha256:img-1".into(),
+                        board_serial: "board-e1".into(),
+                        unit_passed: true,
+                        integration_passed: true,
+                        device_receipt: "receipt-1".into(),
+                    },
+                ),
+                FactoryResponse::FirmwareBoard(_)
+            ));
+        }
+
+        let resp = env.svc.handle_uds(
+            alice,
+            FactoryRequest::FirmwareEvidenceList {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                image_digest: "sha256:img-1".into(),
+            },
+        );
+        let FactoryResponse::FirmwareEvidence(ev) = resp else {
+            panic!("{resp:?}")
+        };
+        assert_eq!(ev.image_digest, "sha256:img-1");
+        assert!(ev.build.is_some());
+        assert_eq!(ev.build.as_ref().map(|b| b.build_id.as_str()), Some("build-e1"));
+        let sim_ids: Vec<&str> = ev.sims.iter().map(|s| s.sim_id.as_str()).collect();
+        assert_eq!(sim_ids, vec!["s-1", "s-2"]);
+        let board_ids: Vec<&str> = ev.boards.iter().map(|b| b.record_id.as_str()).collect();
+        assert_eq!(board_ids, vec!["r-1", "r-2"]);
+        assert!(ev.sims.iter().all(|s| s.image_digest == "sha256:img-1"));
+        assert!(ev.boards.iter().all(|b| b.image_digest == "sha256:img-1"));
+        let latest = env.svc.audits.iter().rev().find(|a| a.allowed).unwrap();
+        assert_eq!(latest.action, Action::MetricsRead);
+        assert_eq!(latest.target, "firmware-evidence:alpha:proj-a");
+        assert!(
+            latest.reason.starts_with("firmware:"),
+            "{}",
+            latest.reason
+        );
+
+        // 未知镜像：清单为空
+        let empty = env.svc.handle_uds(
+            alice,
+            FactoryRequest::FirmwareEvidenceList {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                image_digest: "sha256:ghost".into(),
+            },
+        );
+        let FactoryResponse::FirmwareEvidence(ev) = empty else {
+            panic!("{empty:?}")
+        };
+        assert!(ev.build.is_none());
+        assert!(ev.sims.is_empty());
+        assert!(ev.boards.is_empty());
+
+        // 普通成员跨空间查询：EPERM
+        let bob_denied = env.svc.handle_uds(
+            bob,
+            FactoryRequest::FirmwareEvidenceList {
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                image_digest: "sha256:img-1".into(),
+            },
+        );
+        assert!(
+            matches!(&bob_denied, FactoryResponse::Err { code, message }
+                if *code == abi::EPERM && message.contains("成员拦截")),
+            "{bob_denied:?}"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    /// 11.2：`audit_target_space` 的 `firmware-qualify` / `firmware-evidence` 臂反查
+    /// （形如 `<kind>:<org>:<空间>`：空间须真实存在且属于该组织，fail-closed）。
+    #[test]
+    fn audit_target_space_pins_firmware_gate_arms() {
+        let mut env = governed_env("firmware-gate-audit-space");
+        let audit = |target: &str| GovernanceAudit {
+            actor: "alice".into(),
+            actor_role: Some(ActorRole::Architect),
+            action: Action::MetricsRead,
+            target: target.into(),
+            allowed: true,
+            reason: "测试".into(),
+        };
+        assert_eq!(
+            env.svc.audit_target_space(&audit("firmware-qualify:alpha:proj-a")),
+            Some("proj-a".to_string())
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("firmware-qualify:beta:proj-a")),
+            None
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("firmware-qualify:alpha:proj-ghost")),
+            None
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("firmware-qualify:alpha:")),
+            None
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("firmware-qualify::proj-a")),
+            None
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("firmware-evidence:alpha:proj-a")),
+            Some("proj-a".to_string())
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("firmware-evidence:alpha:proj-ghost")),
+            None
+        );
+        assert_eq!(
+            env.svc.audit_target_space(&audit("firmware-evidence:beta:proj-a")),
+            None
+        );
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

@@ -5,6 +5,7 @@
 //! 错架构（声明目标架构与 ELF 实测架构不符）与未授权试验板在登记时即被拒绝。
 //! `boot-reverted` 预留给 11.3 的启动失败回退记录。
 
+use crate::firmware_proof;
 use crate::ids::is_safe_id;
 use crate::provenance::ToolIdentity;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,9 @@ pub const AUDIT_LABEL_WRONG_TARGET: &str = "wrong-target";
 pub const AUDIT_LABEL_BOOT_REVERTED: &str = "boot-reverted";
 /// 固件证据登记（非归档标签）及其它拒绝前缀。
 pub const AUDIT_LABEL_FIRMWARE: &str = "firmware";
+/// 资格闸门未通过（待验 / 未通过）时审计用的标签（非归档三标签）。
+pub const AUDIT_LABEL_FIRMWARE_PENDING: &str = "firmware-pending";
+pub const AUDIT_LABEL_FIRMWARE_FAILED: &str = "firmware-failed";
 pub const AUDIT_LABEL_BOARD_UNAUTHORIZED: &str = "board-unauthorized";
 pub const AUDIT_LABEL_IMAGE_UNKNOWN: &str = "image-unknown";
 
@@ -101,6 +105,27 @@ pub struct TestBoard {
     pub model: String,
     pub authorized_by: String,
     pub at_ms: u64,
+}
+
+/// 资格闸门判定结果（11.2）：同一镜像 + 板号，仿真与实板分别出结果，任一设备缺席保持待验。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FirmwareQualification {
+    pub image_digest: String,
+    pub board_serial: String,
+    pub qualified: bool,
+    pub pending: bool,                 // 任一设备缺席（无仿真记录或无该板实板记录）
+    pub sim_evidence_id: Option<String>,   // 该镜像最新的仿真记录 ID
+    pub board_evidence_id: Option<String>, // 该镜像 + 板号最新的实板记录 ID
+    pub fault: Option<String>,             // 未通过原因（待验或通过时为 None）
+}
+
+/// 固件证据清单（11.2）：按镜像摘要列出该组织空间内的构建 / 仿真 / 实板记录。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FirmwareEvidence {
+    pub image_digest: String,
+    pub build: Option<FirmwareBuild>,  // 该镜像最新一条构建记录
+    pub sims: Vec<FirmwareSim>,        // 按 sim_id 字典序
+    pub boards: Vec<FirmwareBoard>,    // 按 record_id 字典序
 }
 
 /// 固件证据 WAL 内层枚举：镜像 store 写方法；重放与写路径共用 `FirmwareStore::apply_op`。
@@ -313,6 +338,119 @@ impl FirmwareStore {
             FirmwareWalOp::RecordBoard(board) => self.record_board(board.clone()),
         }
     }
+
+    /// 11.2 资格判定：同一镜像 + 板号，仿真与实板分别出结果，任一设备缺席保持待验。
+    /// 取每类记录中最新的（`at_ms` 最大；并列取 ID 字典序较大者）；资格本身交由
+    /// `firmware_proof::qualified` 判定，这里只整理证据关联与给出待验/未通过原因。
+    pub fn qualification(&self, image_digest: &str, board_serial: &str) -> FirmwareQualification {
+        let build = self
+            .builds
+            .values()
+            .filter(|b| b.image_digest == image_digest)
+            .max_by(|a, b| (a.at_ms, a.build_id.as_str()).cmp(&(b.at_ms, b.build_id.as_str())));
+        let sim = self
+            .sims
+            .values()
+            .filter(|s| s.image_digest == image_digest)
+            .max_by(|a, b| (a.at_ms, a.sim_id.as_str()).cmp(&(b.at_ms, b.sim_id.as_str())));
+        let board = self
+            .boards
+            .values()
+            .filter(|b| b.image_digest == image_digest && b.board_serial == board_serial)
+            .max_by(|a, b| (a.at_ms, a.record_id.as_str()).cmp(&(b.at_ms, b.record_id.as_str())));
+
+        let sim_ok = sim
+            .filter(|s| s.passed && !s.evidence_digest.trim().is_empty())
+            .map(|_| image_digest);
+        let hil_ok = board
+            .filter(|b| {
+                b.unit_passed
+                    && b.integration_passed
+                    && b.board_serial == board_serial
+                    && !b.device_receipt.trim().is_empty()
+            })
+            .map(|_| (board_serial, image_digest));
+        let qualified = build.is_some()
+            && firmware_proof::qualified(image_digest, board_serial, sim_ok, hil_ok);
+
+        let (pending, fault) = if qualified {
+            (false, None)
+        } else if build.is_none() {
+            (
+                false,
+                Some(format!("镜像 {image_digest} 未登记固件构建记录")),
+            )
+        } else if sim.is_none() || board.is_none() {
+            (true, None)
+        } else if let Some(s) = sim.filter(|s| !s.passed) {
+            (
+                false,
+                Some(format!("仿真 {} 未通过（场景 {}）", s.sim_id, s.scenario)),
+            )
+        } else if let Some(b) = board.filter(|b| !(b.unit_passed && b.integration_passed)) {
+            (
+                false,
+                Some(format!(
+                    "实板验收 {} 未通过（单元 {}，集成 {}）",
+                    b.record_id, b.unit_passed, b.integration_passed
+                )),
+            )
+        } else {
+            (false, Some("证据齐全但资格判定未通过".into()))
+        };
+
+        FirmwareQualification {
+            image_digest: image_digest.into(),
+            board_serial: board_serial.into(),
+            qualified,
+            pending,
+            sim_evidence_id: sim.map(|s| s.sim_id.clone()),
+            board_evidence_id: board.map(|b| b.record_id.clone()),
+            fault,
+        }
+    }
+
+    /// 11.2 证据清单：限定组织 / 空间 / 镜像摘要；构建取最新，仿真与实板按 ID 升序。
+    pub fn evidence(&self, organization: &str, space_id: &str, image_digest: &str) -> FirmwareEvidence {
+        let build = self
+            .builds
+            .values()
+            .filter(|b| {
+                b.organization == organization
+                    && b.space_id == space_id
+                    && b.image_digest == image_digest
+            })
+            .max_by(|a, b| (a.at_ms, a.build_id.as_str()).cmp(&(b.at_ms, b.build_id.as_str())))
+            .cloned();
+        let mut sims: Vec<FirmwareSim> = self
+            .sims
+            .values()
+            .filter(|s| {
+                s.organization == organization
+                    && s.space_id == space_id
+                    && s.image_digest == image_digest
+            })
+            .cloned()
+            .collect();
+        sims.sort_by(|a, b| a.sim_id.cmp(&b.sim_id));
+        let mut boards: Vec<FirmwareBoard> = self
+            .boards
+            .values()
+            .filter(|b| {
+                b.organization == organization
+                    && b.space_id == space_id
+                    && b.image_digest == image_digest
+            })
+            .cloned()
+            .collect();
+        boards.sort_by(|a, b| a.record_id.cmp(&b.record_id));
+        FirmwareEvidence {
+            image_digest: image_digest.into(),
+            build,
+            sims,
+            boards,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +562,8 @@ mod tests {
         assert_eq!(AUDIT_LABEL_HIL, "hil");
         assert_eq!(AUDIT_LABEL_WRONG_TARGET, "wrong-target");
         assert_eq!(AUDIT_LABEL_BOOT_REVERTED, "boot-reverted");
+        assert_eq!(AUDIT_LABEL_FIRMWARE_PENDING, "firmware-pending");
+        assert_eq!(AUDIT_LABEL_FIRMWARE_FAILED, "firmware-failed");
     }
 
     #[test]
@@ -552,5 +692,299 @@ mod tests {
             )))
             .unwrap();
         assert_eq!(replayed, direct);
+    }
+
+    #[test]
+    fn qualification_requires_both_devices_and_same_image_and_board() {
+        let mut store = FirmwareStore::default();
+        store.record_test_board(test_board("board-a", "alpha", "proj-a")).unwrap();
+        store.record_test_board(test_board("board-other", "alpha", "proj-a")).unwrap();
+        store
+            .record_build(build(
+                "build-1",
+                "alpha",
+                "proj-a",
+                "sha256:image-1",
+                FirmwareArch::Aarch64,
+                FirmwareArch::Aarch64,
+            ))
+            .unwrap();
+
+        // 只登记 build：缺两份设备证据，保持待验且尚无证据 ID
+        let only_build = store.qualification("sha256:image-1", "board-a");
+        assert!(!only_build.qualified);
+        assert!(only_build.pending);
+        assert_eq!(only_build.fault, None);
+        assert_eq!(only_build.sim_evidence_id, None);
+        assert_eq!(only_build.board_evidence_id, None);
+
+        // 加通过仿真：仍缺实板设备，保持待验
+        store.record_sim(sim("sim-1", "alpha", "proj-a", "sha256:image-1")).unwrap();
+        let sim_only = store.qualification("sha256:image-1", "board-a");
+        assert!(!sim_only.qualified);
+        assert!(sim_only.pending);
+        assert_eq!(sim_only.fault, None);
+        assert_eq!(sim_only.sim_evidence_id.as_deref(), Some("sim-1"));
+        assert_eq!(sim_only.board_evidence_id, None);
+
+        // 另一板号的通过实板记录不得让 board-a 通过（按板号关联）
+        store
+            .record_board(board_record(
+                "rec-other",
+                "alpha",
+                "proj-a",
+                "sha256:image-1",
+                "board-other",
+            ))
+            .unwrap();
+        let other_board = store.qualification("sha256:image-1", "board-other");
+        assert!(other_board.qualified);
+        assert!(!other_board.pending);
+        assert_eq!(other_board.fault, None);
+        assert_eq!(other_board.sim_evidence_id.as_deref(), Some("sim-1"));
+        assert_eq!(other_board.board_evidence_id.as_deref(), Some("rec-other"));
+
+        let still_a = store.qualification("sha256:image-1", "board-a");
+        assert!(!still_a.qualified);
+        assert!(still_a.pending);
+        assert_eq!(still_a.fault, None);
+        assert_eq!(still_a.sim_evidence_id.as_deref(), Some("sim-1"));
+        assert_eq!(still_a.board_evidence_id, None);
+
+        // 同一板号补通过实板记录：两份证据齐全，判定通过
+        store
+            .record_board(board_record(
+                "rec-a",
+                "alpha",
+                "proj-a",
+                "sha256:image-1",
+                "board-a",
+            ))
+            .unwrap();
+        let passed = store.qualification("sha256:image-1", "board-a");
+        assert!(passed.qualified);
+        assert!(!passed.pending);
+        assert_eq!(passed.fault, None);
+        assert_eq!(passed.sim_evidence_id.as_deref(), Some("sim-1"));
+        assert_eq!(passed.board_evidence_id.as_deref(), Some("rec-a"));
+
+        // 更新的失败仿真覆盖旧的通过仿真：不再通过，且不再是待验
+        let mut later_fail = sim("sim-2", "alpha", "proj-a", "sha256:image-1");
+        later_fail.passed = false;
+        later_fail.at_ms = 77;
+        store.record_sim(later_fail).unwrap();
+        let failed = store.qualification("sha256:image-1", "board-a");
+        assert!(!failed.qualified);
+        assert!(!failed.pending);
+        assert!(
+            failed
+                .fault
+                .as_deref()
+                .is_some_and(|f| f.starts_with("仿真 ")),
+            "{:?}",
+            failed.fault
+        );
+        assert_eq!(failed.sim_evidence_id.as_deref(), Some("sim-2"));
+        assert_eq!(failed.board_evidence_id.as_deref(), Some("rec-a"));
+    }
+
+    #[test]
+    fn qualification_faults_cover_unregistered_image_and_failed_board() {
+        let mut store = FirmwareStore::default();
+        // 未登记的镜像：构建记录缺席，不是待验而是未通过
+        let unregistered = store.qualification("sha256:ghost", "board-a");
+        assert!(!unregistered.qualified);
+        assert!(!unregistered.pending);
+        assert!(
+            unregistered
+                .fault
+                .as_deref()
+                .is_some_and(|f| f.contains("未登记")),
+            "{:?}",
+            unregistered.fault
+        );
+
+        store.record_test_board(test_board("board-b", "alpha", "proj-a")).unwrap();
+        store
+            .record_build(build(
+                "build-2",
+                "alpha",
+                "proj-a",
+                "sha256:image-2",
+                FirmwareArch::Aarch64,
+                FirmwareArch::Aarch64,
+            ))
+            .unwrap();
+        store.record_sim(sim("sim-2", "alpha", "proj-a", "sha256:image-2")).unwrap();
+
+        // 单元未过
+        let mut unit_fail = board_record("rec-b1", "alpha", "proj-a", "sha256:image-2", "board-b");
+        unit_fail.unit_passed = false;
+        unit_fail.at_ms = 40;
+        store.record_board(unit_fail).unwrap();
+        let failed_unit = store.qualification("sha256:image-2", "board-b");
+        assert!(!failed_unit.qualified);
+        assert!(!failed_unit.pending);
+        assert!(
+            failed_unit
+                .fault
+                .as_deref()
+                .is_some_and(|f| f.starts_with("实板验收 ")),
+            "{:?}",
+            failed_unit.fault
+        );
+
+        // 更新的实板记录集成未过（最新记录覆盖旧记录）
+        let mut integration_fail =
+            board_record("rec-b2", "alpha", "proj-a", "sha256:image-2", "board-b");
+        integration_fail.integration_passed = false;
+        integration_fail.at_ms = 50;
+        store.record_board(integration_fail).unwrap();
+        let failed_integration = store.qualification("sha256:image-2", "board-b");
+        assert!(!failed_integration.qualified);
+        assert!(!failed_integration.pending);
+        assert!(
+            failed_integration
+                .fault
+                .as_deref()
+                .is_some_and(|f| f.starts_with("实板验收 ")),
+            "{:?}",
+            failed_integration.fault
+        );
+        assert_eq!(
+            failed_integration.board_evidence_id.as_deref(),
+            Some("rec-b2")
+        );
+
+        // 板号为空串：找不到该板实板记录，资格必为 false
+        store
+            .record_board(board_record("rec-a", "alpha", "proj-a", "sha256:image-2", "board-b"))
+            .unwrap();
+        let blank_board = store.qualification("sha256:image-2", "");
+        assert!(!blank_board.qualified);
+        assert!(blank_board.pending);
+    }
+
+    #[test]
+    fn evidence_lists_are_scoped_and_sorted() {
+        let mut store = FirmwareStore::default();
+        store.record_test_board(test_board("board-a1", "alpha", "proj-a")).unwrap();
+        store.record_test_board(test_board("board-a2", "alpha", "proj-a2")).unwrap();
+        store.record_test_board(test_board("board-b1", "beta", "proj-b")).unwrap();
+
+        let mut old_build = build(
+            "build-a-old",
+            "alpha",
+            "proj-a",
+            "sha256:image-1",
+            FirmwareArch::Aarch64,
+            FirmwareArch::Aarch64,
+        );
+        old_build.at_ms = 20;
+        let mut new_build = build(
+            "build-a-new",
+            "alpha",
+            "proj-a",
+            "sha256:image-1",
+            FirmwareArch::Aarch64,
+            FirmwareArch::Aarch64,
+        );
+        new_build.at_ms = 30;
+        store.record_build(old_build).unwrap();
+        store.record_build(new_build).unwrap();
+        store
+            .record_build(build(
+                "build-x",
+                "alpha",
+                "proj-a2",
+                "sha256:image-1",
+                FirmwareArch::Aarch64,
+                FirmwareArch::Aarch64,
+            ))
+            .unwrap();
+        store
+            .record_build(build(
+                "build-b",
+                "beta",
+                "proj-b",
+                "sha256:image-1",
+                FirmwareArch::Aarch64,
+                FirmwareArch::Aarch64,
+            ))
+            .unwrap();
+
+        let mut sim_two = sim("sim-2", "alpha", "proj-a", "sha256:image-1");
+        sim_two.at_ms = 30;
+        let mut sim_one = sim("sim-1", "alpha", "proj-a", "sha256:image-1");
+        sim_one.at_ms = 20;
+        store.record_sim(sim_two).unwrap();
+        store.record_sim(sim_one).unwrap();
+        store
+            .record_sim(sim("sim-x", "alpha", "proj-a2", "sha256:image-1"))
+            .unwrap();
+        store
+            .record_sim(sim("sim-b", "beta", "proj-b", "sha256:image-1"))
+            .unwrap();
+
+        let mut rec_b = board_record("rec-b", "alpha", "proj-a", "sha256:image-1", "board-a1");
+        rec_b.at_ms = 50;
+        let mut rec_a = board_record("rec-a", "alpha", "proj-a", "sha256:image-1", "board-a1");
+        rec_a.at_ms = 40;
+        store.record_board(rec_b).unwrap();
+        store.record_board(rec_a).unwrap();
+        store
+            .record_board(board_record(
+                "rec-x",
+                "alpha",
+                "proj-a2",
+                "sha256:image-1",
+                "board-a2",
+            ))
+            .unwrap();
+        store
+            .record_board(board_record(
+                "rec-b1",
+                "beta",
+                "proj-b",
+                "sha256:image-1",
+                "board-b1",
+            ))
+            .unwrap();
+
+        let ev = store.evidence("alpha", "proj-a", "sha256:image-1");
+        assert_eq!(ev.image_digest, "sha256:image-1");
+        assert_eq!(ev.build.as_ref().map(|b| b.build_id.as_str()), Some("build-a-new"));
+        let sim_ids: Vec<&str> = ev.sims.iter().map(|s| s.sim_id.as_str()).collect();
+        assert_eq!(sim_ids, vec!["sim-1", "sim-2"]);
+        let board_ids: Vec<&str> = ev.boards.iter().map(|b| b.record_id.as_str()).collect();
+        assert_eq!(board_ids, vec!["rec-a", "rec-b"]);
+        assert!(ev
+            .sims
+            .iter()
+            .all(|s| s.organization == "alpha" && s.space_id == "proj-a"));
+        assert!(ev
+            .boards
+            .iter()
+            .all(|b| b.organization == "alpha" && b.space_id == "proj-a"));
+
+        // 其它空间/组织互不串扰
+        let ev_a2 = store.evidence("alpha", "proj-a2", "sha256:image-1");
+        assert_eq!(ev_a2.build.as_ref().map(|b| b.build_id.as_str()), Some("build-x"));
+        assert_eq!(ev_a2.sims.len(), 1);
+        assert_eq!(ev_a2.sims[0].sim_id, "sim-x");
+        assert_eq!(ev_a2.boards.len(), 1);
+        assert_eq!(ev_a2.boards[0].record_id, "rec-x");
+        let ev_b = store.evidence("beta", "proj-b", "sha256:image-1");
+        assert_eq!(ev_b.build.as_ref().map(|b| b.build_id.as_str()), Some("build-b"));
+        assert_eq!(ev_b.sims.len(), 1);
+        assert_eq!(ev_b.boards.len(), 1);
+        assert_eq!(ev_b.boards[0].record_id, "rec-b1");
+
+        // 未知镜像：无构建、两列表为空
+        let ev_unknown = store.evidence("alpha", "proj-a", "sha256:ghost");
+        assert_eq!(ev_unknown.image_digest, "sha256:ghost");
+        assert!(ev_unknown.build.is_none());
+        assert!(ev_unknown.sims.is_empty());
+        assert!(ev_unknown.boards.is_empty());
     }
 }
