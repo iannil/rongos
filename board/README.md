@@ -39,13 +39,17 @@ sudo dd if=build-aarch64/rongos-board-aarch64.img of=/dev/<target> bs=4M status=
 
 1. **刷入非活跃槽**：
    ```sh
-   ./board/scripts/rongos-ab-update.sh rootfs-v2.squashfs --sha256 <expected_sha256>
+   ./board/scripts/rongos-ab-update.sh rootfs-v2.squashfs --sha256 <expected_sha256> \
+     --board-serial <板号> --test-boards <名单> --expect-arch <aarch64|x86_64> \
+     --version <版本> --env <qemu|hil|board>
    ```
-   - 校验 SHA-256 后写入非活跃槽（A↔B），`ab_state.env` 原子标记 `PENDING_SLOT`。
+   - 校验 SHA-256 后写入非活跃槽（A↔B），`ab_state.env` 原子标记 `PENDING_SLOT`，并记录 `ACTIVE_VERSION` / `PENDING_VERSION` / `PENDING_DIGEST` / `BOARD_SERIAL` / `ENV`。
+   - 仅在测试板名单内的板号可刷写（`--board-serial` 必填，名单每行一个板号，默认 `/etc/rongos/test-boards.list`）；`--expect-arch` 与镜像 ELF 头不符时拒绝且不写入。
+   - 回执按环境写入 `<state-dir>/receipts-<env>.jsonl`（`staged` / `boot-confirmed` / `boot-reverted`）；`--env` 分 QEMU、HIL 与真实板端三档归档。
 2. **试启与自动回滚**：
-   - 每次启动早期调用 `rongos-boot-confirm.sh --boot-tick`；若连续 3 次未通过健康确认，自动清空 `PENDING_SLOT` 回滚至原 `ACTIVE_SLOT`。
+   - 每次启动早期调用 `rongos-boot-confirm.sh --boot-tick`；若连续 3 次未通过健康确认，自动清空 `PENDING_SLOT` 回滚至原 `ACTIVE_SLOT`，并追加 `boot-reverted` 回执（记录恢复与失败的槽及版本）。
 3. **健康确认**：
-   - `agentd` 与 `gateway` 就绪并通过 `/healthz` 后，调用 `rongos-boot-confirm.sh --confirm` 永久切换 `ACTIVE_SLOT`。
+   - `agentd` 与 `gateway` 就绪并通过 `/healthz` 后，调用 `rongos-boot-confirm.sh --confirm` 永久切换 `ACTIVE_SLOT` 与 `ACTIVE_VERSION`，并追加 `boot-confirmed` 回执（含切换前的槽与版本）。
 4. **裸机本地推理**：
    - 真板卡无 QEMU 开销，`llama-server` 直接在用户态原生运行，挂载 `DATA` 分区的 `/models/model.gguf`，`rongos_nl=on` 与 `rongos_health=1` 开机自治运行。
 

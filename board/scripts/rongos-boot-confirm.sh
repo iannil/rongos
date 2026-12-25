@@ -24,6 +24,11 @@ ACTIVE_SLOT="A"
 PENDING_SLOT=""
 BOOT_ATTEMPTS=0
 MAX_ATTEMPTS=3
+ACTIVE_VERSION=""
+PENDING_VERSION=""
+PENDING_DIGEST=""
+BOARD_SERIAL=""
+ENV="qemu"
 
 if [ -f "$STATE_FILE" ]; then
   # shellcheck disable=SC1090
@@ -37,6 +42,11 @@ ACTIVE_SLOT=$ACTIVE_SLOT
 PENDING_SLOT=$PENDING_SLOT
 BOOT_ATTEMPTS=$BOOT_ATTEMPTS
 MAX_ATTEMPTS=$MAX_ATTEMPTS
+ACTIVE_VERSION=$ACTIVE_VERSION
+PENDING_VERSION=$PENDING_VERSION
+PENDING_DIGEST=$PENDING_DIGEST
+BOARD_SERIAL=$BOARD_SERIAL
+ENV=$ENV
 EOF
   mv "$tmp" "$STATE_FILE"
   sync
@@ -46,11 +56,19 @@ if [ "$MODE" = "tick" ]; then
   if [ -n "$PENDING_SLOT" ]; then
     BOOT_ATTEMPTS=$((BOOT_ATTEMPTS + 1))
     if [ "$BOOT_ATTEMPTS" -gt "$MAX_ATTEMPTS" ]; then
-      echo "rongos-ab: pending slot $PENDING_SLOT exceeded max attempts ($MAX_ATTEMPTS) — rolling back to $ACTIVE_SLOT"
+      FAILED_SLOT="$PENDING_SLOT"
+      FAILED_VERSION="$PENDING_VERSION"
+      echo "rongos-ab: pending slot $FAILED_SLOT exceeded max attempts ($MAX_ATTEMPTS) — rolling back to $ACTIVE_SLOT"
       PENDING_SLOT=""
+      PENDING_VERSION=""
+      PENDING_DIGEST=""
       BOOT_ATTEMPTS=0
       write_state
+      printf '{"event":"boot-reverted","env":"%s","board_serial":"%s","restored_slot":"%s","restored_version":"%s","failed_slot":"%s","failed_version":"%s","attempts":%s}\n' \
+        "$ENV" "$BOARD_SERIAL" "$ACTIVE_SLOT" "$ACTIVE_VERSION" "$FAILED_SLOT" "$FAILED_VERSION" "$MAX_ATTEMPTS" \
+        >> "$STATE_DIR/receipts-$ENV.jsonl"
       echo "ROLLBACK:$ACTIVE_SLOT"
+      echo "boot-reverted: restored slot $ACTIVE_SLOT version $ACTIVE_VERSION; failed slot $FAILED_SLOT version $FAILED_VERSION; board $BOARD_SERIAL"
       exit 0
     fi
     write_state
@@ -60,10 +78,18 @@ if [ "$MODE" = "tick" ]; then
   fi
 elif [ "$MODE" = "confirm" ]; then
   if [ -n "$PENDING_SLOT" ]; then
+    PREV_SLOT="$ACTIVE_SLOT"
+    PREV_VERSION="$ACTIVE_VERSION"
     ACTIVE_SLOT="$PENDING_SLOT"
+    ACTIVE_VERSION="$PENDING_VERSION"
     PENDING_SLOT=""
+    PENDING_VERSION=""
+    PENDING_DIGEST=""
     BOOT_ATTEMPTS=0
     write_state
+    printf '{"event":"boot-confirmed","env":"%s","board_serial":"%s","active_slot":"%s","active_version":"%s","previous_slot":"%s","previous_version":"%s"}\n' \
+      "$ENV" "$BOARD_SERIAL" "$ACTIVE_SLOT" "$ACTIVE_VERSION" "$PREV_SLOT" "$PREV_VERSION" \
+      >> "$STATE_DIR/receipts-$ENV.jsonl"
     echo "CONFIRMED:$ACTIVE_SLOT"
   else
     echo "UNCHANGED:$ACTIVE_SLOT"
