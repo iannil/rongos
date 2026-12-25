@@ -21,8 +21,10 @@ const USAGE: &str = "factoryctl [--jsonl] <command>
   node register <id> <capacity> <teams> [sandbox] | node list | node heartbeat <id> <token> | node revoke <id>
   team set <team> <spaces> <lines> <department>
   task submit <id> <space> <line> <title> <priority> <team> [sandbox] | task list
-  task claim <node> <token> | task result <node> <token> <task> <attempt> <digest> <summary>
-  task cancel <task> <reason>";
+  task claim <node> <token> | task result <node> <token> <task> <attempt> <digest> <summary> [--artifact <rel-path>]
+  task cancel <task> <reason>
+  memory put [--principal <p>] <content> | memory list [--principal <p>]
+  memory export [--principal <p>] | memory delete [--principal <p>] <id>";
 
 fn call(req: Request) -> Result<Response, String> {
     let sock = factory_sock_path();
@@ -323,6 +325,7 @@ fn execute(args: &[&str]) -> Result<Value, String> {
                     priority,
                     team: (*team).into(),
                     sandbox_required,
+                    workspace: String::new(),
                     state: TaskState::Queued,
                 },
             }
@@ -332,8 +335,13 @@ fn execute(args: &[&str]) -> Result<Value, String> {
             node_id: (*node).into(),
             token: (*token).into(),
         },
-        ["task", "result", node, token, task_id, attempt, digest, summary] => {
+        ["task", "result", node, token, task_id, attempt, digest, summary, rest @ ..] => {
             let attempt = attempt.parse::<u64>().map_err(|_| USAGE.to_string())?;
+            let artifact_rel_path = match rest {
+                [] => None,
+                ["--artifact", rel] => Some((*rel).to_string()),
+                _ => return Err(USAGE.into()),
+            };
             Request::TaskResultSubmit {
                 node_id: (*node).into(),
                 token: (*token).into(),
@@ -341,20 +349,85 @@ fn execute(args: &[&str]) -> Result<Value, String> {
                 attempt,
                 digest: (*digest).into(),
                 summary: (*summary).into(),
+                artifact_rel_path,
             }
         }
         ["task", "cancel", task_id, reason] => Request::TaskCancel {
             task_id: (*task_id).into(),
             reason: (*reason).into(),
         },
+        ["memory", "put", rest @ ..] => {
+            let (principal, positional) = memory_args(rest)?;
+            match positional.as_slice() {
+                [content] => Request::MemoryPut {
+                    principal,
+                    content: (*content).to_string(),
+                },
+                _ => return Err(USAGE.into()),
+            }
+        }
+        ["memory", "list", rest @ ..] => {
+            let (principal, positional) = memory_args(rest)?;
+            if !positional.is_empty() {
+                return Err(USAGE.into());
+            }
+            Request::MemoryList { principal }
+        }
+        ["memory", "export", rest @ ..] => {
+            let (principal, positional) = memory_args(rest)?;
+            if !positional.is_empty() {
+                return Err(USAGE.into());
+            }
+            Request::MemoryExport { principal }
+        }
+        ["memory", "delete", rest @ ..] => {
+            let (principal, positional) = memory_args(rest)?;
+            match positional.as_slice() {
+                [id] => Request::MemoryDelete {
+                    principal,
+                    id: (*id).to_string(),
+                },
+                _ => return Err(USAGE.into()),
+            }
+        }
         _ => return Err(USAGE.into()),
     };
     match call(req)? {
         Response::Assets(assets) if args == ["sbom"] => Ok(json!(
             factory_core::ontology::build_sbom("factory", &assets)?
         )),
+        Response::MemoryExported { export, .. } => match serde_json::from_str::<Value>(&export) {
+            Ok(value) => Ok(value),
+            Err(_) => Ok(json!({"export": export})),
+        },
         other => Ok(json!(other)),
     }
+}
+
+/// 从 memory 子命令剩余参数拆出可选 `--principal <p>` 与位置参数。
+fn memory_args<'a>(rest: &[&'a str]) -> Result<(Option<String>, Vec<&'a str>), String> {
+    let mut principal = None;
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == "--principal" {
+            if i + 1 >= rest.len() || principal.is_some() {
+                return Err(USAGE.into());
+            }
+            principal = Some(rest[i + 1].to_string());
+            i += 2;
+        } else if let Some(value) = rest[i].strip_prefix("--principal=") {
+            if value.is_empty() || principal.is_some() {
+                return Err(USAGE.into());
+            }
+            principal = Some(value.to_string());
+            i += 1;
+        } else {
+            positional.push(rest[i]);
+            i += 1;
+        }
+    }
+    Ok((principal, positional))
 }
 
 fn main() {

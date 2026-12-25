@@ -3,9 +3,9 @@ use factory_core::runtime::LocalLibrongosClient;
 use factoryd::limits::{ConnSlots, DeadlineReader, MAX_UDS_CONNECTIONS, REQUEST_READ_BUDGET, RESPONSE_WRITE_TIMEOUT};
 use factoryd::{
     cred::peer_caller, factory_sock_path, FactoryRequest, FactoryResponse, FactoryService,
-    DEFAULT_ACTORS_PATH, DEFAULT_MEMBERSHIPS_PATH, DEFAULT_SCHEDULER_HEARTBEAT_TIMEOUT_MS,
-    DEFAULT_SCHEDULER_LEASE_TTL_MS, DEFAULT_SHARED_ROOT, DEFAULT_STATE_PATH,
-    DEFAULT_TOKENS_PATH, DEFAULT_TOOLS_DIR, DEFAULT_WORKSPACES_ROOT,
+    DEFAULT_ACTORS_PATH, DEFAULT_MEMBERSHIPS_PATH, DEFAULT_MEMORY_ROOT,
+    DEFAULT_SCHEDULER_HEARTBEAT_TIMEOUT_MS, DEFAULT_SCHEDULER_LEASE_TTL_MS, DEFAULT_SHARED_ROOT,
+    DEFAULT_STATE_PATH, DEFAULT_TOKENS_PATH, DEFAULT_TOOLS_DIR, DEFAULT_WORKSPACES_ROOT,
 };
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -80,6 +80,8 @@ fn main() {
             DEFAULT_SCHEDULER_LEASE_TTL_MS,
         )
     })
+    // 14.3 个人记忆：默认 /var/lib/rongos/memory（构造字段覆盖，不加环境变量）
+    .and_then(|svc| svc.with_memory_root(std::path::Path::new(DEFAULT_MEMORY_ROOT)))
     .unwrap_or_else(|e| {
         eprintln!("factoryd: 加载状态失败: {e}");
         std::process::exit(1);

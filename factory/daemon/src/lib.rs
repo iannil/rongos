@@ -90,6 +90,8 @@ use factory_core::scheduler::{
     commit_result, make_lease, next_attempt, pick_node, should_suspend, CommitOutcome, LeaseRecord,
     LeaseState, NodeRecord, NodeState, TaskRecord, TaskResult, TaskState, TeamProfile,
 };
+use factory_core::memory_store::{MemoryRecord, MemoryStore};
+use factory_core::snapshot::{create_workspace_snapshot, SnapshotManifest};
 use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
 use factory_core::budget::{self, BudgetStatus, BudgetStore};
 use factory_core::change::{
@@ -197,6 +199,10 @@ pub const DEFAULT_PROC_DIR: &str = "/proc/fs/agents";
 pub const DEFAULT_TOOLS_DIR: &str = "/etc/rongos/tools.d";
 pub const DEFAULT_SHARED_ROOT: &str = "/var/lib/rongos/shared";
 pub const DEFAULT_WORKSPACES_ROOT: &str = "/var/lib/rongos/workspaces";
+/// 14.3 个人记忆文件根目录（每主体一文件，默认值；测试构造可覆盖，不加环境变量）
+pub const DEFAULT_MEMORY_ROOT: &str = "/var/lib/rongos/memory";
+/// 14.3 工作区快照总字节上限（64 MiB，超限 fail-closed）
+pub const SNAPSHOT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_ACTORS_PATH: &str = "/etc/rongos/factory/actors.toml";
 pub const DEFAULT_TOKENS_PATH: &str = "/etc/rongos/factory/tokens.toml";
 pub const DEFAULT_MEMBERSHIPS_PATH: &str = "/etc/rongos/factory/memberships.toml";
@@ -1899,6 +1905,9 @@ pub enum FactoryRequest {
         attempt: u64,
         digest: String,
         summary: String,
+        /// 14.3 回传制品相对任务 workspace 的路径（可选；有值时 daemon 核 sha256）
+        #[serde(default)]
+        artifact_rel_path: Option<String>,
     },
     /// 任务取消（Admin/Architect）：Queued/Dispatched → Cancelled，Held 租约自动释放
     TaskCancel { task_id: String, reason: String },
@@ -1906,6 +1915,29 @@ pub enum FactoryRequest {
     NodeList,
     /// 任务清单（已认证查询，非 Admin 按既有 `list_scope` 过滤）
     TaskList,
+    // —— 14.3 个人记忆：按主体隔离、导出和删除（不进 WAL，独立文件化）——
+    /// 写入一条记忆；principal 为 None 取调用方 actor，指定他人主体仅 Admin 可代办
+    MemoryPut {
+        #[serde(default)]
+        principal: Option<String>,
+        content: String,
+    },
+    /// 列出记忆（principal 语义同 MemoryPut）
+    MemoryList {
+        #[serde(default)]
+        principal: Option<String>,
+    },
+    /// 导出记忆为确定性 JSON（principal 语义同 MemoryPut）
+    MemoryExport {
+        #[serde(default)]
+        principal: Option<String>,
+    },
+    /// 删除一条记忆（principal 语义同 MemoryPut）
+    MemoryDelete {
+        #[serde(default)]
+        principal: Option<String>,
+        id: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -2714,6 +2746,11 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::NodeHeartbeat { .. }
         | FactoryRequest::TaskClaim { .. }
         | FactoryRequest::TaskResultSubmit { .. } => None,
+        // 14.3 个人记忆：主体隔离门禁在处理器内按 caller actor/role 裁决（已认证即可访问自己的记忆）
+        FactoryRequest::MemoryPut { .. }
+        | FactoryRequest::MemoryList { .. }
+        | FactoryRequest::MemoryExport { .. }
+        | FactoryRequest::MemoryDelete { .. } => None,
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -3027,6 +3064,22 @@ pub enum FactoryResponse {
         status: TaskResultStatus,
         result: TaskResult,
     },
+    // —— 14.3 个人记忆回执 ——
+    /// 写入回执：含记录 ID、内容摘要与创建时刻
+    MemoryStored(MemoryRecord),
+    /// 某主体的记忆列表（created_at 升序，含 digest）
+    MemoryRecords(Vec<MemoryRecord>),
+    /// 导出结果：确定性 JSON 文本与结构化记录（含 digest）
+    MemoryExported {
+        principal: String,
+        records: Vec<MemoryRecord>,
+        export: String,
+    },
+    /// 删除回执：`deleted=false` 表示无此 ID
+    MemoryDeleted {
+        id: String,
+        deleted: bool,
+    },
 }
 
 /// 14.2 调度域：节点注册回执（一次性明文 token 仅此处可见）。
@@ -3044,6 +3097,9 @@ pub struct ClaimedTask {
     pub attempt: u64,
     pub expires_at_ms: u64,
     pub reasons: Vec<String>,
+    /// 14.3 批准输入的工作区快照（内存态；重启后按需重生成，无法生成时为 None）
+    #[serde(default)]
+    pub snapshot: Option<SnapshotManifest>,
 }
 
 /// 14.2 调度域：结果提交状态（正常 `accepted`，拒绝走 Err 含 `stale`）。
@@ -3170,6 +3226,12 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     scheduler_heartbeat_timeout_ms: u64,
     /// 14.2 调度域：租约 TTL（构造字段）
     scheduler_lease_ttl_ms: u64,
+    /// 14.3 工作区快照清单（按 task_id；校验材料，内存态不进 WAL）
+    pub task_snapshots: BTreeMap<String, SnapshotManifest>,
+    /// 14.3 个人记忆存储（独立文件化，不进 WAL；每次变更即 save）
+    pub memory: MemoryStore,
+    /// 14.3 记忆文件根目录（构造字段，默认 DEFAULT_MEMORY_ROOT）
+    pub memory_root: PathBuf,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -3444,6 +3506,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         for id in budget::departments_without_pool(&recovered.spaces, &recovered.budgets) {
             eprintln!("factoryd: 部门空间 {id} 没有预算池，token 消耗没有总量上限");
         }
+        let memory_root = PathBuf::from(DEFAULT_MEMORY_ROOT);
+        let memory = MemoryStore::open(&memory_root)?;
         Ok(Self {
             spaces: recovered.spaces,
             workflows: recovered.workflows,
@@ -3485,6 +3549,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             last_heartbeat: BTreeMap::new(),
             scheduler_heartbeat_timeout_ms: DEFAULT_SCHEDULER_HEARTBEAT_TIMEOUT_MS,
             scheduler_lease_ttl_ms: DEFAULT_SCHEDULER_LEASE_TTL_MS,
+            task_snapshots: BTreeMap::new(),
+            memory,
+            memory_root,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -3518,6 +3585,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         self.scheduler_heartbeat_timeout_ms = heartbeat_timeout_ms;
         self.scheduler_lease_ttl_ms = lease_ttl_ms;
         self
+    }
+
+    /// 14.3 构造字段覆盖记忆文件根目录（测试与部署夹具用；默认 DEFAULT_MEMORY_ROOT，不加环境变量）。
+    /// 打开失败（损坏 JSON、主体自证不符或符号链接）返回 `Err`，不降级。
+    pub fn with_memory_root(mut self, memory_root: &Path) -> Result<Self, String> {
+        self.memory = MemoryStore::open(memory_root)?;
+        self.memory_root = memory_root.to_path_buf();
+        Ok(self)
     }
 
     /// 加载 uid 映射表与令牌表。映射表文件不存在视为空表；令牌表路径为 None 时不加载。
@@ -8779,14 +8854,32 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 attempt,
                 digest,
                 summary,
+                artifact_rel_path,
             } => self.scheduler_task_result_submit(
-                &node_id, &token, &task_id, attempt, &digest, &summary,
+                &node_id,
+                &token,
+                &task_id,
+                attempt,
+                &digest,
+                &summary,
+                artifact_rel_path.as_deref(),
             ),
             FactoryRequest::TaskCancel { task_id, reason } => {
                 self.scheduler_task_cancel(&task_id, &reason)
             }
             FactoryRequest::NodeList => self.scheduler_node_list(),
             FactoryRequest::TaskList => self.scheduler_task_list(actor, role),
+            // —— 14.3 个人记忆 ——
+            FactoryRequest::MemoryPut { principal, content } => {
+                self.memory_put(actor, role, principal, &content)
+            }
+            FactoryRequest::MemoryList { principal } => self.memory_list(actor, role, principal),
+            FactoryRequest::MemoryExport { principal } => {
+                self.memory_export(actor, role, principal)
+            }
+            FactoryRequest::MemoryDelete { principal, id } => {
+                self.memory_delete(actor, role, principal, &id)
+            }
         }
     }
 
@@ -8993,6 +9086,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// 任务提交：仅 Queued 状态可入队；同 task_id 已存在时由 WAL apply 幂等跳过（不覆盖进度）。
     /// 调度域请求处理前先做 lazy 失联检查（重启后首请求即把失联节点置 Suspended）。
+    /// 14.3：带 workspace 的任务先校验工作区并生成输入快照（符号链接/越界/超限即 Err，
+    /// 任务不入队，fail-closed）；快照在 WAL 落盘成功后才写入内存表（不进 WAL）。
     fn scheduler_task_submit(&mut self, task: TaskRecord) -> FactoryResponse {
         if let Err(resp) = self.scheduler_suspend_lost_nodes() {
             return resp;
@@ -9003,11 +9098,52 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 message: format!("任务提交状态必须为 queued: {}", task.task_id),
             };
         }
+        let snapshot = if task.workspace.is_empty() {
+            None
+        } else {
+            match self.workspace_snapshot(&task.workspace) {
+                Ok(manifest) => Some(manifest),
+                Err(msg) => {
+                    return FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: format!("工作区快照生成失败（任务不入队）: {msg}"),
+                    }
+                }
+            }
+        };
+        let task_id = task.task_id.clone();
         let op = FactoryWalOp::TaskSubmit { task };
         match self.scheduler_commit(&op) {
-            Ok(()) => FactoryResponse::Ok,
+            Ok(()) => {
+                if let Some(manifest) = snapshot {
+                    self.task_snapshots.entry(task_id).or_insert(manifest);
+                }
+                FactoryResponse::Ok
+            }
             Err(resp) => resp,
         }
+    }
+
+    /// 14.3 工作区快照：先做 `validate_workspace`（真实目录且位于 workspaces_root 内），
+    /// 再按 `SNAPSHOT_MAX_TOTAL_BYTES` 生成确定性清单（符号链接/超限即 Err）。
+    fn workspace_snapshot(&self, workspace: &str) -> Result<SnapshotManifest, String> {
+        let ws = self.validate_workspace(workspace)?;
+        create_workspace_snapshot(&ws, SNAPSHOT_MAX_TOTAL_BYTES)
+    }
+
+    /// 14.3 领取时附快照：内存表有则克隆；重启后内存丢失/未生成则按工作区按需重生成，
+    /// 并回填内存表；工作区不可用或为空则返回 `None`（节点按无快照自行处理）。
+    fn claim_snapshot_for(&mut self, task: &TaskRecord) -> Option<SnapshotManifest> {
+        if let Some(manifest) = self.task_snapshots.get(&task.task_id) {
+            return Some(manifest.clone());
+        }
+        if task.workspace.is_empty() {
+            return None;
+        }
+        let manifest = self.workspace_snapshot(&task.workspace).ok()?;
+        self.task_snapshots
+            .insert(task.task_id.clone(), manifest.clone());
+        Some(manifest)
     }
 
     fn scheduler_task_cancel(&mut self, task_id: &str, reason: &str) -> FactoryResponse {
@@ -9107,12 +9243,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     if let Err(resp) = self.scheduler_commit(&op) {
                         return resp;
                     }
+                    let snapshot = self.claim_snapshot_for(&task);
                     return FactoryResponse::TaskClaim(Some(ClaimedTask {
                         node_id: node_id.into(),
                         task,
                         attempt,
                         expires_at_ms: now.saturating_add(self.scheduler_lease_ttl_ms),
                         reasons: assignment.reasons,
+                        snapshot,
                     }));
                 }
                 Err(refusal) => refusals.push(refusal.reason),
@@ -9135,6 +9273,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         attempt: u64,
         digest: &str,
         summary: &str,
+        artifact_rel_path: Option<&str>,
     ) -> FactoryResponse {
         let node = match self.resolve_node_credential(node_id, token) {
             Ok(n) => n,
@@ -9154,6 +9293,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 code: abi::EINVAL,
                 message: "结果摘要 digest 不能为空".into(),
             };
+        }
+        // 14.3 回传制品核摘要：有相对路径时先校验（路径 containment + 文件读取 + sha256），
+        // 通过后才进入既有 commit_result；失败不落盘、任务保持原状态（Dispatched 不结算）。
+        if let Some(rel) = artifact_rel_path {
+            if let Err(resp) = self.verify_artifact_digest(task_id, rel, digest) {
+                return resp;
+            }
         }
         let now = now_ms();
         let held = self
@@ -9202,6 +9348,204 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 message: "stale: no_lease（任务没有当前 Held 租约）".into(),
             },
         }
+    }
+
+    /// 14.3 回传制品核摘要：制品路径必须是任务 workspace 内的相对路径（禁绝对路径/`..`/
+    /// 越界符号链接），读文件算 sha256 与 `digest` 比对（接受裸 hex 或 `sha256:<hex>`）。
+    /// 文件缺失含 `artifact-missing`，摘要不符含 `digest-mismatch`，越界文案含 `path`。
+    fn verify_artifact_digest(
+        &self,
+        task_id: &str,
+        rel: &str,
+        digest: &str,
+    ) -> Result<(), FactoryResponse> {
+        let err = |code: u16, message: String| FactoryResponse::Err { code, message };
+        let rel_path = Path::new(rel);
+        if rel.is_empty()
+            || rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(err(
+                abi::EINVAL,
+                format!("artifact 路径越界（path）: {rel} 必须为工作区内相对路径"),
+            ));
+        }
+        let Some(task) = self.tasks.get(task_id) else {
+            return Err(err(
+                abi::EINVAL,
+                format!("artifact 路径校验失败（path={rel}）: 任务不存在 {task_id}"),
+            ));
+        };
+        if task.workspace.is_empty() {
+            return Err(err(
+                abi::EINVAL,
+                format!("artifact 路径校验失败（path={rel}）: 任务 {task_id} 没有 workspace"),
+            ));
+        }
+        let workspace = self.validate_workspace(&task.workspace).map_err(|msg| {
+            err(
+                abi::EINVAL,
+                format!("artifact 路径校验失败（path={rel}）: {msg}"),
+            )
+        })?;
+        let target = workspace.join(rel_path);
+        let canonical = target.canonicalize().map_err(|_| {
+            err(
+                abi::EINVAL,
+                format!("artifact-missing: 制品文件不存在或不可访问（path={rel}）"),
+            )
+        })?;
+        if !canonical.starts_with(&workspace) {
+            return Err(err(
+                abi::EINVAL,
+                format!("artifact 路径越界（path）: {rel} 不在任务工作区内"),
+            ));
+        }
+        let meta = std::fs::metadata(&canonical).map_err(|_| {
+            err(
+                abi::EINVAL,
+                format!("artifact-missing: 制品文件不可访问（path={rel}）"),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(err(
+                abi::EINVAL,
+                format!("artifact 路径越界（path）: {rel} 不是普通文件"),
+            ));
+        }
+        let bytes = std::fs::read(&canonical).map_err(|_| {
+            err(
+                abi::EINVAL,
+                format!("artifact-missing: 读取制品文件失败（path={rel}）"),
+            )
+        })?;
+        let actual = sha256_hex(&bytes);
+        if digest != actual && digest != format!("sha256:{actual}") {
+            return Err(err(
+                abi::EINVAL,
+                format!("digest-mismatch: 制品摘要不符（path={rel}, digest={digest}, 实际={actual}）"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 14.3 记忆主体解析：principal 为 None 取调用方 actor（无法解析 actor 即 Err）；
+    /// Some(p) 与 caller actor 相同照常放行，指定他人仅 Admin 可代办，否则 EPERM。
+    fn memory_principal(
+        &self,
+        actor: &str,
+        role: ActorRole,
+        principal: Option<String>,
+    ) -> Result<String, FactoryResponse> {
+        if actor.trim().is_empty() {
+            return Err(FactoryResponse::Err {
+                code: abi::EPERM,
+                message: "无法解析调用方 actor，拒绝记忆访问".into(),
+            });
+        }
+        match principal {
+            None => Ok(actor.to_string()),
+            Some(p) => {
+                if p.trim().is_empty() {
+                    return Err(FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: "principal 不能为空".into(),
+                    });
+                }
+                if p == actor || role == ActorRole::Admin {
+                    Ok(p)
+                } else {
+                    Err(FactoryResponse::Err {
+                        code: abi::EPERM,
+                        message: format!("主体隔离: 调用方 {actor} 不得访问主体 {p} 的记忆"),
+                    })
+                }
+            }
+        }
+    }
+
+    fn memory_put(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        principal: Option<String>,
+        content: &str,
+    ) -> FactoryResponse {
+        let principal = match self.memory_principal(actor, role, principal) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        let record = match self.memory.put(&principal, content, now_ms()) {
+            Ok(record) => record,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if let Err(msg) = self.memory.save(&principal) {
+            let msg = self.halt(format!("记忆持久化失败: {msg}"));
+            return FactoryResponse::Err { code: abi::EIO, message: msg };
+        }
+        FactoryResponse::MemoryStored(record)
+    }
+
+    fn memory_list(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        principal: Option<String>,
+    ) -> FactoryResponse {
+        let principal = match self.memory_principal(actor, role, principal) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        FactoryResponse::MemoryRecords(
+            self.memory.list(&principal).into_iter().cloned().collect(),
+        )
+    }
+
+    fn memory_export(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        principal: Option<String>,
+    ) -> FactoryResponse {
+        let principal = match self.memory_principal(actor, role, principal) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        let records: Vec<MemoryRecord> =
+            self.memory.list(&principal).into_iter().cloned().collect();
+        let export = self.memory.export(&principal);
+        FactoryResponse::MemoryExported { principal, records, export }
+    }
+
+    fn memory_delete(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        principal: Option<String>,
+        id: &str,
+    ) -> FactoryResponse {
+        let principal = match self.memory_principal(actor, role, principal) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        let deleted = match self.memory.delete(&principal, id) {
+            Ok(deleted) => deleted,
+            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+        };
+        if deleted {
+            if let Err(msg) = self.memory.save(&principal) {
+                let msg = self.halt(format!("记忆持久化失败: {msg}"));
+                return FactoryResponse::Err { code: abi::EIO, message: msg };
+            }
+        }
+        FactoryResponse::MemoryDeleted { id: id.to_string(), deleted }
     }
 
     /// 节点清单：先执行 lazy 失联检查再返回全量节点（不含明文 token）。

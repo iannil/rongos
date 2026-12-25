@@ -5020,6 +5020,7 @@ mod tests {
             priority: 5,
             team: team.into(),
             sandbox_required: true,
+            workspace: String::new(),
             state: TaskState::Queued,
         }
     }

@@ -51,6 +51,9 @@ pub struct TaskRecord {
     pub team: String,
     /// 默认 true（Task 4 构造处默认）
     pub sandbox_required: bool,
+    /// 任务工作区绝对路径（14.3 快照与制品摘要核验）；旧记录缺省为空串，表示无工作区
+    #[serde(default)]
+    pub workspace: String,
     pub state: TaskState,
 }
 
@@ -338,6 +341,7 @@ mod tests {
             priority: 5,
             team: team.into(),
             sandbox_required: true,
+            workspace: String::new(),
             state: TaskState::Queued,
         }
     }

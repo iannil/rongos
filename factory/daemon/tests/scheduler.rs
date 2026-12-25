@@ -65,7 +65,7 @@ fn tmp_dir(tag: &str) -> PathBuf {
 }
 
 fn build(dir: &Path, heartbeat_timeout_ms: u64, lease_ttl_ms: u64) -> Svc {
-    let mut svc = FactoryService::new(
+    let svc = FactoryService::new(
         FakeRuntime,
         dir.join("factory.state.json"),
         dir.join("tools.d"),
@@ -73,6 +73,9 @@ fn build(dir: &Path, heartbeat_timeout_ms: u64, lease_ttl_ms: u64) -> Svc {
         dir.join("workspaces"),
     )
     .expect("测试目录状态可加载");
+    let mut svc = svc
+        .with_memory_root(&dir.join("memory"))
+        .expect("测试记忆目录可打开");
     svc.gateway_ledger_path = dir.join("ledger.json");
     svc.with_scheduler_timeouts(heartbeat_timeout_ms, lease_ttl_ms)
 }
@@ -237,8 +240,21 @@ fn task(id: &str, team: &str, priority: u32, sandbox_required: bool) -> TaskReco
         priority,
         team: team.into(),
         sandbox_required,
+        workspace: String::new(),
         state: TaskState::Queued,
     }
+}
+
+fn task_in(
+    id: &str,
+    team: &str,
+    priority: u32,
+    sandbox_required: bool,
+    workspace: &Path,
+) -> TaskRecord {
+    let mut t = task(id, team, priority, sandbox_required);
+    t.workspace = workspace.to_string_lossy().into_owned();
+    t
 }
 
 fn submit(sock: &Path, task: TaskRecord) -> Response {
@@ -271,6 +287,7 @@ fn result_req(node: &str, token: &str, task_id: &str, attempt: u64) -> Request {
         attempt,
         digest: "sha256:result".into(),
         summary: "完成".into(),
+        artifact_rel_path: None,
     }
 }
 
@@ -338,6 +355,7 @@ fn result_submit_accepts_current_lease_and_rejects_stale_or_foreign() {
             attempt: c2.attempt,
             digest: "sha256:steal".into(),
             summary: "冒领".into(),
+            artifact_rel_path: None,
         },
     ));
     assert!(msg.contains("stale"), "跨节点提交必须拒绝为 stale: {msg}");
@@ -353,6 +371,7 @@ fn result_submit_accepts_current_lease_and_rejects_stale_or_foreign() {
             attempt: c1.attempt,
             digest: "sha256:ok".into(),
             summary: "ok".into(),
+            artifact_rel_path: None,
         },
     ));
     assert_eq!(code, abi::EPERM);
@@ -369,6 +388,7 @@ fn result_submit_accepts_current_lease_and_rejects_stale_or_foreign() {
             attempt: c1.attempt,
             digest: "sha256:res1".into(),
             summary: "完成".into(),
+            artifact_rel_path: None,
         },
     );
     match resp {
@@ -393,6 +413,7 @@ fn result_submit_accepts_current_lease_and_rejects_stale_or_foreign() {
             attempt: c1.attempt,
             digest: "sha256:tampered".into(),
             summary: "篡改".into(),
+            artifact_rel_path: None,
         },
     ));
     assert!(msg.contains("stale"), "重复/旧结果必须拒绝为 stale: {msg}");
@@ -678,4 +699,400 @@ fn role_gate_limits_scheduler_control_requests() {
         Response::Tasks(tasks) => assert_eq!(tasks.len(), 2),
         other => panic!("TaskList 失败: {other:?}"),
     }
+}
+
+fn result_req_artifact(
+    node: &str,
+    token: &str,
+    task_id: &str,
+    attempt: u64,
+    digest: &str,
+    artifact: Option<&str>,
+) -> Request {
+    Request::TaskResultSubmit {
+        node_id: node.into(),
+        token: token.into(),
+        task_id: task_id.into(),
+        attempt,
+        digest: digest.into(),
+        summary: "完成".into(),
+        artifact_rel_path: artifact.map(str::to_string),
+    }
+}
+
+// —— 14.3 工作区快照摘要、回传核摘要与个人记忆 ——
+
+#[test]
+fn submit_with_symlink_workspace_is_rejected_and_task_not_queued() {
+    let rig = Rig::new("snap-neg", 60_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    register(&rig, "n1", 2, &["team-a"], true);
+
+    let ws_root = rig.dir.join("workspaces");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let ws = ws_root.join("ws-bad");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("approved.txt"), "approved input").unwrap();
+    let outside = rig.dir.join("outside.txt");
+    std::fs::write(&outside, "not approved").unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("escape.txt")).unwrap();
+
+    let (code, msg) = err(submit(&rig.root, task_in("t-bad", "team-a", 5, true, &ws)));
+    assert_eq!(code, abi::EINVAL);
+    assert!(
+        msg.contains("符号链接") || msg.to_lowercase().contains("symlink"),
+        "符号链接工作区必须拒绝: {msg}"
+    );
+    let snap = rig.snapshot();
+    assert!(!snap.tasks.contains_key("t-bad"), "快照失败时任务不得入队: {:?}", snap.tasks.keys());
+    let wal_text =
+        std::fs::read_to_string(rig.dir.join("factory.state.wal.jsonl")).unwrap_or_default();
+    assert!(!wal_text.contains("t-bad"), "失败的任务提交不得落 WAL: {wal_text}");
+
+    // 修复工作区（去掉符号链接）后同一任务可提交
+    std::fs::remove_file(ws.join("escape.txt")).unwrap();
+    assert!(matches!(
+        submit(&rig.root, task_in("t-good", "team-a", 5, true, &ws)),
+        Response::Ok
+    ));
+    assert!(rig.snapshot().tasks.contains_key("t-good"));
+}
+
+#[test]
+fn claim_returns_stable_snapshot_and_regenerates_after_restart() {
+    let rig = Rig::new("snap-claim", 60_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let token = register(&rig, "n1", 2, &["team-a"], true);
+
+    let ws_root = rig.dir.join("workspaces");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let ws = ws_root.join("ws-1");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}").unwrap();
+    std::fs::write(ws.join("README.md"), "approved input").unwrap();
+    let expected = factory_core::snapshot::create_workspace_snapshot(
+        &ws,
+        factoryd::SNAPSHOT_MAX_TOTAL_BYTES,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        submit(&rig.root, task_in("t1", "team-a", 5, true, &ws)),
+        Response::Ok
+    ));
+    // 输入快照是校验材料，不进 WAL
+    let wal_text =
+        std::fs::read_to_string(rig.dir.join("factory.state.wal.jsonl")).unwrap_or_default();
+    assert!(
+        !wal_text.contains(&expected.root_digest),
+        "快照摘要不得进 WAL（内存态按需重生成）"
+    );
+
+    let c1 = claimed(claim(&rig.root, "n1", &token));
+    assert_eq!(c1.task.task_id, "t1");
+    let snap1 = c1.snapshot.expect("领取响应必须附任务快照");
+    assert_eq!(snap1, expected, "快照条目与 root_digest 必须确定性");
+    assert_eq!(snap1.root_digest, expected.root_digest);
+
+    // 重启前提交第二条同工作区任务（未领取）
+    assert!(matches!(
+        submit(&rig.root, task_in("t2", "team-a", 4, true, &ws)),
+        Response::Ok
+    ));
+
+    // 重启（h1 风格）：内存快照表归零，节点待心跳
+    let (restarted, sock) = rig.rebuild(60_000, 60_000);
+    assert!(
+        restarted.lock().unwrap().task_snapshots.is_empty(),
+        "快照为内存态，重启后应丢失"
+    );
+    assert!(matches!(
+        call(&sock, Request::NodeHeartbeat { node_id: "n1".into(), token: token.clone() }),
+        Response::Ok
+    ));
+    let c2 = claimed(claim(&sock, "n1", &token));
+    assert_eq!(c2.task.task_id, "t2");
+    let snap2 = c2.snapshot.expect("重启后领取应按需重生成任务快照");
+    assert_eq!(snap2.root_digest, expected.root_digest, "重生成后 root_digest 必须稳定");
+    assert_eq!(snap2.entries, expected.entries);
+    assert_eq!(snap2.total_bytes, expected.total_bytes);
+    assert!(
+        restarted.lock().unwrap().task_snapshots.contains_key("t2"),
+        "按需重生成的快照应回填内存表"
+    );
+}
+
+#[test]
+fn artifact_digest_and_containment_checks_gate_result_submission() {
+    let rig = Rig::new("artifact", 60_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let token = register(&rig, "n1", 2, &["team-a"], true);
+
+    let ws_root = rig.dir.join("workspaces");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let ws = ws_root.join("ws-art");
+    std::fs::create_dir_all(ws.join("out")).unwrap();
+    let body = b"artifact bytes v1";
+    std::fs::write(ws.join("out/report.txt"), body).unwrap();
+    let digest = factory_toolbus::sha256::sha256_hex(body);
+
+    assert!(matches!(
+        submit(&rig.root, task_in("t1", "team-a", 5, true, &ws)),
+        Response::Ok
+    ));
+    let c1 = claimed(claim(&rig.root, "n1", &token));
+
+    // 正确制品路径 + 摘要（裸 hex）→ accepted
+    match call(
+        &rig.root,
+        result_req_artifact("n1", &token, "t1", c1.attempt, &digest, Some("out/report.txt")),
+    ) {
+        Response::TaskResult { status, result } => {
+            assert_eq!(status, TaskResultStatus::Accepted);
+            assert_eq!(result.digest, digest);
+        }
+        other => panic!("摘要正确应接受，得到 {other:?}"),
+    }
+    assert_eq!(rig.snapshot().tasks["t1"].state, TaskState::Completed);
+
+    // 第二条任务：验证失败不结算，任务保持 Dispatched、租约仍 Held
+    assert!(matches!(
+        submit(&rig.root, task_in("t2", "team-a", 5, true, &ws)),
+        Response::Ok
+    ));
+    let c2 = claimed(claim(&rig.root, "n1", &token));
+    assert_eq!(c2.task.task_id, "t2");
+
+    let (code, msg) = err(call(
+        &rig.root,
+        result_req_artifact(
+            "n1",
+            &token,
+            "t2",
+            c2.attempt,
+            &factory_toolbus::sha256::sha256_hex(b"other content"),
+            Some("out/report.txt"),
+        ),
+    ));
+    assert_eq!(code, abi::EINVAL);
+    assert!(msg.contains("digest-mismatch"), "摘要不符必须点名 digest-mismatch: {msg}");
+    let snap = rig.snapshot();
+    assert_eq!(snap.tasks["t2"].state, TaskState::Dispatched, "摘要不符不得结算任务");
+    assert!(!snap.task_results.contains_key("t2"));
+    assert!(
+        snap.leases.iter().any(|l| l.task_id == "t2" && l.state == LeaseState::Held),
+        "失败提交不得终结当前租约"
+    );
+
+    // 缺失文件 → artifact-missing
+    let (code, msg) = err(call(
+        &rig.root,
+        result_req_artifact("n1", &token, "t2", c2.attempt, &digest, Some("out/missing.txt")),
+    ));
+    assert_eq!(code, abi::EINVAL);
+    assert!(msg.contains("artifact-missing"), "缺失制品必须点名 artifact-missing: {msg}");
+    assert_eq!(rig.snapshot().tasks["t2"].state, TaskState::Dispatched);
+
+    // 越界路径（.. 与绝对路径）→ 文案含 path
+    for bad in ["../outside.txt", "/etc/passwd", "out/../../outside.txt"] {
+        let (code, msg) = err(call(
+            &rig.root,
+            result_req_artifact("n1", &token, "t2", c2.attempt, &digest, Some(bad)),
+        ));
+        assert_eq!(code, abi::EINVAL, "越界路径必须拒绝: {bad}");
+        assert!(msg.contains("path"), "越界文案必须含 path: {msg}");
+    }
+
+    // 工作区内指向外部的符号链接（提交后植入）→ canonicalize 越界拒绝
+    let outside = rig.dir.join("outside-artifact.txt");
+    std::fs::write(&outside, body).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("escape.txt")).unwrap();
+    let (code, msg) = err(call(
+        &rig.root,
+        result_req_artifact("n1", &token, "t2", c2.attempt, &digest, Some("escape.txt")),
+    ));
+    assert_eq!(code, abi::EINVAL);
+    assert!(msg.contains("path"), "符号链接越界文案必须含 path: {msg}");
+    assert_eq!(rig.snapshot().tasks["t2"].state, TaskState::Dispatched);
+
+    // 合法路径 + `sha256:` 前缀摘要 → accepted
+    match call(
+        &rig.root,
+        result_req_artifact(
+            "n1",
+            &token,
+            "t2",
+            c2.attempt,
+            &format!("sha256:{digest}"),
+            Some("out/report.txt"),
+        ),
+    ) {
+        Response::TaskResult { status, result } => {
+            assert_eq!(status, TaskResultStatus::Accepted);
+            assert_eq!(result.attempt, c2.attempt);
+        }
+        other => panic!("合法制品应接受，得到 {other:?}"),
+    }
+    assert_eq!(rig.snapshot().tasks["t2"].state, TaskState::Completed);
+}
+
+#[test]
+fn memory_is_isolated_per_principal_exportable_deletable_and_persistent() {
+    let rig = Rig::new("memory", 60_000, 60_000);
+    let dev_digest = factory_toolbus::sha256::sha256_hex(b"dev-memory-1");
+
+    // 用户 A（dev）写入自己的记忆：principal 缺省取 caller actor
+    let first = match call(
+        &rig.dev,
+        Request::MemoryPut { principal: None, content: "dev-memory-1".into() },
+    ) {
+        Response::MemoryStored(record) => record,
+        other => panic!("MemoryPut 失败: {other:?}"),
+    };
+    assert_eq!(first.digest, dev_digest);
+    assert!(first.id.starts_with("m-"), "记录 ID 必须为 m-<毫秒>-<序数>: {}", first.id);
+    assert!(matches!(
+        call(
+            &rig.dev,
+            Request::MemoryPut { principal: Some("dev".into()), content: "dev-memory-2".into() }
+        ),
+        Response::MemoryStored(_)
+    ));
+
+    // 用户 A 列出/导出自己的记忆：含 digest 且按 created_at 升序
+    let listed = match call(&rig.dev, Request::MemoryList { principal: None }) {
+        Response::MemoryRecords(records) => records,
+        other => panic!("MemoryList 失败: {other:?}"),
+    };
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].digest, dev_digest);
+    match call(&rig.dev, Request::MemoryExport { principal: None }) {
+        Response::MemoryExported { principal, records, export } => {
+            assert_eq!(principal, "dev");
+            assert_eq!(records.len(), 2);
+            let value: serde_json::Value = serde_json::from_str(&export).unwrap();
+            assert_eq!(value["principal"], "dev");
+            assert_eq!(value["records"][0]["digest"], dev_digest);
+            assert_eq!(value["records"][1]["content"], "dev-memory-2");
+        }
+        other => panic!("MemoryExport 失败: {other:?}"),
+    }
+
+    // 用户 B（ops）访问 A 的记忆 → EPERM；Architect 亦非 Admin → EPERM
+    for (sock, tag) in [(&rig.ops, "ops"), (&rig.arch, "arch")] {
+        let (code, msg) = err(call(sock, Request::MemoryList { principal: Some("dev".into()) }));
+        assert_eq!(code, abi::EPERM, "{tag} 访问他人记忆必须 EPERM");
+        assert!(msg.contains("主体隔离") || msg.contains("不得访问"), "{msg}");
+        let (code, _) = err(call(
+            sock,
+            Request::MemoryPut { principal: Some("dev".into()), content: "x".into() },
+        ));
+        assert_eq!(code, abi::EPERM);
+        let (code, _) = err(call(sock, Request::MemoryExport { principal: Some("dev".into()) }));
+        assert_eq!(code, abi::EPERM);
+        let (code, _) = err(call(
+            sock,
+            Request::MemoryDelete { principal: Some("dev".into()), id: first.id.clone() },
+        ));
+        assert_eq!(code, abi::EPERM);
+    }
+    // B 自己的记忆为空（与 A 隔离）
+    match call(&rig.ops, Request::MemoryList { principal: None }) {
+        Response::MemoryRecords(records) => assert!(records.is_empty()),
+        other => panic!("ops 自己的记忆列表失败: {other:?}"),
+    }
+
+    // Admin 可代办指定主体
+    match call(&rig.root, Request::MemoryList { principal: Some("dev".into()) }) {
+        Response::MemoryRecords(records) => assert_eq!(records.len(), 2),
+        other => panic!("Admin 代办列表失败: {other:?}"),
+    }
+    assert!(matches!(
+        call(
+            &rig.root,
+            Request::MemoryPut { principal: Some("dev".into()), content: "admin-for-dev".into() }
+        ),
+        Response::MemoryStored(_)
+    ));
+    match call(&rig.dev, Request::MemoryList { principal: None }) {
+        Response::MemoryRecords(records) => assert_eq!(records.len(), 3),
+        other => panic!("dev 列表失败: {other:?}"),
+    }
+
+    // 非法主体/越界内容拒绝
+    assert_eq!(
+        err(call(
+            &rig.root,
+            Request::MemoryPut { principal: Some("../escape".into()), content: "x".into() }
+        ))
+        .0,
+        abi::EINVAL
+    );
+    assert_eq!(
+        err(call(&rig.dev, Request::MemoryPut { principal: None, content: "   ".into() })).0,
+        abi::EINVAL
+    );
+    let too_big = "x".repeat(64 * 1024 + 1);
+    assert_eq!(
+        err(call(&rig.dev, Request::MemoryPut { principal: None, content: too_big })).0,
+        abi::EINVAL
+    );
+
+    // 删除：真删并立即更新文件
+    match call(
+        &rig.dev,
+        Request::MemoryDelete { principal: None, id: first.id.clone() },
+    ) {
+        Response::MemoryDeleted { id, deleted } => {
+            assert_eq!(id, first.id);
+            assert!(deleted);
+        }
+        other => panic!("MemoryDelete 失败: {other:?}"),
+    }
+    match call(
+        &rig.dev,
+        Request::MemoryDelete { principal: None, id: first.id.clone() },
+    ) {
+        Response::MemoryDeleted { deleted, .. } => assert!(!deleted, "重复删除应返回 false"),
+        other => panic!("重复 MemoryDelete 得到 {other:?}"),
+    }
+    match call(&rig.dev, Request::MemoryList { principal: None }) {
+        Response::MemoryRecords(records) => {
+            assert_eq!(records.len(), 2);
+            assert!(records.iter().all(|r| r.id != first.id));
+        }
+        other => panic!("删除后列表失败: {other:?}"),
+    }
+    let disk = rig.dir.join("memory/dev.json");
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&disk).unwrap()).unwrap();
+    assert_eq!(on_disk["principal"], "dev");
+    let disk_records = on_disk["records"].as_array().unwrap();
+    assert_eq!(disk_records.len(), 2);
+    assert!(
+        disk_records.iter().all(|r| r["content"] != "dev-memory-1"),
+        "删除必须落到文件（真删）"
+    );
+
+    // 记忆与快照均不进 WAL（个人数据独立文件化）
+    let wal_text =
+        std::fs::read_to_string(rig.dir.join("factory.state.wal.jsonl")).unwrap_or_default();
+    assert!(!wal_text.contains("dev-memory-2"), "记忆内容不得进 WAL: {wal_text}");
+    assert!(!wal_text.contains("admin-for-dev"), "记忆内容不得进 WAL: {wal_text}");
+
+    // 重启（h1 风格）后记忆仍在（文件化持久）
+    let (restarted, sock) = rig.rebuild(60_000, 60_000);
+    match call(&sock, Request::MemoryList { principal: Some("dev".into()) }) {
+        Response::MemoryRecords(records) => {
+            assert_eq!(records.len(), 2, "重启后记忆必须仍在");
+            assert!(records.iter().any(|r| r.content == "dev-memory-2"));
+            assert!(records.iter().any(|r| r.content == "admin-for-dev"));
+            assert!(records.iter().all(|r| r.id != first.id));
+        }
+        other => panic!("重启后 MemoryList 失败: {other:?}"),
+    }
+    assert!(restarted.lock().unwrap().memory_root == rig.dir.join("memory"));
 }
