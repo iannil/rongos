@@ -43,13 +43,16 @@ sudo dd if=build-aarch64/rongos-board-aarch64.img of=/dev/<target> bs=4M status=
      --board-serial <板号> --test-boards <名单> --expect-arch <aarch64|x86_64> \
      --version <版本> --env <qemu|hil|board>
    ```
-   - 校验 SHA-256 后写入非活跃槽（A↔B），`ab_state.env` 原子标记 `PENDING_SLOT`，并记录 `ACTIVE_VERSION` / `PENDING_VERSION` / `PENDING_DIGEST` / `BOARD_SERIAL` / `ENV`。
+   - 校验 SHA-256 后写入非活跃槽（A↔B），`ab_state.env` 原子标记 `PENDING_SLOT`，并记录 `ACTIVE_VERSION` / `PENDING_VERSION` / `PENDING_DIGEST` / `BOARD_SERIAL` / `ENV`，以及批次字段 `PLAN_DIGEST` / `BATCH_ID` / `RETRY_CURSOR` / `BATCH_FROZEN` / `DEVICE_CONFIRMED`。
    - 仅在测试板名单内的板号可刷写（`--board-serial` 必填，名单每行一个板号，默认 `/etc/rongos/test-boards.list`）；`--expect-arch` 与镜像 ELF 头不符时拒绝且不写入。
-   - 回执按环境写入 `<state-dir>/receipts-<env>.jsonl`（`staged` / `boot-confirmed` / `boot-reverted`）；`--env` 分 QEMU、HIL 与真实板端三档归档。
+   - 回执按环境写入 `<state-dir>/receipts-<env>.jsonl`（`staged` / `boot-confirmed` / `boot-reverted` / `batch-frozen` / `offline` / `rollback` / `reconciled`）；`--env` 分 QEMU、HIL 与真实板端三档归档。
+   - 可选 `--plan-digest <hex|sha256:hex>`、`--batch-id <ID>` 传送批准摘要与设备批次：同批次重复请求幂等返回 `already-staged`，摘要不一致拒绝；`--device-offline` 只记 `offline` 回执不改槽与状态；失败回退后冻结批次拒绝再刷。
 2. **试启与自动回滚**：
-   - 每次启动早期调用 `rongos-boot-confirm.sh --boot-tick`；若连续 3 次未通过健康确认，自动清空 `PENDING_SLOT` 回滚至原 `ACTIVE_SLOT`，并追加 `boot-reverted` 回执（记录恢复与失败的槽及版本）。
+   - 每次启动早期调用 `rongos-boot-confirm.sh --boot-tick`；若连续 3 次未通过健康确认，自动清空 `PENDING_SLOT` 回滚至原 `ACTIVE_SLOT`，并追加 `boot-reverted` 回执（记录恢复与失败的槽及版本）；批次上下文下同时写入 `BATCH_FROZEN=boot-reverted` 并追加 `batch-frozen` 回执。
 3. **健康确认**：
    - `agentd` 与 `gateway` 就绪并通过 `/healthz` 后，调用 `rongos-boot-confirm.sh --confirm` 永久切换 `ACTIVE_SLOT` 与 `ACTIVE_VERSION`，并追加 `boot-confirmed` 回执（含切换前的槽与版本）。
+   - 授权回退调用 `rongos-boot-confirm.sh --rollback --authorized-by <ACTOR>`：恢复至最近已验证槽、解冻批次并推进 `RETRY_CURSOR`，追加 `rollback` 回执。
+   - 离线回连调用 `rongos-boot-confirm.sh --reconcile`：只读状态并追加 `reconciled` 回执，输出 `RECONCILED:<slot> <version>` 核对真实设备版本。
 4. **裸机本地推理**：
    - 真板卡无 QEMU 开销，`llama-server` 直接在用户态原生运行，挂载 `DATA` 分区的 `/models/model.gguf`，`rongos_nl=on` 与 `rongos_health=1` 开机自治运行。
 

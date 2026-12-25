@@ -206,3 +206,229 @@ fi
 "$CONFIRM" --confirm --state-dir "$STATE_DIR" | grep -q "CONFIRMED:B"
 
 echo "PASS: embedded grey release on test boards, wrong-target no-write, boot-reverted receipts and per-env archives"
+
+# ===== 13.2 批次、批准摘要传送、幂等、失败冻结、授权回退、复测对账与离线 =====
+RECEIPTS_BOARD="$STATE_DIR/receipts-board.jsonl"
+
+# 10. 批次与批准摘要：非法参数 exit 2；同一批准摘要按环境及设备批次传送并记录重试游标
+cp "$STATE_DIR/ab_state.env" "$TMP/state-before-batch-args"
+set +e
+OUT="$("$UPDATE" "$NEW_IMG" --sha256 "$GOOD_SHA" --version v8 --env board \
+  --plan-digest "" --batch-id b1 --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || { echo "FAIL: empty --plan-digest should exit 2 (got rc=$RC)" >&2; exit 1; }
+set +e
+OUT="$("$UPDATE" "$NEW_IMG" --sha256 "$GOOD_SHA" --version v8 --env board \
+  --plan-digest "$GOOD_SHA" --batch-id "bad/id" --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || { echo "FAIL: invalid --batch-id should exit 2 (got rc=$RC)" >&2; exit 1; }
+cmp -s "$STATE_DIR/ab_state.env" "$TMP/state-before-batch-args" || { echo "FAIL: state modified on invalid batch/digest args" >&2; exit 1; }
+
+OUT="$("$UPDATE" "$NEW_IMG" --sha256 "$GOOD_SHA" --version v8 --env board \
+  --batch-id b1 --plan-digest "$GOOD_SHA" --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B")"
+case "$OUT" in
+  *"staged slot A"*) ;;
+  *) echo "FAIL: batched update did not stage slot A" >&2; exit 1 ;;
+esac
+grep -Fqx -- "{\"event\":\"staged\",\"env\":\"board\",\"board_serial\":\"board-test-1\",\"slot\":\"A\",\"version\":\"v8\",\"image_digest\":\"sha256:$GOOD_SHA\",\"plan_digest\":\"sha256:$GOOD_SHA\",\"batch_id\":\"b1\",\"retry_cursor\":0}" "$RECEIPTS_BOARD" \
+  || { echo "FAIL: extended staged receipt missing expected fields" >&2; exit 1; }
+grep -Fxq "PLAN_DIGEST=sha256:$GOOD_SHA" "$STATE_DIR/ab_state.env" || { echo "FAIL: state PLAN_DIGEST missing" >&2; exit 1; }
+grep -Fxq "BATCH_ID=b1" "$STATE_DIR/ab_state.env" || { echo "FAIL: state BATCH_ID missing" >&2; exit 1; }
+grep -Fxq "RETRY_CURSOR=0" "$STATE_DIR/ab_state.env" || { echo "FAIL: state RETRY_CURSOR missing" >&2; exit 1; }
+grep -Fxq "DEVICE_CONFIRMED=0" "$STATE_DIR/ab_state.env" || { echo "FAIL: state DEVICE_CONFIRMED should reset to 0 on flash" >&2; exit 1; }
+
+# 同摘要另一环境（独立 state dir）同样接受，回执含同一规范化 plan_digest
+STATE_HIL="$TMP/boot/hil/rongos"
+HIL_SLOT_A="$TMP/hil_slot_a.img"
+HIL_SLOT_B="$TMP/hil_slot_b.img"
+printf 'hil-slot-a' > "$HIL_SLOT_A"
+printf 'hil-slot-b' > "$HIL_SLOT_B"
+"$UPDATE" "$NEW_IMG" --sha256 "$GOOD_SHA" --version v8 --env hil \
+  --batch-id b1 --plan-digest "sha256:$GOOD_SHA" --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_HIL" --slot-a "$HIL_SLOT_A" --slot-b "$HIL_SLOT_B" >/dev/null
+grep -Fqx -- "{\"event\":\"staged\",\"env\":\"hil\",\"board_serial\":\"board-test-1\",\"slot\":\"B\",\"version\":\"v8\",\"image_digest\":\"sha256:$GOOD_SHA\",\"plan_digest\":\"sha256:$GOOD_SHA\",\"batch_id\":\"b1\",\"retry_cursor\":0}" "$STATE_HIL/receipts-hil.jsonl" \
+  || { echo "FAIL: hil extended staged receipt missing same plan_digest" >&2; exit 1; }
+
+# 11. 重复请求幂等：同请求再次到达不 dd、不改状态、不追加 staged 回执
+printf 'sentinel-no-dd' > "$SLOT_A"
+cp "$STATE_DIR/ab_state.env" "$TMP/state-before-duplicate"
+STAGED_BEFORE="$(grep -c '"event":"staged"' "$RECEIPTS_BOARD")"
+set +e
+OUT="$("$UPDATE" "$NEW_IMG" --sha256 "$GOOD_SHA" --version v8 --env board \
+  --batch-id b1 --plan-digest "$GOOD_SHA" --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || { echo "FAIL: duplicate request should exit 0 (got rc=$RC)" >&2; exit 1; }
+case "$OUT" in
+  *"already-staged"*) ;;
+  *) echo "FAIL: duplicate request should report already-staged" >&2; exit 1 ;;
+esac
+[ "$(cat "$SLOT_A")" = "sentinel-no-dd" ] || { echo "FAIL: duplicate request rewrote pending slot" >&2; exit 1; }
+STAGED_AFTER="$(grep -c '"event":"staged"' "$RECEIPTS_BOARD")"
+[ "$STAGED_AFTER" -eq "$STAGED_BEFORE" ] || { echo "FAIL: duplicate request appended staged receipt" >&2; exit 1; }
+cmp -s "$STATE_DIR/ab_state.env" "$TMP/state-before-duplicate" || { echo "FAIL: duplicate request modified state" >&2; exit 1; }
+
+# 12. 批准摘要不一致：同批次换另一合法摘要 → plan-digest-mismatch，槽与状态未变
+OTHER_PLAN="$(printf '%064d' 0 | tr '0' 'f')"
+cp "$STATE_DIR/ab_state.env" "$TMP/state-before-mismatch"
+set +e
+OUT="$("$UPDATE" "$NEW_IMG" --sha256 "$GOOD_SHA" --version v8 --env board \
+  --batch-id b1 --plan-digest "$OTHER_PLAN" --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 1 ] || { echo "FAIL: plan digest mismatch should exit 1 (got rc=$RC)" >&2; exit 1; }
+case "$OUT" in
+  *"plan-digest-mismatch"*) ;;
+  *) echo "FAIL: plan digest mismatch should mention plan-digest-mismatch" >&2; exit 1 ;;
+esac
+[ "$(cat "$SLOT_A")" = "sentinel-no-dd" ] || { echo "FAIL: slot modified on plan digest mismatch" >&2; exit 1; }
+cmp -s "$STATE_DIR/ab_state.env" "$TMP/state-before-mismatch" || { echo "FAIL: state modified on plan digest mismatch" >&2; exit 1; }
+
+# 13. 失败冻结：batch 上下文下超限自动回滚 → batch-frozen 回执 + BATCH_FROZEN；同批次拒绝再刷
+"$CONFIRM" --boot-tick --state-dir "$STATE_DIR" | grep -q "BOOT:A (attempt 1/3)"
+"$CONFIRM" --boot-tick --state-dir "$STATE_DIR" | grep -q "BOOT:A (attempt 2/3)"
+"$CONFIRM" --boot-tick --state-dir "$STATE_DIR" | grep -q "BOOT:A (attempt 3/3)"
+ROLL_OUT="$("$CONFIRM" --boot-tick --state-dir "$STATE_DIR")"
+case "$ROLL_OUT" in
+  *"ROLLBACK:B"*) ;;
+  *) echo "FAIL: batched boot-tick rollback should output ROLLBACK:B" >&2; exit 1 ;;
+esac
+grep -Fqx -- "{\"event\":\"boot-reverted\",\"env\":\"board\",\"board_serial\":\"board-test-1\",\"restored_slot\":\"B\",\"restored_version\":\"v6\",\"failed_slot\":\"A\",\"failed_version\":\"v8\",\"attempts\":3,\"plan_digest\":\"sha256:$GOOD_SHA\",\"batch_id\":\"b1\",\"retry_cursor\":0}" "$RECEIPTS_BOARD" \
+  || { echo "FAIL: extended boot-reverted receipt missing expected fields" >&2; exit 1; }
+grep -Fqx -- "{\"event\":\"batch-frozen\",\"env\":\"board\",\"board_serial\":\"board-test-1\",\"batch_id\":\"b1\",\"plan_digest\":\"sha256:$GOOD_SHA\",\"reason\":\"boot-reverted\",\"attempts\":3}" "$RECEIPTS_BOARD" \
+  || { echo "FAIL: batch-frozen receipt missing expected fields" >&2; exit 1; }
+grep -Fxq "BATCH_FROZEN=boot-reverted" "$STATE_DIR/ab_state.env" || { echo "FAIL: BATCH_FROZEN not set after boot-reverted" >&2; exit 1; }
+grep -Fxq "PENDING_SLOT=" "$STATE_DIR/ab_state.env" || { echo "FAIL: pending slot should be cleared after boot-reverted" >&2; exit 1; }
+cp "$STATE_DIR/ab_state.env" "$TMP/state-before-frozen-update"
+set +e
+OUT="$("$UPDATE" "$NEW_IMG" --sha256 "$GOOD_SHA" --version v8 --env board \
+  --batch-id b1 --plan-digest "$GOOD_SHA" --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 1 ] || { echo "FAIL: update on frozen batch should exit 1 (got rc=$RC)" >&2; exit 1; }
+case "$OUT" in
+  *"batch-frozen"*) ;;
+  *) echo "FAIL: frozen batch rejection should mention batch-frozen" >&2; exit 1 ;;
+esac
+[ "$(cat "$SLOT_A")" = "sentinel-no-dd" ] || { echo "FAIL: slot modified on frozen batch" >&2; exit 1; }
+cmp -s "$STATE_DIR/ab_state.env" "$TMP/state-before-frozen-update" || { echo "FAIL: state modified on frozen batch" >&2; exit 1; }
+
+# 14. 授权回退：--rollback 必须带 --authorized-by；回退至最近已验证槽、解冻并推进重试游标
+set +e
+OUT="$("$CONFIRM" --rollback --state-dir "$STATE_DIR" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || { echo "FAIL: --rollback without --authorized-by should exit 2 (got rc=$RC)" >&2; exit 1; }
+set +e
+OUT="$("$CONFIRM" --reconcile --rollback --authorized-by ops1 --state-dir "$STATE_DIR" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || { echo "FAIL: mutually exclusive boot-confirm modes should exit 2 (got rc=$RC)" >&2; exit 1; }
+set +e
+OUT="$("$CONFIRM" --authorized-by ops1 --state-dir "$STATE_DIR" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || { echo "FAIL: --authorized-by without --rollback should exit 2 (got rc=$RC)" >&2; exit 1; }
+
+# 准备“冻结批次仍有待验槽”的现场：先在无 --batch-id 时暂存，再把冻结原因置回
+"$UPDATE" "$NEW_IMG" --sha256 "$GOOD_SHA" --version v8 --env board \
+  --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B" >/dev/null
+awk '{ if ($0 ~ /^BATCH_FROZEN=/) print "BATCH_FROZEN=boot-reverted"; else print }' \
+  "$STATE_DIR/ab_state.env" > "$TMP/state-frozen-pending"
+mv "$TMP/state-frozen-pending" "$STATE_DIR/ab_state.env"
+grep -Fxq "PENDING_SLOT=A" "$STATE_DIR/ab_state.env" || { echo "FAIL: pending slot A not staged before authorized rollback" >&2; exit 1; }
+grep -Fxq "BATCH_FROZEN=boot-reverted" "$STATE_DIR/ab_state.env" || { echo "FAIL: frozen context not prepared before authorized rollback" >&2; exit 1; }
+
+OUT="$("$CONFIRM" --rollback --authorized-by ops1 --state-dir "$STATE_DIR")"
+printf '%s\n' "$OUT" > "$TMP/rollback-auth.out"
+grep -Fqx "ROLLBACK:B" "$TMP/rollback-auth.out" \
+  || { echo "FAIL: authorized rollback should output ROLLBACK:B" >&2; exit 1; }
+grep -Fq "rollback-authorized: restored slot B version v6 by ops1" "$TMP/rollback-auth.out" \
+  || { echo "FAIL: authorized rollback should output rollback-authorized line" >&2; exit 1; }
+grep -Fqx -- "{\"event\":\"rollback\",\"env\":\"board\",\"board_serial\":\"board-test-1\",\"failed_slot\":\"A\",\"failed_version\":\"v8\",\"restored_slot\":\"B\",\"restored_version\":\"v6\",\"authorized_by\":\"ops1\",\"batch_id\":\"b1\",\"plan_digest\":\"sha256:$GOOD_SHA\",\"retry_cursor\":1}" "$RECEIPTS_BOARD" \
+  || { echo "FAIL: rollback receipt missing expected fields" >&2; exit 1; }
+grep -Fxq "BATCH_FROZEN=" "$STATE_DIR/ab_state.env" || { echo "FAIL: authorized rollback should clear BATCH_FROZEN" >&2; exit 1; }
+grep -Fxq "RETRY_CURSOR=1" "$STATE_DIR/ab_state.env" || { echo "FAIL: authorized rollback should advance RETRY_CURSOR to 1" >&2; exit 1; }
+grep -Fxq "PENDING_SLOT=" "$STATE_DIR/ab_state.env" || { echo "FAIL: authorized rollback should clear PENDING_SLOT" >&2; exit 1; }
+grep -Fxq "ACTIVE_SLOT=B" "$STATE_DIR/ab_state.env" || { echo "FAIL: authorized rollback should keep ACTIVE_SLOT=B" >&2; exit 1; }
+grep -Fxq "ACTIVE_VERSION=v6" "$STATE_DIR/ab_state.env" || { echo "FAIL: authorized rollback should keep ACTIVE_VERSION=v6" >&2; exit 1; }
+
+cp "$STATE_DIR/ab_state.env" "$TMP/state-before-unchanged-rollback"
+ROLLBACK_COUNT_BEFORE="$(grep -c '"event":"rollback"' "$RECEIPTS_BOARD")"
+OUT="$("$CONFIRM" --rollback --authorized-by ops1 --state-dir "$STATE_DIR")"
+case "$OUT" in
+  "UNCHANGED:B") ;;
+  *) echo "FAIL: rollback without pending should output UNCHANGED:B" >&2; exit 1 ;;
+esac
+cmp -s "$STATE_DIR/ab_state.env" "$TMP/state-before-unchanged-rollback" || { echo "FAIL: unchanged rollback modified state" >&2; exit 1; }
+[ "$(grep -c '"event":"rollback"' "$RECEIPTS_BOARD")" -eq "$ROLLBACK_COUNT_BEFORE" ] || { echo "FAIL: unchanged rollback appended receipt" >&2; exit 1; }
+
+# 15. 复测与对账：回滚解冻后同批次重刷 → confirm → reconcile 核对真实设备版本
+OUT="$("$UPDATE" "$NEW_IMG" --sha256 "$GOOD_SHA" --version v9 --env board \
+  --batch-id b1 --plan-digest "$GOOD_SHA" --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B")"
+case "$OUT" in
+  *"staged slot A"*) ;;
+  *) echo "FAIL: retest update did not stage slot A" >&2; exit 1 ;;
+esac
+grep -Fqx -- "{\"event\":\"staged\",\"env\":\"board\",\"board_serial\":\"board-test-1\",\"slot\":\"A\",\"version\":\"v9\",\"image_digest\":\"sha256:$GOOD_SHA\",\"plan_digest\":\"sha256:$GOOD_SHA\",\"batch_id\":\"b1\",\"retry_cursor\":1}" "$RECEIPTS_BOARD" \
+  || { echo "FAIL: retest staged receipt should carry retry_cursor 1" >&2; exit 1; }
+"$CONFIRM" --boot-tick --state-dir "$STATE_DIR" | grep -q "BOOT:A (attempt 1/3)"
+"$CONFIRM" --confirm --state-dir "$STATE_DIR" | grep -q "CONFIRMED:A"
+grep -Fqx -- "{\"event\":\"boot-confirmed\",\"env\":\"board\",\"board_serial\":\"board-test-1\",\"active_slot\":\"A\",\"active_version\":\"v9\",\"previous_slot\":\"B\",\"previous_version\":\"v6\",\"plan_digest\":\"sha256:$GOOD_SHA\",\"batch_id\":\"b1\",\"retry_cursor\":1,\"device_confirmed\":true}" "$RECEIPTS_BOARD" \
+  || { echo "FAIL: extended boot-confirmed receipt missing expected fields" >&2; exit 1; }
+grep -Fxq "DEVICE_CONFIRMED=1" "$STATE_DIR/ab_state.env" || { echo "FAIL: confirm should set DEVICE_CONFIRMED=1" >&2; exit 1; }
+OUT="$("$CONFIRM" --reconcile --state-dir "$STATE_DIR")"
+case "$OUT" in
+  "RECONCILED:A v9") ;;
+  *) echo "FAIL: reconcile should report real active slot/version (got $OUT)" >&2; exit 1 ;;
+esac
+grep -Fqx -- "{\"event\":\"reconciled\",\"env\":\"board\",\"board_serial\":\"board-test-1\",\"active_slot\":\"A\",\"active_version\":\"v9\",\"pending_slot\":\"\",\"pending_version\":\"\",\"batch_id\":\"b1\",\"plan_digest\":\"sha256:$GOOD_SHA\",\"retry_cursor\":1,\"device_confirmed\":true}" "$RECEIPTS_BOARD" \
+  || { echo "FAIL: reconciled receipt missing expected fields" >&2; exit 1; }
+
+# 16. 离线：--device-offline 只记 offline 回执、不写槽不改状态、停止扩批；回连对账核对真实版本
+cp "$STATE_DIR/ab_state.env" "$TMP/state-before-offline"
+cp "$SLOT_A" "$TMP/slot-a-before-offline"
+cp "$SLOT_B" "$TMP/slot-b-before-offline"
+set +e
+OUT="$("$UPDATE" "$NEW_IMG" --sha256 "$GOOD_SHA" --version v10 --env board \
+  --batch-id b1 --plan-digest "$GOOD_SHA" --device-offline \
+  --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || { echo "FAIL: --device-offline should exit 0 (got rc=$RC)" >&2; exit 1; }
+case "$OUT" in
+  *"offline"*) ;;
+  *) echo "FAIL: --device-offline output should mention offline" >&2; exit 1 ;;
+esac
+case "$OUT" in
+  *"expansion halted"*) ;;
+  *) echo "FAIL: --device-offline output should mention expansion halted" >&2; exit 1 ;;
+esac
+grep -Fqx -- "{\"event\":\"offline\",\"env\":\"board\",\"board_serial\":\"board-test-1\",\"batch_id\":\"b1\",\"plan_digest\":\"sha256:$GOOD_SHA\",\"retry_cursor\":1,\"active_slot\":\"A\",\"active_version\":\"v9\"}" "$RECEIPTS_BOARD" \
+  || { echo "FAIL: offline receipt missing expected fields" >&2; exit 1; }
+cmp -s "$STATE_DIR/ab_state.env" "$TMP/state-before-offline" || { echo "FAIL: --device-offline modified state" >&2; exit 1; }
+cmp -s "$SLOT_A" "$TMP/slot-a-before-offline" || { echo "FAIL: --device-offline modified slot A" >&2; exit 1; }
+cmp -s "$SLOT_B" "$TMP/slot-b-before-offline" || { echo "FAIL: --device-offline modified slot B" >&2; exit 1; }
+RECONCILED_COUNT_BEFORE="$(grep -c '"event":"reconciled"' "$RECEIPTS_BOARD")"
+OUT="$("$CONFIRM" --reconcile --state-dir "$STATE_DIR")"
+case "$OUT" in
+  "RECONCILED:A v9") ;;
+  *) echo "FAIL: reconcile after offline should report real active slot/version (got $OUT)" >&2; exit 1 ;;
+esac
+[ "$(grep -c '"event":"reconciled"' "$RECEIPTS_BOARD")" -eq "$((RECONCILED_COUNT_BEFORE + 1))" ] \
+  || { echo "FAIL: reconcile should append one reconciled receipt" >&2; exit 1; }
+tail -n 1 "$RECEIPTS_BOARD" | grep -Fqx -- "{\"event\":\"reconciled\",\"env\":\"board\",\"board_serial\":\"board-test-1\",\"active_slot\":\"A\",\"active_version\":\"v9\",\"pending_slot\":\"\",\"pending_version\":\"\",\"batch_id\":\"b1\",\"plan_digest\":\"sha256:$GOOD_SHA\",\"retry_cursor\":1,\"device_confirmed\":true}" \
+  || { echo "FAIL: reconciled receipt after offline missing batch/plan/real version" >&2; exit 1; }
+
+echo "PASS: batched rollout plan digest freeze, duplicate idempotence, offline reconcile, authorized rollback and retest"
