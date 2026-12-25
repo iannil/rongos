@@ -92,6 +92,39 @@ esac
 [ "$(cat "$SLOT_A")" = "$SLOT_A_BEFORE" ] || { echo "FAIL: slot A modified on wrong-arch image" >&2; exit 1; }
 [ "$(cat "$STATE_DIR/ab_state.env")" = "$STATE_BEFORE" ] || { echo "FAIL: state modified on wrong-arch image" >&2; exit 1; }
 
+# 5b. 空 --expect-arch：显式空值必须在参数解析当场拒绝(exit 2)，槽与状态文件均无写入
+cp "$STATE_DIR/ab_state.env" "$TMP/state-before-empty-arch"
+cp "$SLOT_A" "$TMP/slot-a-before-empty-arch"
+set +e
+OUT="$("$UPDATE" "$NEW_IMG" --expect-arch "" --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || { echo "FAIL: empty --expect-arch should exit 2 (got rc=$RC)" >&2; exit 1; }
+case "$OUT" in
+  *expect-arch*) ;;
+  *) echo "FAIL: empty --expect-arch rejection should mention expect-arch" >&2; exit 1 ;;
+esac
+cmp -s "$SLOT_A" "$TMP/slot-a-before-empty-arch" || { echo "FAIL: slot A modified on empty --expect-arch" >&2; exit 1; }
+cmp -s "$STATE_DIR/ab_state.env" "$TMP/state-before-empty-arch" || { echo "FAIL: state modified on empty --expect-arch" >&2; exit 1; }
+
+# 5c. 空 --env：显式空值必须在参数解析当场拒绝(exit 2)，槽与状态文件均无写入
+cp "$STATE_DIR/ab_state.env" "$TMP/state-before-empty-env"
+cp "$SLOT_A" "$TMP/slot-a-before-empty-env"
+set +e
+OUT="$("$UPDATE" "$NEW_IMG" --expect-arch aarch64 --version v7 --env "" \
+  --board-serial board-test-1 --test-boards "$TEST_BOARDS" \
+  --state-dir "$STATE_DIR" --slot-a "$SLOT_A" --slot-b "$SLOT_B" 2>&1)"
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || { echo "FAIL: empty --env should exit 2 (got rc=$RC)" >&2; exit 1; }
+case "$OUT" in
+  *--env*) ;;
+  *) echo "FAIL: empty --env rejection should mention --env" >&2; exit 1 ;;
+esac
+cmp -s "$SLOT_A" "$TMP/slot-a-before-empty-env" || { echo "FAIL: slot A modified on empty --env" >&2; exit 1; }
+cmp -s "$STATE_DIR/ab_state.env" "$TMP/state-before-empty-env" || { echo "FAIL: state modified on empty --env" >&2; exit 1; }
+
 # 6. 未授权板：不在测试板灰度名单 → board-not-authorized 拒绝，槽与状态文件均无写入
 GOODARCH="$TMP/rootfs-arch.img"
 mk_elf "$GOODARCH" aarch64 "arch-v4"

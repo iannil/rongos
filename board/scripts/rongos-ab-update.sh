@@ -32,14 +32,31 @@ while [ $# -gt 0 ]; do
     --slot-b)       [ $# -ge 2 ] || { echo "error: --slot-b requires a value" >&2; exit 2; }
                     SLOT_B="$2"; shift 2 ;;
     --board-serial) [ $# -ge 2 ] || { echo "error: --board-serial requires a value" >&2; exit 2; }
+                    case "$2" in
+                      "") echo "error: --board-serial 必填：仅在测试板灰度升级" >&2; exit 2 ;;
+                      *[!A-Za-z0-9._-]*) echo "error: invalid board serial: $2" >&2; exit 2 ;;
+                    esac
+                    if [ "${#2}" -gt 128 ]; then
+                      echo "error: invalid board serial: too long (max 128)" >&2
+                      exit 2
+                    fi
                     OPT_BOARD_SERIAL="$2"; shift 2 ;;
     --test-boards)  [ $# -ge 2 ] || { echo "error: --test-boards requires a value" >&2; exit 2; }
+                    [ -n "$2" ] || { echo "error: invalid --test-boards: empty path" >&2; exit 2; }
                     OPT_TEST_BOARDS="$2"; shift 2 ;;
     --expect-arch)  [ $# -ge 2 ] || { echo "error: --expect-arch requires a value" >&2; exit 2; }
+                    case "$2" in
+                      aarch64|x86_64) ;;
+                      *) echo "error: invalid --expect-arch: $2 (expected aarch64|x86_64)" >&2; exit 2 ;;
+                    esac
                     OPT_EXPECT_ARCH="$2"; shift 2 ;;
     --version)      [ $# -ge 2 ] || { echo "error: --version requires a value" >&2; exit 2; }
                     OPT_VERSION="$2"; shift 2 ;;
     --env)          [ $# -ge 2 ] || { echo "error: --env requires a value" >&2; exit 2; }
+                    case "$2" in
+                      qemu|hil|board) ;;
+                      *) echo "error: invalid --env: $2 (expected qemu|hil|board)" >&2; exit 2 ;;
+                    esac
                     OPT_ENV="$2"; shift 2 ;;
     *) echo "error: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -47,15 +64,6 @@ done
 
 if [ -z "$OPT_BOARD_SERIAL" ]; then
   echo "error: --board-serial 必填：仅在测试板灰度升级" >&2
-  exit 2
-fi
-case "$OPT_BOARD_SERIAL" in
-  *[!A-Za-z0-9._-]*)
-    echo "error: invalid board serial: $OPT_BOARD_SERIAL" >&2
-    exit 2 ;;
-esac
-if [ "${#OPT_BOARD_SERIAL}" -gt 128 ]; then
-  echo "error: invalid board serial: too long (max 128)" >&2
   exit 2
 fi
 
@@ -70,16 +78,6 @@ if [ -n "$OPT_VERSION" ]; then
     exit 2
   fi
 fi
-
-case "$OPT_ENV" in
-  qemu|hil|board) ;;
-  *) echo "error: invalid --env: $OPT_ENV (expected qemu|hil|board)" >&2; exit 2 ;;
-esac
-
-case "$OPT_EXPECT_ARCH" in
-  ""|aarch64|x86_64) ;;
-  *) echo "error: invalid --expect-arch: $OPT_EXPECT_ARCH (expected aarch64|x86_64)" >&2; exit 2 ;;
-esac
 
 [ -f "$IMG" ] || { echo "error: image not found: $IMG" >&2; exit 1; }
 
@@ -99,7 +97,8 @@ fi
 # 2. 测试板灰度授权: 名单须存在且含精确等于板号的整行
 AUTHORIZED=0
 if [ -f "$OPT_TEST_BOARDS" ]; then
-  if tr -d '\r' < "$OPT_TEST_BOARDS" | grep -Fxq -- "$OPT_BOARD_SERIAL"; then
+  if LIST_CONTENT=$(tr -d '\r' 2>/dev/null < "$OPT_TEST_BOARDS") \
+     && grep -Fxq -- "$OPT_BOARD_SERIAL" <<<"$LIST_CONTENT"; then
     AUTHORIZED=1
   fi
 fi
