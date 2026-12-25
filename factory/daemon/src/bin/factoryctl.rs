@@ -3,6 +3,7 @@ use abi::{read_msg, write_msg};
 use factory_core::governance::ActorRole;
 use factory_core::lines::LineKind;
 use factory_core::metrics::{Complexity, PricingRequest};
+use factory_core::scheduler::{TaskRecord, TaskState, TeamProfile};
 use factoryd::{factory_sock_path, http, FactoryRequest as Request, FactoryResponse as Response};
 use serde_json::{json, Value};
 use std::os::unix::net::UnixStream;
@@ -16,7 +17,12 @@ const USAGE: &str = "factoryctl [--jsonl] <command>
   model status | model route <route> | model use <id|none> | model upstream <provider> <url> <model>
   model candidates | model verify <label> [--observations <json-file>] | model route-status
   price <simple|medium|complex> <main|embedded|component> [reusable_assets]
-  line load <embedded|component> | token add <actor> <admin|architect|developer|ops_engineer|end_user>";
+  line load <embedded|component> | token add <actor> <admin|architect|developer|ops_engineer|end_user>
+  node register <id> <capacity> <teams> [sandbox] | node list | node heartbeat <id> <token> | node revoke <id>
+  team set <team> <spaces> <lines> <department>
+  task submit <id> <space> <line> <title> <priority> <team> [sandbox] | task list
+  task claim <node> <token> | task result <node> <token> <task> <attempt> <digest> <summary>
+  task cancel <task> <reason>";
 
 fn call(req: Request) -> Result<Response, String> {
     let sock = factory_sock_path();
@@ -271,6 +277,76 @@ fn execute(args: &[&str]) -> Result<Value, String> {
         }
         ["efficiency"] => Request::EfficiencyReport,
         ["ticket", "ls"] => Request::TicketList,
+        ["node", "register", id, capacity, teams, rest @ ..] => {
+            let capacity = capacity.parse::<u32>().map_err(|_| USAGE.to_string())?;
+            let sandbox_active = match rest {
+                [] => true,
+                ["true"] => true,
+                ["false"] => false,
+                _ => return Err(USAGE.into()),
+            };
+            Request::NodeRegister {
+                node_id: (*id).into(),
+                capacity,
+                teams: teams.split(',').filter(|t| !t.is_empty()).map(String::from).collect(),
+                sandbox_active,
+            }
+        }
+        ["node", "list"] => Request::NodeList,
+        ["node", "heartbeat", id, token] => Request::NodeHeartbeat {
+            node_id: (*id).into(),
+            token: (*token).into(),
+        },
+        ["node", "revoke", id] => Request::NodeRevoke { node_id: (*id).into() },
+        ["team", "set", team, spaces, lines, department] => Request::TeamProfileSet {
+            profile: TeamProfile {
+                team: (*team).into(),
+                spaces: spaces.split(',').filter(|s| !s.is_empty()).map(String::from).collect(),
+                lines: lines.split(',').filter(|s| !s.is_empty()).map(String::from).collect(),
+                department: (*department).into(),
+            },
+        },
+        ["task", "submit", id, space, line, title, priority, team, rest @ ..] => {
+            let priority = priority.parse::<u32>().map_err(|_| USAGE.to_string())?;
+            let sandbox_required = match rest {
+                [] => true,
+                ["true"] => true,
+                ["false"] => false,
+                _ => return Err(USAGE.into()),
+            };
+            Request::TaskSubmit {
+                task: TaskRecord {
+                    task_id: (*id).into(),
+                    space_id: (*space).into(),
+                    line: (*line).into(),
+                    title: (*title).into(),
+                    priority,
+                    team: (*team).into(),
+                    sandbox_required,
+                    state: TaskState::Queued,
+                },
+            }
+        }
+        ["task", "list"] => Request::TaskList,
+        ["task", "claim", node, token] => Request::TaskClaim {
+            node_id: (*node).into(),
+            token: (*token).into(),
+        },
+        ["task", "result", node, token, task_id, attempt, digest, summary] => {
+            let attempt = attempt.parse::<u64>().map_err(|_| USAGE.to_string())?;
+            Request::TaskResultSubmit {
+                node_id: (*node).into(),
+                token: (*token).into(),
+                task_id: (*task_id).into(),
+                attempt,
+                digest: (*digest).into(),
+                summary: (*summary).into(),
+            }
+        }
+        ["task", "cancel", task_id, reason] => Request::TaskCancel {
+            task_id: (*task_id).into(),
+            reason: (*reason).into(),
+        },
         _ => return Err(USAGE.into()),
     };
     match call(req)? {
@@ -307,7 +383,10 @@ fn main() {
     };
     if jsonl {
         println!("{value}");
-    } else if let Some(token) = value["Token"]["token"].as_str() {
+    } else if let Some(token) = value["Token"]["token"]
+        .as_str()
+        .or_else(|| value["NodeRegistered"]["token"].as_str())
+    {
         println!("令牌（仅显示一次，请妥善保存）:\n{token}");
     } else {
         println!("{value:#}");

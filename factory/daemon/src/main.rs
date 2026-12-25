@@ -3,7 +3,8 @@ use factory_core::runtime::LocalLibrongosClient;
 use factoryd::limits::{ConnSlots, DeadlineReader, MAX_UDS_CONNECTIONS, REQUEST_READ_BUDGET, RESPONSE_WRITE_TIMEOUT};
 use factoryd::{
     cred::peer_caller, factory_sock_path, FactoryRequest, FactoryResponse, FactoryService,
-    DEFAULT_ACTORS_PATH, DEFAULT_MEMBERSHIPS_PATH, DEFAULT_SHARED_ROOT, DEFAULT_STATE_PATH,
+    DEFAULT_ACTORS_PATH, DEFAULT_MEMBERSHIPS_PATH, DEFAULT_SCHEDULER_HEARTBEAT_TIMEOUT_MS,
+    DEFAULT_SCHEDULER_LEASE_TTL_MS, DEFAULT_SHARED_ROOT, DEFAULT_STATE_PATH,
     DEFAULT_TOKENS_PATH, DEFAULT_TOOLS_DIR, DEFAULT_WORKSPACES_ROOT,
 };
 use std::os::unix::net::UnixListener;
@@ -72,6 +73,13 @@ fn main() {
         env_path("RONGOS_SHARED_ROOT", DEFAULT_SHARED_ROOT),
         env_path("RONGOS_WORKSPACES_ROOT", DEFAULT_WORKSPACES_ROOT),
     )
+    // 14.2 调度域：心跳超时默认 60_000、租约 TTL 走构造字段（不加环境变量）
+    .map(|svc| {
+        svc.with_scheduler_timeouts(
+            DEFAULT_SCHEDULER_HEARTBEAT_TIMEOUT_MS,
+            DEFAULT_SCHEDULER_LEASE_TTL_MS,
+        )
+    })
     .unwrap_or_else(|e| {
         eprintln!("factoryd: 加载状态失败: {e}");
         std::process::exit(1);

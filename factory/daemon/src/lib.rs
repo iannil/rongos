@@ -3,6 +3,10 @@
 //! - `ToolProxy` 强制对端 PID→AID 防伪校验
 //! - append-only WAL + 原子快照崩溃恢复（`FactoryWal`）与 `0600` 大小轮转审计日志（`RotatingAuditLog`）
 //! - 物理空间目录生命周期管理（0750 权限 + 归档前活体 Agent 检查）
+//! - 14.2 调度域：节点凭据（token 仅存 sha256，比对用 `constant_time_eq`）、心跳失联
+//!   （超时/租约 TTL 走构造字段，不加环境变量）、先落租约再投递、旧结果不得覆盖新结果。
+//!   `TeamProfileSet.department` 仅作团队资质记录：预算核验仍按任务 `space_id` 所属的
+//!   04 部门预算池进行，`TeamProfile.department` 与池的绑定细则留 14.3/04 对接。
 
 use abi::{AgentSpec, Aid, ExitStatus, MountSpec, Quota};
 use crate::auth::{ActorDirectory, TokenStore};
@@ -82,6 +86,10 @@ use factory_core::metrics::{
     PricingEstimate, PricingRequest,
 };
 use factory_core::roles::{profile_for, RoleKind, RoleProfile, Stage};
+use factory_core::scheduler::{
+    commit_result, make_lease, next_attempt, pick_node, should_suspend, CommitOutcome, LeaseRecord,
+    LeaseState, NodeRecord, NodeState, TaskRecord, TaskResult, TaskState, TeamProfile,
+};
 use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
 use factory_core::budget::{self, BudgetStatus, BudgetStore};
 use factory_core::change::{
@@ -159,6 +167,7 @@ use factory_toolbus::proxy::{
     LocalToolExecutor, Prepared, PreparedCall, ToolAuditEntry, ToolExecError, ToolExecutor,
     ToolProxyEngine, AUDIT_MEM_CAP,
 };
+use factory_toolbus::sha256::sha256_hex;
 use factory_toolbus::{
     ToolHealthReport, ToolPlugin, ToolProxyRequest, ToolProxyResponse, ToolRegistry,
 };
@@ -192,6 +201,10 @@ pub const DEFAULT_ACTORS_PATH: &str = "/etc/rongos/factory/actors.toml";
 pub const DEFAULT_TOKENS_PATH: &str = "/etc/rongos/factory/tokens.toml";
 pub const DEFAULT_MEMBERSHIPS_PATH: &str = "/etc/rongos/factory/memberships.toml";
 pub const DEFAULT_APP_REGISTRY_PATH: &str = "/var/lib/rongos/apps/registry.json";
+/// 14.2 调度域：节点心跳失联超时（构造字段默认值；main.rs 默认构造，测试夹具可短值）
+pub const DEFAULT_SCHEDULER_HEARTBEAT_TIMEOUT_MS: u64 = 60_000;
+/// 14.2 调度域：租约 TTL（构造字段默认值；claim 落租约时 `expires_at = now + ttl`）
+pub const DEFAULT_SCHEDULER_LEASE_TTL_MS: u64 = 300_000;
 
 /// 启动时从审计日志尾部读回的最大行数。
 const AUDIT_TAIL_LINES: usize = 2 * AUDIT_MEM_CAP;
@@ -1860,6 +1873,39 @@ pub enum FactoryRequest {
         space_id: String,
         image_digest: String,
     },
+    // —— 14.2 调度域：节点凭据、心跳、租约先行与领取/回传 ——
+    /// 节点注册（仅 Admin）：签发一次性明文 token，daemon 只存 sha256
+    NodeRegister {
+        node_id: String,
+        capacity: u32,
+        teams: Vec<String>,
+        sandbox_active: bool,
+    },
+    /// 节点心跳（节点凭据）：刷新 last_heartbeat；Suspended 节点心跳成功即恢复 Active
+    NodeHeartbeat { node_id: String, token: String },
+    /// 节点撤销（仅 Admin）：终结该节点全部 Held 租约后置 Revoked
+    NodeRevoke { node_id: String },
+    /// 团队资质设置（仅 Admin）
+    TeamProfileSet { profile: TeamProfile },
+    /// 任务提交（Admin/Architect）：进入 Queued 待调度
+    TaskSubmit { task: TaskRecord },
+    /// 任务领取（节点凭据）：先落租约再投递；成功返回 `TaskClaim(Some(..))`
+    TaskClaim { node_id: String, token: String },
+    /// 结果回传（节点凭据）：仅当前租约可提交，旧尝试号/跨节点/无租约拒绝为 stale
+    TaskResultSubmit {
+        node_id: String,
+        token: String,
+        task_id: String,
+        attempt: u64,
+        digest: String,
+        summary: String,
+    },
+    /// 任务取消（Admin/Architect）：Queued/Dispatched → Cancelled，Held 租约自动释放
+    TaskCancel { task_id: String, reason: String },
+    /// 节点清单（已认证查询）
+    NodeList,
+    /// 任务清单（已认证查询，非 Admin 按既有 `list_scope` 过滤）
+    TaskList,
 }
 
 fn default_true() -> bool {
@@ -2645,6 +2691,29 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::MetricsRead,
             format!("firmware-evidence:{organization}:{space_id}"),
         )),
+        // —— 14.2 调度域（穷举，无兜底臂）——
+        // 节点注册/撤销与团队资质仅 Admin（ToolManage / SpaceManage 在现有动作表中仅 Admin 可用）；
+        // 任务提交/取消仅 Admin/Architect：沿用现有动作表中仅 Admin/Architect 可用的动作
+        // （AssetPromote / ApproveDesignGate），使 Developer/Ops/EndUser 一律被 RBAC 拒绝。
+        FactoryRequest::NodeRegister { node_id, .. } => {
+            Some((Action::ToolManage, format!("node:{node_id}")))
+        }
+        FactoryRequest::NodeRevoke { node_id } => Some((Action::ToolManage, format!("node:{node_id}"))),
+        FactoryRequest::TeamProfileSet { profile } => {
+            Some((Action::SpaceManage, format!("team:{}", profile.team)))
+        }
+        FactoryRequest::TaskSubmit { task } => {
+            Some((Action::AssetPromote, format!("task:{}", task.task_id)))
+        }
+        FactoryRequest::TaskCancel { task_id, .. } => {
+            Some((Action::ApproveDesignGate, format!("task:{task_id}")))
+        }
+        FactoryRequest::NodeList => Some((Action::MetricsRead, "node:list".into())),
+        FactoryRequest::TaskList => Some((Action::MetricsRead, "task:list".into())),
+        // 节点凭据鉴权（sha256 + constant_time_eq），不走角色层；凭据校验失败即身份不符
+        FactoryRequest::NodeHeartbeat { .. }
+        | FactoryRequest::TaskClaim { .. }
+        | FactoryRequest::TaskResultSubmit { .. } => None,
         // GovernanceCheck 是"认证调用方能否执行该动作"的预检：按认证身份裁决并落审计，不走通用 RBAC；
         // ToolProxy 走 SO_PEERCRED PID->AID 防伪校验
         FactoryRequest::GovernanceCheck { .. } | FactoryRequest::ToolProxy(_) => None,
@@ -2946,6 +3015,42 @@ pub enum FactoryResponse {
     // —— 11.2 嵌入式产线资格判定与证据清单 ——
     FirmwareQualification(FirmwareQualification),
     FirmwareEvidence(FirmwareEvidence),
+    // —— 14.2 调度域回执 ——
+    /// 节点注册回执：`token` 明文只在这一次响应出现，不落日志/不进 WAL
+    NodeRegistered(NodeRegistration),
+    Nodes(Vec<NodeRecord>),
+    Tasks(Vec<TaskRecord>),
+    /// 领取结果：`Some` 为已落租约的派发，`None` 形态保留但当前实现以 Err 说明拒绝
+    TaskClaim(Option<ClaimedTask>),
+    /// 结果提交回执：`status` 正常为 `accepted`
+    TaskResult {
+        status: TaskResultStatus,
+        result: TaskResult,
+    },
+}
+
+/// 14.2 调度域：节点注册回执（一次性明文 token 仅此处可见）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct NodeRegistration {
+    pub node_id: String,
+    pub token: String,
+}
+
+/// 14.2 调度域：领取结果（含任务记录、尝试号、到期时间与 Team Router 选择理由）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedTask {
+    pub node_id: String,
+    pub task: TaskRecord,
+    pub attempt: u64,
+    pub expires_at_ms: u64,
+    pub reasons: Vec<String>,
+}
+
+/// 14.2 调度域：结果提交状态（正常 `accepted`，拒绝走 Err 含 `stale`）。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskResultStatus {
+    Accepted,
 }
 
 /// 10.1 按（构件 ID, 版本）的查询回执：版本记录 + 使用记录 + 验收记录
@@ -3049,6 +3154,22 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub previews: PreviewStore,
     /// 11.1 嵌入式产线：授权试验板与固件构建 / 仿真 / 实板证据（WAL/快照侧）
     pub firmware: FirmwareStore,
+    /// 14.2 调度域：节点登记（WAL/快照侧；token 仅存 sha256）
+    pub nodes: BTreeMap<String, NodeRecord>,
+    /// 14.2 调度域：团队资质（WAL/快照侧）
+    pub teams: BTreeMap<String, TeamProfile>,
+    /// 14.2 调度域：任务（WAL/快照侧）
+    pub tasks: BTreeMap<String, TaskRecord>,
+    /// 14.2 调度域：租约（WAL/快照侧，同任务至多一个 Held）
+    pub leases: Vec<LeaseRecord>,
+    /// 14.2 调度域：结项结果（WAL/快照侧，仅当前最大尝试号可写）
+    pub task_results: BTreeMap<String, TaskResult>,
+    /// 14.2 调度域：节点最近心跳（内存表，不落盘；重启后缺省 0 → 首请求即失联暂停）
+    last_heartbeat: BTreeMap<String, u64>,
+    /// 14.2 调度域：心跳失联超时（构造字段，默认 60_000；不加环境变量）
+    scheduler_heartbeat_timeout_ms: u64,
+    /// 14.2 调度域：租约 TTL（构造字段）
+    scheduler_lease_ttl_ms: u64,
     /// 07.2 订阅侧乱序持留（因果前驱未提交的事件；传输层状态，不落盘，
     /// 重启后由上游至少一次重投、apply_once 幂等兜底）
     pending_events: EventHoldQueue,
@@ -3356,6 +3477,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             blueprints: recovered.blueprints,
             previews: recovered.previews,
             firmware: recovered.firmware,
+            nodes: recovered.nodes,
+            teams: recovered.teams,
+            tasks: recovered.tasks,
+            leases: recovered.leases,
+            task_results: recovered.task_results,
+            last_heartbeat: BTreeMap::new(),
+            scheduler_heartbeat_timeout_ms: DEFAULT_SCHEDULER_HEARTBEAT_TIMEOUT_MS,
+            scheduler_lease_ttl_ms: DEFAULT_SCHEDULER_LEASE_TTL_MS,
             pending_events: EventHoldQueue::default(),
             tools,
             app_registry_path,
@@ -3378,6 +3507,17 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             health_gate: Arc::new(Mutex::new(())),
             health_waiters: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// 14.2 调度域：构造字段设置心跳失联超时与租约 TTL（默认 60_000 / 300_000，不加环境变量）。
+    pub fn with_scheduler_timeouts(
+        mut self,
+        heartbeat_timeout_ms: u64,
+        lease_ttl_ms: u64,
+    ) -> Self {
+        self.scheduler_heartbeat_timeout_ms = heartbeat_timeout_ms;
+        self.scheduler_lease_ttl_ms = lease_ttl_ms;
+        self
     }
 
     /// 加载 uid 映射表与令牌表。映射表文件不存在视为空表；令牌表路径为 None 时不加载。
@@ -3746,7 +3886,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
     }
 
-    fn snapshot(&self) -> FactoryStateSnapshot {
+    pub fn snapshot(&self) -> FactoryStateSnapshot {
         FactoryStateSnapshot {
             spaces: self.spaces.clone(),
             workflows: self.workflows.clone(),
@@ -3780,12 +3920,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             blueprints: self.blueprints.clone(),
             previews: self.previews.clone(),
             firmware: self.firmware.clone(),
-            // 14.2 调度域：daemon 接线留给 Task 4，当前快照为空集合。
-            nodes: Default::default(),
-            teams: Default::default(),
-            tasks: Default::default(),
-            leases: Default::default(),
-            task_results: Default::default(),
+            nodes: self.nodes.clone(),
+            teams: self.teams.clone(),
+            tasks: self.tasks.clone(),
+            leases: self.leases.clone(),
+            task_results: self.task_results.clone(),
         }
     }
 
@@ -5066,6 +5205,25 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 .scope_check_space(actor, space_id, now)
                 .err()
                 .map(|(code, message)| (code, message, format!("space:{space_id}"))),
+            // —— 14.2 调度域：任务提交按任务所属空间校验成员可见性；取消先反查任务空间 ——
+            FactoryRequest::TaskSubmit { task } => self
+                .scope_check_space(actor, &task.space_id, now)
+                .err()
+                .map(|(code, message)| (code, message, format!("task:{}", task.task_id))),
+            FactoryRequest::TaskCancel { task_id, .. } => {
+                let Some(task) = self.tasks.get(task_id) else {
+                    return Some((
+                        abi::ESRCH,
+                        format!("任务不存在: {task_id}"),
+                        format!("task:{task_id}"),
+                    ));
+                };
+                self.scope_check_space(actor, &task.space_id, now)
+                    .err()
+                    .map(|(code, message)| (code, message, format!("task:{task_id}")))
+            }
+            // 节点清单与任务清单的可见域由处理器按 `list_scope` 过滤
+            FactoryRequest::NodeList | FactoryRequest::TaskList => None,
             _ => None,
         }
     }
@@ -8601,6 +8759,474 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 space_id,
                 image_digest,
             } => self.firmware_evidence_list(&organization, &space_id, &image_digest, actor, role),
+            // —— 14.2 调度域：节点 / 团队 / 任务 ——
+            FactoryRequest::NodeRegister { node_id, capacity, teams, sandbox_active } => {
+                self.scheduler_node_register(&node_id, capacity, teams, sandbox_active)
+            }
+            FactoryRequest::NodeHeartbeat { node_id, token } => {
+                self.scheduler_node_heartbeat(&node_id, &token)
+            }
+            FactoryRequest::NodeRevoke { node_id } => self.scheduler_node_revoke(&node_id),
+            FactoryRequest::TeamProfileSet { profile } => self.scheduler_team_profile_set(profile),
+            FactoryRequest::TaskSubmit { task } => self.scheduler_task_submit(task),
+            FactoryRequest::TaskClaim { node_id, token } => {
+                self.scheduler_task_claim(&node_id, &token)
+            }
+            FactoryRequest::TaskResultSubmit {
+                node_id,
+                token,
+                task_id,
+                attempt,
+                digest,
+                summary,
+            } => self.scheduler_task_result_submit(
+                &node_id, &token, &task_id, attempt, &digest, &summary,
+            ),
+            FactoryRequest::TaskCancel { task_id, reason } => {
+                self.scheduler_task_cancel(&task_id, &reason)
+            }
+            FactoryRequest::NodeList => self.scheduler_node_list(),
+            FactoryRequest::TaskList => self.scheduler_task_list(actor, role),
+        }
+    }
+
+    // —— 14.2 调度域：节点凭据、心跳失联、租约先行与领取/回传 ——
+
+    /// 调度域统一提交（WAL-first）：在快照副本上 `apply` 校验与落账 → `wal_append`
+    /// 落盘（失败走既有 halt/EIO）→ 成功后把调度五集合从快照副本写回内存。
+    /// 因此在 `TaskClaim` 路径上租约先落盘，成功后才返回领取结果。
+    fn scheduler_commit(&mut self, op: &FactoryWalOp) -> Result<(), FactoryResponse> {
+        let mut snap = self.snapshot();
+        if let Err(msg) = snap.apply(op) {
+            return Err(FactoryResponse::Err { code: abi::EINVAL, message: msg });
+        }
+        if let Err(msg) = self.wal_append(snap.clone(), op) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message: msg });
+        }
+        self.nodes = snap.nodes;
+        self.teams = snap.teams;
+        self.tasks = snap.tasks;
+        self.leases = snap.leases;
+        self.task_results = snap.task_results;
+        Ok(())
+    }
+
+    /// 节点凭据解析（不取自结果正文）：先查登记记录，再以 `sha256(token)` 常量时间比对
+    /// `token_sha256`；未注册与不匹配统一报「身份不符」，文案不回显 token。
+    fn resolve_node_credential(&self, node_id: &str, token: &str) -> Result<NodeRecord, FactoryResponse> {
+        let Some(node) = self.nodes.get(node_id).cloned() else {
+            return Err(FactoryResponse::Err {
+                code: abi::EPERM,
+                message: format!("节点凭据校验失败（身份不符）: 节点 {node_id} 未注册"),
+            });
+        };
+        let candidate = sha256_hex(token.as_bytes());
+        if !crate::auth::constant_time_eq(node.token_sha256.as_bytes(), candidate.as_bytes()) {
+            return Err(FactoryResponse::Err {
+                code: abi::EPERM,
+                message: format!("节点凭据校验失败（身份不符）: 节点 {node_id} 凭据不匹配"),
+            });
+        }
+        Ok(node)
+    }
+
+    /// 心跳失联 lazy 检查：对全部 Active 节点按 `should_suspend(last_heartbeat, now, timeout)`
+    /// 判定，超时者逐条落 WAL `NodeState Suspended`。重启后心跳表为空（last_seen=0），
+    /// 首次调度请求即把全部 Active 节点暂停（fail-closed），心跳后恢复。
+    fn scheduler_suspend_lost_nodes(&mut self) -> Result<(), FactoryResponse> {
+        let now = now_ms();
+        let timeout = self.scheduler_heartbeat_timeout_ms;
+        let lost: Vec<String> = self
+            .nodes
+            .values()
+            .filter(|n| n.state == NodeState::Active)
+            .filter(|n| {
+                let last = self.last_heartbeat.get(&n.node_id).copied().unwrap_or(0);
+                should_suspend(last, now, timeout)
+            })
+            .map(|n| n.node_id.clone())
+            .collect();
+        for node_id in lost {
+            self.scheduler_commit(&FactoryWalOp::NodeState {
+                node_id: node_id.clone(),
+                state: NodeState::Suspended,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// 租约到期门禁：对全部 `Held` 且 `now >= expires_at_ms` 的租约落 `LeaseExpired`
+    /// （apply 把租约置 Expired、任务回 Queued；下一次 claim 以递增尝试号重分配）。
+    fn scheduler_expire_leases(&mut self, now: u64) -> Result<(), FactoryResponse> {
+        let due: Vec<(String, u64)> = self
+            .leases
+            .iter()
+            .filter(|l| l.state == LeaseState::Held && now >= l.expires_at_ms)
+            .map(|l| (l.task_id.clone(), l.attempt))
+            .collect();
+        for (task_id, attempt) in due {
+            self.scheduler_commit(&FactoryWalOp::LeaseExpired { task_id, attempt })?;
+        }
+        Ok(())
+    }
+
+    /// 预算门禁：任务所属部门的 04 池必须存在，且复用 `check_budget`（部门池 + 在途配额）。
+    /// 池缺失或超限一律拒绝（文案含 `budget`），任务保持 Queued。
+    fn scheduler_check_budget(&self, space_id: &str) -> Result<(), String> {
+        let dept = self
+            .spaces
+            .department_of(space_id)
+            .map_err(|msg| format!("budget 校验失败: {msg}"))?;
+        if self.budgets.pool(&dept).is_none() {
+            return Err(format!(
+                "budget 拒绝: 部门 {dept} 未设置预算池，任务 {space_id} 不得分配"
+            ));
+        }
+        let quota = self
+            .spaces
+            .effective_quota(space_id)
+            .map_err(|msg| format!("budget 校验失败: {msg}"))?;
+        match self.check_budget(space_id, quota.tokens) {
+            Ok(()) => Ok(()),
+            Err(FactoryResponse::Err { message, .. }) => Err(format!("budget 拒绝: {message}")),
+            Err(_) => Err("budget 拒绝: 预算校验不通过".into()),
+        }
+    }
+
+    /// 节点注册：签发一次性明文 token（仅响应出现一次），WAL 只存 sha256；
+    /// 同 node_id 重注册整体替换并把心跳重置为当前时刻。
+    fn scheduler_node_register(
+        &mut self,
+        node_id: &str,
+        capacity: u32,
+        teams: Vec<String>,
+        sandbox_active: bool,
+    ) -> FactoryResponse {
+        let token = match crate::auth::generate_token() {
+            Ok(t) => t,
+            Err(e) => {
+                return FactoryResponse::Err {
+                    code: abi::EINVAL,
+                    message: format!("签发节点 token 失败: {e}"),
+                }
+            }
+        };
+        let record = NodeRecord {
+            node_id: node_id.into(),
+            token_sha256: sha256_hex(token.as_bytes()),
+            capacity,
+            teams,
+            sandbox_active,
+            state: NodeState::Active,
+        };
+        let op = FactoryWalOp::NodeRegister { node: record };
+        if let Err(resp) = self.scheduler_commit(&op) {
+            return resp;
+        }
+        self.last_heartbeat.insert(node_id.into(), now_ms());
+        FactoryResponse::NodeRegistered(NodeRegistration { node_id: node_id.into(), token })
+    }
+
+    /// 心跳：刷新内存 last_heartbeat；Revoked 拒绝；Suspended 心跳成功即落 WAL 恢复 Active。
+    fn scheduler_node_heartbeat(&mut self, node_id: &str, token: &str) -> FactoryResponse {
+        let node = match self.resolve_node_credential(node_id, token) {
+            Ok(n) => n,
+            Err(resp) => return resp,
+        };
+        match node.state {
+            NodeState::Revoked => FactoryResponse::Err {
+                code: abi::EPERM,
+                message: format!("节点已撤销(Revoked): {node_id} 不得心跳或恢复"),
+            },
+            NodeState::Suspended => {
+                let op = FactoryWalOp::NodeState {
+                    node_id: node_id.into(),
+                    state: NodeState::Active,
+                };
+                if let Err(resp) = self.scheduler_commit(&op) {
+                    return resp;
+                }
+                self.last_heartbeat.insert(node_id.into(), now_ms());
+                FactoryResponse::Ok
+            }
+            NodeState::Active => {
+                self.last_heartbeat.insert(node_id.into(), now_ms());
+                FactoryResponse::Ok
+            }
+        }
+    }
+
+    /// 节点撤销（Admin）：先对该节点全部 Held 租约落 `LeaseExpired`，再落 `NodeState Revoked`。
+    fn scheduler_node_revoke(&mut self, node_id: &str) -> FactoryResponse {
+        if !self.nodes.contains_key(node_id) {
+            return FactoryResponse::Err {
+                code: abi::ESRCH,
+                message: format!("节点不存在: {node_id}"),
+            };
+        }
+        let held: Vec<(String, u64)> = self
+            .leases
+            .iter()
+            .filter(|l| l.node_id == node_id && l.state == LeaseState::Held)
+            .map(|l| (l.task_id.clone(), l.attempt))
+            .collect();
+        for (task_id, attempt) in held {
+            if let Err(resp) = self.scheduler_commit(&FactoryWalOp::LeaseExpired { task_id, attempt }) {
+                return resp;
+            }
+        }
+        let op = FactoryWalOp::NodeState { node_id: node_id.into(), state: NodeState::Revoked };
+        if let Err(resp) = self.scheduler_commit(&op) {
+            return resp;
+        }
+        self.last_heartbeat.remove(node_id);
+        FactoryResponse::Ok
+    }
+
+    fn scheduler_team_profile_set(&mut self, profile: TeamProfile) -> FactoryResponse {
+        let op = FactoryWalOp::TeamProfileSet { profile };
+        match self.scheduler_commit(&op) {
+            Ok(()) => FactoryResponse::Ok,
+            Err(resp) => resp,
+        }
+    }
+
+    /// 任务提交：仅 Queued 状态可入队；同 task_id 已存在时由 WAL apply 幂等跳过（不覆盖进度）。
+    /// 调度域请求处理前先做 lazy 失联检查（重启后首请求即把失联节点置 Suspended）。
+    fn scheduler_task_submit(&mut self, task: TaskRecord) -> FactoryResponse {
+        if let Err(resp) = self.scheduler_suspend_lost_nodes() {
+            return resp;
+        }
+        if task.state != TaskState::Queued {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("任务提交状态必须为 queued: {}", task.task_id),
+            };
+        }
+        let op = FactoryWalOp::TaskSubmit { task };
+        match self.scheduler_commit(&op) {
+            Ok(()) => FactoryResponse::Ok,
+            Err(resp) => resp,
+        }
+    }
+
+    fn scheduler_task_cancel(&mut self, task_id: &str, reason: &str) -> FactoryResponse {
+        if let Err(resp) = self.scheduler_suspend_lost_nodes() {
+            return resp;
+        }
+        if !self.tasks.contains_key(task_id) {
+            return FactoryResponse::Err {
+                code: abi::ESRCH,
+                message: format!("任务不存在: {task_id}"),
+            };
+        }
+        let op = FactoryWalOp::TaskCancelled { task_id: task_id.into(), reason: reason.into() };
+        match self.scheduler_commit(&op) {
+            Ok(()) => FactoryResponse::Ok,
+            Err(resp) => resp,
+        }
+    }
+
+    /// Task Router 领取（节点凭据）：
+    /// 1 凭据校验 → 2 撤销拒绝 → 3 lazy 失联检查 → 4 节点须 Active →
+    /// 5 到期租约先落 `LeaseExpired` → 6 Queued 任务按 priority 降序 / task_id 字典序，
+    /// 以领取节点为候选集调 `pick_node`（团队资质/沙箱/容量/Active）→ 7 预算门禁 →
+    /// 8 `make_lease`（attempt=next_attempt，TTL=租约配置）→ 9 先 `persist_wal(TaskLease)`
+    /// 成功后才返回领取结果。
+    fn scheduler_task_claim(&mut self, node_id: &str, token: &str) -> FactoryResponse {
+        let node = match self.resolve_node_credential(node_id, token) {
+            Ok(n) => n,
+            Err(resp) => return resp,
+        };
+        if node.state == NodeState::Revoked {
+            return FactoryResponse::Err {
+                code: abi::EPERM,
+                message: format!("节点已撤销(Revoked): {node_id} 不得领取任务"),
+            };
+        }
+        if let Err(resp) = self.scheduler_suspend_lost_nodes() {
+            return resp;
+        }
+        let Some(node) = self.nodes.get(node_id).cloned() else {
+            return FactoryResponse::Err {
+                code: abi::EPERM,
+                message: format!("节点凭据校验失败（身份不符）: 节点 {node_id} 未注册"),
+            };
+        };
+        if node.state != NodeState::Active {
+            return FactoryResponse::Err {
+                code: abi::EAGAIN,
+                message: format!(
+                    "节点已暂停(Suspended): 节点 {node_id} 当前状态 {:?}，不得领取任务",
+                    node.state
+                ),
+            };
+        }
+
+        let now = now_ms();
+        if let Err(resp) = self.scheduler_expire_leases(now) {
+            return resp;
+        }
+
+        // 在途统计：Held 且 expires > now
+        let mut held_by_node: BTreeMap<String, usize> = BTreeMap::new();
+        for l in self
+            .leases
+            .iter()
+            .filter(|l| l.state == LeaseState::Held && l.expires_at_ms > now)
+        {
+            *held_by_node.entry(l.node_id.clone()).or_insert(0) += 1;
+        }
+
+        let mut queued: Vec<TaskRecord> = self
+            .tasks
+            .values()
+            .filter(|t| t.state == TaskState::Queued)
+            .cloned()
+            .collect();
+        queued.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.task_id.cmp(&b.task_id)));
+        if queued.is_empty() {
+            return FactoryResponse::Err {
+                code: abi::EAGAIN,
+                message: "没有可领取的 Queued 任务".into(),
+            };
+        }
+
+        // pick_node 接线：候选集只放领取节点，使其返回的节点/拒绝维度即对该节点的判定。
+        let only = BTreeMap::from([(node_id.to_string(), node)]);
+        let mut refusals: Vec<String> = Vec::new();
+        for task in queued {
+            match pick_node(&task, &only, &self.teams, &held_by_node, now) {
+                Ok(assignment) => {
+                    if let Err(msg) = self.scheduler_check_budget(&task.space_id) {
+                        return FactoryResponse::Err { code: abi::EPERM, message: msg };
+                    }
+                    let attempt = next_attempt(&self.leases, &task.task_id);
+                    let lease = make_lease(&task, node_id, attempt, now, self.scheduler_lease_ttl_ms);
+                    let op = FactoryWalOp::TaskLease { lease };
+                    if let Err(resp) = self.scheduler_commit(&op) {
+                        return resp;
+                    }
+                    return FactoryResponse::TaskClaim(Some(ClaimedTask {
+                        node_id: node_id.into(),
+                        task,
+                        attempt,
+                        expires_at_ms: now.saturating_add(self.scheduler_lease_ttl_ms),
+                        reasons: assignment.reasons,
+                    }));
+                }
+                Err(refusal) => refusals.push(refusal.reason),
+            }
+        }
+        FactoryResponse::Err {
+            code: abi::EINVAL,
+            message: format!("没有该节点可承接的 Queued 任务: {}", refusals.join("; ")),
+        }
+    }
+
+    /// 结果回传（节点凭据）：读该任务当前 Held 租约构造 `commit_result`；
+    /// `Accepted` → 落 `TaskSettled`（响应 `accepted`）；`Stale`/`NoLease` → EINVAL
+    /// 且 message 含 `stale` 与原因，不落盘。
+    fn scheduler_task_result_submit(
+        &mut self,
+        node_id: &str,
+        token: &str,
+        task_id: &str,
+        attempt: u64,
+        digest: &str,
+        summary: &str,
+    ) -> FactoryResponse {
+        let node = match self.resolve_node_credential(node_id, token) {
+            Ok(n) => n,
+            Err(resp) => return resp,
+        };
+        if node.state == NodeState::Revoked {
+            return FactoryResponse::Err {
+                code: abi::EPERM,
+                message: format!("节点已撤销(Revoked): {node_id} 不得回传结果"),
+            };
+        }
+        if let Err(resp) = self.scheduler_suspend_lost_nodes() {
+            return resp;
+        }
+        if digest.trim().is_empty() {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: "结果摘要 digest 不能为空".into(),
+            };
+        }
+        let now = now_ms();
+        let held = self
+            .leases
+            .iter()
+            .rev()
+            .find(|l| l.task_id == task_id && l.state == LeaseState::Held);
+        let outcome = match held {
+            Some(l) => commit_result(
+                Some((l.node_id.as_str(), l.attempt, l.expires_at_ms)),
+                (node_id, attempt),
+                now,
+            ),
+            None => commit_result(None, (node_id, attempt), now),
+        };
+        match outcome {
+            CommitOutcome::Accepted => {
+                let op = FactoryWalOp::TaskSettled {
+                    task_id: task_id.into(),
+                    attempt,
+                    node_id: node_id.into(),
+                    digest: digest.into(),
+                    summary: summary.into(),
+                    at_ms: now,
+                };
+                if let Err(resp) = self.scheduler_commit(&op) {
+                    return resp;
+                }
+                match self.task_results.get(task_id).cloned() {
+                    Some(result) => FactoryResponse::TaskResult {
+                        status: TaskResultStatus::Accepted,
+                        result,
+                    },
+                    None => FactoryResponse::Err {
+                        code: abi::EINVAL,
+                        message: "结果提交后未找到结项记录（内部不一致）".into(),
+                    },
+                }
+            }
+            CommitOutcome::Stale(reason) => FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("stale: {reason}"),
+            },
+            CommitOutcome::NoLease => FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: "stale: no_lease（任务没有当前 Held 租约）".into(),
+            },
+        }
+    }
+
+    /// 节点清单：先执行 lazy 失联检查再返回全量节点（不含明文 token）。
+    fn scheduler_node_list(&mut self) -> FactoryResponse {
+        if let Err(resp) = self.scheduler_suspend_lost_nodes() {
+            return resp;
+        }
+        FactoryResponse::Nodes(self.nodes.values().cloned().collect())
+    }
+
+    /// 任务清单：先执行 lazy 失联检查；非 Admin 按既有 `list_scope` 过滤任务所属空间。
+    fn scheduler_task_list(&mut self, actor: &str, role: ActorRole) -> FactoryResponse {
+        if let Err(resp) = self.scheduler_suspend_lost_nodes() {
+            return resp;
+        }
+        match self.list_scope(actor, role) {
+            Ok(None) => FactoryResponse::Tasks(self.tasks.values().cloned().collect()),
+            Ok(Some(visible)) => FactoryResponse::Tasks(
+                self.tasks
+                    .values()
+                    .filter(|t| visible.contains(&t.space_id))
+                    .cloned()
+                    .collect(),
+            ),
+            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
         }
     }
 

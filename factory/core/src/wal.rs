@@ -933,6 +933,9 @@ pub enum FactoryWalOp {
     /// 14.2 调度域：任务取消（Queued/Dispatched → Cancelled，Held 租约置 Released；
     /// 已完成/已取消任务幂等跳过）
     TaskCancelled { task_id: String, reason: String },
+    /// 14.2 调度域：租约到期/撤销回收（匹配 `(task_id, attempt)` 的 `Held` → `Expired`，
+    /// 任务回到 `Queued` 待以递增尝试号重分配；不匹配/已终结的记录幂等忽略）
+    LeaseExpired { task_id: String, attempt: u64 },
 }
 
 impl FactoryStateSnapshot {
@@ -1961,6 +1964,22 @@ impl FactoryStateSnapshot {
                 for l in self.leases.iter_mut() {
                     if l.task_id == *task_id && l.state == LeaseState::Held {
                         l.state = LeaseState::Released;
+                    }
+                }
+            }
+            FactoryWalOp::LeaseExpired { task_id, attempt } => {
+                // 只回收匹配 (任务, 尝试号) 的 Held 租约；不存在/已终结/旧尝试号幂等忽略。
+                let idx = self.leases.iter().position(|l| {
+                    l.task_id == *task_id && l.attempt == *attempt && l.state == LeaseState::Held
+                });
+                let Some(idx) = idx else {
+                    return Ok(());
+                };
+                self.leases[idx].state = LeaseState::Expired;
+                // 租约终结后任务回 Queued，等待下一次 claim 以递增尝试号重分配。
+                if let Some(task) = self.tasks.get_mut(task_id) {
+                    if task.state == TaskState::Dispatched {
+                        task.state = TaskState::Queued;
                     }
                 }
             }
@@ -5210,6 +5229,41 @@ mod tests {
         assert!(snap
             .apply(&FactoryWalOp::TaskCancelled { task_id: "missing".into(), reason: "x".into() })
             .is_err());
+    }
+
+    #[test]
+    fn lease_expired_marks_matching_held_lease_and_requeues_task() {
+        let ops = vec![
+            FactoryWalOp::TaskSubmit { task: sched_task("t1", "team-a") },
+            FactoryWalOp::TaskLease { lease: sched_lease("t1", 1, "n1", 200) },
+            FactoryWalOp::LeaseExpired { task_id: "t1".into(), attempt: 1 },
+        ];
+        for op in &ops {
+            let json = serde_json::to_string(op).unwrap();
+            let back: FactoryWalOp = serde_json::from_str(&json).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{op:?}"), "LeaseExpired 往返必须稳定");
+        }
+
+        let mut snap = FactoryStateSnapshot::default();
+        for op in &ops {
+            snap.apply(op).expect("合法调度 op 必须可应用");
+        }
+        assert_eq!(snap.leases[0].state, LeaseState::Expired);
+        assert_eq!(snap.tasks["t1"].state, TaskState::Queued, "到期回收后任务回 Queued 待重分配");
+
+        // 不匹配的 LeaseExpired（未知任务 / 错误尝试号 / 已终结租约）幂等忽略，不改状态
+        let before = snap.clone();
+        snap.apply(&FactoryWalOp::LeaseExpired { task_id: "missing".into(), attempt: 1 }).unwrap();
+        snap.apply(&FactoryWalOp::LeaseExpired { task_id: "t1".into(), attempt: 9 }).unwrap();
+        snap.apply(&FactoryWalOp::LeaseExpired { task_id: "t1".into(), attempt: 1 }).unwrap();
+        assert_eq!(snap, before, "不匹配的到期记录必须忽略");
+
+        // 新尝试号租约重放：旧 Expired 不动，新租约 Held，任务转 Dispatched
+        snap.apply(&FactoryWalOp::TaskLease { lease: sched_lease("t1", 2, "n2", 400) }).unwrap();
+        assert_eq!(snap.leases.len(), 2);
+        assert_eq!(snap.leases[0].state, LeaseState::Expired);
+        assert_eq!(snap.leases[1].state, LeaseState::Held);
+        assert_eq!(snap.tasks["t1"].state, TaskState::Dispatched);
     }
 
     #[test]

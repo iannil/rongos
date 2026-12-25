@@ -1,0 +1,681 @@
+//! 14.2 调度域 daemon 集成测试：节点注册 / 心跳失联 / 撤销 / 租约先行 /
+//! 领取与结果回传 / 预算 / 拒绝维度 / 重启恢复 / 角色门禁。
+//! UDS 真实连接；临时目录按 pid + 纳秒唯一；心跳超时与租约 TTL 走构造字段。
+
+use factory_core::governance::ActorRole;
+use factory_core::runtime::RuntimeClient;
+use factory_core::scheduler::{LeaseState, NodeState, TaskRecord, TaskState, TeamProfile};
+use factory_core::space::{Space, SpaceKind};
+use factory_core::wal::FactoryStateSnapshot;
+use factoryd::auth::ActorDirectory;
+use factoryd::cred::UdsCaller;
+use factoryd::{
+    ClaimedTask, FactoryRequest as Request, FactoryResponse as Response, FactoryService,
+    TaskResultStatus,
+};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 调度测试不真的拉起 Agent。
+struct FakeRuntime;
+impl RuntimeClient for FakeRuntime {
+    fn spawn(&self, _spec: &abi::AgentSpec) -> Result<abi::Aid, String> {
+        Ok(1)
+    }
+    fn suspend(&self, _aid: abi::Aid, _deep: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn resume(&self, _aid: abi::Aid) -> Result<(), String> {
+        Ok(())
+    }
+    fn kill_tree(&self, _aid: abi::Aid) -> Result<(), String> {
+        Ok(())
+    }
+    fn info(&self, _aid: abi::Aid) -> Result<abi::AgentInfo, String> {
+        Err("n/a".into())
+    }
+    fn list(&self) -> Result<Vec<abi::AgentInfo>, String> {
+        Ok(vec![])
+    }
+    fn logs(&self, _aid: abi::Aid, _tail_lines: usize) -> Result<String, String> {
+        Ok(String::new())
+    }
+    fn wait(&self, _aid: abi::Aid) -> Result<abi::ExitStatus, String> {
+        Err("n/a".into())
+    }
+}
+
+type Svc = FactoryService<FakeRuntime>;
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() % 1_000_000)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    // 直接放 /tmp：UDS 路径有 SUN_LEN（104）上限，不能使用过长的临时目录名。
+    let dir = PathBuf::from("/tmp").join(format!("rs-{tag}-{}-{seq}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn build(dir: &Path, heartbeat_timeout_ms: u64, lease_ttl_ms: u64) -> Svc {
+    let mut svc = FactoryService::new(
+        FakeRuntime,
+        dir.join("factory.state.json"),
+        dir.join("tools.d"),
+        dir.join("shared"),
+        dir.join("workspaces"),
+    )
+    .expect("测试目录状态可加载");
+    svc.gateway_ledger_path = dir.join("ledger.json");
+    svc.with_scheduler_timeouts(heartbeat_timeout_ms, lease_ttl_ms)
+}
+
+/// 起一个固定对端身份的 UDS 服务（内核身份由测试给出）。
+fn serve(sock: &Path, svc: Arc<Mutex<Svc>>, caller: UdsCaller) {
+    let listener = UnixListener::bind(sock).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let svc = svc.clone();
+            std::thread::spawn(move || {
+                let Ok(req) = abi::read_msg::<Request>(&mut s) else { return };
+                let resp = match svc.lock() {
+                    Ok(mut g) => g.handle_uds(caller, req),
+                    Err(_) => return,
+                };
+                let _ = abi::write_msg(&mut s, &resp);
+            });
+        }
+    });
+}
+
+fn call(sock: &Path, req: Request) -> Response {
+    let mut s = UnixStream::connect(sock).unwrap();
+    abi::write_msg(&mut s, &req).unwrap();
+    abi::read_msg::<Response>(&mut s).unwrap()
+}
+
+struct Rig {
+    dir: PathBuf,
+    root: PathBuf,
+    arch: PathBuf,
+    dev: PathBuf,
+    ops: PathBuf,
+    svc: Arc<Mutex<Svc>>,
+}
+
+impl Rig {
+    fn new(tag: &str, heartbeat_timeout_ms: u64, lease_ttl_ms: u64) -> Rig {
+        let dir = tmp_dir(tag);
+        let mut svc = build(&dir, heartbeat_timeout_ms, lease_ttl_ms);
+        svc.actors = ActorDirectory::from_entries(vec![
+            (1001, "arch".into(), ActorRole::Architect),
+            (1002, "dev".into(), ActorRole::Developer),
+            (1003, "ops".into(), ActorRole::OpsEngineer),
+        ])
+        .expect("测试身份表可加载");
+        let svc = Arc::new(Mutex::new(svc));
+        let root = dir.join("r.sock");
+        let arch = dir.join("a.sock");
+        let dev = dir.join("d.sock");
+        let ops = dir.join("o.sock");
+        serve(&root, svc.clone(), UdsCaller::root(None));
+        serve(&arch, svc.clone(), UdsCaller { uid: 1001, gid: 1001, pid: None });
+        serve(&dev, svc.clone(), UdsCaller { uid: 1002, gid: 1002, pid: None });
+        serve(&ops, svc.clone(), UdsCaller { uid: 1003, gid: 1003, pid: None });
+        Rig { dir, root, arch, dev, ops, svc }
+    }
+
+    fn snapshot(&self) -> FactoryStateSnapshot {
+        self.svc.lock().unwrap().snapshot()
+    }
+
+    /// 重启用同一状态目录重建服务（h1 风格），返回新服务与新的 root 套接字。
+    fn rebuild(&self, heartbeat_timeout_ms: u64, lease_ttl_ms: u64) -> (Arc<Mutex<Svc>>, PathBuf) {
+        let svc = Arc::new(Mutex::new(build(&self.dir, heartbeat_timeout_ms, lease_ttl_ms)));
+        let sock = self.dir.join(format!("r{}.sock", SEQ.fetch_add(1, Ordering::Relaxed)));
+        serve(&sock, svc.clone(), UdsCaller::root(None));
+        (svc, sock)
+    }
+}
+
+fn space(id: &str, kind: SpaceKind, parent: Option<&str>, tokens: u64) -> Space {
+    Space {
+        id: id.into(),
+        name: id.into(),
+        parent_id: parent.map(String::from),
+        kind,
+        quota: abi::Quota { tokens, ..abi::Quota::unspecified() },
+        shared_assets: vec![],
+        allowed_slots: vec![],
+    }
+}
+
+fn seed_spaces(sock: &Path) {
+    assert!(
+        matches!(
+            call(sock, Request::SpaceCreate(space("dept", SpaceKind::Department, None, 1_000_000))),
+            Response::Ok
+        ),
+        "部门空间创建失败"
+    );
+    assert!(
+        matches!(
+            call(sock, Request::SpaceCreate(space("sp", SpaceKind::Project, Some("dept"), 500))),
+            Response::Ok
+        ),
+        "项目空间创建失败"
+    );
+}
+
+fn seed_space_budget(rig: &Rig) {
+    std::fs::write(rig.dir.join("ledger.json"), "{}").unwrap();
+    seed_spaces(&rig.root);
+    assert!(
+        matches!(
+            call(
+                &rig.root,
+                Request::SpaceSetBudget { space_id: "dept".into(), token_budget: 1_000_000 }
+            ),
+            Response::Ok
+        ),
+        "预算池设置失败"
+    );
+}
+
+fn team_profile(team: &str) -> TeamProfile {
+    TeamProfile {
+        team: team.into(),
+        spaces: vec!["sp".into()],
+        lines: vec!["main".into()],
+        department: "dept".into(),
+    }
+}
+
+fn set_team(sock: &Path, team: &str) {
+    let resp = call(sock, Request::TeamProfileSet { profile: team_profile(team) });
+    assert!(matches!(resp, Response::Ok), "团队资质设置失败: {resp:?}");
+}
+
+fn register_on(sock: &Path, id: &str, capacity: u32, teams: &[&str], sandbox: bool) -> String {
+    let resp = call(
+        sock,
+        Request::NodeRegister {
+            node_id: id.into(),
+            capacity,
+            teams: teams.iter().map(|t| t.to_string()).collect(),
+            sandbox_active: sandbox,
+        },
+    );
+    match resp {
+        Response::NodeRegistered(reg) => {
+            assert_eq!(reg.node_id, id);
+            assert!(!reg.token.is_empty(), "注册响应必须一次性返回明文 token");
+            reg.token
+        }
+        other => panic!("节点注册失败: {other:?}"),
+    }
+}
+
+fn register(rig: &Rig, id: &str, capacity: u32, teams: &[&str], sandbox: bool) -> String {
+    register_on(&rig.root, id, capacity, teams, sandbox)
+}
+
+fn task(id: &str, team: &str, priority: u32, sandbox_required: bool) -> TaskRecord {
+    TaskRecord {
+        task_id: id.into(),
+        space_id: "sp".into(),
+        line: "main".into(),
+        title: format!("任务 {id}"),
+        priority,
+        team: team.into(),
+        sandbox_required,
+        state: TaskState::Queued,
+    }
+}
+
+fn submit(sock: &Path, task: TaskRecord) -> Response {
+    call(sock, Request::TaskSubmit { task })
+}
+
+fn claim(sock: &Path, node: &str, token: &str) -> Response {
+    call(sock, Request::TaskClaim { node_id: node.into(), token: token.into() })
+}
+
+fn claimed(resp: Response) -> ClaimedTask {
+    match resp {
+        Response::TaskClaim(Some(c)) => c,
+        other => panic!("预期领取成功，得到 {other:?}"),
+    }
+}
+
+fn err(resp: Response) -> (u16, String) {
+    match resp {
+        Response::Err { code, message } => (code, message),
+        other => panic!("预期 Err，得到 {other:?}"),
+    }
+}
+
+fn result_req(node: &str, token: &str, task_id: &str, attempt: u64) -> Request {
+    Request::TaskResultSubmit {
+        node_id: node.into(),
+        token: token.into(),
+        task_id: task_id.into(),
+        attempt,
+        digest: "sha256:result".into(),
+        summary: "完成".into(),
+    }
+}
+
+#[test]
+fn claim_routes_by_priority_and_capacity() {
+    let rig = Rig::new("route", 60_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let n1 = register(&rig, "n1", 2, &["team-a"], true);
+    let n2 = register(&rig, "n2", 2, &["team-a"], true);
+
+    // token 明文只在注册响应出现一次：快照/WAL 只存 sha256，WAL 不含明文
+    let snap0 = rig.snapshot();
+    let digest = factory_toolbus::sha256::sha256_hex(n1.as_bytes());
+    assert_eq!(snap0.nodes["n1"].token_sha256, digest, "daemon 只存 token 的 sha256");
+    let wal_text = std::fs::read_to_string(rig.dir.join("factory.state.wal.jsonl")).unwrap_or_default();
+    assert!(wal_text.contains(&digest), "WAL 应记录 token 摘要");
+    assert!(!wal_text.contains(&n1), "WAL 不得出现明文 token");
+
+    assert!(matches!(submit(&rig.root, task("t-low", "team-a", 1, true)), Response::Ok));
+    assert!(matches!(submit(&rig.root, task("t-high", "team-a", 2, true)), Response::Ok));
+
+    let first = claimed(claim(&rig.root, "n1", &n1));
+    assert_eq!(first.task.task_id, "t-high", "必须先派 priority 更高的任务");
+    assert_eq!(first.attempt, 1);
+    assert_eq!(first.node_id, "n1");
+    assert!(first.expires_at_ms > 0);
+    let joined = first.reasons.join("|");
+    for dim in ["团队", "空间", "产线", "沙箱", "容量"] {
+        assert!(joined.contains(dim), "选择理由必须说明维度 {dim}: {joined}");
+    }
+
+    // 同节点容量 2：第二条仍可由 n1 领取（pick_node 以领取节点为候选集）
+    let second = claimed(claim(&rig.root, "n1", &n1));
+    assert_eq!(second.task.task_id, "t-low");
+    assert_eq!(second.attempt, 1);
+
+    let (_, msg) = err(claim(&rig.root, "n2", &n2));
+    assert!(msg.contains("Queued"), "无任务应说明 Queued: {msg}");
+    assert!(msg.contains("没有"), "{msg}");
+}
+
+#[test]
+fn result_submit_accepts_current_lease_and_rejects_stale_or_foreign() {
+    let rig = Rig::new("result", 60_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let n1 = register(&rig, "n1", 2, &["team-a"], true);
+    let n2 = register(&rig, "n2", 2, &["team-a"], true);
+    assert!(matches!(submit(&rig.root, task("t1", "team-a", 5, true)), Response::Ok));
+    assert!(matches!(submit(&rig.root, task("t2", "team-a", 5, true)), Response::Ok));
+
+    let c1 = claimed(claim(&rig.root, "n1", &n1));
+    assert_eq!(c1.task.task_id, "t1");
+    let c2 = claimed(claim(&rig.root, "n1", &n1));
+    assert_eq!(c2.task.task_id, "t2");
+
+    // node2 提交 node1 的任务 → stale（节点不符）
+    let (_, msg) = err(call(
+        &rig.root,
+        Request::TaskResultSubmit {
+            node_id: "n2".into(),
+            token: n2.clone(),
+            task_id: "t2".into(),
+            attempt: c2.attempt,
+            digest: "sha256:steal".into(),
+            summary: "冒领".into(),
+        },
+    ));
+    assert!(msg.contains("stale"), "跨节点提交必须拒绝为 stale: {msg}");
+
+    // 错误 token → 身份不符，且不得回显 token 原文
+    let bogus = "bogus-token-do-not-echo";
+    let (code, msg) = err(call(
+        &rig.root,
+        Request::TaskResultSubmit {
+            node_id: "n1".into(),
+            token: bogus.into(),
+            task_id: "t1".into(),
+            attempt: c1.attempt,
+            digest: "sha256:ok".into(),
+            summary: "ok".into(),
+        },
+    ));
+    assert_eq!(code, abi::EPERM);
+    assert!(msg.contains("身份不符"), "{msg}");
+    assert!(!msg.contains(bogus), "错误文案不得回显 token: {msg}");
+
+    // 正确凭据 + 当前 attempt → accepted
+    let resp = call(
+        &rig.root,
+        Request::TaskResultSubmit {
+            node_id: "n1".into(),
+            token: n1.clone(),
+            task_id: "t1".into(),
+            attempt: c1.attempt,
+            digest: "sha256:res1".into(),
+            summary: "完成".into(),
+        },
+    );
+    match resp {
+        Response::TaskResult { status, result } => {
+            assert_eq!(status, TaskResultStatus::Accepted);
+            assert_eq!(result.task_id, "t1");
+            assert_eq!(result.node_id, "n1");
+            assert_eq!(result.attempt, 1);
+            assert_eq!(result.digest, "sha256:res1");
+            assert_eq!(result.summary, "完成");
+        }
+        other => panic!("预期 TaskResult Accepted，得到 {other:?}"),
+    }
+
+    // 已提交后旧尝试号重发 → stale，不得覆盖
+    let (_, msg) = err(call(
+        &rig.root,
+        Request::TaskResultSubmit {
+            node_id: "n1".into(),
+            token: n1.clone(),
+            task_id: "t1".into(),
+            attempt: c1.attempt,
+            digest: "sha256:tampered".into(),
+            summary: "篡改".into(),
+        },
+    ));
+    assert!(msg.contains("stale"), "重复/旧结果必须拒绝为 stale: {msg}");
+
+    let snap = rig.snapshot();
+    assert_eq!(snap.tasks["t1"].state, TaskState::Completed);
+    assert_eq!(snap.tasks["t2"].state, TaskState::Dispatched);
+    assert_eq!(snap.task_results["t1"].digest, "sha256:res1");
+    assert_eq!(snap.task_results["t1"].summary, "完成");
+}
+
+#[test]
+fn heartbeat_lost_suspends_and_heartbeat_recovers() {
+    let rig = Rig::new("heartbeat", 1_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let n1 = register(&rig, "n1", 2, &["team-a"], true);
+    assert!(matches!(submit(&rig.root, task("t1", "team-a", 5, true)), Response::Ok));
+
+    std::thread::sleep(Duration::from_millis(1_300));
+    let (_, msg) = err(claim(&rig.root, "n1", &n1));
+    assert!(msg.contains("Suspended"), "失联节点领取必须拒绝并点名 Suspended: {msg}");
+    assert_eq!(rig.snapshot().nodes["n1"].state, NodeState::Suspended, "懒检查必须落 WAL Suspended");
+
+    let hb = call(&rig.root, Request::NodeHeartbeat { node_id: "n1".into(), token: n1.clone() });
+    assert!(matches!(hb, Response::Ok), "心跳失败: {hb:?}");
+    assert_eq!(rig.snapshot().nodes["n1"].state, NodeState::Active, "心跳成功恢复 Active");
+
+    let c = claimed(claim(&rig.root, "n1", &n1));
+    assert_eq!(c.task.task_id, "t1");
+    assert_eq!(c.attempt, 1);
+}
+
+#[test]
+fn lease_expiry_requeues_with_next_attempt_and_rejects_old() {
+    let rig = Rig::new("expiry", 60_000, 1_500);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let n1 = register(&rig, "n1", 2, &["team-a"], true);
+    assert!(matches!(submit(&rig.root, task("t1", "team-a", 5, true)), Response::Ok));
+
+    let c1 = claimed(claim(&rig.root, "n1", &n1));
+    assert_eq!(c1.attempt, 1);
+
+    std::thread::sleep(Duration::from_millis(1_800));
+    // 到期后 claim 路径先触发 LeaseExpired，再以 attempt=2 重分配同一任务
+    let c2 = claimed(claim(&rig.root, "n1", &n1));
+    assert_eq!(c2.task.task_id, "t1");
+    assert_eq!(c2.attempt, 2, "重分配必须递增尝试号");
+
+    let snap = rig.snapshot();
+    let l1 = snap.leases.iter().find(|l| l.task_id == "t1" && l.attempt == 1).unwrap();
+    let l2 = snap.leases.iter().find(|l| l.task_id == "t1" && l.attempt == 2).unwrap();
+    assert_eq!(l1.state, LeaseState::Expired);
+    assert_eq!(l2.state, LeaseState::Held);
+
+    // 旧 attempt=1 回传 → stale
+    let (_, msg) = err(call(&rig.root, result_req("n1", &n1, "t1", 1)));
+    assert!(msg.contains("stale"), "旧尝试号结果必须拒绝为 stale: {msg}");
+
+    // 当前 attempt=2 回传 → accepted
+    match call(&rig.root, result_req("n1", &n1, "t1", 2)) {
+        Response::TaskResult { status, result } => {
+            assert_eq!(status, TaskResultStatus::Accepted);
+            assert_eq!(result.attempt, 2);
+        }
+        other => panic!("预期 attempt=2 accepted，得到 {other:?}"),
+    }
+}
+
+#[test]
+fn revoke_expires_held_leases_and_blocks_claim_and_heartbeat() {
+    let rig = Rig::new("revoke", 60_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let n1 = register(&rig, "n1", 2, &["team-a"], true);
+    let n2 = register(&rig, "n2", 2, &["team-a"], true);
+    assert!(matches!(submit(&rig.root, task("t1", "team-a", 5, true)), Response::Ok));
+    let c1 = claimed(claim(&rig.root, "n1", &n1));
+    assert_eq!(c1.attempt, 1);
+
+    let revoke = call(&rig.root, Request::NodeRevoke { node_id: "n1".into() });
+    assert!(matches!(revoke, Response::Ok), "撤销失败: {revoke:?}");
+    let snap = rig.snapshot();
+    assert_eq!(snap.nodes["n1"].state, NodeState::Revoked);
+    assert_eq!(snap.leases[0].state, LeaseState::Expired, "在途租约必须终结为 Expired");
+    assert_eq!(snap.tasks["t1"].state, TaskState::Queued, "任务回到 Queued 待重分配");
+
+    let (code, msg) = err(call(
+        &rig.root,
+        Request::NodeHeartbeat { node_id: "n1".into(), token: n1.clone() },
+    ));
+    assert_eq!(code, abi::EPERM);
+    assert!(msg.contains("Revoked"), "撤销节点心跳必须拒绝: {msg}");
+
+    let (code, msg) = err(claim(&rig.root, "n1", &n1));
+    assert_eq!(code, abi::EPERM);
+    assert!(msg.contains("Revoked"), "撤销节点领取必须拒绝: {msg}");
+
+    // 另一节点可重分配，尝试号递增到 2
+    let c2 = claimed(claim(&rig.root, "n2", &n2));
+    assert_eq!(c2.task.task_id, "t1");
+    assert_eq!(c2.attempt, 2);
+}
+
+#[test]
+fn claim_requires_budget_pool_and_rejects_over_limit() {
+    // 无池：拒绝，任务保持 Queued
+    let rig = Rig::new("budget-none", 60_000, 60_000);
+    seed_spaces(&rig.root);
+    set_team(&rig.root, "team-a");
+    let n1 = register(&rig, "n1", 2, &["team-a"], true);
+    assert!(matches!(submit(&rig.root, task("t1", "team-a", 5, true)), Response::Ok));
+    let (_, msg) = err(claim(&rig.root, "n1", &n1));
+    assert!(msg.to_lowercase().contains("budget"), "无池拒绝文案必须含 budget: {msg}");
+    assert_eq!(rig.snapshot().tasks["t1"].state, TaskState::Queued);
+
+    // 池存在但超限：拒绝，任务保持 Queued
+    let rig = Rig::new("budget-limit", 60_000, 60_000);
+    seed_space_budget(&rig);
+    assert!(matches!(
+        call(&rig.root, Request::SpaceSetBudget { space_id: "dept".into(), token_budget: 1 }),
+        Response::Ok
+    ));
+    set_team(&rig.root, "team-a");
+    let n1 = register(&rig, "n1", 2, &["team-a"], true);
+    assert!(matches!(submit(&rig.root, task("t1", "team-a", 5, true)), Response::Ok));
+    let (_, msg) = err(claim(&rig.root, "n1", &n1));
+    assert!(msg.to_lowercase().contains("budget"), "超限拒绝文案必须含 budget: {msg}");
+    assert_eq!(rig.snapshot().tasks["t1"].state, TaskState::Queued);
+}
+
+#[test]
+fn claim_refusals_name_missing_dimension() {
+    let rig = Rig::new("refuse", 60_000, 60_000);
+    seed_space_budget(&rig);
+    // 团队资质尚未配置；node 沙箱未自检
+    let n1 = register(&rig, "n1", 2, &["team-a"], false);
+    assert!(matches!(submit(&rig.root, task("t-no-team", "ghost", 5, true)), Response::Ok));
+    let (_, msg) = err(claim(&rig.root, "n1", &n1));
+    assert!(msg.contains("团队") && msg.contains("ghost"), "团队缺失必须点名团队维度: {msg}");
+
+    // 配置 team-a 后仍有 sandbox_required 任务：沙箱维度点名
+    set_team(&rig.root, "team-a");
+    assert!(matches!(submit(&rig.root, task("t-sandbox", "team-a", 5, true)), Response::Ok));
+    let (_, msg) = err(claim(&rig.root, "n1", &n1));
+    assert!(msg.contains("沙箱"), "沙箱不足必须点名沙箱维度: {msg}");
+}
+
+#[test]
+fn restart_restores_scheduler_sets_and_suspends_until_heartbeat() {
+    let rig = Rig::new("restart", 60_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let n1 = register(&rig, "n1", 2, &["team-a"], true);
+    let n2 = register(&rig, "n2", 2, &["team-a"], true);
+    assert!(matches!(submit(&rig.root, task("t1", "team-a", 5, true)), Response::Ok));
+    assert!(matches!(submit(&rig.root, task("t2", "team-a", 5, true)), Response::Ok));
+    let c1 = claimed(claim(&rig.root, "n1", &n1));
+    assert_eq!(c1.task.task_id, "t1");
+    match call(&rig.root, result_req("n1", &n1, "t1", c1.attempt)) {
+        Response::TaskResult { status, .. } => assert_eq!(status, TaskResultStatus::Accepted),
+        other => panic!("t1 回传失败: {other:?}"),
+    }
+    let c2 = claimed(claim(&rig.root, "n2", &n2));
+    assert_eq!(c2.task.task_id, "t2");
+
+    // snapshot() 必须包含真实调度集合（还 Task 3 占位债）
+    let snap = rig.snapshot();
+    assert_eq!(snap.nodes.len(), 2);
+    assert_eq!(snap.teams.len(), 1);
+    assert_eq!(snap.tasks.len(), 2);
+    assert_eq!(snap.leases.len(), 2);
+    assert_eq!(snap.task_results.len(), 1);
+    assert_eq!(snap.tasks["t1"].state, TaskState::Completed);
+    assert_eq!(snap.tasks["t2"].state, TaskState::Dispatched);
+    assert_eq!(snap.task_results["t1"].node_id, "n1");
+
+    // 重启：集合完整恢复，节点按快照仍是 Active，心跳内存表归零
+    let (restarted, sock) = rig.rebuild(1_000, 60_000);
+    {
+        let svc = restarted.lock().unwrap();
+        let s = svc.snapshot();
+        assert_eq!(s.nodes.len(), 2);
+        assert_eq!(s.teams.len(), 1);
+        assert_eq!(s.tasks.len(), 2);
+        assert_eq!(s.leases.len(), 2);
+        assert_eq!(s.task_results.len(), 1);
+        assert_eq!(s.nodes["n1"].state, NodeState::Active);
+        assert_eq!(s.task_results["t1"].digest, "sha256:result");
+        assert_eq!(
+            s.leases.iter().filter(|l| l.task_id == "t2" && l.state == LeaseState::Held).count(),
+            1,
+            "重启后 Held 租约必须完整恢复"
+        );
+    }
+
+    // 首请求即 lazy 失联检查：last_seen=0 → 全部 Active 节点置 Suspended
+    match call(&sock, Request::NodeList) {
+        Response::Nodes(nodes) => {
+            assert_eq!(nodes.len(), 2);
+            assert!(nodes.iter().all(|n| n.state == NodeState::Suspended), "{nodes:?}");
+        }
+        other => panic!("NodeList 失败: {other:?}"),
+    }
+    assert_eq!(restarted.lock().unwrap().snapshot().nodes["n2"].state, NodeState::Suspended);
+
+    // 心跳恢复 n1；n2 保持 Suspended；n1 可领取新任务
+    assert!(matches!(
+        call(&sock, Request::NodeHeartbeat { node_id: "n1".into(), token: n1.clone() }),
+        Response::Ok
+    ));
+    assert!(matches!(call(&sock, Request::TaskSubmit { task: task("t3", "team-a", 5, true) }), Response::Ok));
+    let c3 = claimed(claim(&sock, "n1", &n1));
+    assert_eq!(c3.task.task_id, "t3");
+    assert_eq!(c3.attempt, 1);
+
+    let s2 = restarted.lock().unwrap().snapshot();
+    assert_eq!(s2.nodes["n1"].state, NodeState::Active);
+    assert_eq!(s2.nodes["n2"].state, NodeState::Suspended);
+    assert_eq!(
+        s2.leases.iter().filter(|l| l.task_id == "t2" && l.state == LeaseState::Held).count(),
+        1,
+        "未到期租约不被懒检查触碰"
+    );
+}
+
+#[test]
+fn role_gate_limits_scheduler_control_requests() {
+    let rig = Rig::new("role", 60_000, 60_000);
+    seed_space_budget(&rig);
+
+    // 节点注册 / 团队资质仅 Admin：Architect 亦拒
+    let (code, _) = err(call(
+        &rig.arch,
+        Request::NodeRegister {
+            node_id: "n-arch".into(),
+            capacity: 1,
+            teams: vec!["team-a".into()],
+            sandbox_active: true,
+        },
+    ));
+    assert_eq!(code, abi::EPERM);
+    let (code, _) = err(call(
+        &rig.arch,
+        Request::TeamProfileSet { profile: team_profile("team-a") },
+    ));
+    assert_eq!(code, abi::EPERM);
+
+    set_team(&rig.root, "team-a");
+    register(&rig, "n1", 2, &["team-a"], true);
+
+    // 任务提交：Admin 与 Architect Ok；Developer / OpsEngineer 拒
+    assert!(matches!(call(&rig.arch, Request::TaskSubmit { task: task("ta", "team-a", 1, true) }), Response::Ok));
+    assert!(matches!(submit(&rig.root, task("tr", "team-a", 1, true)), Response::Ok));
+    assert_eq!(err(call(&rig.dev, Request::TaskSubmit { task: task("td", "team-a", 1, true) })).0, abi::EPERM);
+    assert_eq!(err(call(&rig.ops, Request::TaskSubmit { task: task("to", "team-a", 1, true) })).0, abi::EPERM);
+
+    // 任务取消：Admin/Architect Ok；其它角色拒
+    assert!(matches!(
+        call(&rig.arch, Request::TaskCancel { task_id: "ta".into(), reason: "取消".into() }),
+        Response::Ok
+    ));
+    assert_eq!(rig.snapshot().tasks["ta"].state, TaskState::Cancelled);
+    assert_eq!(
+        err(call(&rig.dev, Request::TaskCancel { task_id: "tr".into(), reason: "x".into() })).0,
+        abi::EPERM
+    );
+    assert_eq!(
+        err(call(&rig.ops, Request::TaskCancel { task_id: "tr".into(), reason: "x".into() })).0,
+        abi::EPERM
+    );
+
+    // 节点撤销仅 Admin；Admin 撤销 Ok
+    assert_eq!(err(call(&rig.arch, Request::NodeRevoke { node_id: "n1".into() })).0, abi::EPERM);
+    assert_eq!(err(call(&rig.dev, Request::NodeRevoke { node_id: "n1".into() })).0, abi::EPERM);
+    assert!(matches!(call(&rig.root, Request::NodeRevoke { node_id: "n1".into() }), Response::Ok));
+
+    // 已认证查询：NodeList / TaskList 各角色可读（可见域按既有 list_scope）
+    assert!(matches!(call(&rig.dev, Request::NodeList), Response::Nodes(_)));
+    assert!(matches!(call(&rig.dev, Request::TaskList), Response::Tasks(_)));
+    match call(&rig.root, Request::TaskList) {
+        Response::Tasks(tasks) => assert_eq!(tasks.len(), 2),
+        other => panic!("TaskList 失败: {other:?}"),
+    }
+}
