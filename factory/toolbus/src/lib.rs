@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+pub mod adapters;
 pub mod apps;
 pub use apps::{AppPluginMetadata, EnabledApp, ToolError};
 pub mod lines;
 pub mod method_binding;
 pub mod mcp_http;
+pub mod openapi;
 pub mod pathconf;
 pub mod proxy;
 pub mod schema;
@@ -220,6 +222,9 @@ pub struct ToolRegistry {
     /// App identity for each active App-supplied slot, used by audit records.
     #[serde(default)]
     pub(crate) app_metadata: BTreeMap<String, apps::AppPluginMetadata>,
+    /// OpenAPI 契约：slot -> 已批准契约版本。
+    #[serde(default)]
+    pub openapi: BTreeMap<String, crate::openapi::OpenApiContract>,
 }
 
 impl ToolRegistry {
@@ -228,11 +233,16 @@ impl ToolRegistry {
         plugin.validate()?;
         self.app_slots.remove(&plugin.slot);
         self.app_metadata.remove(&plugin.slot);
+        self.openapi.remove(&plugin.slot);
         Ok(self.active_by_slot.insert(plugin.slot.clone(), plugin))
     }
 
     pub fn get_slot(&self, slot: &str) -> Option<&ToolPlugin> {
         self.active_by_slot.get(slot)
+    }
+
+    pub fn contract_for_slot(&self, slot: &str) -> Option<&crate::openapi::OpenApiContract> {
+        self.openapi.get(slot)
     }
 
     pub fn list(&self) -> Vec<&ToolPlugin> {

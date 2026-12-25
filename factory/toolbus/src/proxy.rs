@@ -604,6 +604,41 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                     ));
                 };
 
+                // 4b. 契约门卫：未通过重审的契约阻断；方法必须获当前规范版本批准
+                if let Some(contract) = registry.contract_for_slot(&slot) {
+                    if !contract.state.usable() {
+                        return Prepared::Immediate(self.deny(
+                            aid,
+                            &slot,
+                            &plugin_id,
+                            &method,
+                            &args_sha256,
+                            "changed-schema",
+                            abi::EPERM,
+                            format!(
+                                "契约 {} 状态为 {}，未通过重审，拒绝调用",
+                                contract.service,
+                                contract.state.as_label()
+                            ),
+                        ));
+                    }
+                    if !contract.admit(&method) {
+                        return Prepared::Immediate(self.deny(
+                            aid,
+                            &slot,
+                            &plugin_id,
+                            &method,
+                            &args_sha256,
+                            "method_binding",
+                            abi::EPERM,
+                            format!(
+                                "方法 {method} 未获契约 {} (规范 {}) 批准",
+                                contract.service, contract.spec_digest
+                            ),
+                        ));
+                    }
+                }
+
                 // 5. 参数通过 schema
                 if let Err(e) = crate::schema::validate_args(&m.args_schema, &arguments) {
                     return Prepared::Immediate(self.deny(
@@ -1394,5 +1429,78 @@ mod tests {
         assert!(is_err(&resp, abi::ESRCH), "{resp:?}");
         let last = proxy.audit_log.last().unwrap();
         assert_eq!(last.deny_reason, "no_plugin");
+    }
+
+    fn openapi_contract(
+        operation_ids: &[&str],
+        state: crate::openapi::ApprovalState,
+    ) -> crate::openapi::OpenApiContract {
+        use crate::openapi::ApprovedMethod;
+        crate::openapi::OpenApiContract {
+            service: "widgets".into(),
+            spec_digest: "sha256:spec1".into(),
+            revision: 1,
+            state,
+            methods: operation_ids
+                .iter()
+                .map(|id| ApprovedMethod {
+                    operation_id: (*id).to_string(),
+                    http_method: "get".into(),
+                    path: "/widgets".into(),
+                    schema_digest: "sha256:schema1".into(),
+                    timeout_ms: 1000,
+                    idempotent: true,
+                    args_schema: schema(json!({}), &[]),
+                    url_args: vec![],
+                    url_allowlist: vec![],
+                    requires_approval: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn openapi_contract_gate_enforces_method_binding_and_changed_schema() {
+        let mut reg = ToolRegistry::default();
+        reg.register(stdio_plugin(
+            "kb",
+            "kb.docs",
+            ToolRoot::Workspace,
+            vec![
+                method("kb_search", MethodKind::Read, &[], &[], &[], schema(json!({}), &[])),
+                method("extra", MethodKind::Read, &[], &[], &[], schema(json!({}), &[])),
+            ],
+        ))
+        .unwrap();
+        reg.openapi.insert(
+            "kb.docs".into(),
+            openapi_contract(&["kb_search"], crate::openapi::ApprovalState::Approved),
+        );
+        let mut proxy = ToolProxyEngine::new(MockExec);
+        proxy.grant(1, ["kb.docs".to_string()], std::env::temp_dir());
+
+        assert!(matches!(
+            invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({})),
+            ToolProxyResponse::Result { ok: true, .. }
+        ));
+        assert!(proxy.drain_new_audit().iter().all(|entry| entry.allowed));
+
+        // 插件已声明但未获契约批准的方法 → method_binding
+        let denied = invoke(&mut proxy, &reg, 1, "kb.docs", "extra", json!({}));
+        assert!(is_err(&denied, abi::EPERM), "{denied:?}");
+        let audit = proxy.drain_new_audit();
+        assert_eq!(audit.len(), 1);
+        assert!(!audit[0].allowed);
+        assert_eq!(audit[0].deny_reason, "method_binding");
+
+        // 契约未通过重审 → changed-schema 阻断，EPERM
+        reg.openapi.get_mut("kb.docs").unwrap().state = crate::openapi::ApprovalState::ChangedSchema;
+        let denied = invoke(&mut proxy, &reg, 1, "kb.docs", "kb_search", json!({}));
+        assert!(is_err(&denied, abi::EPERM), "{denied:?}");
+        let audit = proxy.drain_new_audit();
+        assert_eq!(audit.len(), 1);
+        assert!(!audit[0].allowed);
+        assert_eq!(audit[0].deny_reason, "changed-schema");
+        assert!(proxy.audit_log.iter().all(|entry| entry.args_sha256.len() == 64));
     }
 }

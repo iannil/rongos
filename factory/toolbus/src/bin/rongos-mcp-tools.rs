@@ -10,6 +10,8 @@
 //! 7. 嵌入式分厂 (emb.cross_compile): emb_cross_compile_record（交叉编译记录与目标架构校验）
 //! 8. 嵌入式分厂 (emb.simulate):      emb_simulate_record（仿真执行记录）
 //! 9. 嵌入式分厂 (emb.hil):           emb_board_test_record（授权试验板单元与集成验收记录）
+//! 10. 五类 MCP 适配 (mcp.requirement/component/pipeline/test/task):
+//!     mcp_requirement_list / mcp_component_inspect / mcp_pipeline_status / mcp_test_report / mcp_task_list
 
 use factory_toolbus::pathconf::confine_path;
 use factory_toolbus::sha256::sha256_hex;
@@ -736,6 +738,115 @@ fn tool_emb_board_test_record(root: &Path, args: &Value) -> Value {
     })
 }
 
+const MCP_STORE_MAX_BYTES: usize = 1024 * 1024;
+
+fn mcp_store_items(root: &Path, file: &str, label: &str) -> Result<Vec<Value>, Value> {
+    let path = match confine_path(root, file) {
+        Ok(p) => p,
+        Err(e) => return Err(json!({ "error": format!("mcp {label} store 路径被拒绝: {e}") })),
+    };
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MCP_STORE_MAX_BYTES as u64 {
+            return Err(json!({ "error": format!("mcp {label} store 超过 1 MiB 上限") }));
+        }
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(json!({ "error": format!("mcp {label} store missing") }));
+        }
+        Err(e) => return Err(json!({ "error": format!("读取 mcp {label} store 失败: {e}") })),
+    };
+    if bytes.len() > MCP_STORE_MAX_BYTES {
+        return Err(json!({ "error": format!("mcp {label} store 超过 1 MiB 上限") }));
+    }
+    let parsed: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return Err(json!({ "error": format!("mcp {label} store 非合法 JSON: {e}") })),
+    };
+    match parsed {
+        Value::Array(items) => Ok(items),
+        _ => Err(json!({ "error": format!("mcp {label} store 顶层必须是 JSON 数组") })),
+    }
+}
+
+fn tool_mcp_requirement_list(root: &Path, _args: &Value) -> Value {
+    match mcp_store_items(root, "mcp/requirements.json", "requirement") {
+        Ok(items) => json!({ "count": items.len(), "items": items }),
+        Err(e) => e,
+    }
+}
+
+fn tool_mcp_component_inspect(root: &Path, args: &Value) -> Value {
+    let id = match required_str(args, "component_id") {
+        Ok(s) => s,
+        Err(e) => return json!({ "error": e }),
+    };
+    let items = match mcp_store_items(root, "mcp/components.json", "component") {
+        Ok(items) => items,
+        Err(e) => return e,
+    };
+    match items
+        .into_iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+    {
+        Some(component) => json!({ "component": component }),
+        None => json!({ "error": format!("component not found: {id}") }),
+    }
+}
+
+fn tool_mcp_pipeline_status(root: &Path, args: &Value) -> Value {
+    let id = match required_str(args, "run_id") {
+        Ok(s) => s,
+        Err(e) => return json!({ "error": e }),
+    };
+    let items = match mcp_store_items(root, "mcp/pipelines.json", "pipeline") {
+        Ok(items) => items,
+        Err(e) => return e,
+    };
+    match items
+        .into_iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+    {
+        Some(run) => json!({ "run": run }),
+        None => json!({ "error": format!("pipeline run not found: {id}") }),
+    }
+}
+
+fn tool_mcp_test_report(root: &Path, args: &Value) -> Value {
+    let suite = match required_str(args, "suite") {
+        Ok(s) => s,
+        Err(e) => return json!({ "error": e }),
+    };
+    let items = match mcp_store_items(root, "mcp/tests.json", "test") {
+        Ok(items) => items,
+        Err(e) => return e,
+    };
+    match items
+        .into_iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(suite))
+    {
+        Some(report) => json!({ "report": report }),
+        None => json!({ "error": format!("test suite not found: {suite}") }),
+    }
+}
+
+fn tool_mcp_task_list(root: &Path, args: &Value) -> Value {
+    let owner = match required_str(args, "owner") {
+        Ok(s) => s,
+        Err(e) => return json!({ "error": e }),
+    };
+    let items = match mcp_store_items(root, "mcp/tasks.json", "task") {
+        Ok(items) => items,
+        Err(e) => return e,
+    };
+    let tasks: Vec<Value> = items
+        .into_iter()
+        .filter(|item| item.get("owner").and_then(Value::as_str) == Some(owner))
+        .collect();
+    json!({ "count": tasks.len(), "tasks": tasks })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root: Option<PathBuf> = args
@@ -893,6 +1004,45 @@ fn main() {
                                             "device_receipt": { "type": "string" }
                                         }
                                     }
+                                },
+                                {
+                                    "name": "mcp_requirement_list",
+                                    "description": "List requirement records from the workspace MCP requirement store",
+                                    "inputSchema": {
+                                        "type": "object", "additionalProperties": false, "properties": {}
+                                    }
+                                },
+                                {
+                                    "name": "mcp_component_inspect",
+                                    "description": "Inspect a component record by id from the workspace MCP component store",
+                                    "inputSchema": {
+                                        "type": "object", "required": ["component_id"], "additionalProperties": false,
+                                        "properties": { "component_id": { "type": "string" } }
+                                    }
+                                },
+                                {
+                                    "name": "mcp_pipeline_status",
+                                    "description": "Read a pipeline run status by id from the workspace MCP pipeline store",
+                                    "inputSchema": {
+                                        "type": "object", "required": ["run_id"], "additionalProperties": false,
+                                        "properties": { "run_id": { "type": "string" } }
+                                    }
+                                },
+                                {
+                                    "name": "mcp_test_report",
+                                    "description": "Read a test suite report by id from the workspace MCP test store",
+                                    "inputSchema": {
+                                        "type": "object", "required": ["suite"], "additionalProperties": false,
+                                        "properties": { "suite": { "type": "string" } }
+                                    }
+                                },
+                                {
+                                    "name": "mcp_task_list",
+                                    "description": "List task records filtered by owner from the workspace MCP task store",
+                                    "inputSchema": {
+                                        "type": "object", "required": ["owner"], "additionalProperties": false,
+                                        "properties": { "owner": { "type": "string" } }
+                                    }
                                 }
                             ]
                         }
@@ -913,6 +1063,11 @@ fn main() {
                         ("emb_cross_compile_record", Some(root)) => tool_emb_cross_compile_record(root, &arguments),
                         ("emb_simulate_record", Some(root)) => tool_emb_simulate_record(root, &arguments),
                         ("emb_board_test_record", Some(root)) => tool_emb_board_test_record(root, &arguments),
+                        ("mcp_requirement_list", Some(root)) => tool_mcp_requirement_list(root, &arguments),
+                        ("mcp_component_inspect", Some(root)) => tool_mcp_component_inspect(root, &arguments),
+                        ("mcp_pipeline_status", Some(root)) => tool_mcp_pipeline_status(root, &arguments),
+                        ("mcp_test_report", Some(root)) => tool_mcp_test_report(root, &arguments),
+                        ("mcp_task_list", Some(root)) => tool_mcp_task_list(root, &arguments),
                         ("health_probe", _) => tool_health_probe(&arguments),
                         (
                             "kb_search"
@@ -922,7 +1077,12 @@ fn main() {
                             | "emb_model_codegen"
                             | "emb_cross_compile_record"
                             | "emb_simulate_record"
-                            | "emb_board_test_record",
+                            | "emb_board_test_record"
+                            | "mcp_requirement_list"
+                            | "mcp_component_inspect"
+                            | "mcp_pipeline_status"
+                            | "mcp_test_report"
+                            | "mcp_task_list",
                             None,
                         ) => {
                             json!({ "error": "缺少 --root" })
