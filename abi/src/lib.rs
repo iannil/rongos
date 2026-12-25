@@ -294,6 +294,8 @@ pub enum GatewayRequest {
         dimensions: Option<u32>,
         max_tokens: u32,
     },
+    /// 15.3 / 8.09:读取网关当前生效配置的无密钥快照(托管 agent 被拒;默认仅非托管 root 可查)
+    RouteStatus,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -334,6 +336,17 @@ pub enum GatewayResponse {
         input_tokens: u64,
         #[serde(default)]
         reconciliation_id: Option<u64>,
+    },
+    /// 15.3 / 8.09:网关当前生效配置的无密钥快照(不含 api_key 内容与上游 URL)
+    RouteStatus {
+        route: String,
+        provider: String,
+        model: String,
+        remote_configured: bool,
+        api_key_present: bool,
+        local_configured: bool,
+        embedding_configured: bool,
+        model_aliased: bool,
     },
 }
 
@@ -685,6 +698,41 @@ mod tests {
         assert!(matches!(
             back,
             GatewayResponse::EmbeddingResult { ok: true, dimensions: 1, input_tokens: 5, reconciliation_id: None, .. }
+        ));
+    }
+
+    #[test]
+    fn route_status_request_and_response_frames_roundtrip() {
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &GatewayRequest::RouteStatus).unwrap();
+        let back: GatewayRequest = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(back, GatewayRequest::RouteStatus));
+
+        let resp = GatewayResponse::RouteStatus {
+            route: "remote-first".into(),
+            provider: "openai".into(),
+            model: "glm-4.5".into(),
+            remote_configured: true,
+            api_key_present: true,
+            local_configured: false,
+            embedding_configured: true,
+            model_aliased: true,
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &resp).unwrap();
+        let back: GatewayResponse = read_msg(&mut buf.as_slice()).unwrap();
+        assert!(matches!(
+            back,
+            GatewayResponse::RouteStatus {
+                ref route,
+                ref provider,
+                ref model,
+                remote_configured: true,
+                api_key_present: true,
+                local_configured: false,
+                embedding_configured: true,
+                model_aliased: true,
+            } if route == "remote-first" && provider == "openai" && model == "glm-4.5"
         ));
     }
 }

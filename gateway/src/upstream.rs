@@ -1165,6 +1165,7 @@ mod tests {
             remote_configured: true,
             embedding_url: None,
             embedding_model: None,
+            model_aliased: false,
         };
         let (text, it, ot, _) = call_openai_ext(&cfg, "s", "p", &[], &[], Some("caller-model"), 16).unwrap();
         let body = server.join().unwrap();

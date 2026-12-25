@@ -171,6 +171,7 @@ fn m11_streaming_sse_cancel_and_local_fallback() {
         remote_configured: true,
         embedding_url: None,
         embedding_model: None,
+        model_aliased: false,
     };
     let gw_sock_t = gw_sock.clone();
     let proc_dir_t = proc_dir.clone();

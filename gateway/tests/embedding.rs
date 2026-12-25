@@ -58,6 +58,7 @@ fn emb_cfg(url: Option<String>) -> Config {
         remote_configured: true,
         embedding_url: url,
         embedding_model: Some("emb/model".into()),
+        model_aliased: false,
     }
 }
 

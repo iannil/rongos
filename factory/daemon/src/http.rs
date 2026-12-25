@@ -89,18 +89,22 @@ pub fn query_models_status() -> serde_json::Value {
             })
             .map_err(|e| e.to_string())
     };
+    let candidates = gateway::models::list_candidates(&gateway::models::candidates_path())
+        .unwrap_or_else(|_| gateway::models::default_store().candidates);
     match (run("status"), run("list")) {
         (Ok((ok_s, status, err_s)), Ok((ok_l, list, err_l))) => serde_json::json!({
             "available": ok_s && ok_l,
             "status_lines": status.lines().collect::<Vec<_>>(),
             "list_lines": list.lines().collect::<Vec<_>>(),
             "stderr": format!("{err_s} {err_l}").trim(),
+            "candidates": candidates,
         }),
         (Err(e), _) | (_, Err(e)) => serde_json::json!({
             "available": false,
             "status_lines": [],
             "list_lines": [],
             "error": format!("无法调用 {bin}: {e}"),
+            "candidates": candidates,
         }),
     }
 }

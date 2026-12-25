@@ -5,6 +5,7 @@
 pub mod config;
 pub mod cred;
 pub mod ledger;
+pub mod models;
 pub mod route;
 pub mod telemetry;
 pub mod upstream;
@@ -58,6 +59,8 @@ pub struct Config {
     pub embedding_url: Option<String>,
     /// 15.2:Embedding 缺省模型(RONGOS_EMBEDDING_MODEL);请求未给 model 时使用
     pub embedding_model: Option<String>,
+    /// 15.3:配置了模型别名表(RONGOS_LLM_MODEL_ALIASES);别名不能证明商业模型已通过
+    pub model_aliased: bool,
 }
 
 /// 线 2:当前生效的配置(规格 §6.5)。每条连接进来时取一份快照;重载只替换这里,在途请求继续用旧快照。
@@ -416,6 +419,28 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                             _ => {}
                         }
                     }
+                    let _ = write_msg(&mut s, &resp);
+                }
+                GatewayRequest::RouteStatus => {
+                    // 15.3 / 8.09:托管 agent 不得读取网关配置状态;非托管调用方可读无密钥快照
+                    let resp = if peer_pid.is_some_and(|pid| cred::aid_for_pid(&proc_dir, pid).is_some()) {
+                        abi::GatewayResponse::Err {
+                            code: abi::EPERM,
+                            message: "托管 agent 不得读取网关配置状态".into(),
+                        }
+                    } else {
+                        let st = route::live_route_state(&cfg);
+                        abi::GatewayResponse::RouteStatus {
+                            route: st.route.as_str().to_string(),
+                            provider: st.provider.to_string(),
+                            model: st.model,
+                            remote_configured: st.remote_configured,
+                            api_key_present: st.api_key_present,
+                            local_configured: st.local_configured,
+                            embedding_configured: st.embedding_configured,
+                            model_aliased: st.model_aliased,
+                        }
+                    };
                     let _ = write_msg(&mut s, &resp);
                 }
                 other => {

@@ -314,6 +314,7 @@ fn p3_hot_swap_spares_the_running_agent_and_reaches_new_dispatches() {
         remote_configured: true,
         embedding_url: None,
         embedding_model: None,
+        model_aliased: false,
     };
     let gw_sock_t = gw_sock.clone();
     let proc_dir_t = proc_dir.clone();

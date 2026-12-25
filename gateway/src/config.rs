@@ -146,7 +146,9 @@ pub fn load_from(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Con
     let upstream_set = env_first("RONGOS_LLM_UPSTREAM");
     let upstream_url = upstream_set.clone().unwrap_or_else(|| default_upstream(provider).to_string());
     let raw_model = env_first("RONGOS_LLM_MODEL").unwrap_or_else(|| default_model(provider).to_string());
-    let model = match env_first("RONGOS_LLM_MODEL_ALIASES") {
+    let aliases_spec = env_first("RONGOS_LLM_MODEL_ALIASES");
+    let model_aliased = aliases_spec.is_some();
+    let model = match aliases_spec {
         Some(spec) => resolve_model_alias(&spec, &raw_model),
         None => raw_model,
     };
@@ -187,6 +189,7 @@ pub fn load_from(file: &FileConfig, env: &dyn Fn(&str) -> Option<String>) -> Con
         remote_configured,
         embedding_url,
         embedding_model,
+        model_aliased,
     }
 }
 
@@ -369,5 +372,33 @@ mod tests {
             Some("http://env-emb/v1/embeddings")
         );
         assert_eq!(resolve_embedding_upstream(&FileConfig::default(), &env_of(&[])), None);
+    }
+
+    #[test]
+    fn model_aliased_flags_only_when_alias_table_is_configured() {
+        let with_aliases = load_from(
+            &FileConfig::default(),
+            &env_of(&[
+                ("RONGOS_LLM_PROVIDER", "openai"),
+                ("RONGOS_LLM_MODEL", "glm"),
+                ("RONGOS_LLM_MODEL_ALIASES", "glm=glm-4.5"),
+            ]),
+        );
+        assert_eq!(with_aliases.model, "glm-4.5", "解析逻辑不变");
+        assert!(with_aliases.model_aliased, "配置了别名表即保守标 true");
+
+        // 别名键只在文件里配置(env 未设)同样算配置过
+        let file_aliases = load_from(
+            &FileConfig::parse("RONGOS_LLM_MODEL_ALIASES=glm=glm-4.5\nRONGOS_LLM_MODEL=glm\n"),
+            &env_of(&[]),
+        );
+        assert_eq!(file_aliases.model, "glm-4.5");
+        assert!(file_aliases.model_aliased);
+
+        let plain = load_from(&FileConfig::default(), &env_of(&[("RONGOS_LLM_MODEL", "glm-4.5")]));
+        assert_eq!(plain.model, "glm-4.5");
+        assert!(!plain.model_aliased);
+        let empty = load_from(&FileConfig::default(), &env_of(&[("RONGOS_LLM_MODEL_ALIASES", "")]));
+        assert!(!empty.model_aliased, "空别名键按未配置处理");
     }
 }

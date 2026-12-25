@@ -667,6 +667,10 @@ pub fn handle_concurrent_ext(
             code: abi::EINVAL,
             message: "Embedding 请求须经 handle_embedding 处理".into(),
         },
+        GatewayRequest::RouteStatus => GatewayResponse::Err {
+            code: abi::EINVAL,
+            message: "RouteStatus 请求须经网关入口处理".into(),
+        },
     }
 }
 
@@ -1247,6 +1251,7 @@ mod tests {
             remote_configured: true,
             embedding_url: None,
             embedding_model: None,
+            model_aliased: false,
         }
     }
     /// 每次调用一个独立的临时目录:同名目录会被后面的调用 remove_dir_all 掉,
@@ -1621,6 +1626,7 @@ mod tests {
             remote_configured: true,
             embedding_url: None,
             embedding_model: None,
+            model_aliased: false,
         };
         // 未指定就绪文件:保持兼容
         assert!(local_available_with_ready_file(&c, None));

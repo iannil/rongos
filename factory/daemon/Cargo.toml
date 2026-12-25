@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 abi.workspace = true
+gateway = { path = "../../gateway" }
 factory-core = { path = "../core" }
 factory-toolbus = { path = "../toolbus" }
 rongos-app = { path = "../../rongos-app" }

@@ -250,6 +250,7 @@ dependencies = [
  "abi",
  "factory-core",
  "factory-toolbus",
+ "gateway",
  "libc",
  "ring",
  "rongos-app",

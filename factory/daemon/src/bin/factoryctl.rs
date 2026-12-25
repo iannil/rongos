@@ -14,6 +14,7 @@ const USAGE: &str = "factoryctl [--jsonl] <command>
   asset search [keyword] | ticket ls | efficiency | sbom | req-specialists
   compliance desensitize  (reads text from stdin)
   model status | model route <route> | model use <id|none> | model upstream <provider> <url> <model>
+  model candidates | model verify <label> [--observations <json-file>] | model route-status
   price <simple|medium|complex> <main|embedded|component> [reusable_assets]
   line load <embedded|component> | token add <actor> <admin|architect|developer|ops_engineer|end_user>";
 
@@ -25,14 +26,109 @@ fn call(req: Request) -> Result<Response, String> {
     read_msg::<Response>(&mut s).map_err(|e| format!("读取响应失败: {e}"))
 }
 
+fn route_status_live() -> Result<Value, String> {
+    let sock = abi::gateway_sock_path();
+    let mut s =
+        UnixStream::connect(&sock).map_err(|e| format!("无法连接 gateway ({sock}): {e}"))?;
+    write_msg(&mut s, &abi::GatewayRequest::RouteStatus)
+        .map_err(|e| format!("发送请求失败: {e}"))?;
+    let resp = read_msg::<abi::GatewayResponse>(&mut s)
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+    serde_json::to_value(&resp).map_err(|e| e.to_string())
+}
+
+/// 查询网关实时路由状态；连接/发送/读失败不当作崩溃。
+fn query_route_status() -> Value {
+    match route_status_live() {
+        Ok(v) => json!({"live_available": true, "route_status": v}),
+        Err(e) => json!({"live_available": false, "error": e}),
+    }
+}
+
 // Use the Portal allowlists and rongos-model's exit 5 convention (saved, reload pending).
 fn model(args: &[&str]) -> Result<Value, String> {
-    let (argv, mut response) = match args {
-        ["status"] => return Ok(http::query_models_status()),
+    match args {
+        ["status"] => {
+            let mut response = http::query_models_status();
+            let live = query_route_status();
+            if live["live_available"].as_bool() == Some(true) {
+                response["live_available"] = Value::Bool(true);
+                response["live"] = live["route_status"].clone();
+            } else {
+                response["live_available"] = Value::Bool(false);
+            }
+            return Ok(response);
+        }
+        ["candidates"] => {
+            let path = gateway::models::candidates_path();
+            let candidates = gateway::models::list_candidates(&path)?;
+            return Ok(json!({"candidates": candidates, "store": path.to_string_lossy()}));
+        }
+        ["route-status"] => {
+            let live = query_route_status();
+            if live["live_available"].as_bool() == Some(true) {
+                return Ok(json!({
+                    "live_available": true,
+                    "route_status": live["route_status"].clone(),
+                }));
+            }
+            return Ok(json!({
+                "live_available": false,
+                "error": live.get("error").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        ["verify", label, rest @ ..] => {
+            let file = match rest {
+                [] => None,
+                ["--observations", file] => Some(*file),
+                _ => return Err(USAGE.into()),
+            };
+            let cfg = gateway::config::load_config();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let json_text = match file {
+                Some(file) => {
+                    let meta = std::fs::metadata(file)
+                        .map_err(|e| format!("读不了观测文件 {file}: {e}"))?;
+                    if meta.len() > 1_048_576 {
+                        return Err(format!("观测文件超过 1 MiB: {file}"));
+                    }
+                    std::fs::read_to_string(file)
+                        .map_err(|e| format!("读不了观测文件 {file}: {e}"))?
+                }
+                None => {
+                    let authorized = cfg.remote_configured && cfg.api_key.is_some();
+                    json!({
+                        "availability": {"authorized": authorized, "available": authorized},
+                        "observations": []
+                    })
+                    .to_string()
+                }
+            };
+            let candidate = gateway::models::record_from_json(
+                &gateway::models::candidates_path(),
+                label,
+                &json_text,
+                &cfg,
+                now_ms,
+            )?;
+            let status = candidate.status().as_str();
+            let verified = candidate.verified();
+            return Ok(json!({"candidate": candidate, "status": status, "verified": verified}));
+        }
+        _ => {}
+    }
+    let (argv, mut response, route) = match args {
         ["route", route] => {
             let body = json!({"route":route});
             let route = http::parse_model_route(&body.to_string())?;
-            (vec!["route".to_owned(), route.into()], body)
+            (
+                vec!["route".to_owned(), route.into()],
+                body,
+                Some(route.to_string()),
+            )
         }
         ["use", id] => {
             let body = json!({"id":id});
@@ -43,6 +139,7 @@ fn model(args: &[&str]) -> Result<Value, String> {
                     if id == "none" { "--none" } else { id }.into(),
                 ],
                 body,
+                None,
             )
         }
         ["upstream", provider, url, model] => {
@@ -60,6 +157,7 @@ fn model(args: &[&str]) -> Result<Value, String> {
                     model,
                 ],
                 body,
+                None,
             )
         }
         _ => return Err(USAGE.into()),
@@ -73,6 +171,16 @@ fn model(args: &[&str]) -> Result<Value, String> {
     response["exit_code"] = json!(code);
     response["stdout"] = json!(String::from_utf8_lossy(&output.stdout).trim());
     response["stderr"] = json!(String::from_utf8_lossy(&output.stderr).trim());
+    if let Some(route) = route {
+        let live = query_route_status();
+        response["live_available"] = live["live_available"].clone();
+        response["reloaded"] = json!(live
+            .get("route_status")
+            .and_then(|rs| rs.get("route"))
+            .and_then(Value::as_str)
+            == Some(route.as_str()));
+        response["live"] = live.get("route_status").cloned().unwrap_or(Value::Null);
+    }
     Ok(response)
 }
 
