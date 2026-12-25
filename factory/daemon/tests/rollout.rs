@@ -1129,6 +1129,27 @@ fn role_gates_and_visibility() {
         Response::RolloutEnvironment(_) => {}
         other => panic!("环境设置失败: {other:?}"),
     }
+    // 真实创建同空间回退点以及空间 B 的环境/回退点（计划引用须存在且同归属）
+    match call(
+        &rig.root,
+        Request::RolloutRollbackPointSet { point: rp_record("rp-a", "env-a", true) },
+    ) {
+        Response::RolloutRollbackPoint(_) => {}
+        other => panic!("回退点设置失败: {other:?}"),
+    }
+    let mut env_b = env_record("env-b", "proj-b");
+    env_b.organization = "beta".into();
+    match call(&rig.root, Request::RolloutEnvironmentSet { environment: env_b }) {
+        Response::RolloutEnvironment(_) => {}
+        other => panic!("空间 B 环境设置失败: {other:?}"),
+    }
+    match call(
+        &rig.root,
+        Request::RolloutRollbackPointSet { point: rp_record("rp-b", "env-b", true) },
+    ) {
+        Response::RolloutRollbackPoint(_) => {}
+        other => panic!("空间 B 回退点设置失败: {other:?}"),
+    }
 
     // EndUser / Developer 调 env set（SpaceManage 仅 Admin）→ EPERM
     let env_denied = env_record("env-a2", "proj-a");
@@ -1240,4 +1261,260 @@ fn role_gates_and_visibility() {
         Request::RolloutPlans { organization: "alpha".into(), space_id: "proj-b".into() },
     ));
     assert!(err.contains("不一致"), "Admin 也须组织↔空间一致: {err}");
+}
+
+// —— 9. 计划提交/视图的跨空间环境与回退点归属校验 ——
+
+#[test]
+fn plan_submit_and_view_enforce_env_and_rollback_point_ownership() {
+    let rig = Rig::with_memberships("t9-plan-scope");
+    seed_org_spaces(&rig.root);
+
+    // 空间 A 追加同组织第二空间 proj-a2；创建两个空间的真实环境/回退点以及空间 B 的对象。
+    assert!(matches!(
+        call(
+            &rig.root,
+            Request::SpaceCreate(space("proj-a2", SpaceKind::Project, Some("dept-a"), 1_000_000)),
+        ),
+        Response::Ok
+    ));
+    for (env_id, space_id, org) in [
+        ("env-a", "proj-a", "alpha"),
+        ("env-a2", "proj-a2", "alpha"),
+        ("env-b", "proj-b", "beta"),
+    ] {
+        let mut env = env_record(env_id, space_id);
+        env.organization = org.into();
+        match call(&rig.root, Request::RolloutEnvironmentSet { environment: env }) {
+            Response::RolloutEnvironment(got) => assert_eq!(got.env_id, env_id),
+            other => panic!("环境设置失败: {other:?}"),
+        }
+    }
+    for (point_id, env_id) in [("rp-a", "env-a"), ("rp-a2", "env-a2"), ("rp-b", "env-b")] {
+        match call(
+            &rig.root,
+            Request::RolloutRollbackPointSet { point: rp_record(point_id, env_id, true) },
+        ) {
+            Response::RolloutRollbackPoint(point) => assert!(point.verified),
+            other => panic!("回退点设置失败: {other:?}"),
+        }
+    }
+
+    // (a) 引用不存在环境 → Err 含 rollout-env 且不落盘
+    let err = expect_err(call(
+        &rig.dev,
+        Request::RolloutPlanSubmit {
+            plan: plan_record_in("plan-noenv", "proj-a", "env-missing", "rp-a", &["d1"]),
+        },
+    ));
+    assert!(err.contains("rollout-env"), "(a) 不存在环境应拒绝: {err}");
+    // (b) 同组织不同空间与跨组织环境 → Err 含 rollout-env-space 且不落盘
+    let err = expect_err(call(
+        &rig.dev,
+        Request::RolloutPlanSubmit {
+            plan: plan_record_in("plan-otherspace", "proj-a", "env-a2", "rp-a", &["d1"]),
+        },
+    ));
+    assert!(err.contains("rollout-env-space"), "(b) 同组织他空间环境应拒绝: {err}");
+    let err = expect_err(call(
+        &rig.dev,
+        Request::RolloutPlanSubmit {
+            plan: plan_record_in("plan-otherorg", "proj-a", "env-b", "rp-a", &["d1"]),
+        },
+    ));
+    assert!(err.contains("rollout-env-space"), "(b) 跨组织环境应拒绝: {err}");
+    // (c) 回退点不存在或 env_id 与计划环境不符 → Err 含 rollback-point 且不落盘
+    let err = expect_err(call(
+        &rig.dev,
+        Request::RolloutPlanSubmit {
+            plan: plan_record_in("plan-norp", "proj-a", "env-a", "rp-missing", &["d1"]),
+        },
+    ));
+    assert!(err.contains("rollback-point"), "(c) 不存在回退点应拒绝: {err}");
+    let err = expect_err(call(
+        &rig.dev,
+        Request::RolloutPlanSubmit {
+            plan: plan_record_in("plan-rpmismatch", "proj-a", "env-a", "rp-a2", &["d1"]),
+        },
+    ));
+    assert!(err.contains("rollback-point"), "(c) 回退点环境不符应拒绝: {err}");
+    match call(
+        &rig.root,
+        Request::RolloutPlans { organization: "alpha".into(), space_id: "proj-a".into() },
+    ) {
+        Response::RolloutPlans(plans) => assert!(
+            plans.is_empty(),
+            "被拒计划不得落盘: {:?}",
+            plans.iter().map(|p| p.plan_id.as_str()).collect::<Vec<_>>()
+        ),
+        other => panic!("{other:?}"),
+    }
+
+    // 同空间合法计划仍成功并可正常回显环境/回退点
+    let valid = match call(
+        &rig.dev,
+        Request::RolloutPlanSubmit {
+            plan: plan_record_in("plan-ok", "proj-a", "env-a", "rp-a", &["d1"]),
+        },
+    ) {
+        Response::RolloutPlan(plan) => plan,
+        other => panic!("合法计划提交失败: {other:?}"),
+    };
+    let view = match call(&rig.user, Request::RolloutPlanView { plan_id: valid.plan_id.clone() }) {
+        Response::RolloutPlanView(view) => view,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(view.environment.as_ref().map(|e| e.env_id.as_str()), Some("env-a"));
+    assert_eq!(view.rollback_point.as_ref().map(|p| p.point_id.as_str()), Some("rp-a"));
+
+    // (d) 旧快照/WAL 遗留的跨空间引用计划：视图对外空间环境/回退点过滤为 None，
+    //     JSON 不回显外空间任何字段；同空间合法计划仍正常回显。
+    let legacy = plan_record_in("plan-leak", "proj-a", "env-b", "rp-b", &["d1"]);
+    let mixed = plan_record_in("plan-leak-rp", "proj-a", "env-a", "rp-b", &["d1"]);
+    {
+        let mut svc = rig.svc.lock().unwrap();
+        svc.rollouts.plans.insert(legacy.plan_id.clone(), legacy);
+        svc.rollouts.plans.insert(mixed.plan_id.clone(), mixed);
+    }
+    let resp = call(&rig.user, Request::RolloutPlanView { plan_id: "plan-leak".into() });
+    let json = serde_json::to_string(&resp).unwrap();
+    let leak_view = match resp {
+        Response::RolloutPlanView(view) => view,
+        other => panic!("{other:?}"),
+    };
+    assert!(leak_view.environment.is_none(), "外空间环境必须过滤为 None");
+    assert!(leak_view.rollback_point.is_none(), "外空间回退点必须过滤为 None");
+    for forbidden in ["\"beta\"", "proj-b", "环境 env-b", "art-v1", "verified_by", "\"stage\""] {
+        assert!(!json.contains(forbidden), "视图 JSON 不得回显外空间字段 {forbidden}: {json}");
+    }
+    // 环境同空间、回退点跨空间：环境可见，回退点仍过滤且不泄露外空间字段
+    let resp = call(&rig.user, Request::RolloutPlanView { plan_id: "plan-leak-rp".into() });
+    let json = serde_json::to_string(&resp).unwrap();
+    let mixed_view = match resp {
+        Response::RolloutPlanView(view) => view,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(mixed_view.environment.as_ref().map(|e| e.env_id.as_str()), Some("env-a"));
+    assert!(mixed_view.rollback_point.is_none(), "回退点 env_id 不符必须过滤为 None");
+    for forbidden in ["\"beta\"", "proj-b", "art-v1", "verified_by"] {
+        assert!(!json.contains(forbidden), "混合视图不得回显外空间回退点 {forbidden}: {json}");
+    }
+    // 过滤后同空间合法计划仍正常回显
+    let view = match call(&rig.user, Request::RolloutPlanView { plan_id: "plan-ok".into() }) {
+        Response::RolloutPlanView(view) => view,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(view.environment.as_ref().map(|e| e.env_id.as_str()), Some("env-a"));
+    assert_eq!(view.rollback_point.as_ref().map(|p| p.point_id.as_str()), Some("rp-a"));
+}
+
+// —— 10. 执行路径对发布环境归属的重校验 ——
+
+#[test]
+fn execution_rechecks_env_ownership_after_relocation() {
+    let rig = Rig::new("t10-env-relocate");
+    seed_spaces(&rig.root);
+    seed_env_rp(&rig, "env1", "rp1");
+    assert!(matches!(
+        call(
+            &rig.root,
+            Request::SpaceCreate(space("proj2", SpaceKind::Project, Some("dept"), 1_000_000)),
+        ),
+        Response::Ok
+    ));
+
+    let plan = submit_and_approve_plan(&rig, "plan-reloc", "env1", "rp1", &["d1"]);
+    let _batch = create_active_batch(&rig, "b-reloc", &plan, &["d1"], 1);
+
+    // (e) 计划批准后把同 env_id 换到另一空间 → batch_create 与 rollback 均拒绝且不落盘
+    match call(
+        &rig.root,
+        Request::RolloutEnvironmentSet { environment: env_record("env1", "proj2") },
+    ) {
+        Response::RolloutEnvironment(env) => assert_eq!(env.space_id, "proj2"),
+        other => panic!("环境改归属失败: {other:?}"),
+    }
+    let err = expect_err(call(
+        &rig.root,
+        Request::RolloutBatchCreate {
+            batch: batch_record("b-reloc2", "plan-reloc", "env1", &["d1"], 1),
+        },
+    ));
+    assert!(err.contains("rollout-env-space"), "改归属后批次创建应拒绝: {err}");
+    match call(&rig.root, Request::RolloutBatchList { plan_id: "plan-reloc".into() }) {
+        Response::RolloutBatches(list) => {
+            assert_eq!(list.len(), 1, "拒绝的批次不得落盘");
+            assert_eq!(list[0].batch_id, "b-reloc");
+            assert_eq!(list[0].state, BatchState::Active);
+        }
+        other => panic!("{other:?}"),
+    }
+    let err = expect_err(call(
+        &rig.ops,
+        Request::RolloutRollback { plan_id: "plan-reloc".into(), batch_id: "b-reloc".into() },
+    ));
+    assert!(err.contains("rollout-env-space"), "改归属后回退应拒绝: {err}");
+    match call(&rig.root, Request::RolloutPlanView { plan_id: "plan-reloc".into() }) {
+        Response::RolloutPlanView(view) => {
+            assert_eq!(view.plan.state, PlanState::Executing, "拒绝的回退不得改计划状态");
+            assert!(view.environment.is_none(), "改归属后的环境不属计划空间，视图不显示");
+        }
+        other => panic!("{other:?}"),
+    }
+    match call(&rig.root, Request::RolloutBatchList { plan_id: "plan-reloc".into() }) {
+        Response::RolloutBatches(list) => {
+            assert_eq!(list[0].state, BatchState::Active, "拒绝的回退不得改批次状态");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // 环境不存在 → batch_create / rollback 均拒绝且文案含 rollout-env
+    rig.svc.lock().unwrap().rollouts.environments.remove("env1");
+    let err = expect_err(call(
+        &rig.root,
+        Request::RolloutBatchCreate {
+            batch: batch_record("b-reloc-missing", "plan-reloc", "env1", &["d1"], 1),
+        },
+    ));
+    assert!(err.contains("rollout-env"), "环境缺失后批次创建应拒绝: {err}");
+    let err = expect_err(call(
+        &rig.ops,
+        Request::RolloutRollback { plan_id: "plan-reloc".into(), batch_id: "b-reloc".into() },
+    ));
+    assert!(err.contains("rollout-env"), "环境缺失后回退应拒绝: {err}");
+    match call(&rig.root, Request::RolloutBatchList { plan_id: "plan-reloc".into() }) {
+        Response::RolloutBatches(list) => {
+            assert_eq!(list.len(), 1, "环境缺失拒绝的批次不得落盘");
+            assert_eq!(list[0].state, BatchState::Active);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // 换回归属后可执行（证明是归属校验而非误伤）：新建批次成功，随后回退成功
+    match call(
+        &rig.root,
+        Request::RolloutEnvironmentSet { environment: env_record("env1", "proj") },
+    ) {
+        Response::RolloutEnvironment(env) => assert_eq!(env.space_id, "proj"),
+        other => panic!("环境恢复归属失败: {other:?}"),
+    }
+    match call(
+        &rig.root,
+        Request::RolloutBatchCreate {
+            batch: batch_record("b-reloc3", "plan-reloc", "env1", &["d1"], 1),
+        },
+    ) {
+        Response::RolloutBatch(batch) => assert_eq!(batch.state, BatchState::Active),
+        other => panic!("恢复归属后批次创建应成功: {other:?}"),
+    }
+    match call(
+        &rig.ops,
+        Request::RolloutRollback { plan_id: "plan-reloc".into(), batch_id: "b-reloc3".into() },
+    ) {
+        Response::RolloutRollback(outcome) => {
+            assert_eq!(outcome.plan.state, PlanState::RolledBack);
+            assert_eq!(outcome.batch.state, BatchState::RolledBack);
+        }
+        other => panic!("恢复归属后回退应成功: {other:?}"),
+    }
 }

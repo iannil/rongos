@@ -22130,6 +22130,23 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         FactoryResponse::RolloutRollbackPoint(normalized)
     }
 
+    /// 13.1 发布计划所引用的环境必须存在且归属计划组织/空间（关键字 rollout-env /
+    /// rollout-env-space）；用于计划提交与执行前重校验，不回显环境归属元数据。
+    fn rollout_env_scope_violation(&self, plan: &PlanRecord) -> Option<String> {
+        match self.rollouts.environments.get(&plan.env_id) {
+            None => Some(format!("发布环境不存在（rollout-env）: {}", plan.env_id)),
+            Some(env)
+                if env.organization != plan.organization || env.space_id != plan.space_id =>
+            {
+                Some(format!(
+                    "发布环境 {} 归属与发布计划不一致（rollout-env-space）",
+                    plan.env_id
+                ))
+            }
+            Some(_) => None,
+        }
+    }
+
     /// 13.1 提交发布计划：覆盖调用方提交的审批/摘要字段（提交人=调用方、Draft、批准者清空、
     /// 摘要重算）；同 plan_id 幂等忽略并返回已存记录；归属不一致显式拒绝（防跨空间回显）。
     fn rollout_plan_submit(
@@ -22165,6 +22182,53 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         plan.plan_id, existing.organization, existing.space_id
                     ),
                 );
+            }
+        }
+        // 新建路径：引用的环境与回退点必须存在且归属计划组织/空间；同归属幂等重放不变。
+        if self.rollouts.plans.get(&plan.plan_id).is_none() {
+            if let Some(reason) = self.rollout_env_scope_violation(&plan) {
+                return self.reject_with_audit(
+                    actor,
+                    role,
+                    ACTION,
+                    target,
+                    format!(
+                        "{AUDIT_LABEL_ROLLOUT_PLAN}: 发布计划 {} 的环境引用未通过校验（{reason}），未落盘",
+                        plan.plan_id
+                    ),
+                );
+            }
+            let rp_env = self
+                .rollouts
+                .rollback_points
+                .get(&plan.rollback_point_id)
+                .map(|point| point.env_id.clone());
+            match rp_env {
+                None => {
+                    return self.reject_with_audit(
+                        actor,
+                        role,
+                        ACTION,
+                        target,
+                        format!(
+                            "{AUDIT_LABEL_ROLLOUT_PLAN}: 发布计划 {} 的回退点引用不存在（rollback-point）: {}，未落盘",
+                            plan.plan_id, plan.rollback_point_id
+                        ),
+                    );
+                }
+                Some(env_id) if env_id != plan.env_id => {
+                    return self.reject_with_audit(
+                        actor,
+                        role,
+                        ACTION,
+                        target,
+                        format!(
+                            "{AUDIT_LABEL_ROLLOUT_PLAN}: 发布计划 {} 的回退点 {} 环境与计划环境不一致（rollback-point），未落盘",
+                            plan.plan_id, plan.rollback_point_id
+                        ),
+                    );
+                }
+                Some(_) => {}
             }
         }
         let mut normalized = plan;
@@ -22353,8 +22417,25 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 );
             }
         }
-        let environment = self.rollouts.environments.get(&plan.env_id).cloned();
-        let rollback_point = self.rollouts.rollback_points.get(&plan.rollback_point_id).cloned();
+        // 仅回显归属计划组织/空间的环境；回退点仅在环境归属成立且 env_id 相符时回显，
+        // 外空间对象一律过滤为 None，不回显任何字段。
+        let environment = self
+            .rollouts
+            .environments
+            .get(&plan.env_id)
+            .filter(|env| {
+                env.organization == plan.organization && env.space_id == plan.space_id
+            })
+            .cloned();
+        let rollback_point = match &environment {
+            Some(_) => self
+                .rollouts
+                .rollback_points
+                .get(&plan.rollback_point_id)
+                .filter(|point| point.env_id == plan.env_id)
+                .cloned(),
+            None => None,
+        };
         if let Err(resp) = self.rollout_ok_audit(
             actor,
             role,
@@ -22467,6 +22548,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             role,
         ) {
             return denied;
+        }
+        if let Some(reason) = self.rollout_env_scope_violation(&plan) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target.clone(),
+                format!(
+                    "{AUDIT_LABEL_ROLLOUT_BATCH}: 发布计划 {} 的环境归属未通过校验（{reason}），未落盘",
+                    plan.plan_id
+                ),
+            );
         }
         if let Err(msg) = may_execute(&plan, &self.rollouts.rollback_points, actor, now_ms()) {
             return self.reject_with_audit(
@@ -23041,6 +23134,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             role,
         ) {
             return denied;
+        }
+        if let Some(reason) = self.rollout_env_scope_violation(&plan) {
+            return self.reject_with_audit(
+                actor,
+                role,
+                ACTION,
+                target.clone(),
+                format!(
+                    "{AUDIT_LABEL_ROLLOUT_ROLLBACK}: 发布计划 {} 的环境归属未通过校验（{reason}），未落盘",
+                    plan.plan_id
+                ),
+            );
         }
         let at_ms = now_ms();
         let op = FactoryWalOp::RolloutRollback {
