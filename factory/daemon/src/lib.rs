@@ -19702,7 +19702,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         ) {
             return denied;
         }
-        let verdict = self.firmware.qualification(image_digest, board_serial);
+        let verdict = self
+            .firmware
+            .qualification(organization, space_id, image_digest, board_serial);
         let sim_id = verdict.sim_evidence_id.as_deref().unwrap_or("-");
         let board_id = verdict.board_evidence_id.as_deref().unwrap_or("-");
         let reason = if verdict.qualified {
@@ -44043,7 +44045,9 @@ role = "end_user"
         assert!(!v.qualified);
         assert!(!v.pending);
         assert!(
-            v.fault.as_deref().is_some_and(|f| f.contains("未登记")),
+            v.fault
+                .as_deref()
+                .is_some_and(|f| f.contains("未在组织 alpha 空间 proj-a 登记")),
             "{:?}",
             v.fault
         );
@@ -44061,6 +44065,86 @@ role = "end_user"
             matches!(&cross_org, FactoryResponse::Err { code, message }
                 if *code == abi::EINVAL && message.contains("不一致")),
             "{cross_org:?}"
+        );
+
+        // 跨组织借用：bob（beta/proj-b）在所属空间查询 alpha/proj-a 的镜像与板号证据，
+        // 不得命中他组织台账，结果为未通过（未登记），审计归属请求空间且为 firmware-failed，
+        // 不产生 hil 审计。
+        let bob_borrow = env.svc.handle_uds(
+            bob,
+            FactoryRequest::FirmwareQualify {
+                organization: "beta".into(),
+                space_id: "proj-b".into(),
+                image_digest: "sha256:img-1".into(),
+                board_serial: "board-a1".into(),
+            },
+        );
+        let FactoryResponse::FirmwareQualification(v) = bob_borrow else {
+            panic!("{bob_borrow:?}")
+        };
+        assert!(!v.qualified);
+        assert!(!v.pending);
+        assert_eq!(v.sim_evidence_id, None);
+        assert_eq!(v.board_evidence_id, None);
+        assert!(
+            v.fault
+                .as_deref()
+                .is_some_and(|f| f.contains("未在组织 beta") && f.contains("空间 proj-b")),
+            "{:?}",
+            v.fault
+        );
+        let latest = env.svc.audits.iter().rev().find(|a| a.allowed).unwrap();
+        assert_eq!(latest.target, "firmware-qualify:beta:proj-b");
+        assert!(
+            latest.reason.starts_with("firmware-failed"),
+            "{}",
+            latest.reason
+        );
+        assert!(
+            !env.svc.audits.iter().any(|a| {
+                a.target == "firmware-qualify:beta:proj-b" && a.reason.starts_with("hil")
+            }),
+            "跨组织查询不得写入 hil 审计"
+        );
+
+        // 同组织跨空间借用：alice 在第二个 alpha 项目空间 proj-a2 查询 proj-a 的同一镜像，
+        // 同样查不到本空间构建登记。
+        add_second_alpha_project(&mut env);
+        let cross_space = env.svc.handle_uds(
+            alice,
+            FactoryRequest::FirmwareQualify {
+                organization: "alpha".into(),
+                space_id: "proj-a2".into(),
+                image_digest: "sha256:img-1".into(),
+                board_serial: "board-a1".into(),
+            },
+        );
+        let FactoryResponse::FirmwareQualification(v) = cross_space else {
+            panic!("{cross_space:?}")
+        };
+        assert!(!v.qualified);
+        assert!(!v.pending);
+        assert_eq!(v.sim_evidence_id, None);
+        assert_eq!(v.board_evidence_id, None);
+        assert!(
+            v.fault
+                .as_deref()
+                .is_some_and(|f| f.contains("未在组织 alpha 空间 proj-a2")),
+            "{:?}",
+            v.fault
+        );
+        let latest = env.svc.audits.iter().rev().find(|a| a.allowed).unwrap();
+        assert_eq!(latest.target, "firmware-qualify:alpha:proj-a2");
+        assert!(
+            latest.reason.starts_with("firmware-failed"),
+            "{}",
+            latest.reason
+        );
+        assert!(
+            !env.svc.audits.iter().any(|a| {
+                a.target == "firmware-qualify:alpha:proj-a2" && a.reason.starts_with("hil")
+            }),
+            "跨空间查询不得写入 hil 审计"
         );
         let _ = std::fs::remove_dir_all(&env.dir);
     }
