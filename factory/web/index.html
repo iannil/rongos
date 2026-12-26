@@ -15,7 +15,7 @@
   button { cursor: pointer; background: var(--accent); border-color: var(--accent); font-weight: 600; }
   button.secondary { background: #1f2b4d; border-color: var(--border); }
   button.danger { background: var(--err); border-color: var(--err); }
-  main { max-width: 1280px; margin: 0 auto; padding: 20px; display: grid; gap: 18px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
   .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
   .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
   .kpi .label { font-size: 12px; color: var(--muted); }
@@ -33,6 +33,38 @@
   .err { background: rgba(239,68,68,.18); color: var(--err); }
   .form-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
   pre { background: #0a0f1f; border: 1px solid var(--border); padding: 10px; border-radius: 6px; font-size: 12px; overflow-x: auto; margin: 8px 0 0; }
+  main > *, .grid2 > *, .kpi, .card { min-width: 0; }
+  .card { overflow-x: auto; }
+  header, .role-bar, .card h2 { flex-wrap: wrap; gap: 10px; }
+  input, select, .role-bar { max-width: 100%; min-width: 0; }
+  #operations { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+  #operations h2 { font-size: 18px; }
+  #operations p { margin: 6px 0; }
+  #operations summary { cursor: pointer; color: var(--text); }
+  #operations details { margin: 8px 0; }
+  #operations :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+  #ops-filter label { display: grid; gap: 3px; }
+  #ops-filter { align-items: end; }
+  #ops-filter input { width: 140px; }
+  #ops-filter, #ops-status, #operations small { color: var(--muted); }
+  #ops-data button { margin: 3px; }
+  .ops-scroll { overflow-x: auto; margin: 12px 0; }
+  .ops-scroll table { font-variant-numeric: tabular-nums; min-width: 660px; }
+  .ops-scroll :is(th,td) { text-align: right; vertical-align: top; white-space: nowrap; }
+  .ops-scroll :is(th,td):first-child { text-align: left; position: sticky; left: 0; background: var(--card); white-space: normal; min-width: 122px; }
+  .ops-scroll th { color: var(--text); }
+  .ops-scroll thead th { border-bottom: 2px solid var(--border); }
+  .ops-scroll .v1::before, .ops-scroll .v2::before { content: ''; display: inline-block; margin-right: 7px; width: 10px; height: 10px; background: #3b82f6; border-radius: 50%; }
+  .ops-scroll .v2::before { background: #ca649e; border-radius: 1px; }
+  .ops-alert { border-left: 3px solid var(--warn); padding: 5px 10px; }
+  @media (max-width: 600px) {
+    header, main { padding: 12px; }
+    .card { padding: 12px; }
+    .kpis { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .kpi .val { font-size: 20px; overflow-wrap: anywhere; }
+    #ops-filter label { width: calc(50% - 5px); }
+    #ops-filter input { width: 100%; }
+  }
 </style>
 </head>
 <body>
@@ -55,6 +87,20 @@
     <div class="kpi"><div class="label">已验公共资产</div><div class="val" id="k-assets">-</div></div>
     <div class="kpi"><div class="label">运行工单 (开/结)</div><div class="val" id="k-tickets">-</div></div>
     <div class="kpi"><div class="label">平均交付周期</div><div class="val" id="k-lead">-</div></div>
+  </section>
+
+  <section class="card" id="operations" aria-labelledby="ops-title">
+    <h2 id="ops-title">运营驾驶舱 <small id="ops-status" role="status"></small></h2>
+    <form id="ops-filter" class="form-row">
+      <label>部门<input id="ops-department" placeholder="全部部门"></label>
+      <label>项目<input id="ops-project" placeholder="全部项目"></label>
+      <label>模板版本<input id="ops-version" placeholder="全部版本"></label>
+      <label>事件 ID<input id="ops-event_id" placeholder="全部事件"></label>
+      <button type="submit" class="secondary">查询</button>
+      <button type="button" class="secondary" id="ops-reset">全部可见范围</button>
+    </form>
+    <div id="ops-data" tabindex="-1"></div>
+    <small>按授权范围复算，仅用于流程改进。点击指标看口径，点击事件查原始记录。</small>
   </section>
 
   <section class="grid2">
@@ -151,34 +197,203 @@
 
 <script>
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const el = id => document.getElementById(id);
+const opsFields = ['department', 'project', 'version', 'event_id'];
+const opsTable = [
+  ['first_pass', '首过率', '%', '任务'], ['rework_hours', '返工工时', '小时', '分钟 / 任务'],
+  ['defect_escape', '缺陷逃逸率', '%', '任务'], ['reuse_net', '复用净收益', '分钟', '分钟 / 使用'],
+  ['stable_release', '稳定发布率', '%', '任务']
+];
+const reasons = {missing:'未填报', missing_sampled_ms:'缺采样时间', expired:'已过期', future:'时间超前', failed:'仅成功口径排除失败', retry:'非首次尝试', unverified_use:'无已核实的消费', no_eligible_readings:'无有效读数', overflow:'超出计量范围'};
+function node(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text != null) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+}
+function action(label, fn) {
+  const b = node('button', label, 'secondary');
+  b.type = 'button'; b.onclick = fn;
+  return b;
+}
+function drill(key, value) {
+  return action(value, () => {
+    for (const k of opsFields.slice(opsFields.indexOf(key)+1)) el('ops-'+k).value = '';
+    el('ops-'+key).value = value;
+    refreshOperations({}, true);
+  });
+}
+function metricTable(report) {
+  const wrap = node('div', null, 'ops-scroll');
+  wrap.tabIndex = 0; wrap.setAttribute('aria-label','公式对照，可左右滚动');
+  const table = node('table'), head = node('thead'), tr = node('tr'), body = node('tbody');
+  tr.append(node('th','指标与公式'), node('th','v1 全样本','v1'), node('th','分子 / 分母'), node('th','v2 仅成功','v2'), node('th','分子 / 分母'));
+  head.append(tr); table.append(head,body); wrap.append(table);
+  for (const [key,name,unit,raw] of opsTable) {
+    const row = node('tr'), title = node('th'), more = node('details');
+    title.scope = 'row'; more.append(node('summary',name),node('p',report.v1[key].definition));
+    title.append(more,node('small',raw)); row.append(title);
+    for (const f of [report.v1,report.v2]) {
+      const m = f[key];
+      const value = m.value == null ? '不可用' : (m.value*(unit==='%'?100:1)).toLocaleString('zh-CN',{maximumFractionDigits:2}) + unit;
+      row.append(node('td',value),node('td',`${m.numerator_decimal ?? '—'} / ${m.denominator}`));
+      more.append(node('p',`${f.version} · 纳入 ${m.included_count} 次，排除 ${m.excluded_count} 次（失败 ${m.excluded_failures}）`));
+      if (m.unavailable) more.append(node('p',reasons[m.unavailable] || m.unavailable));
+      for (const id of m.included) more.append(drill('event_id',id));
+      for (const [id,why] of Object.entries(m.excluded)) more.append(drill('event_id',id),node('span',reasons[why] || why));
+      if (m.included_count + m.excluded_count > 64) more.append(node('small','每类最多列 64 条，完整事件见下方分页'));
+    }
+    body.append(row);
+  }
+  return wrap;
+}
+function renderOperations(data, params) {
+  const {report:r, live, events} = data;
+  const page = document.createDocumentFragment();
+  const pageButtons = (key, next, label) => {
+    const offset = params[key] || 0;
+    const go = pos => refreshOperations({...params,[key]:pos},true);
+    if (offset) page.append(action('上一页'+label,()=>go(Math.max(0,offset-64))));
+    if (next != null) page.append(action('下一页'+label,()=>go(next)));
+  };
+  const scope = [params.department ? '部门 '+params.department : '全部可见部门',
+    params.project ? '项目 '+params.project : '全部可见项目', params.version ? '版本 '+params.version : '全部版本',
+    params.event_id ? '事件 '+params.event_id : '全部事件'];
+  page.append(node('p','生效范围 · '+scope.join(' · ')));
+  page.append(node('p',`样本 ${r.samples} 次 · 失败 ${r.failures} · 异常 ${r.anomalies} · 修订 ${r.revisions} · 可见拒绝 ${r.rejected ?? '未知'} · 冲突 ${r.conflicts ?? '未知'}`));
+  if (r.formula_failure_exclusion_warning) page.append(node('p','预警 · v2 排除了失败样本，仅供偏差诊断。','ops-alert'));
+  if (r.revision_failure_exclusion_warning) page.append(node('p','预警 · 修订后有失败样本不再纳入。','ops-alert'));
+  if (!r.samples || opsTable.every(([k]) => !r.v1[k].denominator)) page.append(node('p','指标不可用，请核对缺数、断流或过期原因。','ops-alert'));
+  page.append(metricTable(r),node('small',`${data.reading_source}。有效期 ${r.window.ttl_ms/3600000} 小时。${data.rejection_source}。`));
+  page.append(node('h3','事件追溯'));
+  for (const item of events) {
+    const e = item.source.event, v = item.reading, line = node('div');
+    for (const key of opsFields) line.append(drill(key,v[key]));
+    line.append(node('span',`${e.space_id} · 工单 ${e.workflow_id} · ${e.step} #${e.attempt} · ${v.success?'成功':'失败'} · 修订 ${v.revision} · ${item.fresh?'时效正常':'读数不可用'}`));
+    if (item.delay) line.append(node('p',`延期 · ${item.delay.reference} · 负责人 ${item.delay.owner} · ${item.delay.resolution?.outcome ?? '待处理'}`));
+    const source = node('details'); source.open = !!params.event_id;
+    source.append(node('summary','原始事件与人工填报'),node('pre',JSON.stringify(item,null,2)));
+    page.append(line,source);
+  }
+  pageButtons('offset',data.next_offset,'事件');
+  if (data.history.length) {
+    const history = node('details'); history.append(node('summary','修订历史'),node('pre',JSON.stringify(data.history,null,2)));
+    page.append(history); pageButtons('history_offset',data.next_history_offset,'修订');
+  }
+  page.append(node('h3','实时日志覆盖'),node('p',`保留 ${live.retained} 条 · 未填报 ${live.missing} 条 · 裁剪状态${live.pruned == null?'未知':live.pruned?'已裁剪':'未裁剪'}。日志无业务时戳，历史窗漏报未知。`));
+  for (const e of live.missing_events) {
+    const raw=node('details'); raw.append(node('summary',`未填报 · ${e.event_id} · ${e.workflow_id}`),node('pre',JSON.stringify(e,null,2))); page.append(raw);
+  }
+  pageButtons('missing_offset',live.next_missing_offset,'未填报');
+  page.append(node('h3','估算回测'));
+  for (const b of r.backtests) {
+    const window = b.observed_ms?.map(ms => new Date(ms).toISOString()).join(' 至 ') ?? '不可用';
+    const range = b.estimated_range ? b.estimated_range.join(' 至 ')+' token' : '不可用';
+    page.append(node('p',`${b.organization} / ${b.line} / ${b.complexity} / ${b.version} · 配对 ${b.pairs} / ${b.samples} · 历史窗口 ${window} · 估算区间 ${range} · 实耗减估算均值 ${b.mean_error_tokens?.toFixed(2) ?? '不可用'} token · ${b.calibrated?'可校准':'样本不足，未校准'}`));
+  }
+  pageButtons('strata_offset',r.next_strata_offset,'回测');
+  el('ops-data').replaceChildren(page);
+}
+let opsGeneration = 0, opsTimer, checkExpiry;
+function clearOperations(message) {
+  clearTimeout(opsTimer); checkExpiry = null;
+  ++opsGeneration; el('ops-data').replaceChildren(); el('ops-status').textContent = message;
+}
+function scheduleExpiry(data, started, serial, token) {
+  if (data.expires_at_ms == null) return;
+  // 使用服务端时间差，保守扣除往返时间。休眠时有些平台的单调时钟会暂停。
+  const ttl = data.expires_at_ms - data.report.window.now_ms;
+  checkExpiry = () => {
+    if (serial !== opsGeneration) return;
+    const elapsed = Math.max(Date.now() - started.wall, performance.now() - started.tick);
+    const remaining = ttl - elapsed;
+    if (token !== el('token').value.trim() || !(remaining > 0)) {
+      clearOperations('读数已失效，请重新查询');
+      return;
+    }
+    clearTimeout(opsTimer);
+    opsTimer = setTimeout(checkExpiry, Math.ceil(remaining));
+  };
+  checkExpiry();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkExpiry?.(); });
+window.addEventListener('pageshow', () => checkExpiry?.());
+async function refreshOperations(submitted = {}, focus = false) {
+  const token = el('token').value.trim();
+  clearOperations(token ? '正在查询…' : '请输入令牌后刷新');
+  if (!token) return;
+  const serial = opsGeneration;
+  const started = {wall:Date.now(), tick:performance.now()};
+  const current = () => serial === opsGeneration && token === el('token').value.trim();
+  const filters = {};
+  for (const k of opsFields) {
+    const value = el('ops-'+k).value.trim();
+    if (value) filters[k] = value;
+  }
+  // 四类页码都只属于提交时的筛选范围。
+  const params = opsFields.every(k => filters[k] === submitted[k]) ? submitted : filters;
+  try {
+    const filtered = Object.keys(params).length > 0;
+    const response = await fetch(filtered ? '/api/v1/operations/query' : '/api/v1/operations', {
+      method: filtered?'POST':'GET', headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      body:filtered?JSON.stringify(params):undefined, cache:'no-store', signal:AbortSignal.timeout(10000)
+    });
+    if (!response.ok) throw new Error(String(response.status));
+    const data = (await response.json()).Operations;
+    if (!current()) return;
+    scheduleExpiry(data,started,serial,token);
+    if (!current()) return;
+    renderOperations(data,params);
+    el('ops-status').textContent = '刷新于 '+new Date(data.report.window.now_ms).toLocaleString('zh-CN');
+    if (focus) el('ops-data').focus();
+  } catch (err) {
+    if (current()) clearOperations(['401','403'].includes(err.message)?'无访问权限，请核对令牌':'刷新失败，数据不可用');
+  }
+}
+el('ops-filter').onsubmit = event => {event.preventDefault(); refreshOperations({}, true);};
+el('ops-reset').onclick = () => {el('ops-filter').reset(); refreshOperations({}, true);};
+el('token').addEventListener('input', () => {
+  ++refreshGeneration;
+  el('ops-filter').reset(); clearOperations('令牌已变更，请刷新');
+  document.querySelectorAll('.kpi .val, tbody, pre').forEach(n => n.replaceChildren());
+});
 async function api(path, method = 'GET', body = null) {
   const headers = {};
   const token = document.getElementById('token').value.trim();
   if (token) headers['Authorization'] = 'Bearer ' + token;
   if (body) headers['Content-Type'] = 'application/json';
   const r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  if (token !== el('token').value.trim()) return {};
   const msg = document.getElementById('auth-msg');
   if (r.status === 401) { msg.textContent = '令牌缺失或无效'; return {}; }
   msg.textContent = '';
   return r.json();
 }
+let refreshGeneration = 0;
 async function refreshAll() {
+  const generation = ++refreshGeneration;
+  refreshOperations();
+  const current = () => generation === refreshGeneration;
+  document.querySelectorAll('.kpi .val, tbody, #md-out').forEach(n => n.replaceChildren());
   const eff = await api('/api/v1/efficiency');
+  if (!current()) return;
   if (eff.Efficiency) {
     const e = eff.Efficiency;
     document.getElementById('k-spaces').textContent = e.total_spaces;
     document.getElementById('k-running').textContent = e.running_workflows;
     document.getElementById('k-await').textContent = e.awaiting_approval_workflows;
-    document.getElementById('k-done').textContent = `${e.completed_workflows} (${Math.round(e.workflow_completion_rate * 100)}%)`;
+    document.getElementById('k-done').textContent = !e.total_workflows ? '不可用' : `${e.completed_workflows} (${Math.round(e.workflow_completion_rate * 100)}%)`;
     document.getElementById('k-assets').textContent = `${e.verified_shared_assets}/${e.total_assets}`;
     document.getElementById('k-tickets').textContent = `${e.open_tickets}/${e.resolved_tickets}`;
     document.getElementById('k-lead').textContent = `${e.avg_lead_time_ms} ms`;
   }
   const sp = await api('/api/v1/spaces');
+  if (!current()) return;
   document.getElementById('tb-spaces').innerHTML = (sp.Spaces || []).map(s =>
     `<tr><td>${esc(s.id)}</td><td>${esc(s.kind)}</td><td>${esc(s.parent_id || '-')}</td><td>${esc(s.quota.tokens)}</td></tr>`
   ).join('');
   const wf = await api('/api/v1/workflows');
+  if (!current()) return;
   document.getElementById('tb-workflows').innerHTML = (wf.Workflows || []).map(w =>
     `<tr><td>${esc(w.id)}</td><td>${esc(w.space_id)}</td><td>${esc(w.line)}</td><td>${esc(w.current_stage)}</td><td>${esc(JSON.stringify(w.status))}</td><td>
       <button class="secondary" data-id="${esc(w.id)}" onclick="wfAct('approve', this.dataset.id)">批准</button>
@@ -186,19 +401,24 @@ async function refreshAll() {
     </td></tr>`
   ).join('');
   const th = await api('/api/v1/tools/health');
+  if (!current()) return;
   document.getElementById('tb-tools').innerHTML = (th.ToolHealth || []).map(t =>
     `<tr><td>${esc(t.slot)}</td><td>${esc(t.id)}</td><td><span class="badge ${t.healthy ? 'ok' : 'err'}">${t.healthy ? 'OK' : 'FAIL'}</span></td><td>${esc(t.detail)}</td></tr>`
   ).join('');
   const tk = await api('/api/v1/tickets');
+  if (!current()) return;
   document.getElementById('tb-tickets').innerHTML = (tk.Tickets || []).map(k =>
     `<tr><td>${esc(k.id)}</td><td>${esc(k.space_id)}</td><td>${esc(k.title)}</td><td>${esc(JSON.stringify(k.status))}</td></tr>`
   ).join('');
   const as = await api('/api/v1/assets');
+  if (!current()) return;
   document.getElementById('tb-assets').innerHTML = (as.Assets || []).map(a =>
     `<tr><td>${esc(a.id)}</td><td>${esc(a.kind)}</td><td>${esc(a.version)}</td><td>${esc(a.source_line)}</td><td><span class="badge ${a.shared_verified ? 'ok' : 'warn'}">${a.shared_verified ? '已晋升' : '待验证'}</span></td></tr>`
   ).join('');
   await refreshModels();
+  if (!current()) return;
   const spc = await api('/api/v1/req-specialists');
+  if (!current()) return;
   document.getElementById('tb-spec').innerHTML = (spc.specialists || []).map(p =>
     `<tr><td>${esc(p.label)}</td><td>pm</td><td>${esc((p.allowed_slots || []).join(', '))}</td><td>${esc(p.system_focus)}</td></tr>`
   ).join('');
@@ -213,7 +433,9 @@ async function loadSbom() {
   document.getElementById('cp-out').textContent = JSON.stringify(res, null, 2);
 }
 async function refreshModels() {
+  const generation = refreshGeneration;
   const m = await api('/api/v1/models/status');
+  if (generation !== refreshGeneration) return;
   const lines = [...(m.status_lines || []), ...(m.list_lines || [])];
   document.getElementById('md-out').textContent = lines.length ? lines.join('\n') : JSON.stringify(m, null, 2);
 }

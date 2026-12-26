@@ -196,6 +196,8 @@ pub mod auth;
 pub mod cred;
 pub mod http;
 pub mod limits;
+pub mod feedback;
+pub mod operations;
 pub use apps::{AppDiscovery, EnabledApp};
 pub use rongos_app;
 
@@ -988,6 +990,11 @@ pub enum FactoryRequest {
     CountersignList,
     PriceEstimate(PricingRequest),
     EfficiencyReport,
+    Feedback(factory_core::wal::feedback::Feedback),
+    FeedbackTrace(feedback::Trace),
+    OperationsReport(operations::Query),
+    DelayResolve(factory_core::wal::operations::Resolve),
+    ObservationRecord(factory_core::wal::operations::ObservationInput),
     TicketOpen {
         id: String,
         space_id: String,
@@ -2403,6 +2410,11 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::TicketResolve { id, .. } | FactoryRequest::TicketClose { id } => {
             Some((Action::TicketResolve, format!("ticket:{id}")))
         }
+        FactoryRequest::Feedback(input) => Some((feedback::action(input), "operations:feedback".into())),
+        FactoryRequest::FeedbackTrace(_) => Some((Action::MetricsRead, "operations:trace".into())),
+        FactoryRequest::OperationsReport(_) => Some((Action::MetricsRead, "operations:report".into())),
+        FactoryRequest::DelayResolve(_) => Some((Action::ApproveOpsGate, "operations:resolve".into())),
+        FactoryRequest::ObservationRecord(_) => Some((Action::ApproveOpsGate, "operations:record".into())),
         FactoryRequest::TicketList => Some((Action::MetricsRead, "ticket:list".into())),
         FactoryRequest::PriceEstimate(_)
         | FactoryRequest::EfficiencyReport
@@ -2960,6 +2972,8 @@ pub enum FactoryResponse {
     ToolProxy(ToolProxyResponse),
     Pricing(PricingEstimate),
     Efficiency(EfficiencySnapshot),
+    Feedback(feedback::History),
+    Operations(Box<operations::Dashboard>),
     Audits(Vec<GovernanceAudit>),
     Countersigns(Vec<CountersignRecord>),
     Ticket(Ticket),
@@ -3449,6 +3463,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub rollouts: RolloutStore,
     /// 13.3 交付与运维中心：事件聚合 / AI 诊断报告 / 修复版本与知识回流（WAL/快照侧）
     pub incidents: IncidentStore,
+    pub operations: factory_core::wal::operations::OperationsState,
+    pub feedback: factory_core::wal::feedback::Ledger,
     /// 10.1 构件市场：版本 / 授权 / 使用 / 验收 / 旧资产补录 / 封装记录（WAL/快照侧）
     pub market: MarketStore,
     /// 10.2 蓝图：草稿 / 撤销栈 / 修订 / 验证戳 / 物化记录与候选推荐提案（WAL/快照侧）
@@ -3654,6 +3670,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let lines = audit_log
             .read_tail(AUDIT_TAIL_LINES)
             .map_err(|e| format!("读取审计日志 {} 失败: {e}", audit_log.path().display()))?;
+        // read_tail 的上限非零，截去旧行不会使非空日志变空。先检查原始来源，不按动作推测缺失。
+        let audit_source_empty = lines.is_empty();
         let (mut gov, mut tool) = (Vec::new(), Vec::new());
         let mut skipped = 0usize;
         for line in lines {
@@ -3679,6 +3697,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if skipped > 0 {
             eprintln!("factoryd: 审计日志有 {skipped} 行无法解析或类型未知，已跳过");
         }
+        let audit_gap = recovered.events.committed() > 0 && (audit_source_empty || skipped > 0);
         keep_last(&mut gov, AUDIT_MEM_CAP);
         let gateway_ledger_path = std::env::var("RONGOS_GATEWAY_LEDGER")
             .ok()
@@ -3757,7 +3776,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         // 或测试经 `with_memory_root` 显式打开，打开失败即构造失败（fail-closed）。
         let memory_root = PathBuf::from(DEFAULT_MEMORY_ROOT);
         let memory = MemoryStore::unopened(&memory_root);
-        Ok(Self {
+        let mut service = Self {
             spaces: recovered.spaces,
             workflows: recovered.workflows,
             assets: recovered.assets,
@@ -3788,6 +3807,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             releases: recovered.releases,
             rollouts: recovered.rollouts,
             incidents: recovered.incidents,
+            operations: recovered.operations,
+            feedback: recovered.feedback,
             market: recovered.market,
             blueprints: recovered.blueprints,
             previews: recovered.previews,
@@ -3824,7 +3845,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             exit_on_halt: false,
             health_gate: Arc::new(Mutex::new(())),
             health_waiters: Arc::new(AtomicUsize::new(0)),
-        })
+        };
+        if audit_gap && !service.operations.audit_gap {
+            // 先持久化缺口，再允许任何请求新建审计日志。追加失败则不返回服务。
+            let mut snap = service.snapshot();
+            let op = FactoryWalOp::OperationsAuditGap;
+            snap.apply(&op)?;
+            service.wal_append(snap, &op)?;
+            service.operations.audit_gap = true;
+        }
+        Ok(service)
     }
 
     /// 14.2 调度域：构造字段设置心跳失联超时与租约 TTL（默认 60_000 / 300_000，不加环境变量）。
@@ -4003,11 +4033,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         governed: Option<&(Action, String)>,
     ) -> Option<FactoryResponse> {
         let Some(path) = self.memberships_path.clone() else { return None };
+        // 运营查询和写入不能通过自己的拒绝审计反查目录里的其他组织。
+        let public_error = |detail: String| {
+            if governed.is_some_and(|(_, target)| matches!(target.as_str(),
+                "operations:report" | "operations:record" | "operations:resolve" | "operations:feedback" | "operations:trace")) {
+                eprintln!("factoryd: {detail}");
+                "成员关系目录不可用".to_owned()
+            } else {
+                detail
+            }
+        };
         let now = now_secs();
         let mut loaded = match MembershipStore::load(&path) {
             Ok(store) => store,
             Err(e) => {
-                let msg = format!("成员关系目录不可用，拒绝放行（fail-closed）: {e}");
+                let msg = public_error(format!("成员关系目录不可用，拒绝放行（fail-closed）: {e}"));
                 let (action, target) = governed.cloned().unwrap_or((
                     Action::MembershipManage,
                     format!("membership:{}", path.display()),
@@ -4020,7 +4060,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     allowed: false,
                     reason: msg.clone(),
                 }) {
-                    return Some(FactoryResponse::Err { code: abi::EIO, message: err });
+                    return Some(FactoryResponse::Err { code: abi::EIO, message: public_error(err) });
                 }
                 return Some(FactoryResponse::Err { code: abi::EPERM, message: msg });
             }
@@ -4035,7 +4075,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             };
             let mut snap = self.snapshot();
             if let Err(msg) = snap.apply(&op) {
-                let msg = format!("撤销水位记录未通过校验，未落盘: {msg}");
+                let msg = public_error(format!("撤销水位记录未通过校验，未落盘: {msg}"));
                 let (action, target) = governed.cloned().unwrap_or((
                     Action::MembershipManage,
                     format!("membership:{}:{}:{}", record.organization, record.space, record.post),
@@ -4048,12 +4088,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     allowed: false,
                     reason: msg.clone(),
                 }) {
-                    return Some(FactoryResponse::Err { code: abi::EIO, message: err });
+                    return Some(FactoryResponse::Err { code: abi::EIO, message: public_error(err) });
                 }
                 return Some(FactoryResponse::Err { code: abi::EINVAL, message: msg });
             }
             if let Err(msg) = self.wal_append(snap, &op) {
-                return Some(FactoryResponse::Err { code: abi::EIO, message: msg });
+                return Some(FactoryResponse::Err { code: abi::EIO, message: public_error(msg) });
             }
             self.revocations.advance(&RevocationKey::of(&record), record.policy_version);
             if let Err(e) = self.record_audit(GovernanceAudit {
@@ -4072,12 +4112,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     record.policy_version
                 ),
             }) {
-                return Some(FactoryResponse::Err { code: abi::EIO, message: e });
+                return Some(FactoryResponse::Err { code: abi::EIO, message: public_error(e) });
             }
         }
         for record in loaded.retain_effective(&self.revocations) {
             if let Err(e) = self.record_revoked_membership(&record) {
-                return Some(FactoryResponse::Err { code: abi::EIO, message: e });
+                return Some(FactoryResponse::Err { code: abi::EIO, message: public_error(e) });
             }
         }
         self.memberships = loaded;
@@ -4254,6 +4294,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             task_results: self.task_results.clone(),
             rollouts: self.rollouts.clone(),
             incidents: self.incidents.clone(),
+            operations: self.operations.clone(),
+            feedback: self.feedback.clone(),
         }
     }
 
@@ -7140,10 +7182,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             ),
             FactoryRequest::WorkflowEventPull { after, limit } => match self.list_scope(actor, role) {
                 Ok(scope) => {
-                    let (entries, next_cursor) =
-                        self.events.pull_after(after, limit as usize, |e: &WorkflowEvent| {
-                            scope.as_ref().is_none_or(|vis| vis.contains(&e.space_id))
-                        });
+                    let (mut entries, next_cursor) = self.events.pull_after(after, limit as usize, |e| {
+                        scope.as_ref().is_none_or(|vis| self.subscription_visible(vis, &e.event_id, Some(e)))
+                    });
+                    if let Some(vis) = &scope {
+                        for row in &mut entries {
+                            row.event.causal_id = row.event.causal_id.take().filter(|id| {
+                                self.subscription_visible(vis, id, self.event_source(id))
+                            });
+                        }
+                    }
                     FactoryResponse::EventLog { entries, next_cursor }
                 }
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
@@ -7952,6 +8000,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     &space_tokens,
                 ))
             }
+            FactoryRequest::Feedback(input) => self.feedback_write(input, actor, role),
+            FactoryRequest::FeedbackTrace(filter) => self.feedback_trace(filter, actor, role),
+            FactoryRequest::OperationsReport(q) => self.operations_report(q, actor, role),
+            FactoryRequest::DelayResolve(input) => self.delay_resolve(input, actor, role),
+            FactoryRequest::ObservationRecord(input) => self.observation_record(input, actor, role),
             FactoryRequest::EfficiencyReport => match self.scoped_efficiency(actor, role) {
                 Ok(snapshot) => FactoryResponse::Efficiency(snapshot),
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
@@ -8142,7 +8195,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 ) {
                     return resp;
                 }
-                if let Err(msg) = self.market.append_usages(usages.clone()) {
+                if let Err(msg) = self.market.append_usages_in_spaces(&self.spaces, usages.clone()) {
                     return self.market_in_memory_failed(msg);
                 }
                 if let Err(e) = self.record_audit(GovernanceAudit {
@@ -14189,7 +14242,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         {
                             return FactoryResponse::Err { code, message };
                         }
-                        if let Err(msg) = self.events.commit(event) {
+                        if let Err(msg) = self.events.commit_in_spaces(&self.spaces, event) {
                             return FactoryResponse::Err {
                                 code: abi::EINVAL,
                                 message: format!("事件落盘后内存提交失败（内部不一致）: {msg}"),
@@ -18193,7 +18246,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         ) {
             return resp;
         }
-        match self.market.consume(input) {
+        match self.market.consume_in_spaces(&self.spaces, input) {
             Ok(usage) => {
                 if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: actor.into(),
@@ -20516,7 +20569,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         ) {
             return resp;
         }
-        if let Err(msg) = self.market.append_usages(usages.clone()) {
+        if let Err(msg) = self.market.append_usages_in_spaces(&self.spaces, usages.clone()) {
             return self.market_in_memory_failed(msg);
         }
         if let Err(resp) = self.preview_ok_audit(
@@ -25746,7 +25799,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return Err(FactoryResponse::Err { code, message });
         }
         // WAL-first 后进内存；副本上已过同一套校验，这里防御性显式失败而不是吞掉
-        if let Err(msg) = self.events.commit(event) {
+        if let Err(msg) = self.events.commit_in_spaces(&self.spaces, event) {
             return Err(FactoryResponse::Err {
                 code: abi::EINVAL,
                 message: format!("事件落盘后内存提交失败（内部不一致）: {msg}"),

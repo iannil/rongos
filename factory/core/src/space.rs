@@ -150,6 +150,11 @@ impl SpaceStore {
         Ok(chain)
     }
 
+    /// 版本或自定义空间可在别的项目同名重建，消费证据必须固定当时的项目祖先。
+    pub fn project_of(&self, space: &str) -> Option<&str> {
+        self.lineage(space).ok()?.into_iter().find(|s| s.kind == SpaceKind::Project).map(|s| s.id.as_str())
+    }
+
     /// 沿 部门 → 项目 → 版本 逐级做 0 感知 min 配额封顶
     pub fn effective_quota(&self, id: &str) -> Result<Quota, String> {
         let chain = self.lineage(id)?;

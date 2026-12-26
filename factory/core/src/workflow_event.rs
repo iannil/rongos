@@ -19,6 +19,7 @@
 
 use crate::event_receipt::apply_once;
 use crate::ids::is_safe_id;
+use crate::space::{SpaceKind, SpaceStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -234,6 +235,47 @@ pub enum Admission {
     Conflict { saved_digest: String },
 }
 
+/// 与回执一起保留的提交归属。旧快照只有项目字符串，不能据此推断原空间。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+enum EventOwnership {
+    LegacyProject(String),
+    Origin(EventOrigin),
+}
+
+/// 只有成功解析提交时的空间树才会生成此记录。直属 Custom 没有项目，仍有明确归属。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EventOrigin {
+    pub organization: String,
+    pub space_id: String,
+    department: String,
+    project: Option<String>,
+    release: Option<String>,
+}
+
+impl EventOrigin {
+    fn capture(spaces: &SpaceStore, event: &WorkflowEvent) -> Option<Self> {
+        let path = spaces.lineage(&event.space_id).ok()?;
+        let department = path.first().filter(|s| s.kind == SpaceKind::Department)?;
+        let ancestor = |kind| path.iter().find(|s| s.kind == kind).map(|s| s.id.clone());
+        Some(Self {
+            organization: event.organization.clone(),
+            space_id: event.space_id.clone(),
+            department: department.id.clone(),
+            project: ancestor(SpaceKind::Project),
+            release: ancestor(SpaceKind::Release),
+        })
+    }
+
+    pub fn matches_tree(&self, spaces: &SpaceStore) -> bool {
+        let Ok(path) = spaces.lineage(&self.space_id) else { return false };
+        let ancestor = |kind| path.iter().find(|s| s.kind == kind).map(|s| s.id.as_str());
+        ancestor(SpaceKind::Department) == Some(self.department.as_str())
+            && ancestor(SpaceKind::Project) == self.project.as_deref()
+            && ancestor(SpaceKind::Release) == self.release.as_deref()
+    }
+}
+
 /// 对外事件日志（outbox）：已提交事件按提交顺序编全局序号（seq 只增不减），订阅面
 /// 按游标增量拉取；同时维护幂等键 → 回执索引（`apply_once` 的查询面）。
 /// 外部订阅面由此读取事件，与 WAL 物理文件隔离。
@@ -247,6 +289,9 @@ pub enum Admission {
 /// 也不依赖 `entries`；裁剪只瘦身占大头的完整事件记录。
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkflowEventLog {
+    /// 与永久回执一同保留。旧快照缺失时不能用当前版本空间的父级补写。
+    #[serde(default)]
+    projects: BTreeMap<String, EventOwnership>,
     /// 已提交且未裁剪的事件（提交序；序号 = 保留水位 + 下标 + 1）
     entries: Vec<WorkflowEvent>,
     /// 保留水位：seq ≤ 水位的已确认事件已从 `entries` 裁剪；0 = 未裁剪。只增不减。
@@ -294,6 +339,35 @@ impl WorkflowEventLog {
                 Ok(Admission::Conflict { saved_digest: self.receipts[&key].digest.clone() })
             }
             Err(other) => Err(format!("事件 {} 的摘要判定失败: {other}", event.event_id)),
+        }
+    }
+
+    /// 实时的两种提交和 WAL 顺序重放共用提交当时的空间树。
+    pub fn commit_in_spaces(
+        &mut self,
+        spaces: &SpaceStore,
+        event: WorkflowEvent,
+    ) -> Result<u64, String> {
+        let origin = EventOrigin::capture(spaces, &event);
+        let id = event.event_id.clone();
+        let seq = self.commit(event)?;
+        if let Some(origin) = origin {
+            self.projects.insert(id, EventOwnership::Origin(origin));
+        }
+        Ok(seq)
+    }
+
+    pub fn origin(&self, id: &str) -> Option<&EventOrigin> {
+        match self.projects.get(id)? {
+            EventOwnership::Origin(origin) => Some(origin),
+            EventOwnership::LegacyProject(_) => None,
+        }
+    }
+
+    pub(crate) fn project(&self, id: &str) -> Option<&str> {
+        match self.projects.get(id)? {
+            EventOwnership::Origin(origin) => origin.project.as_deref(),
+            EventOwnership::LegacyProject(project) => Some(project),
         }
     }
 
@@ -409,6 +483,11 @@ impl WorkflowEventLog {
             self.watermark = min;
         }
         Ok(self.watermark)
+    }
+
+    /// 16.3 对照组完整性核查包含已裁剪的提交。
+    pub(crate) fn receipts(&self) -> impl Iterator<Item = (&EventKey, &EventReceipt)> {
+        self.receipts.iter()
     }
 
     /// 07.3 按原幂等键查询已提交回执（重投判重与补偿对账的查询面）。

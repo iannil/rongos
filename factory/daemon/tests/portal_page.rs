@@ -150,20 +150,20 @@ fn spawn_service(service: TestService) -> (u16, Arc<Mutex<TestService>>) {
 }
 
 fn http_request(port: u16, method: &str, path: &str, token: Option<&str>) -> (u16, String, String) {
+    http_body(port, method, path, token, "")
+}
+
+fn http_body(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String, String) {
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let auth = token
-        .map(|token| format!("Authorization: Bearer {token}\r\n"))
-        .unwrap_or_default();
+    let auth = token.map(|token| format!("Authorization: Bearer {token}\r\n")).unwrap_or_default();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()
     );
     stream.write_all(request.as_bytes()).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .unwrap_or((response.as_str(), ""));
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((response.as_str(), ""));
     let status = head
         .lines()
         .next()
@@ -171,6 +171,28 @@ fn http_request(port: u16, method: &str, path: &str, token: Option<&str>) -> (u1
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
     (status, head.to_string(), body.to_string())
+}
+
+#[test]
+fn anonymous_portal_requests_release_service_lock() {
+    let root = temp_root();
+    let (port, _service) = spawn_service(new_service(&root, &root.join("registry.json")));
+    let admin = Some("admin-token");
+    assert_eq!(http_request(port, "GET", "/api/v1/models/status", None).0, 401);
+    for path in ["efficiency", "req-specialists"] {
+        assert_eq!(http_request(port, "GET", &format!("/api/v1/{path}"), admin).0, 200);
+    }
+    for (method, path) in [
+        ("GET", "req-specialists"),
+        ("POST", "compliance/desensitize"),
+        ("POST", "models/use"),
+        ("POST", "models/upstream"),
+        ("POST", "models/route"),
+    ] {
+        assert_eq!(http_request(port, method, &format!("/api/v1/{path}"), None).0, 401, "{path}");
+        assert_eq!(http_request(port, "GET", "/api/v1/efficiency", admin).0, 200);
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn portal_version(headers: &str) -> String {
@@ -375,4 +397,193 @@ fn uninstalled_portal_returns_404_without_token_or_identity_headers() {
     let (status, _, body) = http_request(port, "GET", "/healthz", None);
     assert_eq!((status, body.as_str()), (200, "ok\n"));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[path = "common/operations.rs"]
+mod operations_fixture;
+
+#[test]
+fn operations_http_and_cli_share_scoped_dispatch() {
+    let dir = temp_root();
+    let mut s = new_service(&dir, &dir.join("registry.json"));
+    let [mut a, _] = operations_fixture::seed_operations(&mut s);
+    s.tokens = TokenStore::from_entries(vec![
+        (factory_toolbus::sha256::sha256_hex(b"admin-token"), "tester".into(), ActorRole::Admin),
+        (factory_toolbus::sha256::sha256_hex(b"empty-token"), "empty".into(), ActorRole::EndUser),
+    ])
+    .unwrap();
+    let (port, shared) = spawn_service(s);
+    let path = "/api/v1/operations";
+    let admin = Some("admin-token");
+    assert_eq!(http_request(port, "GET", path, None).0, 401);
+    let (status, _, body) = http_request(port, "GET", path, Some("empty-token"));
+    assert_eq!(status, 200);
+    assert!(!body.contains("proj-a"));
+    let (status, _, body) = http_request(port, "GET", path, admin);
+    assert_eq!(status, 200);
+    assert!(body.contains("proj-a") && body.contains("proj-b"));
+    let socket = PathBuf::from(format!(
+        "/tmp/ops-{}-{}.sock",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    start_uds(shared, socket.clone());
+    a["revision"] = 2.into();
+    a["actual_tokens"] = u64::MAX.into();
+    run_factoryctl(&socket, &["operations", "record", "--json", &a.to_string()]);
+    run_factoryctl(
+        &socket,
+        &["operations", "resolve", "--json", r#"{"event_id":"b","revision":1,"outcome":"planned"}"#],
+    );
+    let v = run_factoryctl(&socket, &["operations", "report"]);
+    assert_eq!(v["Operations"]["report"]["samples"], 2);
+    let (status, _, body) =
+        http_body(port, "POST", "/api/v1/operations/query", admin, r#"{"project":"proj-a"}"#);
+    assert_eq!(status, 200);
+    assert!(!body.contains("proj-b"));
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["Operations"]["events"][0]["reading"]["actual_tokens"], u64::MAX.to_string());
+    std::fs::remove_file(socket).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restricted_http_sources_hide_other_projects_and_invalid_tokens_do_not_block() {
+    use factory_core::membership::{MembershipRecord, Term};
+    use operations_fixture::{commit_after, input, record, root, seed_operations};
+    let dir = temp_root();
+    let mut service = new_service(&dir, &dir.join("registry.json"));
+    seed_operations(&mut service);
+    service
+        .memberships
+        .add_membership(
+            &service.spaces,
+            MembershipRecord {
+                principal: "ops".into(),
+                organization: "alpha".into(),
+                space: "proj-a".into(),
+                post: "ops".into(),
+                term: Term { not_before: 0, not_after: None },
+                policy_version: 1,
+            },
+        )
+        .unwrap();
+    service.tokens = TokenStore::from_entries(vec![(
+        factory_toolbus::sha256::sha256_hex(b"ops-token"),
+        "ops".into(),
+        ActorRole::OpsEngineer,
+    )])
+    .unwrap();
+    commit_after(&mut service, "a", "c", Some("b"));
+    let (port, shared) = spawn_service(service);
+    let request =
+        |token| http_body(port, "POST", "/api/v1/operations/query", Some(token), r#"{"event_id":"c"}"#);
+    assert_eq!(request("invalid").0, 401);
+    let (status, _, body) = request("ops-token");
+    assert_eq!(status, 200);
+    let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let missing = &data["Operations"]["live"]["missing_events"][0];
+    assert_eq!(missing["event_id"], "c");
+    assert!(missing["causal_id"].is_null());
+    root(&mut shared.lock().unwrap(), record(&input("c", true)));
+    let (status, _, body) = request("ops-token");
+    assert_eq!(status, 200);
+    let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+    for key in ["events", "history"] {
+        let source = &data["Operations"][key][0]["source"];
+        assert_eq!(source["event"]["event_id"], "c");
+        assert!(source.get("seq").is_none());
+        assert!(source["event"]["causal_id"].is_null());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn feedback_cli_traces_a_proposal_over_the_peer_authenticated_socket() {
+    let dir = temp_root();
+    let mut s = new_service(&dir, &dir.join("registry.json"));
+    operations_fixture::seed_operations(&mut s);
+    operations_fixture::commit(&mut s, "a", "c");
+    let failed = operations_fixture::input("c", false);
+    let mut next = s.templates.get("line-a", "1.0.0").unwrap().clone();
+    next.version = "2.0.0".into();
+    next.nodes[0].requires_approval = true;
+    let proposal = serde_json::json!({"proposal_id":"change","baseline_version":"1.0.0","next":next,
+        "reason":"切换工具后加入复核","before":[{"event_id":"a","revision":1}],
+        "after":[{"event_id":"c","revision":1}]});
+    let socket = PathBuf::from(format!(
+        "/tmp/feedback-{}-{}.sock",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    start_uds(Arc::new(Mutex::new(s)), socket.clone());
+    run_factoryctl(&socket, &["operations", "record", "--json", &failed.to_string()]);
+    run_factoryctl(&socket, &["operations", "propose", "--json", &proposal.to_string()]);
+    let response = run_factoryctl(&socket, &["operations", "trace", "--json", r#"{"event":"c"}"#]);
+    assert_eq!(response["Feedback"]["proposals"][0]["input"], proposal);
+    let scoped = run_factoryctl(&socket, &[
+        "operations", "trace", "--json",
+        r#"{"proposal":{"organization":"alpha","project_id":"proj-a","space_id":"proj-a","proposal_id":"change"}}"#,
+    ]);
+    assert_eq!(scoped, response);
+    std::fs::remove_file(socket).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn operations_bad_queries_authenticate_once_and_release_lock() {
+    let dir = temp_root();
+    let (port, shared) = spawn_service(new_service(&dir, &dir.join("registry.json")));
+    let path = "/api/v1/operations/query";
+    let failures =
+        || shared.lock().unwrap().audits.iter().filter(|a| !a.allowed && a.target == "http:auth").count();
+    for body in ["{", r#"{"unknown":true}"#] {
+        let before = failures();
+        assert_eq!(http_body(port, "POST", path, None, body).0, 401);
+        assert_eq!(http_body(port, "POST", path, Some("invalid"), body).0, 401);
+        assert_eq!(http_body(port, "POST", path, Some("admin-token"), body).0, 400);
+        assert_eq!(failures(), before + 2);
+        assert_eq!(http_body(port, "POST", path, Some("admin-token"), "{}").0, 200);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backtest_http_ranges_only_include_fresh_pairs() {
+    use operations_fixture::{commit, input, record, root, seed_operations};
+    let dir = temp_root();
+    let mut s = new_service(&dir, &dir.join("registry.json"));
+    seed_operations(&mut s);
+    let now = factory_core::workflow::now_ms();
+    for (id, age, estimate) in
+        [("first", 5000, 2), ("last", 3000, u64::MAX), ("expired", 90000000, 1), ("unpaired", 1000, 0)]
+    {
+        commit(&mut s, "a", id);
+        let mut row = input(id, true);
+        row["line"] = "test".into();
+        row["occurred_ms"] = (now - age).into();
+        row["sampled_ms"] = (now - age).into();
+        row["estimated_tokens"] = estimate.into();
+        if id == "unpaired" {
+            row["actual_tokens"] = serde_json::Value::Null;
+        }
+        let result = root(&mut s, record(&row));
+        assert!(matches!(result, factoryd::FactoryResponse::Ok), "{result:?}");
+    }
+    let (port, _shared) = spawn_service(s);
+    let (status, _, body) = http_request(port, "GET", "/api/v1/operations", Some("admin-token"));
+    assert_eq!(status, 200);
+    let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let layer = data["Operations"]["report"]["backtests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["line"] == "test")
+        .unwrap();
+    assert_eq!(layer["pairs"], 2);
+    assert_eq!(layer["samples"], 4);
+    assert_eq!(layer["calibrated"], false);
+    assert_eq!(layer["observed_ms"], serde_json::json!([now - 5000, now - 3000]));
+    assert_eq!(layer["estimated_range"], serde_json::json!([2, u64::MAX.to_string()]));
+    std::fs::remove_dir_all(dir).unwrap();
 }

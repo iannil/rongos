@@ -11,6 +11,7 @@ use factory_core::rollout::{
     RolloutReceipt,
 };
 use factory_core::scheduler::{TaskRecord, TaskState, TeamProfile};
+use factory_core::wal::feedback::Feedback;
 use factoryd::{factory_sock_path, http, FactoryRequest as Request, FactoryResponse as Response};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -21,6 +22,8 @@ const USAGE: &str = "factoryctl [--jsonl] <command>
   tool ls | tool health | tool reload | app reload | app resources | audit ls
   workflow ls | workflow approve <id> | workflow retry <id> | workflow reject <id> <reason>
   asset search [keyword] | ticket ls | efficiency | sbom | req-specialists
+  operations report [--json <query>] | operations record --json <reading> | operations resolve --json <outcome>
+  operations <reuse|propose|review|trace> --json <input>
   compliance desensitize  (reads text from stdin)
   model status | model route <route> | model use <id|none> | model upstream <provider> <url> <model>
   model candidates | model verify <label> [--observations <json-file>] | model route-status
@@ -429,6 +432,24 @@ fn parse_incident(args: &[&str]) -> Result<Request, String> {
     }
 }
 
+fn parse_operations(args: &[&str]) -> Result<Request, String> {
+    if args == ["report"] {
+        return Ok(Request::OperationsReport(Default::default()));
+    }
+    let (command, rest) = args.split_first().ok_or_else(|| USAGE.to_string())?;
+    let flags = parse_flags(rest, &["json"])?;
+    match *command {
+        "trace" => Ok(Request::FeedbackTrace(parse_json_arg(&flags, "Trace")?)),
+        "reuse" => Ok(Request::Feedback(Feedback::Reuse(parse_json_arg(&flags, "Reuse")?))),
+        "propose" => Ok(Request::Feedback(Feedback::Propose(parse_json_arg(&flags, "Propose")?))),
+        "review" => Ok(Request::Feedback(Feedback::Review(parse_json_arg(&flags, "Review")?))),
+        "report" => Ok(Request::OperationsReport(parse_json_arg(&flags, "Query")?)),
+        "record" => Ok(Request::ObservationRecord(parse_json_arg(&flags, "ObservationInput")?)),
+        "resolve" => Ok(Request::DelayResolve(parse_json_arg(&flags, "Resolve")?)),
+        _ => Err(USAGE.into()),
+    }
+}
+
 fn execute(args: &[&str]) -> Result<Value, String> {
     let req = match args {
         ["model", rest @ ..] => return model(rest),
@@ -516,6 +537,7 @@ fn execute(args: &[&str]) -> Result<Value, String> {
                 unit_price_per_1k_tokens_cny: 0.002,
             })
         }
+        ["operations", rest @ ..] => parse_operations(rest)?,
         ["efficiency"] => Request::EfficiencyReport,
         ["ticket", "ls"] => Request::TicketList,
         ["node", "register", id, capacity, teams, rest @ ..] => {
@@ -718,6 +740,38 @@ mod tests {
     const BATCH_JSON: &str = r#"{"batch_id":"b1","plan_id":"plan1","env_id":"env1","device_group":"edge","targets":["d1"],"attempt":1,"state":"planned","reason":null}"#;
     const RECEIPT_JSON: &str = r#"{"device_id":"d1","batch_id":"b1","plan_digest":"sha256:00","artifact_digest":"art2","attempt":1,"healthy":true,"offline":false,"version":"v2","at_ms":9}"#;
     const STATE_JSON: &str = r#"{"env_id":"env1","cluster":"c","network":"n","config":"cfg","storage":"s","database":"d"}"#;
+
+    #[test]
+    fn feedback_arguments() {
+        assert!(parse_operations(&["review", "--json", r#"{"proposal_id":"p","approve":true,"comment":"通过"}"#]).is_err());
+        assert!(parse_operations(&["trace", "--json", r#"{"proposal":"p"}"#]).is_err());
+        for (cmd, body) in [
+            ("trace", r#"{"ticket":"t"}"#),
+            ("trace", r#"{"proposal":{"organization":"alpha","project_id":"proj-a","space_id":"proj-a","proposal_id":"p"}}"#),
+            ("reuse", r#"{"event_id":"a","usage_id":"use-a","entry_id":"kb","run_id":"r","baseline_minutes":2,"actual_minutes":1,"review_minutes":1}"#),
+            ("review", r#"{"target":{"organization":"alpha","project_id":"proj-a","space_id":"proj-a","proposal_id":"p"},"approve":true,"comment":"通过"}"#),
+        ] {
+            assert!(parse_operations(&[cmd, "--json", body]).is_ok(), "{cmd}");
+        }
+        assert!(parse_operations(&["review", "--json", r#"{"target":{"organization":"alpha","project_id":"proj-a","space_id":"proj-a","proposal_id":"p"},"approve":true,"comment":"通过","actor":"x"}"#]).is_err());
+    }
+
+    #[test]
+    fn operations_arguments_reject_untrusted_fields() {
+        for args in [
+            &["record", "--json", r#"{"space_id":"other"}"#][..],
+            &["record", "--json", "{}"],
+            &["resolve", "--json", "{}"],
+            &["report", "--json", r#"{"now_ms":2}"#],
+            &["report", "--json", "{}", "--json", "{}"],
+        ] {
+            assert!(parse_operations(args).is_err(), "{args:?}");
+        }
+        assert!(matches!(
+            parse_operations(&["report", "--json", r#"{"event_id":"a"}"#]),
+            Ok(Request::OperationsReport(_))
+        ));
+    }
 
     #[test]
     fn rollout_subcommands_parse_to_expected_requests() {

@@ -197,6 +197,10 @@ pub struct FactoryStateSnapshot {
     /// 13.3 事件聚合 / AI 诊断报告 / 修复版本与知识回流；旧快照没有这个字段。
     #[serde(default)]
     pub incidents: IncidentStore,
+    #[serde(default)]
+    pub operations: operations::OperationsState,
+    #[serde(default)]
+    pub feedback: feedback::Ledger,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -874,7 +878,7 @@ pub enum FactoryWalOp {
     },
     /// 10.1 构件市场：旧资产补录（重放走 `MarketStore::supplement_legacy`：质量证据须真实）
     MarketLegacySupplement(LegacySupplement),
-    /// 10.1 构件市场：组装式复用的使用记录落账（重放只调 `MarketStore::append_usages`：
+    /// 10.1 构件市场：组装式复用的使用记录落账（重放走 `MarketStore::append_usages_in_spaces`：
     /// 按使用 ID 幂等、不重跑闸门——重放不得因事后撤回 / 过期而失败）
     MarketAssemblyConsume {
         usages: Vec<UsageRecord>,
@@ -1012,13 +1016,30 @@ pub enum FactoryWalOp {
     /// 13.3 交付与运维：事件时间线打点（顺序单调、同末项幂等；重放走
     /// `IncidentStore::record_timeline` 同一校验）
     IncidentTimelineRecord { incident_id: String, entry: TimelineEntry },
+    Feedback { input: feedback::Feedback, actor: String, at_ms: u64 },
+    OperationsAuditGap,
+    DelayResolve { input: operations::Resolve, actor: String, at_ms: u64 },
+    ObservationRecord { input: operations::ObservationInput, actor: String, at_ms: u64 },
 }
+
+pub mod feedback;
+pub mod operations;
 
 impl FactoryStateSnapshot {
     /// 重放一条 WAL 记录。被当前校验拒绝的记录返回 `Err`（记录本身不进入状态），
     /// 由调用方决定记日志还是中止；哪些记录被接受、哪些被丢弃由各 store 的校验决定。
     pub fn apply(&mut self, op: &FactoryWalOp) -> Result<(), String> {
         match op {
+            FactoryWalOp::Feedback { input, actor, at_ms } => {
+                self.apply_feedback(input, actor, *at_ms)?;
+            }
+            FactoryWalOp::OperationsAuditGap => self.operations.audit_gap = true,
+            FactoryWalOp::DelayResolve { input, actor, at_ms } => {
+                self.resolve_delay(input, actor, *at_ms)?;
+            }
+            FactoryWalOp::ObservationRecord { input, actor, at_ms } => {
+                self.record_observation(input, actor, *at_ms).map_err(|e| format!("观测拒绝 {e:?}"))?;
+            }
             FactoryWalOp::SpaceCreate(s) => {
                 self.spaces.create(s.clone())?;
             }
@@ -1152,7 +1173,7 @@ impl FactoryStateSnapshot {
                 if !self.template_instances.contains_key(&instance.instance_id) {
                     return Err(format!("模板实例不存在，事件提交被拒: {}", instance.instance_id));
                 }
-                self.events.commit(event.clone())?;
+                self.events.commit_in_spaces(&self.spaces, event.clone())?;
                 self.template_instances.insert(instance.instance_id.clone(), instance.clone());
             }
             FactoryWalOp::EventCursorConfirm { subscriber, cursor } => {
@@ -1869,7 +1890,7 @@ impl FactoryStateSnapshot {
                     .supplement_legacy(&self.builds, &self.assets, record.clone())?;
             }
             FactoryWalOp::MarketAssemblyConsume { usages } => {
-                self.market.append_usages(usages.clone())?;
+                self.market.append_usages_in_spaces(&self.spaces, usages.clone())?;
             }
             FactoryWalOp::MarketEncapsulate(input) => {
                 self.market.encapsulate(&self.assets, input.clone())?;
@@ -1878,7 +1899,7 @@ impl FactoryStateSnapshot {
                 self.market.register_grant(record.clone())?;
             }
             FactoryWalOp::MarketConsume(input) => {
-                self.market.consume(input.clone())?;
+                self.market.consume_in_spaces(&self.spaces, input.clone())?;
             }
             FactoryWalOp::MarketAcceptanceRegister(record) => {
                 self.market.register_acceptance(record.clone())?;

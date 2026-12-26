@@ -184,6 +184,19 @@ fn read_http(stream: &mut TcpStream, budget: Duration) -> Result<HttpRequest, Re
     Ok(HttpRequest { method, path, authorization, body })
 }
 
+// 浏览器 JSON.parse 只能精确还原 53 位整数。只转换新报表的越界整数，UDS 保留原始类型。
+fn exact_integers(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    const MAX: u64 = (1 << 53) - 1;
+    match value {
+        Value::Object(fields) => fields.values_mut().for_each(exact_integers),
+        Value::Array(items) => items.iter_mut().for_each(exact_integers),
+        Value::Number(n) if n.as_u64().is_some_and(|x| x > MAX)
+            || n.as_i64().is_some_and(|x| x.unsigned_abs() > MAX) => *value = Value::String(n.to_string()),
+        _ => {}
+    }
+}
+
 fn write_http(stream: &mut std::net::TcpStream, status: &str, ctype: &str, body: &str) {
     write_http_with_headers(stream, status, ctype, &[], body);
 }
@@ -518,7 +531,8 @@ where
                         return;
                     }
                     ("GET", "/api/v1/req-specialists") => {
-                        if let Err(msg) = svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                        let auth_res = svc.lock().unwrap().authenticate_http(authorization.as_deref());
+                        if let Err(msg) = auth_res {
                             let halted = svc.lock().unwrap().is_halted();
                             let err_body = serde_json::json!({ "error": msg }).to_string();
                             write_http(
@@ -542,7 +556,8 @@ where
                         return;
                     }
                     ("POST", "/api/v1/compliance/desensitize") => {
-                        if let Err(msg) = svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                        let auth_res = svc.lock().unwrap().authenticate_http(authorization.as_deref());
+                        if let Err(msg) = auth_res {
                             let halted = svc.lock().unwrap().is_halted();
                             let err_body = serde_json::json!({ "error": msg }).to_string();
                             write_http(
@@ -599,7 +614,8 @@ where
                         return;
                     }
                     ("POST", "/api/v1/models/use") => {
-                        let role = match svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                        let auth_res = svc.lock().unwrap().authenticate_http(authorization.as_deref());
+                        let role = match auth_res {
                             Ok((_actor, role)) => role,
                             Err(msg) => {
                                 let halted = svc.lock().unwrap().is_halted();
@@ -655,7 +671,8 @@ where
                         return;
                     }
                     ("POST", "/api/v1/models/upstream") => {
-                        let role = match svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                        let auth_res = svc.lock().unwrap().authenticate_http(authorization.as_deref());
+                        let role = match auth_res {
                             Ok((_actor, role)) => role,
                             Err(msg) => {
                                 let halted = svc.lock().unwrap().is_halted();
@@ -715,7 +732,8 @@ where
                         return;
                     }
                     ("POST", "/api/v1/models/route") => {
-                        let role = match svc.lock().unwrap().authenticate_http(authorization.as_deref()) {
+                        let auth_res = svc.lock().unwrap().authenticate_http(authorization.as_deref());
+                        let role = match auth_res {
                             Ok((_actor, role)) => role,
                             Err(msg) => {
                                 let halted = svc.lock().unwrap().is_halted();
@@ -780,6 +798,10 @@ where
                 }
 
                 let req: Result<FactoryRequest, String> = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/v1/operations") => Ok(FactoryRequest::OperationsReport(Default::default())),
+                    ("POST", "/api/v1/operations/query") => serde_json::from_str(&body)
+                        .map(FactoryRequest::OperationsReport)
+                        .map_err(|_| "运营查询参数无效".into()),
                     ("GET", "/api/v1/efficiency") => Ok(FactoryRequest::EfficiencyReport),
                     ("GET", "/api/v1/countersigns") => Ok(FactoryRequest::CountersignList),
                     ("GET", "/api/v1/spaces") => Ok(FactoryRequest::SpaceList),
@@ -835,26 +857,34 @@ where
                     }
                 };
 
-                let resp = match req {
-                    Ok(r) => match crate::handle_http_unlocked(&svc, authorization.as_deref(), r) {
-                        Ok(resp) => resp,
-                        Err(msg) => {
-                            // 认证失败时审计可能写失败并停机：已停机回 503，写完响应后退出。
-                            let halted = svc.lock().unwrap().is_halted();
-                            let body = serde_json::json!({ "error": msg }).to_string();
-                            if halted {
-                                write_http(&mut s, "503 Service Unavailable", "application/json", &body);
-                                exit_if_halted(&svc);
-                            } else {
-                                write_http(&mut s, "401 Unauthorized", "application/json", &body);
-                            }
-                            return;
-                        }
-                    },
-                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                let result = match req {
+                    Ok(r) => crate::handle_http_unlocked(&svc, authorization.as_deref(), r),
+                    Err(message) if path == "/api/v1/operations/query" => {
+                        // 解析失败也只认证一次，释放服务锁后再处理审计失败或写响应。
+                        let auth = svc.lock().unwrap().authenticate_http(authorization.as_deref());
+                        auth.map(|_| FactoryResponse::Err { code: abi::EINVAL, message })
+                    }
+                    Err(message) => Ok(FactoryResponse::Err { code: abi::EINVAL, message }),
+                };
+                let resp = match result {
+                    Ok(resp) => resp,
+                    Err(msg) => {
+                        let halted = svc.lock().unwrap().is_halted();
+                        let status = if halted { "503 Service Unavailable" } else { "401 Unauthorized" };
+                        let body = serde_json::json!({ "error": msg }).to_string();
+                        write_http(&mut s, status, "application/json", &body);
+                        exit_if_halted(&svc);
+                        return;
+                    }
                 };
                 let st = status_for_resp(&resp);
-                let out = serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into());
+                let out = if matches!(&resp, FactoryResponse::Operations(_)) {
+                    let mut value = serde_json::to_value(&resp).expect("可序列化的运营报表");
+                    exact_integers(&mut value);
+                    value.to_string()
+                } else {
+                    serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into())
+                };
                 write_http(&mut s, st, "application/json", &out);
                 exit_if_halted(&svc);
             });

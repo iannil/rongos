@@ -20,6 +20,9 @@
 //! 边界：不做真实市场 UI / 存储 / 许可证全文 / 外部授权系统对接——均为记录面与闸门口径；
 //! 不改既有 05–09 语义（`assets.rs` / `dsl.rs` / `lines.rs` / `assembler.rs` 只做加性扩展）。
 
+mod usage;
+pub use usage::{UsageOrigin, UsageProjects};
+
 use crate::assets::{AssetCatalog, AssetKind, AssetRecord};
 use crate::build::BuildStore;
 use crate::design::DesignStore;
@@ -536,6 +539,9 @@ pub struct MarketStore {
     pub grants: BTreeMap<String, GrantRecord>,
     /// 使用记录（按使用 ID 保存；历史留存）
     pub usages: BTreeMap<String, UsageRecord>,
+    /// 16.3 消费发生时的项目归属。旧快照缺失时不可据当前树回填。
+    #[serde(default)]
+    pub usage_projects: BTreeMap<String, UsageProjects>,
     /// 验收记录（按验收 ID 保存）
     pub acceptances: BTreeMap<String, AcceptanceRecord>,
     /// 旧资产补录（按资产 ID 保存）
@@ -1566,14 +1572,7 @@ impl MarketStore {
     /// M-6：使用记录落账（按 `usage_id` 幂等：已存在则跳过、不报错；只做记录自身结构校验，
     /// 不重跑闸门——WAL 重放不得因事后撤回 / 过期而失败）。
     pub fn append_usages(&mut self, usages: Vec<UsageRecord>) -> Result<(), String> {
-        for usage in usages {
-            usage.validate()?;
-            if self.usages.contains_key(&usage.usage_id) {
-                continue;
-            }
-            self.usages.insert(usage.usage_id.clone(), usage);
-        }
-        Ok(())
+        self.append_usages_with_projects(None, usages)
     }
 
     /// 消费锁定：只接受已验证（受控）且未撤回的版本；锁定（版本, 摘要）并留使用记录；
