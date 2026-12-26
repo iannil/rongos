@@ -32,9 +32,9 @@ pub trait Tool: Send + Sync {
     fn call(&self, arguments: &Value) -> Result<Value, String>;
 }
 
-/// 会话表：会话号 → 最后一次使用时刻。
+/// 会话表按凭据与主体隔离。会话不缓存可读范围。
 pub struct SessionStore {
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Mutex<HashMap<(String, String), Instant>>,
     ttl: Duration,
     cap: usize,
 }
@@ -54,32 +54,45 @@ impl SessionStore {
 
     /// 先清过期，仍满则 `Err("too many sessions")`。
     pub fn create(&self, now: Instant) -> Result<String, String> {
+        self.create_for("", now)
+    }
+
+    fn create_for(&self, scope: &str, now: Instant) -> Result<String, String> {
         let mut sessions = self.lock();
         sessions.retain(|_, last| !is_expired(*last, now, self.ttl));
         if sessions.len() >= self.cap {
             return Err("too many sessions".to_string());
         }
-        let id = new_session_id()?;
-        sessions.insert(id.clone(), now);
+        let id = random_id()?;
+        sessions.insert((scope.into(), id.clone()), now);
         Ok(id)
     }
 
     /// 存在且未过期：刷新并返回 true。过期或不存在返回 false，过期的顺手删掉。
     pub fn touch(&self, id: &str, now: Instant) -> bool {
+        self.touch_for("", id, now)
+    }
+
+    fn touch_for(&self, scope: &str, id: &str, now: Instant) -> bool {
+        let key = (scope.into(), id.into());
         let mut sessions = self.lock();
         let alive = sessions
-            .get(id)
+            .get(&key)
             .is_some_and(|last| !is_expired(*last, now, self.ttl));
         if alive {
-            sessions.insert(id.to_string(), now);
+            sessions.insert(key, now);
         } else {
-            sessions.remove(id);
+            sessions.remove(&key);
         }
         alive
     }
 
     pub fn remove(&self, id: &str) -> bool {
-        self.lock().remove(id).is_some()
+        self.remove_for("", id)
+    }
+
+    fn remove_for(&self, scope: &str, id: &str) -> bool {
+        self.lock().remove(&(scope.into(), id.into())).is_some()
     }
 
     pub fn len(&self) -> usize {
@@ -87,7 +100,7 @@ impl SessionStore {
     }
 
     /// 互斥锁中毒时照常取用：会话表本身不会因为一次 panic 而不可用。
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<(String, String), Instant>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -96,8 +109,8 @@ fn is_expired(last: Instant, now: Instant, ttl: Duration) -> bool {
     now.saturating_duration_since(last) >= ttl
 }
 
-/// 会话号：32 个十六进制字符，来自 `/dev/urandom` 的 16 字节。
-fn new_session_id() -> Result<String, String> {
+/// 为每个会话或回执独立生成 16 字节随机标识。
+pub(crate) fn random_id() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -127,6 +140,10 @@ const NO_VALID_SESSION: &str = "Bad Request: no valid session ID";
 
 /// 处理一次 POST /mcp。`session` 是请求头 Mcp-Session-Id 的值。
 pub fn handle_post(app: &App, session: Option<&str>, body: &[u8], now: Instant) -> Response {
+    scoped_post(app, "", session, body, now)
+}
+
+pub(crate) fn scoped_post(app: &App, scope: &str, session: Option<&str>, body: &[u8], now: Instant) -> Response {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
         Err(_) => return rpc_error(400, Value::Null, -32700, "Parse error"),
@@ -146,46 +163,62 @@ pub fn handle_post(app: &App, session: Option<&str>, body: &[u8], now: Instant) 
     match id {
         // 通知：不产生结果，只要求会话有效
         None => {
-            if has_valid_session(app, session, now) {
+            if has_valid_session(app, scope, session, now) {
                 Response::empty(202)
             } else {
                 rpc_error(400, Value::Null, -32000, NO_VALID_SESSION)
             }
         }
-        Some(id) if method == "initialize" => initialize(app, id, params, now),
+        Some(id) if method == "initialize" => initialize(app, scope, id, params, now),
         Some(id) => {
-            if !has_valid_session(app, session, now) {
+            if !has_valid_session(app, scope, session, now) {
                 return rpc_error(400, id, -32000, NO_VALID_SESSION);
             }
-            dispatch(app, id, method, params)
+            if method == "rongos/kb_revision" {
+                if let Some(catalog) = &app.catalog {
+                    // 终结式确认。先消费该主体的会话，确认之后客户端无需 DELETE。
+                    if !session.is_some_and(|sid| app.sessions.remove_for(scope, sid)) {
+                        return rpc_error(400, id, -32000, NO_VALID_SESSION);
+                    }
+                    return match catalog.confirm_revision(scope) {
+                        Ok(revision) => rpc_result(200, id, json!({"index_revision":revision})),
+                        Err(_) => rpc_error(200, id, -32001, "controlled knowledge unavailable"),
+                    };
+                }
+            }
+            dispatch(app, scope, id, method, params)
         }
     }
 }
 
 /// 处理一次 DELETE /mcp：结束会话。
 pub fn handle_delete(app: &App, session: Option<&str>) -> Response {
+    scoped_delete(app, "", session)
+}
+
+pub(crate) fn scoped_delete(app: &App, scope: &str, session: Option<&str>) -> Response {
     let Some(id) = session else {
         return Response::json(400, &json!({ "error": "bad_request" }));
     };
-    if app.sessions.remove(id) {
+    if app.sessions.remove_for(scope, id) {
         Response::empty(204)
     } else {
         Response::json(404, &json!({ "error": "not_found" }))
     }
 }
 
-fn has_valid_session(app: &App, session: Option<&str>, now: Instant) -> bool {
-    session.is_some_and(|id| app.sessions.touch(id, now))
+fn has_valid_session(app: &App, scope: &str, session: Option<&str>, now: Instant) -> bool {
+    session.is_some_and(|id| app.sessions.touch_for(scope, id, now))
 }
 
-fn initialize(app: &App, id: Value, params: Option<&Value>, now: Instant) -> Response {
+fn initialize(app: &App, scope: &str, id: Value, params: Option<&Value>, now: Instant) -> Response {
     let version = params
         .and_then(|p| p.get("protocolVersion"))
         .and_then(Value::as_str);
     if version != Some(PROTOCOL_VERSION) {
         return rpc_error(200, id, -32602, "Unsupported protocol version");
     }
-    match app.sessions.create(now) {
+    match app.sessions.create_for(scope, now) {
         Err(e) => rpc_error(503, id, -32000, &e),
         Ok(session_id) => {
             let mut resp = rpc_result(
@@ -204,15 +237,17 @@ fn initialize(app: &App, id: Value, params: Option<&Value>, now: Instant) -> Res
     }
 }
 
-fn dispatch(app: &App, id: Value, method: &str, params: Option<&Value>) -> Response {
+fn dispatch(app: &App, scope: &str, id: Value, method: &str, params: Option<&Value>) -> Response {
     match method {
         "ping" => rpc_result(200, id, json!({})),
         "tools/list" => {
             let tools: Vec<Value> = app
                 .tools
                 .iter()
-                .map(|tool| {
-                    let spec = tool.spec();
+                .filter(|_| app.catalog.is_none())
+                .map(|tool| tool.spec())
+                .chain(app.catalog.iter().map(|_| crate::kb::search_spec()))
+                .map(|spec| {
                     json!({
                         "name": spec.name,
                         "description": spec.description,
@@ -222,25 +257,13 @@ fn dispatch(app: &App, id: Value, method: &str, params: Option<&Value>) -> Respo
                 .collect();
             rpc_result(200, id, json!({ "tools": tools }))
         }
-        "tools/call" => call_tool(app, id, params),
+        "tools/call" => call_tool(app, scope, id, params),
         _ => rpc_error(200, id, -32601, &format!("Method not found: {method}")),
     }
 }
 
-fn call_tool(app: &App, id: Value, params: Option<&Value>) -> Response {
+fn call_tool(app: &App, scope: &str, id: Value, params: Option<&Value>) -> Response {
     let name = params.and_then(|p| p.get("name"));
-    let tool = name
-        .and_then(Value::as_str)
-        .and_then(|wanted| app.tools.iter().find(|tool| tool.spec().name == wanted));
-    let Some(tool) = tool else {
-        let shown = match name {
-            Some(Value::String(s)) => s.clone(),
-            Some(other) => other.to_string(),
-            None => "null".to_string(),
-        };
-        return rpc_error(200, id, -32602, &format!("Unknown tool: {shown}"));
-    };
-
     let empty = json!({});
     let arguments = match params.and_then(|p| p.get("arguments")) {
         None => &empty,
@@ -248,7 +271,35 @@ fn call_tool(app: &App, id: Value, params: Option<&Value>) -> Response {
         Some(_) => return rpc_error(200, id, -32602, "Invalid arguments"),
     };
 
-    let result = match tool.call(arguments) {
+    let outcome = if let Some(catalog) = &app.catalog {
+        if name.and_then(Value::as_str) != Some("kb_search") {
+            return rpc_error(200, id, -32602, "Unknown tool");
+        }
+        match catalog.search(scope, arguments) {
+            Ok(payload) => Ok(payload),
+            Err(e) => {
+                if let Some(item) = e.1 {
+                    return rpc_result(200, id, json!({"isError":true,
+                        "content":[{"type":"text","text":e.0}],"_meta":{"discarded":item}}));
+                }
+                Err(e.0.to_string())
+            }
+        }
+    } else {
+        let tool = name
+            .and_then(Value::as_str)
+            .and_then(|wanted| app.tools.iter().find(|tool| tool.spec().name == wanted));
+        let Some(tool) = tool else {
+            let shown = match name {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => "null".to_string(),
+            };
+            return rpc_error(200, id, -32602, &format!("Unknown tool: {shown}"));
+        };
+        tool.call(arguments)
+    };
+    let result = match outcome {
         Ok(payload) => {
             let text = serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_string());
             json!({ "content": [ { "type": "text", "text": text } ], "isError": false })
@@ -570,6 +621,7 @@ mod tests {
         let app = App {
             token: "tok".to_string(),
             tools: Vec::new(),
+            catalog: None,
             sessions: SessionStore::with_limits(SESSION_TTL, 1),
         };
         open_session(&app);

@@ -1,7 +1,8 @@
 //! rongos-toolsvc：给 factoryd 调用的本地 MCP 工具服务。
 //!
-//! 四个模块各管一件事：`auth` 负责 Bearer 令牌，`http` 是手写的最小 HTTP/1.1
-//! 服务端，`mcp` 负责 JSON-RPC 会话与工具调用，`kb` 是知识库全文检索后端。
+//! `auth` 解析 Bearer，`http` 处理 HTTP/1.1，`mcp` 绑定会话并分派工具。
+//! `kb` 提供全文检索，`kb::catalog` 负责受管原件、许可和片段，
+//! `citation_access` 在返回引用前核对可读 ID 和当前版本。
 
 pub mod auth;
 pub mod citation_access;
@@ -15,6 +16,7 @@ pub const VERSION: &str = "0.3.0";
 /// 服务状态：令牌、已注册的工具与会话表。
 pub struct App {
     pub token: String,
+    pub catalog: Option<kb::catalog::Catalog>,
     pub tools: Vec<Box<dyn mcp::Tool>>,
     pub sessions: mcp::SessionStore,
 }
@@ -24,6 +26,7 @@ impl App {
     pub fn new(token: String) -> Self {
         Self {
             token,
+            catalog: None,
             tools: Vec::new(),
             sessions: mcp::SessionStore::new(),
         }

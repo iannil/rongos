@@ -223,6 +223,11 @@ pub fn read_request(r: &mut impl BufRead) -> Result<Request, ReadError> {
                 }
                 content_length = Some(parsed);
             }
+            "authorization" | "mcp-session-id" => {
+                if headers.iter().any(|(k, _): &(String, String)| k.eq_ignore_ascii_case(name)) {
+                    return Err(ReadError::BadRequest);
+                }
+            }
             _ => {}
         }
         headers.push((name.to_string(), value.to_string()));
@@ -282,14 +287,20 @@ fn route(app: &App, req: &Request) -> Response {
     if req.target != "/mcp" {
         return error_response(404, "not_found");
     }
-    let authorized = auth::bearer_token(req.header("authorization"))
-        .is_some_and(|token| auth::constant_time_eq(token, &app.token));
-    if !authorized {
+    let scope = auth::bearer_token(req.header("authorization")).and_then(|token| {
+        if auth::constant_time_eq(token, &app.token) {
+            Some(String::new())
+        } else {
+            app.catalog.as_ref()?.authenticate(token)
+        }
+    });
+    let Some(scope) = scope else {
         return error_response(401, "unauthorized");
-    }
+    };
+    let session = req.header("mcp-session-id");
     match req.method.as_str() {
-        "POST" => mcp::handle_post(app, req.header("mcp-session-id"), &req.body, Instant::now()),
-        "DELETE" => mcp::handle_delete(app, req.header("mcp-session-id")),
+        "POST" => mcp::scoped_post(app, &scope, session, &req.body, Instant::now()),
+        "DELETE" => mcp::scoped_delete(app, &scope, session),
         _ => method_not_allowed("POST, DELETE"),
     }
 }

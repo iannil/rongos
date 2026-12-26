@@ -1,7 +1,9 @@
 //! 知识库全文检索后端：递归扫描语料、BM25 倒排索引、落盘复用与命中片段。
 //!
-//! 索引只在语料的 `(路径, 大小, 修改时间)` 列表发生变化时才重建；重建结果写到
+//! 公开模式的索引只在语料的 `(路径, 大小, 修改时间)` 列表发生变化时才重建；重建结果写到
 //! `{index_dir}/kb-index.json`，下次启动可以直接读回。
+
+pub mod catalog;
 
 use crate::mcp::{Tool, ToolSpec};
 use abi::sha256::sha256_hex;
@@ -177,19 +179,7 @@ impl Kb {
         top_k: usize,
         path_prefix: Option<&str>,
     ) -> Result<SearchResult, String> {
-        let query = query.trim();
-        let query_chars = query.chars().count();
-        if query_chars == 0 || query_chars > MAX_QUERY_CHARS {
-            return Err(format!(
-                "query 去掉首尾空白后必须是 1..={MAX_QUERY_CHARS} 个字符"
-            ));
-        }
-        if top_k == 0 || top_k > MAX_TOP_K {
-            return Err(format!("top_k 必须在 1..={MAX_TOP_K} 之间"));
-        }
-        if let Some(prefix) = path_prefix {
-            validate_prefix(prefix)?;
-        }
+        let query = validate_search(query, top_k, path_prefix)?;
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let scan = self.scan()?;
@@ -327,15 +317,7 @@ impl Kb {
         for (doc_id, entry) in scan.iter().enumerate() {
             let bytes = read_file(&self.root.join(&entry.path))?;
             let text = String::from_utf8_lossy(&bytes);
-            let mut term_freq: HashMap<String, u32> = HashMap::new();
-            let mut len_terms = 0u32;
-            tokenize(&text, |term| {
-                *term_freq.entry(term.to_string()).or_insert(0) += 1;
-                len_terms += 1;
-            });
-            for (term, tf) in term_freq {
-                postings.entry(term).or_default().push((doc_id as u32, tf));
-            }
+            let len_terms = index_text(&mut postings, doc_id, &text);
             docs.push(DocMeta {
                 path: entry.path.clone(),
                 size: bytes.len() as u64,
@@ -389,51 +371,7 @@ impl Kb {
         path_prefix: Option<&str>,
     ) -> Result<Vec<Hit>, String> {
         let terms = distinct_terms(query);
-        let doc_count = index.docs.len() as f64;
-        let total_terms: u64 = index.docs.iter().map(|d| u64::from(d.len_terms)).sum();
-        let avgdl = if index.docs.is_empty() {
-            0.0
-        } else {
-            total_terms as f64 / doc_count
-        };
-
-        // 文档号 → (原始分数, 命中的不同查询词个数)
-        let mut scored: BTreeMap<u32, (f64, usize)> = BTreeMap::new();
-        for term in &terms {
-            let Some(list) = index.postings.get(term) else {
-                continue;
-            };
-            let df = list.len() as f64;
-            let idf = (1.0 + (doc_count - df + 0.5) / (df + 0.5)).ln();
-            for &(doc_id, tf) in list {
-                let Some(doc) = index.docs.get(doc_id as usize) else {
-                    continue;
-                };
-                let tf = f64::from(tf);
-                let norm = K1 * (1.0 - B + B * f64::from(doc.len_terms) / avgdl);
-                let score = idf * tf * (K1 + 1.0) / (tf + norm);
-                let entry = scored.entry(doc_id).or_insert((0.0, 0));
-                entry.0 += score;
-                entry.1 += 1;
-            }
-        }
-
-        let mut candidates: Vec<(u32, f64, usize)> = scored
-            .into_iter()
-            .filter(|(doc_id, _)| match (index.docs.get(*doc_id as usize), path_prefix) {
-                (Some(doc), Some(prefix)) => doc.path.starts_with(prefix),
-                (Some(_), None) => true,
-                (None, _) => false,
-            })
-            .map(|(doc_id, (score, matched))| (doc_id, round4(score), matched))
-            .collect();
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| {
-            let path_a = &index.docs[a.0 as usize].path;
-            let path_b = &index.docs[b.0 as usize].path;
-            path_a.cmp(path_b)
-        }));
-        candidates.truncate(top_k);
-
+        let candidates = index.bm25(&terms, top_k, path_prefix);
         let mut hits = Vec::with_capacity(candidates.len());
         for (doc_id, score, matched_terms) in candidates {
             let doc = &index.docs[doc_id as usize];
@@ -450,6 +388,69 @@ impl Kb {
     }
 }
 
+impl IndexFile {
+    fn bm25(&self, terms: &[String], top_k: usize, path_prefix: Option<&str>) -> Vec<(u32, f64, usize)> {
+        let doc_count = self.docs.len() as f64;
+        let total_terms: u64 = self.docs.iter().map(|d| u64::from(d.len_terms)).sum();
+        let avgdl = if self.docs.is_empty() {
+            0.0
+        } else {
+            total_terms as f64 / doc_count
+        };
+
+        // 文档号 → (原始分数, 命中的不同查询词个数)
+        let mut scored: BTreeMap<u32, (f64, usize)> = BTreeMap::new();
+        for term in terms {
+            let Some(list) = self.postings.get(term) else {
+                continue;
+            };
+            let df = list.len() as f64;
+            let idf = (1.0 + (doc_count - df + 0.5) / (df + 0.5)).ln();
+            for &(doc_id, tf) in list {
+                let Some(doc) = self.docs.get(doc_id as usize) else {
+                    continue;
+                };
+                let tf = f64::from(tf);
+                let norm = K1 * (1.0 - B + B * f64::from(doc.len_terms) / avgdl);
+                let score = idf * tf * (K1 + 1.0) / (tf + norm);
+                let entry = scored.entry(doc_id).or_insert((0.0, 0));
+                entry.0 += score;
+                entry.1 += 1;
+            }
+        }
+
+        let mut candidates: Vec<(u32, f64, usize)> = scored
+            .into_iter()
+            .filter(|(doc_id, _)| match (self.docs.get(*doc_id as usize), path_prefix) {
+                (Some(doc), Some(prefix)) => doc.path.starts_with(prefix),
+                (Some(_), None) => true,
+                (None, _) => false,
+            })
+            .map(|(doc_id, (score, matched))| (doc_id, round4(score), matched))
+            .collect();
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| {
+            let path_a = &self.docs[a.0 as usize].path;
+            let path_b = &self.docs[b.0 as usize].path;
+            path_a.cmp(path_b)
+        }));
+        candidates.truncate(top_k);
+        candidates
+    }
+}
+
+fn index_text(postings: &mut BTreeMap<String, Vec<(u32, u32)>>, doc_id: usize, text: &str) -> u32 {
+    let mut term_freq: HashMap<String, u32> = HashMap::new();
+    let mut len_terms = 0u32;
+    tokenize(text, |term| {
+        *term_freq.entry(term.to_string()).or_insert(0) += 1;
+        len_terms += 1;
+    });
+    for (term, tf) in term_freq {
+        postings.entry(term).or_default().push((doc_id as u32, tf));
+    }
+    len_terms
+}
+
 /// `kb_search` 工具：把 JSON 参数翻译成对 [`Kb`] 的检索调用。
 pub struct KbTool {
     kb: Arc<Kb>,
@@ -463,51 +464,74 @@ impl KbTool {
 
 impl Tool for KbTool {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "kb_search",
-            description: "BM25 full-text search over the local knowledge-base documents; returns ranked paths with snippets.",
-            input_schema: json!({
-                "type": "object",
-                "required": ["query"],
-                "additionalProperties": false,
-                "properties": {
-                    "query": { "type": "string", "minLength": 1, "maxLength": 512 },
-                    "top_k": { "type": "integer", "minimum": 1, "maximum": 50 },
-                    "path_prefix": { "type": "string" }
-                }
-            }),
-        }
+        search_spec()
     }
 
     fn call(&self, arguments: &Value) -> Result<Value, String> {
-        let object = arguments
-            .as_object()
-            .ok_or_else(|| "arguments 必须是对象".to_string())?;
-        for key in object.keys() {
-            if !matches!(key.as_str(), "query" | "top_k" | "path_prefix") {
-                return Err(format!("unknown argument: {key}"));
-            }
-        }
-        let query = object
-            .get("query")
-            .ok_or_else(|| "缺少 query".to_string())?
-            .as_str()
-            .ok_or_else(|| "query 必须是字符串".to_string())?;
-        let top_k = match object.get("top_k") {
-            None => DEFAULT_TOP_K,
-            Some(value) => parse_top_k(value)?,
-        };
-        let path_prefix = match object.get("path_prefix") {
-            None => None,
-            Some(value) => Some(
-                value
-                    .as_str()
-                    .ok_or_else(|| "path_prefix 必须是字符串".to_string())?,
-            ),
-        };
+        let (query, top_k, path_prefix) = parse_search(arguments)?;
         let result = self.kb.search(query, top_k, path_prefix)?;
         serde_json::to_value(result).map_err(|e| format!("序列化检索结果失败: {e}"))
     }
+}
+
+pub(crate) fn search_spec() -> ToolSpec {
+    ToolSpec {
+        name: "kb_search",
+        description: "BM25 full-text search over the local knowledge-base documents; returns ranked paths with snippets.",
+        input_schema: json!({
+            "type": "object",
+            "required": ["query"],
+            "additionalProperties": false,
+            "properties": {
+                "query": { "type": "string", "minLength": 1, "maxLength": 512 },
+                "top_k": { "type": "integer", "minimum": 1, "maximum": 50 },
+                "path_prefix": { "type": "string" }
+            }
+        }),
+    }
+}
+
+fn parse_search(arguments: &Value) -> Result<(&str, usize, Option<&str>), String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "arguments 必须是对象".to_string())?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "query" | "top_k" | "path_prefix") {
+            return Err(format!("unknown argument: {key}"));
+        }
+    }
+    let query = object
+        .get("query")
+        .ok_or_else(|| "缺少 query".to_string())?
+        .as_str()
+        .ok_or_else(|| "query 必须是字符串".to_string())?;
+    let top_k = match object.get("top_k") {
+        None => DEFAULT_TOP_K,
+        Some(value) => parse_top_k(value)?,
+    };
+    let path_prefix = match object.get("path_prefix") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| "path_prefix 必须是字符串".to_string())?,
+        ),
+    };
+    Ok((query, top_k, path_prefix))
+}
+
+fn validate_search<'a>(query: &'a str, top_k: usize, path_prefix: Option<&str>) -> Result<&'a str, String> {
+    let query = query.trim();
+    if !(1..=MAX_QUERY_CHARS).contains(&query.chars().count()) {
+        return Err(format!("query 去掉首尾空白后必须是 1..={MAX_QUERY_CHARS} 个字符"));
+    }
+    if !(1..=MAX_TOP_K).contains(&top_k) {
+        return Err(format!("top_k 必须在 1..={MAX_TOP_K} 之间"));
+    }
+    if let Some(prefix) = path_prefix {
+        validate_prefix(prefix)?;
+    }
+    Ok(query)
 }
 
 /// `top_k` 必须是取值在 1..=50 的整数：带小数部分的数字、非数字都拒绝。
