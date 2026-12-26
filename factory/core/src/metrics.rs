@@ -2,6 +2,8 @@
 //! - 需求定价评估：结合复杂度、产线特征与共享资产复用折扣，输出成本估算与推荐配额
 //! - 过程量化与可视：汇总空间/五态工单/公共资产/运行工单/gateway 真实 Token 消耗，支持 Prometheus 导出
 
+pub mod operations;
+
 use crate::assets::AssetCatalog;
 use crate::space::SpaceStore;
 use crate::tickets::{TicketStatus, TicketStore};
