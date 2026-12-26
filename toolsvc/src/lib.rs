@@ -4,6 +4,7 @@
 //! 服务端，`mcp` 负责 JSON-RPC 会话与工具调用，`kb` 是知识库全文检索后端。
 
 pub mod auth;
+pub mod citation_access;
 pub mod http;
 pub mod kb;
 pub mod mcp;
