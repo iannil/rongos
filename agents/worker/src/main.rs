@@ -17,6 +17,22 @@ const MAX_READ_BYTES: usize = 64 * 1024;
 const MAX_CMD_OUTPUT_BYTES: usize = 16 * 1024;
 const CMD_TIMEOUT_SECS: u64 = 15;
 
+// agentd 的日志按 AID 追加。普通工单的末行只携带本次 worker 输出的尾部。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Handoff {
+    nonce: String,
+    tail: String,
+}
+
+impl Handoff {
+    fn append(&mut self, text: &str) {
+        self.tail.push_str(text);
+        if let Some((offset, ch)) = self.tail.char_indices().rev().nth(4000) {
+            self.tail.drain(..offset + ch.len_utf8());
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct WorkerState {
     task: String,
@@ -26,6 +42,10 @@ struct WorkerState {
     model: Option<String>,
     allow_exec: bool,
     #[serde(default)]
+    private_output: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<Handoff>,
+    #[serde(default)]
     role: Option<String>,
     #[serde(default)]
     tool_proxy_sock: Option<String>,
@@ -33,6 +53,33 @@ struct WorkerState {
     total_in: u64,
     total_out: u64,
     messages: Vec<LlmMessage>,
+}
+
+impl WorkerState {
+    fn remember(&mut self, text: &str) {
+        if let Some(handoff) = &mut self.handoff {
+            handoff.append(text);
+        }
+    }
+
+    fn finish_output(&mut self, message: String, error: bool) {
+        if error {
+            eprintln!("{message}");
+        } else {
+            println!("{message}");
+        }
+        if self.private_output {
+            return;
+        }
+        let (Some(mut handoff), Some(aid)) = (self.handoff.take(), librongos::self_aid()) else {
+            return;
+        };
+        handoff.append(&message);
+        handoff.append("\n");
+        let lines: Vec<_> = handoff.tail.lines().collect();
+        let tail = lines[lines.len().saturating_sub(40)..].join("\n") + "\n";
+        println!("[rongos-handoff-v1] {}", serde_json::json!([aid, handoff.nonce, tail]));
+    }
 }
 
 fn default_workspace() -> String {
@@ -58,6 +105,8 @@ fn parse_args(args: &[String]) -> Result<WorkerState, String> {
     let mut tool_proxy_sock: Option<String> = std::env::var("RONGOS_TOOL_PROXY_SOCK")
         .ok()
         .filter(|s| !s.is_empty());
+    let mut private_output = false;
+    let mut handoff = None;
     let mut task_parts: Vec<String> = Vec::new();
     let mut i = 0;
     let mut in_task = false;
@@ -94,6 +143,19 @@ fn parse_args(args: &[String]) -> Result<WorkerState, String> {
             "--model" => {
                 i += 1;
                 model = Some(args.get(i).ok_or("--model 缺少模型名")?.clone());
+                i += 1;
+            }
+            "--handoff" => {
+                i += 1;
+                let nonce = args.get(i).ok_or("--handoff 缺少派发标识")?;
+                if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("--handoff 派发标识无效".into());
+                }
+                handoff = Some(Handoff { nonce: nonce.clone(), tail: String::new() });
+                i += 1;
+            }
+            "--private-output" => {
+                private_output = true;
                 i += 1;
             }
             "--allow-exec" => {
@@ -136,6 +198,8 @@ fn parse_args(args: &[String]) -> Result<WorkerState, String> {
         max_tokens_per_turn,
         model,
         allow_exec,
+        private_output,
+        handoff: if private_output { None } else { handoff },
         role,
         tool_proxy_sock,
         step: 0,
@@ -574,9 +638,10 @@ fn main() {
             state.model.clone(),
             state.max_tokens_per_turn,
             |ch| {
-                if !ch.text_delta.is_empty() {
+                if !state.private_output && !ch.text_delta.is_empty() {
                     print!("{}", ch.text_delta);
                     let _ = std::io::stdout().flush();
+                    state.remember(&ch.text_delta);
                     streamed_any = true;
                 }
                 !librongos::suspend_requested()
@@ -584,19 +649,22 @@ fn main() {
         );
         if streamed_any {
             println!();
+            state.remember("\n");
         }
         match res {
             Ok(out) => {
                 state.total_in += out.input_tokens;
                 state.total_out += out.output_tokens;
                 if out.tool_calls.is_empty() {
-                    if !streamed_any && !out.text.is_empty() {
+                    if !state.private_output && !streamed_any && !out.text.is_empty() {
                         println!("{}", out.text);
+                        state.remember(&out.text);
+                        state.remember("\n");
                     }
-                    println!(
+                    state.finish_output(format!(
                         "[worker] done steps={} tokens_in={} tokens_out={}",
                         state.step, state.total_in, state.total_out
-                    );
+                    ), false);
                     return;
                 }
                 // 追加 assistant 回合(文本 + tool_use 块)
@@ -625,8 +693,13 @@ fn main() {
                         name,
                         input,
                     );
-                    let preview: String = output.chars().take(120).collect();
-                    println!("[worker step={} tool={}] {}", state.step, name, preview.replace('\n', " "));
+                    if !state.private_output {
+                        let preview: String = output.chars().take(120).collect();
+                        let line = format!("[worker step={} tool={}] {}", state.step, name, preview.replace('\n', " "));
+                        println!("{line}");
+                        state.remember(&line);
+                        state.remember("\n");
+                    }
                     result_blocks.push(serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": id,
@@ -640,10 +713,10 @@ fn main() {
                 try_deep_suspend(&state);
             }
             Err(LlmError::Quota) => {
-                eprintln!(
+                state.finish_output(format!(
                     "[worker] quota exceeded at step={} tokens_in={} tokens_out={}",
                     state.step, state.total_in, state.total_out
-                );
+                ), true);
                 std::process::exit(abi::EXIT_QUOTA);
             }
             Err(LlmError::Cancelled) => {
@@ -652,20 +725,24 @@ fn main() {
                     state.step = state.step.saturating_sub(1);
                     try_deep_suspend(&state);
                 }
-                eprintln!("[worker] cancelled at step={}", state.step);
+                state.finish_output(format!("[worker] cancelled at step={}", state.step), true);
                 std::process::exit(130);
             }
             Err(e) => {
-                eprintln!("[worker] llm error at step={}: {e:?}", state.step);
+                if state.private_output {
+                    eprintln!("[worker] llm error at step={}", state.step);
+                } else {
+                    state.finish_output(format!("[worker] llm error at step={}: {e:?}", state.step), true);
+                }
                 std::process::exit(1);
             }
         }
     }
 
-    eprintln!(
+    state.finish_output(format!(
         "[worker] reached max_steps={} tokens_in={} tokens_out={}",
         state.max_steps, state.total_in, state.total_out
-    );
+    ), true);
     std::process::exit(1);
 }
 
@@ -735,6 +812,8 @@ mod tests {
             max_tokens_per_turn: 512,
             model: Some("qwen-plus".into()),
             allow_exec: false,
+            private_output: false,
+            handoff: None,
             role: Some("ai-code".into()),
             tool_proxy_sock: Some("/run/rongos/factoryd.sock".into()),
             step: 3,
