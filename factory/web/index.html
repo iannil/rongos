@@ -65,6 +65,18 @@
     #ops-filter label { width: calc(50% - 5px); }
     #ops-filter input { width: 100%; }
   }
+  #knowledge { font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+  #knowledge h2 { font-size: 18px; }
+  #knowledge label { display: grid; gap: 4px; min-width: 0; flex: 1 1 135px; }
+  #knowledge .form-row { align-items: end; }
+  #knowledge :focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+  #knowledge summary { cursor: pointer; padding-block: 6px; }
+  #knowledge p { margin: 6px 0; }
+  #knowledge small, #kb-status { color: #acbadd; font-size: 13px; font-weight: normal; }
+  #kb-data article { border-top: 1px solid var(--border); padding: 12px 0; }
+  #kb-data button { margin: 4px 8px 0 0; }
+  #kb-data strong { margin-right: 12px; }
+  #knowledge button:not(.secondary) { background: #245bc7; color: white; }
 </style>
 </head>
 <body>
@@ -101,6 +113,30 @@
     </form>
     <div id="ops-data" tabindex="-1"></div>
     <small>按授权范围复算，仅用于流程改进。点击指标看口径，点击事件查原始记录。</small>
+  </section>
+
+  <section class="card" id="knowledge" aria-labelledby="kb-title">
+    <h2 id="kb-title">知识与经验管理 <span id="kb-status" role="status">使用顶栏令牌查询</span></h2>
+    <form id="kb-filter" class="form-row">
+      <label>组织 ID<input id="kb-org" required autocomplete="off"></label>
+      <label>空间 ID<input id="kb-space" required autocomplete="off"></label>
+      <button type="submit">查询技能与规则</button>
+      <label>五态工单 ID<input id="kb-work" autocomplete="off" placeholder="仅查引用时填写"></label>
+      <button type="button" class="secondary" id="kb-history">查看工单引用</button>
+    </form>
+    <div id="kb-data" tabindex="-1"></div>
+    <details id="kb-edit" hidden>
+      <summary>从已启用的应用登记新版本</summary>
+      <p>只能选用已声明的资源。技能需关联已解决或已关闭的工单。提交后版本内容冻结，修改需另建更高版本。</p>
+      <form class="form-row" id="kb-draft">
+        <label>类别<select id="kb-kind"><option value="skill">技能</option><option value="rule">规则</option></select></label>
+        <label>标识<input id="kb-id" required></label><label>版本号<input id="kb-version" inputmode="numeric" pattern="[1-9][0-9]*" required></label>
+        <label>应用 ID<input id="kb-app" required></label><label>资源名<input id="kb-resource" required></label>
+        <label>来源工单 ID<input id="kb-ticket" placeholder="规则留空"></label>
+        <button type="submit" class="secondary">登记版本</button>
+      </form>
+    </details>
+    <small>查询版本后可查看有权执行的操作。独立审批通过后，由运维启用。技能用于后续派发，规则立即约束工具调用。工单仅显示当前仍有权查看的知识引用。</small>
   </section>
 
   <section class="grid2">
@@ -322,7 +358,7 @@ async function refreshOperations(submitted = {}, focus = false) {
   const token = el('token').value.trim();
   clearOperations(token ? '正在查询…' : '请输入令牌后刷新');
   if (!token) return;
-  const serial = opsGeneration;
+  const serial = opsGeneration, generation = identityGeneration;
   const started = {wall:Date.now(), tick:performance.now()};
   const current = () => serial === opsGeneration && token === el('token').value.trim();
   const filters = {};
@@ -338,6 +374,8 @@ async function refreshOperations(submitted = {}, focus = false) {
       method: filtered?'POST':'GET', headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
       body:filtered?JSON.stringify(params):undefined, cache:'no-store', signal:AbortSignal.timeout(10000)
     });
+    if (!current()) return;
+    if (response.status===401) return expireIdentity(generation,token);
     if (!response.ok) throw new Error(String(response.status));
     const data = (await response.json()).Operations;
     if (!current()) return;
@@ -352,20 +390,130 @@ async function refreshOperations(submitted = {}, focus = false) {
 }
 el('ops-filter').onsubmit = event => {event.preventDefault(); refreshOperations({}, true);};
 el('ops-reset').onclick = () => {el('ops-filter').reset(); refreshOperations({}, true);};
+let kbGeneration = 0, identityGeneration = 0;
+function expireIdentity(generation, token) {
+  if (generation!==identityGeneration || token!==el('token').value.trim()) return;
+  ++identityGeneration; ++refreshGeneration;
+  el('auth-msg').textContent='令牌缺失或无效';
+  clearKnowledge('无访问权限，请核对令牌'); el('kb-draft').reset();
+  clearOperations('无访问权限，请核对令牌');
+  document.querySelectorAll('.kpi .val, tbody, pre').forEach(n=>n.replaceChildren());
+}
+const kbValue = key => el('kb-'+key).value.trim();
+function clearKnowledge(message) {
+  el('kb-edit').hidden=true; el('kb-edit').open=false;
+  ++kbGeneration;
+  el('kb-data').replaceChildren(); el('kb-status').textContent = message;
+}
+function kbVersion(v, actions, current) {
+  const row = node('article');
+  const title = `${v.kind==='rule'?'规则':'技能'} · ${v.id}@${v.version}`;
+  const state = v.active?'已启用':v.enabled_by?'已停用':v.approved_by?'已批准':v.tested?'待审批':'待测试';
+  row.append(node('strong',title),node('span',state,'badge '+(v.active?'ok':'warn')),
+    node('p',`编辑人 ${v.edited_by}　审批人 ${v.approved_by || '—'}　最近启用人 ${v.enabled_by || '—'}`),
+    node('small',`${v.binding.app_id} @ ${v.binding.app_version} / ${v.binding.resource}`+(v.binding.ticket?`　来源工单 ${v.binding.ticket}`:'')));
+  const rule = v.tested?.rule, skill = v.tested?.skill;
+  if (rule) row.append(node('p',`条款 ${rule.clause} 禁止 ${rule.slot} / ${rule.method}`));
+  if (skill) row.append(node('p',`角色 ${skill.role} · ${skill.steps.join(' / ')}`));
+  const controls = node('div');row.append(controls);
+  const add = (op,label) => controls.append(action(label,()=>{
+    if (current()) changeKnowledge(v,op,label);
+  }));
+  const labels={test:'测试',approve:'批准',enable:'启用',disable:'停用',rollback:'回滚到此版本'};
+  for (const op of actions) if (Object.hasOwn(labels,op)) add(op,labels[op]);
+  return row;
+}
+function kbLocation(loc) {
+  if (loc.page!=null) return `第 ${loc.page} 页 · 第 ${loc.paragraph} 段`;
+  if (loc.start_ms!=null) return `${loc.start_ms} 至 ${loc.end_ms} 毫秒`;
+  return `图像左上角 (${loc.x}, ${loc.y}) · ${loc.width} × ${loc.height} 像素`;
+}
+function kbContext(c) {
+  const row=node('article'), pins=items=>items.map(p=>`${p.id}@${p.version}`).join('、') || '无';
+  row.append(node('strong',`${c.workflow_id} · ${c.stage} · AID ${c.aid}`),node('small',`发起人 ${c.actor}`),
+    node('p',`技能 ${pins(c.skills)}　规则 ${pins(c.rules)}`),node('small',`工具 ${pins(Object.values(c.tools))}　文件 ${c.files?.entries.length ?? '未记录'}`));
+  if (!c.searches?.length) row.append(node('p','暂无可见检索记录'));
+  const reasons={disabled:'已关闭向量检索',missing_aid:'缺少 AID',no_candidates:'无候选片段',input_limit:'输入超限',
+    receipt_unavailable:'无法生成回执',gateway_unavailable:'网关不可用',timeout:'向量请求超时',gateway_io:'网关通信失败',
+    auth_denied:'网关拒绝身份或账户',quota_denied:'网关拒绝额度',gateway_error:'网关返回错误',usage_unknown:'向量用量未知',
+    unexpected_response:'网关响应类型异常',invalid_vectors:'向量无效'};
+  const describe=u=>u.status==='settled'?`已结算 ${u.input_tokens} 个输入 token`:u.status==='unknown'?`用量未知，对账号 ${u.reconciliation_id ?? '—'}`:'未请求向量';
+  for (const d of c.discarded || []) row.append(node('p',`结果已丢弃 · ${describe(d.usage)} · 回执 ${d.receipt}`));
+  for (const r of c.searches || []) {
+    const t=r.retrieval, d=node('details'), usage=describe(t.usage);
+    const reason=t.reason==null?'':`（${Object.hasOwn(reasons,t.reason)?reasons[t.reason]:'原因未知'}）`;
+    d.append(node('summary',`${t.mode==='hybrid'?'混合检索':'文本检索'}${reason} · ${t.candidates ?? '—'} 个候选 · ${r.hits.length} 条引用 · ${t.model || 'BM25'} ${t.model_version || ''}`),
+      node('small',`索引 ${r.index_revision}　${usage}　回执 ${t.receipt || '—'}`));
+    for (const h of r.hits) d.append(node('p',`${h.id}@${h.version} · ${h.fragment_id} · ${kbLocation(h.location)}`),node('small',`${h.extractor_version} · SHA-256 ${h.sha256}`));
+    row.append(d);
+  }
+  return row;
+}
+function changeKnowledge(v,op,label) {
+  const version=Number(v.version);
+  if (!Number.isSafeInteger(version) || version<1) return clearKnowledge('请使用安全正整数版本号，超大版本请用 CLI 操作');
+  const effects={test:'校验已登记的资源。',approve:'允许运维发布此版本，批准后不会自动启用。',disable:'停止使用此版本，停用规则后对应限制将解除。',edit:'登记后内容将冻结。'};
+  const effect=effects[typeof op==='string'?op:'edit'] || '将替换当前版本。规则立即影响在跑任务，技能影响后续派发。';
+  if (!kbValue('org') || !kbValue('space')) return clearKnowledge('请填写组织和空间');
+  if (window.confirm(`确认${label} ${kbValue('org')} / ${kbValue('space')} 的${v.kind==='rule'?'规则':'技能'} ${v.id}@${version}？${effect}`))
+    return queryKnowledge('change',{kind:v.kind,id:v.id,version,op});
+}
+async function queryKnowledge(path, extra={}) {
+  clearKnowledge('处理中…');
+  const generation=identityGeneration;
+  const token=el('token').value.trim(), serial=kbGeneration, organization=kbValue('org'), space_id=kbValue('space'), work=kbValue('work');
+  const current=()=>serial===kbGeneration && token===el('token').value.trim() && organization===kbValue('org') && space_id===kbValue('space') && work===kbValue('work');
+  if (!token) return clearKnowledge('请先填写顶栏令牌');
+  if (!organization || !space_id || (path==='history' && !work)) return clearKnowledge('请填写组织、空间及查询所需的工单 ID');
+  const body={organization,space_id,...extra};if (path==='history') body.workflow_id=work;
+  try {
+    const response=await fetch('/api/v1/knowledge/'+path,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      body:JSON.stringify(body),cache:'no-store',redirect:'error',signal:AbortSignal.timeout(20000)});
+    if (!current()) return;
+    if (response.status===401) return expireIdentity(generation,token);
+    if (!response.ok) throw Error(String(response.status));
+    const data=await response.json();if (!current()) return;
+    el('auth-msg').textContent='';
+    if (path==='change') {
+      if (data!=='Ok') throw Error();
+      el('kb-draft').reset(); el('kb-edit').open=false;
+      return clearKnowledge('操作已完成，请重新查询版本');
+    }
+    const list=path==='list', page=data.KnowledgePage, items=list?data.KnowledgeVersions:page?.contexts ?? data.KnowledgeContexts;
+    const view=node('div');
+    for (const [i,v] of items.entries()) view.append(list?kbVersion(v,data.KnowledgeActions?.versions?.[i] ?? [],current):kbContext(v));
+    el('kb-edit').hidden=!(list && data.KnowledgeActions?.edit===true);
+    if (!items.length) view.append(node('p',list?'此空间尚无技能或规则':'暂无可见引用'));
+    if (page?.next_offset!=null) view.append(action('下一页派发记录',()=>current() && queryKnowledge('history',{offset:page.next_offset})));
+    el('kb-data').replaceChildren(view); el('kb-status').textContent=`${organization} / ${space_id} · 本页 ${items.length} 条`; el('kb-data').focus();
+  } catch (err) {
+    if (current()) clearKnowledge(['401','403'].includes(err.message)?'无访问权限，请核对令牌和空间':path==='change'?'未确认变更，请查询版本并核对审批条件':'查询失败，请核对范围和工单');
+  }
+}
+el('kb-filter').onsubmit=e=>{e.preventDefault();queryKnowledge('list');};
+el('kb-history').onclick=()=>queryKnowledge('history');
+el('kb-filter').addEventListener('input',()=>clearKnowledge('查询条件已变更'));
+el('kb-draft').onsubmit=e=>{
+  e.preventDefault();changeKnowledge({kind:kbValue('kind'),id:kbValue('id'),version:kbValue('version')},
+    {edit:{app_id:kbValue('app'),resource:kbValue('resource'),ticket:kbValue('ticket') || null}},'登记');
+};
 el('token').addEventListener('input', () => {
+  ++identityGeneration; el('auth-msg').textContent='';
+  clearKnowledge('令牌已变更，请重新查询'); el('kb-filter').reset(); el('kb-draft').reset(); el('kb-edit').open=false;
   ++refreshGeneration;
   el('ops-filter').reset(); clearOperations('令牌已变更，请刷新');
   document.querySelectorAll('.kpi .val, tbody, pre').forEach(n => n.replaceChildren());
 });
 async function api(path, method = 'GET', body = null) {
+  const generation=identityGeneration;
   const headers = {};
   const token = document.getElementById('token').value.trim();
   if (token) headers['Authorization'] = 'Bearer ' + token;
   if (body) headers['Content-Type'] = 'application/json';
   const r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
-  if (token !== el('token').value.trim()) return {};
+  if (generation!==identityGeneration || token !== el('token').value.trim()) return {};
   const msg = document.getElementById('auth-msg');
-  if (r.status === 401) { msg.textContent = '令牌缺失或无效'; return {}; }
+  if (r.status === 401) { expireIdentity(generation,token); return {}; }
   msg.textContent = '';
   return r.json();
 }

@@ -93,7 +93,7 @@ pub struct AppResource {
     pub id: String,
     pub path: String,
     pub slots: Vec<String>,
-    /// 仅 web 资源使用的文件内容摘要（`sha256:<hex>`）；其它资源种类为空串。
+    /// web、skill 和 rule 的文件内容摘要（`sha256:<hex>`）；其它资源种类为空串。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub digest: String,
 }
@@ -184,6 +184,7 @@ pub fn load_resources(
                     return Err(invalid());
                 }
                 let mut slots = Vec::new();
+                let mut digest = String::new();
                 let id = match kind {
                     "agent" => {
                         let text = fs::read_to_string(file.join("manifest.toml"))
@@ -212,14 +213,11 @@ pub fn load_resources(
                         pack.id
                     }
                     _ => {
-                        if !file.is_file()
-                            || fs::read_to_string(&file)
-                                .map_err(|_| invalid())?
-                                .trim()
-                                .is_empty()
-                        {
+                        let text = fs::read_to_string(&file).map_err(|_| invalid())?;
+                        if text.trim().is_empty() {
                             return Err(invalid());
                         }
+                        digest = format!("sha256:{}", abi::sha256::sha256_hex(text.as_bytes()));
                         file.file_stem()
                             .and_then(|s| s.to_str())
                             .ok_or_else(invalid)?
@@ -238,7 +236,7 @@ pub fn load_resources(
                     id,
                     path: path.clone(),
                     slots,
-                    digest: String::new(),
+                    digest,
                 });
             }
         }

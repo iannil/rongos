@@ -798,6 +798,12 @@ where
                 }
 
                 let req: Result<FactoryRequest, String> = match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/v1/knowledge/list") => serde_json::from_str(&body)
+                        .map(FactoryRequest::KnowledgeList).map_err(|_| "知识范围无效".into()),
+                    ("POST", "/api/v1/knowledge/history") => serde_json::from_str(&body)
+                        .map(FactoryRequest::KnowledgeHistory).map_err(|_| "工单查询无效".into()),
+                    ("POST", "/api/v1/knowledge/change") => serde_json::from_str(&body)
+                        .map(FactoryRequest::KnowledgeChange).map_err(|_| "知识变更无效".into()),
                     ("GET", "/api/v1/operations") => Ok(FactoryRequest::OperationsReport(Default::default())),
                     ("POST", "/api/v1/operations/query") => serde_json::from_str(&body)
                         .map(FactoryRequest::OperationsReport)
@@ -857,9 +863,21 @@ where
                     }
                 };
 
+                let mut actions = None;
                 let result = match req {
+                    Ok(r @ FactoryRequest::KnowledgeList(_)) => {
+                        let mut g = svc.lock().unwrap();
+                        g.authenticate_http(authorization.as_deref()).map(|(actor, role)| {
+                            let pending = g.begin_as(&actor, role, r);
+                            let resp = g.finish_locked(pending);
+                            if let FactoryResponse::KnowledgeVersions(rows) = &resp {
+                                actions = Some(crate::knowledge::actions(rows, &actor, role));
+                            }
+                            resp
+                        })
+                    }
                     Ok(r) => crate::handle_http_unlocked(&svc, authorization.as_deref(), r),
-                    Err(message) if path == "/api/v1/operations/query" => {
+                    Err(message) if path == "/api/v1/operations/query" || path.starts_with("/api/v1/knowledge/") => {
                         // 解析失败也只认证一次，释放服务锁后再处理审计失败或写响应。
                         let auth = svc.lock().unwrap().authenticate_http(authorization.as_deref());
                         auth.map(|_| FactoryResponse::Err { code: abi::EINVAL, message })
@@ -878,14 +896,19 @@ where
                     }
                 };
                 let st = status_for_resp(&resp);
-                let out = if matches!(&resp, FactoryResponse::Operations(_)) {
-                    let mut value = serde_json::to_value(&resp).expect("可序列化的运营报表");
+                let out = if matches!(&resp, FactoryResponse::Operations(_)) || path.starts_with("/api/v1/knowledge/") {
+                    let mut value = serde_json::to_value(&resp).expect("可序列化的响应");
+                    if let Some(actions) = actions { value["KnowledgeActions"] = actions; }
                     exact_integers(&mut value);
                     value.to_string()
                 } else {
                     serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into())
                 };
-                write_http(&mut s, st, "application/json", &out);
+                if path.starts_with("/api/v1/knowledge/") {
+                    write_http_with_headers(&mut s, st, "application/json", &[("Cache-Control", "no-store")], &out);
+                } else {
+                    write_http(&mut s, st, "application/json", &out);
+                }
                 exit_if_halted(&svc);
             });
             if let Err(e) = spawned {

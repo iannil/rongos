@@ -198,6 +198,8 @@ pub struct FactoryStateSnapshot {
     #[serde(default)]
     pub incidents: IncidentStore,
     #[serde(default)]
+    pub knowledge: crate::knowledge::Ledger,
+    #[serde(default)]
     pub operations: operations::OperationsState,
     #[serde(default)]
     pub feedback: feedback::Ledger,
@@ -237,13 +239,21 @@ pub enum FactoryWalOp {
         #[serde(default)]
         at_ms: u64,
     },
+    Knowledge(Box<crate::knowledge::Event>),
+    KnowledgeDiscarded { dispatch: String, item: crate::knowledge::Discarded },
+    KnowledgeSearch { aid: Aid, dispatch: String, record: Box<crate::knowledge::SearchRecord> },
+    ScopedTicket { ticket: Ticket, owner: crate::knowledge::Owner },
     TicketOpen(Ticket),
     TicketTriage { id: String, ops_owner: String },
     TicketEscalate { id: String, workflow_id: String },
     TicketResolve { id: String, resolution: String },
     TicketClose { id: String },
     /// 授予 aid 工具槽位（slots 为空表示该 aid 不被授予任何槽位）
-    ToolGrant { aid: Aid, slots: Vec<String>, workspace: PathBuf },
+    ToolGrant {
+        aid: Aid, slots: Vec<String>, workspace: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<Box<crate::knowledge::TaskContext>>,
+    },
     /// 撤销 aid 的全部工具授权
     ToolRevoke { aid: Aid },
     /// 05.3 会签台账追加一条岗位会签记录
@@ -1064,6 +1074,9 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::WorkflowUpdateStatus { id, stage, status, event } => {
                 if let Some(w) = self.workflows.get_mut(id) {
+                    if w.current_stage != *stage {
+                        w.last_exit = None;
+                    }
                     w.current_stage = *stage;
                     w.status = status.clone();
                     w.history.push(event.clone());
@@ -1095,6 +1108,17 @@ impl FactoryStateSnapshot {
                     *at_ms,
                 )?;
             }
+            FactoryWalOp::KnowledgeDiscarded { dispatch, item } => {
+                self.knowledge.record_discard(dispatch, item)?;
+            }
+            FactoryWalOp::KnowledgeSearch { aid, dispatch, record } => {
+                self.knowledge.record_search(*aid, dispatch, record)?;
+            }
+            FactoryWalOp::Knowledge(event) => { self.apply_knowledge(event)?; }
+            FactoryWalOp::ScopedTicket { ticket, owner } => {
+                self.tickets.open(ticket.clone())?;
+                self.knowledge.sources.insert(ticket.id.clone(), owner.clone());
+            }
             FactoryWalOp::TicketOpen(t) => {
                 self.tickets.open(t.clone())?;
             }
@@ -1110,7 +1134,7 @@ impl FactoryStateSnapshot {
             FactoryWalOp::TicketClose { id } => {
                 self.tickets.close(id)?;
             }
-            FactoryWalOp::ToolGrant { aid, slots, workspace } => {
+            FactoryWalOp::ToolGrant { aid, slots, workspace, context } => {
                 if *aid == 0 {
                     return Err("工具授权的 aid 不能为 0".into());
                 }
@@ -1120,11 +1144,17 @@ impl FactoryStateSnapshot {
                 if !workspace.is_absolute() {
                     return Err(format!("工具授权 aid={aid} 的 workspace 不是绝对路径: {}", workspace.display()));
                 }
+                if let Some(context) = context {
+                    self.knowledge.bind(context, *aid, slots)?;
+                } else {
+                    self.knowledge.live.remove(aid);
+                }
                 self.tool_grants
                     .insert(*aid, ToolGrantRecord { slots: slots.clone(), workspace: workspace.clone() });
             }
             FactoryWalOp::ToolRevoke { aid } => {
                 self.tool_grants.remove(aid);
+                self.knowledge.live.remove(aid);
             }
             FactoryWalOp::CountersignAppend(record) => {
                 self.countersigns.append(record.clone())?;
@@ -2194,7 +2224,7 @@ impl FactoryWal {
 
     /// 加载快照并重放 WAL。
     /// 快照或 WAL 不存在视为空；存在但读不出 / 解析不了返回 `Err`（调用方拒绝启动）；
-    /// WAL 中损坏（含非法 UTF-8）、截断或被当前校验拒绝的单行跳过并打印行号。
+    /// 受控知识记录不能静默丢失（可能使强制规则失效）。其余损坏或被拒的单行沿用跳过语义。
     pub fn load(&self) -> Result<FactoryStateSnapshot, WalLoadError> {
         let mut snap = match std::fs::read_to_string(&self.snapshot_path) {
             Ok(text) => serde_json::from_str::<FactoryStateSnapshot>(&text).map_err(|source| {
@@ -2230,12 +2260,21 @@ impl FactoryWal {
             if serde_json::from_slice::<CompactionMarker>(line).is_ok() {
                 continue; // 标记行永不进入 apply
             }
+            let lost_policy = || WalLoadError::WalRead {
+                path: self.wal_path.clone(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    format!("第 {} 行知识版本记录不可用", idx + 1)),
+            };
             match serde_json::from_slice::<FactoryWalOp>(line) {
                 Ok(op) => {
                     if let Err(msg) = snap.apply(&op) {
+                        if matches!(op, FactoryWalOp::Knowledge(_) | FactoryWalOp::KnowledgeSearch { .. }
+                            | FactoryWalOp::KnowledgeDiscarded { .. }) { return Err(lost_policy()); }
                         eprintln!("factoryd: WAL 第 {} 行被当前校验拒绝，跳过: {msg}", idx + 1);
                     }
                 }
+                Err(_) if line.starts_with(br#"{"Knowledge":"#) || serde_json::from_slice::<serde_json::Value>(line)
+                    .is_ok_and(|v| v.get("KnowledgeSearch").is_some() || v.get("KnowledgeDiscarded").is_some()) => return Err(lost_policy()),
                 Err(e) => {
                     eprintln!("factoryd: WAL 第 {} 行损坏或截断({e}), 跳过", idx + 1);
                 }
@@ -2931,17 +2970,17 @@ mod tests {
         let mut wal = FactoryWal::new(snap_path.clone(), 100);
         let state = FactoryStateSnapshot::default();
 
-        wal.append(&state, &FactoryWalOp::ToolGrant { aid: 7, slots: vec!["kb.docs".into()], workspace: PathBuf::from("/w/7") }).unwrap();
-        wal.append(&state, &FactoryWalOp::ToolGrant { aid: 8, slots: vec![], workspace: PathBuf::from("/w/8") }).unwrap();
+        wal.append(&state, &FactoryWalOp::ToolGrant { context: None, aid: 7, slots: vec!["kb.docs".into()], workspace: PathBuf::from("/w/7") }).unwrap();
+        wal.append(&state, &FactoryWalOp::ToolGrant { context: None, aid: 8, slots: vec![], workspace: PathBuf::from("/w/8") }).unwrap();
         wal.append(&state, &FactoryWalOp::ToolRevoke { aid: 7 }).unwrap();
         let recovered = FactoryWal::new(snap_path.clone(), 100).load().unwrap();
         assert!(recovered.tool_grants.get(&7).is_none(), "撤销后不得残留");
         assert_eq!(recovered.tool_grants.get(&8).unwrap().workspace, PathBuf::from("/w/8"));
 
         let mut snap = FactoryStateSnapshot::default();
-        assert!(snap.apply(&FactoryWalOp::ToolGrant { aid: 0, slots: vec![], workspace: PathBuf::from("/w") }).is_err());
-        assert!(snap.apply(&FactoryWalOp::ToolGrant { aid: 1, slots: vec!["".into()], workspace: PathBuf::from("/w") }).is_err());
-        assert!(snap.apply(&FactoryWalOp::ToolGrant { aid: 1, slots: vec![], workspace: PathBuf::from("relative") }).is_err());
+        assert!(snap.apply(&FactoryWalOp::ToolGrant { context: None, aid: 0, slots: vec![], workspace: PathBuf::from("/w") }).is_err());
+        assert!(snap.apply(&FactoryWalOp::ToolGrant { context: None, aid: 1, slots: vec!["".into()], workspace: PathBuf::from("/w") }).is_err());
+        assert!(snap.apply(&FactoryWalOp::ToolGrant { context: None, aid: 1, slots: vec![], workspace: PathBuf::from("relative") }).is_err());
         assert!(snap.tool_grants.is_empty(), "被拒绝的授权不得进入状态");
 
         // 旧快照（没有 tool_grants / compaction_id）必须可读：写到一个没有 WAL 的新路径上，

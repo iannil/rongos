@@ -141,6 +141,10 @@ fn with_stdio_session<T>(
     limit: Duration,
     f: impl FnOnce(&mut ChildStdin, &mut BufReader<ChildStdout>) -> Result<T, String>,
 ) -> Result<T, ToolExecError> {
+    // 探活和调用都以 factoryd 的 UID 启动。清空环境不能隔离私钥目录。
+    if std::env::var_os("RONGOS_FACTORY_CONTROLLED_KB").is_some() {
+        return Err(ToolExecError::Tool("受控知识库模式禁止同账户 stdio 插件".into()));
+    }
     let mut cmd = Command::new(command);
     cmd.args(args)
         .env_clear()
@@ -328,7 +332,9 @@ impl ToolExecutor for LocalToolExecutor {
 pub struct ToolGrant {
     pub slots: BTreeSet<String>,
     pub workspace: PathBuf,
-    /// 派发时绑定的"槽位 → 插件"快照。空表示重启后从 WAL 恢复的授权，按当前注册表解析。
+    /// factoryd 的任务授权必须逐次提供当次规则，裸 prepare / handle 不放行。
+    task: bool,
+    /// 派发时绑定的"槽位 → 插件"快照。仅独立代理允许无快照时查当前注册表。
     pub bound: BTreeMap<String, ToolPlugin>,
     /// 派发时绑定的 App identity snapshot for each App-supplied plugin.
     pub bound_metadata: BTreeMap<String, crate::apps::AppPluginMetadata>,
@@ -371,6 +377,8 @@ pub struct PreparedCall<E: ToolExecutor> {
 }
 
 impl<E: ToolExecutor> PreparedCall<E> {
+    pub fn arguments(&self) -> &serde_json::Value { &self.arguments }
+
     /// 执行工具。只碰执行器，不碰任何服务状态。
     pub fn run(&self) -> Result<serde_json::Value, ToolExecError> {
         self.executor.execute(&self.plugin, &self.method, &self.arguments, self.root.as_deref())
@@ -419,7 +427,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
         self.audit_log.extend(entries.into_iter().skip(skip));
     }
 
-    /// 授予槽位但不绑定插件快照：解析时按当前注册表（重启后从 WAL 恢复的授权走这条）。
+    /// 授予槽位但不绑定插件快照：解析时按当前注册表（仅独立代理）。
     pub fn grant(&mut self, aid: Aid, slots: impl IntoIterator<Item = String>, workspace: impl Into<PathBuf>) {
         self.grant_bound(aid, slots, workspace, BTreeMap::new());
     }
@@ -447,6 +455,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
         self.grants.insert(
             aid,
             ToolGrant {
+                task: false,
                 slots: slots.into_iter().collect(),
                 workspace: workspace.into(),
                 bound,
@@ -455,8 +464,34 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
         );
     }
 
+    pub fn grant_task(
+        &mut self, aid: Aid, workspace: PathBuf, bound: BTreeMap<String, ToolPlugin>,
+        metadata: BTreeMap<String, crate::apps::AppPluginMetadata>,
+    ) {
+        self.grants.insert(aid, ToolGrant {
+            task: true, slots: bound.keys().cloned().collect(), workspace, bound, bound_metadata: metadata,
+        });
+    }
+
     pub fn revoke(&mut self, aid: Aid) {
         self.grants.remove(&aid);
+    }
+
+    fn rule_denial(pin: &factory_core::knowledge::Pin, rule: &factory_core::knowledge::Rule) -> (&'static str, String) {
+        ("mandatory_rule", format!("强制规则 {}@{} 命中条款 {}", pin.id, pin.version, rule.clause))
+    }
+
+    pub fn reject_controlled(&mut self, call: PreparedCall<E>,
+        hit: Option<&(factory_core::knowledge::Pin, factory_core::knowledge::Rule)>,
+    ) -> ToolProxyResponse {
+        let (reason, message) = hit.map(|(pin, rule)| Self::rule_denial(pin, rule))
+            .unwrap_or_else(|| ("controlled_kb", "受控知识检索不可用".to_string()));
+        self.record(ToolAuditEntry {
+            aid: call.aid, slot: call.slot, plugin_id: call.plugin_id, app_id: call.app_id,
+            app_version: call.app_version, method: call.method, args_sha256: call.args_sha256,
+            allowed: false, deny_reason: reason.into(), detail: message.clone(),
+        });
+        ToolProxyResponse::Err { code: abi::EPERM, message }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -488,13 +523,25 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
 
     /// 校验一次请求并决定是当场回答还是放行执行。不执行工具。
     pub fn prepare(&mut self, registry: &ToolRegistry, req: ToolProxyRequest) -> Prepared<E> {
+        self.prepare_with_rules(registry, req, None)
+    }
+
+    /// 每次调用由服务在完成 PID、任务归属和当前来源校验后提供；不缓存上次的放行结果。
+    pub fn prepare_with_rules(
+        &mut self, registry: &ToolRegistry, req: ToolProxyRequest,
+        rules: Option<&[(factory_core::knowledge::Pin, factory_core::knowledge::Rule)]>,
+    ) -> Prepared<E> {
         self.audit_app_metadata = registry.app_metadata_snapshot();
         match req {
             ToolProxyRequest::ListTools { aid } => {
                 let Some(grant) = self.grants.get(&aid) else {
                     return Prepared::Immediate(ToolProxyResponse::Tools(vec![]));
                 };
-                let tools = if grant.bound.is_empty() {
+                if grant.task && rules.is_none() {
+                    return Prepared::Immediate(self.deny(aid, "", "", "list", "", "rule_unavailable",
+                        abi::EPERM, "任务绑定或强制规则不可用".into()));
+                }
+                let tools = if !grant.task && grant.bound.is_empty() {
                     grant
                         .slots
                         .iter()
@@ -555,7 +602,7 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                 // 外层 None = 没有快照（按当前注册表解析）；外层 Some = 快照是唯一事实源，
                 // 快照里没有这个槽位就是 no_plugin。
                 let bound_plugin = match self.grants.get(&aid) {
-                    Some(g) if !g.bound.is_empty() => Some(g.bound.get(&slot).cloned()),
+                    Some(g) if g.task || !g.bound.is_empty() => Some(g.bound.get(&slot).cloned()),
                     _ => None,
                 };
                 let plugin = match &bound_plugin {
@@ -575,6 +622,18 @@ impl<E: ToolExecutor> ToolProxyEngine<E> {
                     ));
                 };
                 let plugin_id = plugin.id.clone();
+
+                if self.grants[&aid].task {
+                    let Some(rules) = rules else {
+                        return Prepared::Immediate(self.deny(aid, &slot, &plugin_id, &method, &args_sha256,
+                            "rule_unavailable", abi::EPERM, "任务绑定或强制规则不可用".into()));
+                    };
+                    if let Some((pin, rule)) = rules.iter().find(|(_, rule)| rule.denies(&slot, &method)) {
+                        let (reason, message) = Self::rule_denial(pin, rule);
+                        return Prepared::Immediate(self.deny(aid, &slot, &plugin_id, &method, &args_sha256,
+                            reason, abi::EPERM, message));
+                    }
+                }
 
                 // 3. 审批门禁
                 if plugin.policy.requires_approval {

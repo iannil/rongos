@@ -133,6 +133,39 @@ impl<T: HttpTransport> McpHttpClient<T> {
         Ok(result)
     }
 
+    /// 仅供已固定受控路由的调用方。保留 isError，让调用方提取无正文丢弃回执。
+    pub fn controlled_search(
+        &self,
+        url: &str,
+        bearer: &str,
+        args: &Value,
+        limit: Duration,
+    ) -> Result<Value, ToolExecError> {
+        self.session(
+            url,
+            Some(bearer),
+            limit,
+            "tools/call",
+            json!({"name":"kb_search","arguments":args}),
+        )
+        .map(|(_, result)| result)
+    }
+
+    /// 此方法由 Toolsvc 在确认前消费会话。成功后不再等待任何清理 I/O。
+    pub fn confirm_kb_revision(
+        &self,
+        url: &str,
+        bearer: &str,
+        limit: Duration,
+    ) -> Result<Value, ToolExecError> {
+        let mut session = Session::new(&self.transport, url, Some(bearer), limit);
+        let result = session.run("rongos/kb_revision", json!({}));
+        if result.is_err() {
+            session.close();
+        }
+        result.map(|(_, value)| value)
+    }
+
     /// 探活：initialize → notifications/initialized → tools/list。返回 (serverInfo.name, 工具名集合)。
     pub fn probe(
         &self,
@@ -501,7 +534,17 @@ fn factory_token_owner(path: &Path, uid: u32, service: u32, mode: u32, links: u6
         && links == 1
 }
 
+// 受控模式的路由和私钥目录不属于通用插件配置，含经父目录链接解析的路径。
+pub(crate) fn reserved_kb_file(path: &Path) -> bool {
+    let reserved = |p: &Path| p.iter().any(|part| part == "kb-private");
+    std::env::var_os("RONGOS_FACTORY_CONTROLLED_KB").is_some()
+        && (reserved(path) || path.canonicalize().is_ok_and(|p| reserved(&p)))
+}
+
 pub fn load_bearer_token(path: &Path) -> Result<String, String> {
+    if reserved_kb_file(path) {
+        return Err("受控目录不允许用作插件凭据".into());
+    }
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = std::fs::OpenOptions::new()

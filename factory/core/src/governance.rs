@@ -24,6 +24,10 @@ pub enum ActorRole {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    KnowledgeRead,
+    KnowledgeEdit,
+    KnowledgeApprove,
+    KnowledgePublish,
     SpaceManage,
     ToolManage,
     TokenManage,
@@ -61,7 +65,10 @@ pub fn authorize(role: ActorRole, action: Action) -> Result<(), String> {
         ActorRole::Admin => true,
         ActorRole::Architect => matches!(
             action,
-            Action::WorkflowCreate
+            Action::KnowledgeRead
+                | Action::KnowledgeEdit
+                | Action::KnowledgeApprove
+                | Action::WorkflowCreate
                 | Action::WorkflowAdvance
                 | Action::ApproveDesignGate
                 | Action::RejectGate
@@ -70,14 +77,18 @@ pub fn authorize(role: ActorRole, action: Action) -> Result<(), String> {
         ),
         ActorRole::Developer => matches!(
             action,
-            Action::WorkflowCreate
+            Action::KnowledgeRead
+                | Action::KnowledgeEdit
+                | Action::WorkflowCreate
                 | Action::WorkflowAdvance
                 | Action::TicketResolve
                 | Action::MetricsRead
         ),
         ActorRole::OpsEngineer => matches!(
             action,
-            Action::ApproveOpsGate
+            Action::KnowledgeRead
+                | Action::KnowledgePublish
+                | Action::ApproveOpsGate
                 | Action::RejectGate
                 | Action::TicketTriage
                 | Action::TicketEscalate

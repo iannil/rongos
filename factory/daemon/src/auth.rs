@@ -177,7 +177,10 @@ impl TokenStore {
         if token.is_empty() {
             return None;
         }
-        let candidate = sha256_hex(token.as_bytes());
+        self.verify_hash(&sha256_hex(token.as_bytes()))
+    }
+
+    pub(super) fn verify_hash(&self, candidate: &str) -> Option<(String, ActorRole)> {
         let mut found = None;
         for (hash, identity) in &self.by_hash {
             if constant_time_eq(hash.as_bytes(), candidate.as_bytes()) {

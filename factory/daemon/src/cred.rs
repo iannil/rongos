@@ -51,10 +51,19 @@ pub fn peer_caller(stream: &UnixStream) -> Option<UdsCaller> {
 
 /// 校验给定 pid 是否属于 /proc/fs/agents/<aid> 中的目标 aid
 pub fn verify_pid_owns_aid(proc_dir: &Path, pid: u32, expected_aid: Aid) -> bool {
+    verify_task(proc_dir, pid, expected_aid, None)
+}
+
+pub(super) fn verify_task(proc_dir: &Path, pid: u32, expected_aid: Aid, dispatch: Option<&str>) -> bool {
     let path = proc_dir.join(expected_aid.to_string());
     let Ok(text) = std::fs::read_to_string(&path) else {
         return false;
     };
+    if let Some(id) = dispatch {
+        if !text.lines().any(|line| line.strip_prefix("label.rongos.task=") == Some(id)) {
+            return false;
+        }
+    }
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("pid=") {
             if let Ok(p) = rest.trim().parse::<u32>() {

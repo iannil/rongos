@@ -68,6 +68,43 @@ sudo systemctl enable --now rongos-toolsvc
 
 `factoryctl` 和客户端优先读取 `RONGOS_FACTORY_SOCK`，默认检测 `/run/rongos/apps/org.rongos.factory/factoryd.sock`，没有应用套接字时使用旧路径。示例命令为 `sudo /Applications/org.rongos.factory.app/Contents/MacOS/factoryctl space ls`。
 
+### 受控知识检索与工单引用
+
+以下配置供已有受限控制身份的独立部署和隔离联调使用。上面的工厂启动门禁仍然有效。默认安装不启用受控检索。先按[受控知识库说明](../toolsvc/controlled-kb.md)准备每个空间的独立许可和私有原件，校验清单。工具服务的受审服务声明需加 `--kb-catalog` 和清单绝对路径，使用独立的原件和索引目录，按版本重新打包、审核、安装。保持 `org.rongos.toolsvc` 的 `rongos-kb-docs` 插件和实际监听地址一致，例如 `http://127.0.0.1:9200/mcp`。该端口必须由可信服务独占。插件的 `auth_token_file` 只指向发现令牌，勿写查询密钥。禁止将受控原件放进默认公开库。
+
+在 factoryd 的受信环境中同时设置 `RONGOS_MANAGED_KB=1` 和 `RONGOS_FACTORY_CONTROLLED_KB=1`。使用绝对 `RONGOS_FACTORY_STATE` 路径。在状态文件同级建 `kb-private/`，归 factoryd 账户，权限 0700，路径不含符号链接，上级仅由该账户或 root 管理。使用独立 UID 隔离 worker，禁止把目录放入工作区、共享区、插件或 Web 根。受控模式禁止同 UID 的 MCP stdio 调用和探活，其他工具可使用隔离账户下的 HTTP 服务。
+
+单独设置 `RONGOS_MANAGED_KB=1` 只管理插件来源。独立受控部署需要可验证的受限 agentd 控制身份，禁止挂载通用 agentd 套接字。先在 `RONGOS_FACTORY_MEMBERSHIPS` 指定的成员目录文件中登记组织、所属部门和有效成员，核对空间树的项目归属与工单作者。确保 factoryd 能读取受信的 PID、AID 和派发标签导出。
+
+受控派发须使用支持 `--private-output` 的同版 worker。确认 worker 沙箱内能以相同绝对路径访问 factoryd 实际监听的 UDS，可用 `RONGOS_FACTORY_SOCK` 显式指定。factoryd 以 `--tool-proxy` 传入该路径。父目录需可遍历，worker 须属于 `RONGOS_FACTORY_SOCK_GROUP`（默认 `rongos-agent`），套接字应为 0660。若回退到 0600，先修正属组。以 worker 身份核实 `ListTools` 列出 `kb_search` 且真实查询可达，再接入业务。勿将 worker 加入服务账户的私有文件属组。
+
+在 `kb-private/` 目录写 `routes.json` 和各空间的 `.key` 文件，均为服务账户的 0600 单链接普通文件。示例中的摘要应替换为已审核注册记录的 `digest` 原值和 Toolsvc 对应 grant 的 `token_sha256`。配置最多 256 KiB。组织、实际项目、空间三元组必须唯一，不允许通配、共用文件名或共用令牌摘要。
+
+```json
+{
+  "url": "http://127.0.0.1:9200/mcp",
+  "bundle_digest": "已核验的注册摘要",
+  "grants": [
+    {"organization":"alpha", "project":"p", "space_id":"p", "file":"project-p.key", "token_sha256":"查询令牌的 SHA-256"}
+  ]
+}
+```
+
+`project-p.key` 固定两行，第一行为 `kb-v1`，第二行为对应主体的 64 位小写十六进制查询令牌，两行均以 LF 结束。通过受保护的文件交付，勿放入命令行或环境变量。启动后由管理员执行 `factoryctl app reload`，再派发新工单。仅当前工单作者仍是成员的已核验派发可调用 `kb.docs` 的 `kb_search`。没有匹配配置、插件变更或校验失败时拒绝。轮换时先在 Toolsvc 校验并原子发布撤销旧授权的新清单，再以新文件名写入密钥，原子替换路由后移除旧文件。过渡期查询可能被拒绝，完成后重新查询。发现令牌单独轮换并重启 Toolsvc。
+
+Portal 顶栏使用原有 Bearer。先查版本，服务端在 `KnowledgeActions` 中返回登记权限 `edit` 和按 `KnowledgeVersions` 顺序排列的逐版本操作 `versions`。写入时重新核权，不能自审。知识与经验管理区对应三个认证 POST 接口，路径为 `/api/v1/knowledge/list`、`/api/v1/knowledge/change`、`/api/v1/knowledge/history`，请求体与下面的 `--json` 一致。编辑后依次测试、由其他人批准、由运维启用。技能用于后续派发，规则立即作用于工具调用。停用用 `disable`，恢复曾启用的低版本用 `rollback`。
+
+```sh
+factoryctl knowledge list --json '{"organization":"alpha","space_id":"p"}'
+factoryctl knowledge change --json '{"organization":"alpha","space_id":"p","kind":"skill","id":"recovery-guide","version":2,"op":{"edit":{"app_id":"org.example.kit","resource":"next","ticket":"case"}}}'
+factoryctl knowledge change --json '{"organization":"alpha","space_id":"p","kind":"skill","id":"recovery-guide","version":2,"op":"test"}'
+factoryctl knowledge history --json '{"organization":"alpha","space_id":"p","workflow_id":"wf"}'
+```
+
+历史小响应为 `KnowledgeContexts`。超过 8 MiB 返回 `KnowledgePage.contexts`，在原请求加 `offset`，取上一页的 `next_offset` 继续，直至为空。每次派发累计 256 份回执后拒绝新检索，`searches` 的引用与计量元数据合计最多 1 MiB。已收到计量回执但终审未通过时，`discarded` 在原派发下单独保留回执号和用量，不保留命中。在途费用即使超限也保留，按回执号去重。检索和历史复查均使用插件声明的调用时限。查阅时用隐藏路径前缀复核可见集版本，不调用向量模型。授权失效、规则拒绝、服务不可用或可见集变化时隐藏对应检索记录，即使其中部分原件仍可读。原始检索内容不会从历史重放。旧版本记录保存在受保护的状态与 WAL 中，限制备份访问。
+
+factoryd 在候选返回后核对派发和路由，放锁向同一主体请求 `rongos/kb_revision`，再加锁复核本地身份、授权和版本。文档授权以 Toolsvc 末次读取清单并校验通过为准。服务端先结束确认会话，客户端无需再次 DELETE。该确认与本地交付之间没有跨进程发布屏障。需要严格串行时应先暂停新请求、排空在途任务再发布。受控派发及无法确认来源的旧日志不进入重试或下一阶段提示，需重新检索。配套升级 Toolsvc、factoryd 和 worker，旧服务缺少确认方法时拒绝交付。旧 WAL 可读，未绑定当前主体摘要的旧检索记录仅保留在受保护的历史中。升级前保留同一时点的快照与 WAL，只在配套副本上回滚。
+
 ### 事务恢复与离线安装
 
 `install-app.sh` 在注册或切换版本前记录部署意图。若在管理器提交后中断，重试安装或卸载会先根据注册表完成待发布版本。服务重载失败时保留事务日志，恢复控制器后重试原命令。请保留 `/var/lib/rongos/apps/` 下的 `.publication-transactions`、`.published-units` 和 `.compatibility-units`。`.compatibility-preserved.json` 只记录上次保留的管理员文件，不能授权删除。

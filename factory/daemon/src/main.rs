@@ -125,6 +125,10 @@ fn main() {
     });
     unsafe { libc::umask(old_umask) };
     secure_socket(&sock_path);
+    // 受控模式以实际绑定值为准，避免默认路径探测在启动过程中发生变化。
+    if svc.tool_proxy_sock.is_some() {
+        svc.tool_proxy_sock = Some(sock.clone());
+    }
 
     let svc = Arc::new(Mutex::new(svc));
     {

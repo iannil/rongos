@@ -62,3 +62,5 @@ pub mod wal;
 pub mod workflow;
 pub mod workflow_event;
 pub mod workflow_template;
+
+pub mod knowledge;

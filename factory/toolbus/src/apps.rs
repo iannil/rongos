@@ -18,6 +18,8 @@ pub struct EnabledApp {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPluginMetadata {
+    #[serde(default)]
+    pub bundle_digest: String,
     pub app_id: String,
     pub app_version: String,
     pub plugin_id: String,
@@ -503,6 +505,7 @@ impl ToolRegistry {
                 next.app_metadata.insert(
                     slot.clone(),
                     AppPluginMetadata {
+                        bundle_digest: app.digest.clone(),
                         app_id: app.id.clone(),
                         app_version: app.version.clone(),
                         plugin_id: next.active_by_slot.get(&slot).unwrap().id.clone(),

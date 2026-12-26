@@ -243,10 +243,13 @@ fn bound_plugin_audit_identity_survives_registry_reload() {
     let first_app = write_bundle(&first_root);
     let mut registry = ToolRegistry::default();
     registry.load_enabled_apps(&[first_app.clone()]).unwrap();
+    let identity = serde_json::to_value(registry.app_metadata_for_slot("scm.git").unwrap()).unwrap();
+    assert_eq!(identity["bundle_digest"], first_app.digest);
     let bound = [("scm.git".into(), registry.get_slot("scm.git").unwrap().clone())]
         .into_iter()
         .collect();
     let metadata = [("scm.git".into(), factory_toolbus::AppPluginMetadata {
+        bundle_digest: first_app.digest.clone(),
         app_id: first_app.id.clone(),
         app_version: first_app.version.clone(),
         plugin_id: "git".into(),

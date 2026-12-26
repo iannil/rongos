@@ -22,6 +22,7 @@ const USAGE: &str = "factoryctl [--jsonl] <command>
   tool ls | tool health | tool reload | app reload | app resources | audit ls
   workflow ls | workflow approve <id> | workflow retry <id> | workflow reject <id> <reason>
   asset search [keyword] | ticket ls | efficiency | sbom | req-specialists
+  knowledge <change|list|history> --json <input>
   operations report [--json <query>] | operations record --json <reading> | operations resolve --json <outcome>
   operations <reuse|propose|review|trace> --json <input>
   compliance desensitize  (reads text from stdin)
@@ -536,6 +537,15 @@ fn execute(args: &[&str]) -> Result<Value, String> {
                 reusable_assets,
                 unit_price_per_1k_tokens_cny: 0.002,
             })
+        }
+        ["knowledge", command, rest @ ..] => {
+            let flags = parse_flags(rest, &["json"])?;
+            match *command {
+                "change" => Request::KnowledgeChange(parse_json_arg(&flags, "Change")?),
+                "history" => Request::KnowledgeHistory(parse_json_arg(&flags, "History")?),
+                "list" => Request::KnowledgeList(parse_json_arg(&flags, "Scope")?),
+                _ => return Err(USAGE.into()),
+            }
         }
         ["operations", rest @ ..] => parse_operations(rest)?,
         ["efficiency"] => Request::EfficiencyReport,

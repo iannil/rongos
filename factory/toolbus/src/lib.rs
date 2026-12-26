@@ -155,6 +155,9 @@ impl ToolPlugin {
                     return Err(format!("mcp_http URL 非法: {url}"));
                 }
                 if let Some(p) = auth_token_file {
+                    if mcp_http::reserved_kb_file(Path::new(p)) {
+                        return Err("受控目录不允许用作插件凭据".into());
+                    }
                     if p.is_empty() || !Path::new(p).is_absolute() {
                         return Err(format!("插件 {} 的 auth_token_file 必须是绝对路径: {p:?}", self.id));
                     }

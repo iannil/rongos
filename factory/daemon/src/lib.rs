@@ -197,6 +197,9 @@ pub mod cred;
 pub mod http;
 pub mod limits;
 pub mod feedback;
+mod knowledge;
+mod controlled;
+use factory_core::knowledge as kb;
 pub mod operations;
 pub use apps::{AppDiscovery, EnabledApp};
 pub use rongos_app;
@@ -992,6 +995,9 @@ pub enum FactoryRequest {
     EfficiencyReport,
     Feedback(factory_core::wal::feedback::Feedback),
     FeedbackTrace(feedback::Trace),
+    KnowledgeChange(kb::Change),
+    KnowledgeList(kb::Scope),
+    KnowledgeHistory(kb::History),
     OperationsReport(operations::Query),
     DelayResolve(factory_core::wal::operations::Resolve),
     ObservationRecord(factory_core::wal::operations::ObservationInput),
@@ -2412,6 +2418,8 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         }
         FactoryRequest::Feedback(input) => Some((feedback::action(input), "operations:feedback".into())),
         FactoryRequest::FeedbackTrace(_) => Some((Action::MetricsRead, "operations:trace".into())),
+        FactoryRequest::KnowledgeChange(c) => Some((c.op.action(), "knowledge".into())),
+        FactoryRequest::KnowledgeHistory(_) | FactoryRequest::KnowledgeList(_) => Some((Action::KnowledgeRead, "knowledge".into())),
         FactoryRequest::OperationsReport(_) => Some((Action::MetricsRead, "operations:report".into())),
         FactoryRequest::DelayResolve(_) => Some((Action::ApproveOpsGate, "operations:resolve".into())),
         FactoryRequest::ObservationRecord(_) => Some((Action::ApproveOpsGate, "operations:record".into())),
@@ -2973,6 +2981,9 @@ pub enum FactoryResponse {
     Pricing(PricingEstimate),
     Efficiency(EfficiencySnapshot),
     Feedback(feedback::History),
+    KnowledgeVersions(Vec<kb::Version>),
+    KnowledgeContexts(Vec<kb::TaskContext>),
+    KnowledgePage { contexts: Vec<kb::TaskContext>, next_offset: Option<usize> },
     Operations(Box<operations::Dashboard>),
     Audits(Vec<GovernanceAudit>),
     Countersigns(Vec<CountersignRecord>),
@@ -3387,6 +3398,7 @@ pub enum RequirementReportStatus {
 pub enum Deferred<E: ToolExecutor> {
     Immediate(FactoryResponse),
     Tool(PreparedCall<E>),
+    Knowledge(controlled::Pending<E>),
     Health(Vec<ToolPlugin>),
 }
 
@@ -3463,6 +3475,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub rollouts: RolloutStore,
     /// 13.3 交付与运维中心：事件聚合 / AI 诊断报告 / 修复版本与知识回流（WAL/快照侧）
     pub incidents: IncidentStore,
+    knowledge: kb::Ledger,
+    controlled_dir: Option<PathBuf>,
     pub operations: factory_core::wal::operations::OperationsState,
     pub feedback: factory_core::wal::feedback::Ledger,
     /// 10.1 构件市场：版本 / 授权 / 使用 / 验收 / 旧资产补录 / 封装记录（WAL/快照侧）
@@ -3633,6 +3647,18 @@ enum GrantFailure {
     Persist(String),
 }
 
+/// 在旧阶段变更前准备完整派发。产物登记后再生成阶段提示，拼入已校验的技能。
+struct PreparedDispatch {
+    spec: AgentSpec,
+    workspace: PathBuf,
+    slots: Vec<String>,
+    tools: Vec<String>,
+    bound: BTreeMap<String, ToolPlugin>,
+    metadata: BTreeMap<String, AppPluginMetadata>,
+    context: kb::TaskContext,
+    skills: String,
+}
+
 /// 仍在跑的阶段 Agent：状态为 `Running`，或 `AwaitingApproval` 且没有记录过该 aid 的退出。
 /// 授权恢复（`with_executor`）与等待线程重接（`resume_watchers`）共用这一条判定。
 fn live_stage_aids(workflows: &WorkflowStore) -> BTreeSet<Aid> {
@@ -3660,6 +3686,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         shared_root: PathBuf,
         workspaces_root: PathBuf,
     ) -> Result<Self, String> {
+        let controlled_dir = match std::env::var_os("RONGOS_FACTORY_CONTROLLED_KB") {
+            None => None,
+            Some(value) if value == "1" && managed_kb() && state_path.is_absolute() =>
+                Some(state_path.with_file_name("kb-private")),
+            _ => return Err("受控知识库配置无效".into()),
+        };
         let wal = FactoryWal::new(state_path, 32);
         let mut recovered = wal.load().map_err(|e| e.to_string())?;
         migrate_bundle_workspaces(&wal, &mut recovered, &workspaces_root)?;
@@ -3755,17 +3787,32 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let mut dropped = 0usize;
         for (aid, rec) in recovered.tool_grants {
             if live_aids.contains(&aid) {
-                proxy.grant(aid, rec.slots, rec.workspace);
+                // 旧 WAL 只有槽位，无法证明插件身份。恢复空授权，禁止按当前注册表扩权。
+                let mut bound = BTreeMap::new();
+                let mut metadata = BTreeMap::new();
+                if let Some(ctx) = recovered.knowledge.task(aid).filter(|c| knowledge::current_workflow(c, &recovered.workflows)) {
+                    for slot in rec.slots {
+                        let Some(plugin) = tools.get_slot(&slot) else { continue };
+                        let app = tools.app_metadata_for_slot(&slot);
+                        if ctx.tools.get(&slot) == Some(&knowledge::tool_pin(plugin, app)) {
+                            if let Some(m) = app { metadata.insert(slot.clone(), m.clone()); }
+                            bound.insert(slot, plugin.clone());
+                        }
+                    }
+                }
+                proxy.grant_task(aid, rec.workspace, bound, metadata);
             } else {
                 dropped += 1;
             }
         }
+        recovered.knowledge.live.retain(|aid, _| proxy.grants.contains_key(aid));
         if dropped > 0 {
             eprintln!("factoryd: {dropped} 条工具授权不属于在跑的阶段 Agent，重启后作废");
         }
         let tool_proxy_sock = std::env::var("RONGOS_FACTORY_SOCK")
             .ok()
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| controlled_dir.as_ref().map(|_| factory_sock_path()));
         let worker_bundle_override = std::env::var("RONGOS_WORKER_BUNDLE")
             .ok()
             .filter(|s| !s.is_empty());
@@ -3807,6 +3854,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             releases: recovered.releases,
             rollouts: recovered.rollouts,
             incidents: recovered.incidents,
+            knowledge: recovered.knowledge,
+            controlled_dir,
             operations: recovered.operations,
             feedback: recovered.feedback,
             market: recovered.market,
@@ -4029,14 +4078,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     fn reload_memberships(
         &mut self,
         actor: &str,
-        role: ActorRole,
+        role: Option<ActorRole>,
         governed: Option<&(Action, String)>,
     ) -> Option<FactoryResponse> {
         let Some(path) = self.memberships_path.clone() else { return None };
         // 运营查询和写入不能通过自己的拒绝审计反查目录里的其他组织。
         let public_error = |detail: String| {
             if governed.is_some_and(|(_, target)| matches!(target.as_str(),
-                "operations:report" | "operations:record" | "operations:resolve" | "operations:feedback" | "operations:trace")) {
+                "knowledge" | "operations:report" | "operations:record" | "operations:resolve" | "operations:feedback" | "operations:trace")) {
                 eprintln!("factoryd: {detail}");
                 "成员关系目录不可用".to_owned()
             } else {
@@ -4054,7 +4103,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 ));
                 if let Err(err) = self.record_audit(GovernanceAudit {
                     actor: actor.into(),
-                    actor_role: Some(role),
+                    actor_role: role,
                     action,
                     target,
                     allowed: false,
@@ -4082,7 +4131,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 ));
                 if let Err(err) = self.record_audit(GovernanceAudit {
                     actor: actor.into(),
-                    actor_role: Some(role),
+                    actor_role: role,
                     action,
                     target,
                     allowed: false,
@@ -4137,6 +4186,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if !self.watched.insert(aid) {
             return;
         }
+        // 上下文索引随每次派发追加，AID 复用也不能让旧等待线程写回新阶段。
+        let instance = self.knowledge.live.get(&aid).copied();
         let runtime = self.runtime.clone();
         let id = id.to_string();
         std::thread::spawn(move || {
@@ -4158,6 +4209,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             };
             let Some(svc) = weak.upgrade() else { return };
             let mut g = svc.lock().unwrap();
+            if g.knowledge.live.get(&aid).copied() != instance { return; }
             match result {
                 Ok(st) => {
                     let halted = g.record_stage_exit(&id, aid, st).is_err();
@@ -4294,6 +4346,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             task_results: self.task_results.clone(),
             rollouts: self.rollouts.clone(),
             incidents: self.incidents.clone(),
+            knowledge: self.knowledge.clone(),
             operations: self.operations.clone(),
             feedback: self.feedback.clone(),
         }
@@ -4343,17 +4396,24 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         workspace: PathBuf,
         bound: BTreeMap<String, ToolPlugin>,
         bound_metadata: BTreeMap<String, AppPluginMetadata>,
+        mut context: kb::TaskContext,
     ) -> Result<(), GrantFailure> {
-        let op = FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone() };
+        if self.proxy.grants.contains_key(&aid) {
+            self.revoke_tools(aid).map_err(GrantFailure::Persist)?;
+            return Err(GrantFailure::Invalid("AID 与在用授权冲突".into()));
+        }
+        context.aid = aid;
+        let op = FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone(), context: Some(Box::new(context)) };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
             return Err(GrantFailure::Invalid(format!("工具授权记录未通过校验，未落盘: {msg}")));
         }
+        let ledger = snap.knowledge.clone();
         if let Err(msg) = self.wal_append(snap, &op) {
             return Err(GrantFailure::Persist(msg));
         }
-        self.proxy
-            .grant_bound_with_metadata(aid, slots, workspace, bound, bound_metadata);
+        self.knowledge = ledger;
+        self.proxy.grant_task(aid, workspace, bound, bound_metadata);
         Ok(())
     }
 
@@ -4361,9 +4421,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     fn revoke_tools(&mut self, aid: Aid) -> Result<(), String> {
         let mut snap = self.snapshot();
         snap.tool_grants.remove(&aid);
+        snap.knowledge.live.remove(&aid);
         if let Err(msg) = self.wal_append(snap, &FactoryWalOp::ToolRevoke { aid }) {
             return Err(msg);
         }
+        self.knowledge.live.remove(&aid);
+        self.watched.remove(&aid);
         self.proxy.revoke(aid);
         Ok(())
     }
@@ -4410,7 +4473,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 return Deferred::Immediate(FactoryResponse::Err { code: abi::EPERM, message: msg });
             };
-            if !cred::verify_pid_owns_aid(&self.proc_dir, pid, claimed_aid) {
+            let dispatch = self.knowledge.task(claimed_aid)
+                .filter(|c| c.owner.is_some()).map(|c| c.dispatch_id.as_str());
+            if !cred::verify_task(&self.proc_dir, pid, claimed_aid, dispatch) {
                 let msg = format!("SO_PEERCRED 防伪拦截: pid={pid} 冒充 aid={claimed_aid}");
                 if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: format!("pid:{pid}"),
@@ -4424,13 +4489,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 return Deferred::Immediate(FactoryResponse::Err { code: abi::EPERM, message: msg });
             }
-            return self.begin_tool_proxy(preq);
+            return self.begin_tool_proxy(preq, pid);
         }
         if let Some(denied) = self.reload_actors_for(caller.uid, &request) {
             return Deferred::Immediate(denied);
         }
         match self.actors.resolve(caller.uid) {
-            Some((actor, role)) => self.begin_as(&actor, role, request),
+            Some((actor, role)) => {
+                let mut deferred = self.begin_as(&actor, role, request);
+                if let Deferred::Knowledge(job) = &mut deferred {
+                    job.reader = controlled::Reader::Uid(caller.uid);
+                }
+                deferred
+            }
             None => {
                 let (action, target) = required_action(&request, &self.workflows)
                     .unwrap_or((Action::ToolManage, "control".into()));
@@ -4463,7 +4534,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }));
         }
         let (actor, role) = self.authenticate_http(authorization)?;
-        Ok(self.begin_as(&actor, role, request))
+        let mut deferred = self.begin_as(&actor, role, request);
+        if let Deferred::Knowledge(job) = &mut deferred {
+            let (_, token) = authorization.and_then(|h| h.split_once(' ')).ok_or("认证已失效")?;
+            job.reader = controlled::Reader::Http(sha256_hex(token.trim().as_bytes()));
+        }
+        Ok(deferred)
     }
 
     /// HTTP 入口：`authorization` 是完整的 `Authorization` 头。锁内包装，签名与对外行为不变。
@@ -4518,7 +4594,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     pub fn begin_as(&mut self, actor: &str, role: ActorRole, request: FactoryRequest) -> Deferred<E> {
         let governed = required_action(&request, &self.workflows);
         // 05.3 成员关系目录每请求重载（fail-closed）；目录不可用或记录被撤权的本次请求一律拒绝
-        if let Some(denied) = self.reload_memberships(actor, role, governed.as_ref()) {
+        if let Some(denied) = self.reload_memberships(actor, Some(role), governed.as_ref()) {
             return Deferred::Immediate(denied);
         }
         if let Some((action, target)) = governed {
@@ -4580,6 +4656,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 code: abi::EPERM,
                 message: "Tool Proxy 只能经 UDS 调用".into(),
             }),
+            FactoryRequest::KnowledgeHistory(q) => self.begin_history(q, actor, role),
             other => Deferred::Immediate(self.dispatch_inner(other, actor, role)),
         }
     }
@@ -4596,6 +4673,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         role: ActorRole,
         req: &FactoryRequest,
     ) -> Option<(u16, String, String)> {
+        if let Some(denial) = self.original_owner_error(req) {
+            return Some(denial);
+        }
         if role == ActorRole::Admin {
             return None;
         }
@@ -5953,7 +6033,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         target: &str,
     ) -> Result<(), (u16, String)> {
         let governed = (Action::MetricsRead, target.to_string());
-        match self.reload_memberships(actor, role, Some(&governed)) {
+        match self.reload_memberships(actor, Some(role), Some(&governed)) {
             None => Ok(()),
             Some(FactoryResponse::Err { code, message }) => Err((code, message)),
             Some(other) => Err((abi::EPERM, format!("成员关系目录载入结果异常: {other:?}"))),
@@ -6767,14 +6847,23 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// Tool Proxy 的第一阶段（持锁）：并发上限与七步校验。当场可答的请求在这里落审计。
     /// 不做对端 pid 防伪：只有 `begin_uds` 在校验通过后才调用它。
-    fn begin_tool_proxy(&mut self, preq: ToolProxyRequest) -> Deferred<E> {
-        match self.proxy.prepare(&self.tools, preq) {
+    fn begin_tool_proxy(&mut self, preq: ToolProxyRequest, pid: u32) -> Deferred<E> {
+        let aid = match &preq {
+            ToolProxyRequest::Invoke { aid, .. } | ToolProxyRequest::ListTools { aid } => *aid,
+        };
+        let rules = self.task_rules(aid);
+        if let Some(message) = &self.halted {
+            return Deferred::Immediate(FactoryResponse::Err { code: abi::EIO, message: message.clone() });
+        }
+        match self.proxy.prepare_with_rules(&self.tools, preq, rules.as_deref()) {
             Prepared::Immediate(resp) => {
                 if let Some(err) = self.persist_tool_audit() {
                     return Deferred::Immediate(err);
                 }
                 Deferred::Immediate(FactoryResponse::ToolProxy(resp))
             }
+            Prepared::Run(call) if call.slot == "kb.docs" && (self.controlled_dir.is_some()
+                || self.knowledge.task(aid).is_some_and(|c| c.controlled)) => self.begin_search(call, pid),
             Prepared::Run(call) => Deferred::Tool(call),
         }
     }
@@ -6865,6 +6954,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Deferred::Tool(call) => {
                 let outcome = call.run();
                 self.finish_tool(call, outcome)
+            }
+            Deferred::Knowledge(pending) => {
+                let reply = pending.run(|| self.pending_current(&pending));
+                self.finish_knowledge(pending, reply)
             }
             Deferred::Health(plugins) => probe_health(&self.health_gate, &self.health_waiters, &plugins),
         }
@@ -7057,7 +7150,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 prompt,
                 extra_quota,
                 line,
-            } => self.dispatch_task(&space_id, role, &workspace, &prompt, extra_quota, line, false),
+            } => self.dispatch_task(&space_id, role, &workspace, &prompt, extra_quota, line, actor, None),
 
             FactoryRequest::WorkflowCreate {
                 id,
@@ -7068,24 +7161,17 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 line,
             } => self.workflow_create(id, space_id, title, description, workspace, line, actor),
             FactoryRequest::WorkflowList => match self.list_scope(actor, role) {
-                Ok(None) => {
-                    FactoryResponse::Workflows(self.workflows.list().into_iter().cloned().collect())
-                }
-                Ok(Some(visible)) => FactoryResponse::Workflows(
-                    self.workflows
-                        .list()
-                        .into_iter()
-                        .filter(|w| visible.contains(&w.space_id))
-                        .cloned()
-                        .collect(),
-                ),
+                Ok(scope) => FactoryResponse::Workflows(self.workflows.list().into_iter()
+                    .filter(|w| scope.as_ref().is_none_or(|visible| visible.contains(&w.space_id))
+                        && self.workflow_owner_matches(w))
+                    .cloned().collect()),
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
             FactoryRequest::WorkflowGet { id } => match self.workflows.get(&id) {
                 Some(w) => FactoryResponse::Workflow(w.clone()),
                 None => FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
             },
-            FactoryRequest::WorkflowAdvance { id, artifact } => self.workflow_advance(&id, artifact),
+            FactoryRequest::WorkflowAdvance { id, artifact } => self.workflow_advance(&id, artifact, actor),
             FactoryRequest::WorkflowPauseForGate { id, gate_reason } => {
                 self.workflow_pause_for_gate(&id, gate_reason)
             }
@@ -7093,7 +7179,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::WorkflowRejectGate { id, reason } => {
                 self.workflow_reject_gate(&id, reason)
             }
-            FactoryRequest::WorkflowRetryStage { id } => self.workflow_retry_stage(&id),
+            FactoryRequest::WorkflowRetryStage { id } => self.workflow_retry_stage(&id, actor),
 
             FactoryRequest::TemplateRegister(template) => self.template_register(template),
             FactoryRequest::TemplateList { template_id } => match self.list_scope(actor, role) {
@@ -8002,6 +8088,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             FactoryRequest::Feedback(input) => self.feedback_write(input, actor, role),
             FactoryRequest::FeedbackTrace(filter) => self.feedback_trace(filter, actor, role),
+            FactoryRequest::KnowledgeChange(c) => self.knowledge_change(c, actor, role),
+            FactoryRequest::KnowledgeHistory(_) => unreachable!("handled in begin_as"),
+            FactoryRequest::KnowledgeList(q) => self.knowledge_list(q, actor, role),
             FactoryRequest::OperationsReport(q) => self.operations_report(q, actor, role),
             FactoryRequest::DelayResolve(input) => self.delay_resolve(input, actor, role),
             FactoryRequest::ObservationRecord(input) => self.observation_record(input, actor, role),
@@ -8026,11 +8115,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     detail,
                     status: TicketStatus::Open,
                 };
-                if let Err(msg) = self.tickets.open(ticket.clone()) {
-                    return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+                let op = match self.knowledge_owner(&ticket.space_id) {
+                    Some(owner) => FactoryWalOp::ScopedTicket { ticket: ticket.clone(), owner },
+                    None => FactoryWalOp::TicketOpen(ticket.clone()),
+                };
+                let mut snap = self.snapshot();
+                if let Err(message) = snap.apply(&op) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message };
                 }
-                if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketOpen(ticket.clone())) {
-                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                let tickets = snap.tickets.clone();
+                if let Err(message) = self.wal_append(snap, &op) {
+                    return FactoryResponse::Err { code: abi::EIO, message };
+                }
+                self.tickets = tickets;
+                if let FactoryWalOp::ScopedTicket { owner, .. } = op {
+                    self.knowledge.sources.insert(ticket.id.clone(), owner);
                 }
                 FactoryResponse::Ticket(ticket)
             }
@@ -8060,6 +8159,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         };
                     }
                 };
+                let mut tickets = self.tickets.clone();
+                let updated = match tickets.escalate(&ticket_id, workflow_id.clone()) {
+                    Ok(t) => t.clone(),
+                    Err(message) => return FactoryResponse::Err { code: abi::EINVAL, message },
+                };
                 let wf_resp = self.workflow_create(
                     workflow_id.clone(),
                     space_id,
@@ -8072,18 +8176,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 if let FactoryResponse::Err { .. } = wf_resp {
                     return wf_resp;
                 }
-                match self.tickets.escalate(&ticket_id, workflow_id.clone()).cloned() {
-                    Ok(t) => {
-                        if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketEscalate {
-                            id: ticket_id,
-                            workflow_id,
-                        }) {
-                            return FactoryResponse::Err { code: abi::EIO, message: msg };
-                        }
-                        FactoryResponse::Ticket(t)
-                    }
-                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+                let mut snap = self.snapshot();
+                snap.tickets = tickets.clone();
+                let op = FactoryWalOp::TicketEscalate { id: ticket_id, workflow_id };
+                if let Err(message) = self.wal_append(snap, &op) {
+                    return FactoryResponse::Err { code: abi::EIO, message };
                 }
+                self.tickets = tickets;
+                FactoryResponse::Ticket(updated)
             }
             FactoryRequest::TicketResolve { id, resolution } => {
                 match self.tickets.resolve(&id, resolution.clone()).cloned() {
@@ -8106,15 +8206,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
             FactoryRequest::TicketList => match self.list_scope(actor, role) {
-                Ok(None) => FactoryResponse::Tickets(self.tickets.list().into_iter().cloned().collect()),
-                Ok(Some(visible)) => FactoryResponse::Tickets(
-                    self.tickets
-                        .list()
-                        .into_iter()
-                        .filter(|t| visible.contains(&t.space_id))
-                        .cloned()
-                        .collect(),
-                ),
+                Ok(scope) => FactoryResponse::Tickets(self.tickets.list().into_iter()
+                    .filter(|t| scope.as_ref().is_none_or(|visible| visible.contains(&t.space_id))
+                        && self.ticket_owner_matches(t))
+                    .cloned().collect()),
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
 
@@ -13653,16 +13748,17 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         Ok(space_allowed)
     }
 
-    /// 在写入出口审批或吊销旧授权前，按实际派发的同一策略检查下一阶段。
-    fn preflight_next_stage(&self, id: &str) -> Result<(), FactoryResponse> {
+    fn prepare_stage(&self, item: &WorkItem, stage: Stage, operator: &str) -> Result<PreparedDispatch, FactoryResponse> {
+        let actor = if item.author.is_empty() { operator } else { &item.author };
+        self.prepare_dispatch(&item.space_id, primary_role_for_stage(stage), &item.workspace,
+            None, Some(item.line.clone()), actor, Some(&item.id))
+    }
+
+    fn preflight_next_stage(&self, id: &str, operator: &str) -> Result<Option<PreparedDispatch>, FactoryResponse> {
         let item = self.workflows.get(id).ok_or_else(|| FactoryResponse::Err {
             code: abi::ESRCH, message: format!("工单不存在: {id}"),
         })?;
-        if let Some(next) = next_stage(item.current_stage) {
-            let mut profile = profile_for(primary_role_for_stage(next));
-            self.dispatch_slots(&item.space_id, &mut profile, Some(&item.line))?;
-        }
-        Ok(())
+        next_stage(item.current_stage).map(|stage| self.prepare_stage(item, stage, operator)).transpose()
     }
 
     fn dispatch_task(
@@ -13673,65 +13769,79 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         prompt: &str,
         extra_quota: Option<Quota>,
         line: Option<String>,
-        from_workflow: bool,
+        actor: &str,
+        workflow_id: Option<&str>,
     ) -> FactoryResponse {
+        match self.prepare_dispatch(space_id, role, workspace, extra_quota, line, actor, workflow_id) {
+            Ok(prepared) => self.spawn_prepared(prepared, prompt),
+            Err(err) => err,
+        }
+    }
+
+    fn prepare_dispatch(
+        &self,
+        space_id: &str,
+        role: RoleKind,
+        workspace: &str,
+        extra_quota: Option<Quota>,
+        line: Option<String>,
+        actor: &str,
+        workflow_id: Option<&str>,
+    ) -> Result<PreparedDispatch, FactoryResponse> {
         let space_quota = match self.spaces.effective_quota(space_id) {
             Ok(q) => q,
-            Err(msg) => return FactoryResponse::Err { code: abi::ESRCH, message: msg },
+            Err(msg) => return Err(FactoryResponse::Err { code: abi::ESRCH, message: msg }),
         };
         let mut profile = profile_for(role);
         let workspace_canon = match self.validate_workspace(workspace) {
             Ok(p) => p,
-            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            Err(msg) => return Err(FactoryResponse::Err { code: abi::EINVAL, message: msg }),
         };
         if workspace_canon.to_str().is_none() {
-            return FactoryResponse::Err { code: abi::EINVAL, message: "workspace 路径不是合法 UTF-8".into() };
+            return Err(FactoryResponse::Err { code: abi::EINVAL, message: "workspace 路径不是合法 UTF-8".into() });
         }
         let mut effective_quota = cap_quota(&space_quota, &profile.default_quota);
         if let Some(extra) = extra_quota {
             effective_quota = cap_quota(&effective_quota, &extra);
         }
 
-        if let Err(resp) = self.check_budget(space_id, effective_quota.tokens) {
-            return resp;
-        }
         let assets = match self.spaces.effective_shared_assets(space_id) {
             Ok(v) => v,
-            Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            Err(msg) => return Err(FactoryResponse::Err { code: abi::EINVAL, message: msg }),
         };
         let mut ro_mounts: Vec<MountSpec> = Vec::with_capacity(assets.len());
         if !assets.is_empty() {
             let shared_canon = match self.shared_root.canonicalize() {
                 Ok(p) => p,
                 Err(e) => {
-                    return FactoryResponse::Err {
+                    return Err(FactoryResponse::Err {
                         code: abi::EINVAL,
                         message: format!("共享资源库不可访问 ({}): {e}", self.shared_root.display()),
-                    }
+                    })
                 }
             };
             for asset in assets {
                 if !is_safe_id(&asset, 48) {
-                    return FactoryResponse::Err {
+                    return Err(FactoryResponse::Err {
                         code: abi::EINVAL,
                         message: format!("非法共享资产名: {asset:?}"),
-                    };
+                    });
                 }
                 let src = self.shared_root.join(&asset);
                 let src_canon = match src.canonicalize() {
                     Ok(p) => p,
                     Err(e) => {
-                        return FactoryResponse::Err {
+                        return Err(FactoryResponse::Err {
                             code: abi::EINVAL,
                             message: format!("共享资产目录不存在或不可访问 ({}): {e}", src.display()),
-                        }
+                        })
                     }
                 };
                 if src_canon == shared_canon || !src_canon.starts_with(&shared_canon) {
-                    return FactoryResponse::Err {
+                    return Err(FactoryResponse::Err {
                         code: abi::EINVAL,
                         message: format!("共享资产目录越界: {}", src.display()),
-                    };
+                    });
                 }
                 ro_mounts.push(MountSpec {
                     source: src_canon.to_string_lossy().into_owned(),
@@ -13740,11 +13850,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
         }
 
-        let workflow_line = from_workflow.then_some(line.as_deref().unwrap_or("main"));
-        let space_allowed = match self.dispatch_slots(space_id, &mut profile, workflow_line) {
-            Ok(v) => v,
-            Err(err) => return err,
-        };
+        let workflow_line = workflow_id.is_some().then_some(line.as_deref().unwrap_or("main"));
+        let space_allowed = self.dispatch_slots(space_id, &mut profile, workflow_line)?;
         let resolved = self.tools.resolve_for_role(&profile, space_allowed.as_ref());
         let resolved_slots: Vec<String> = resolved.iter().map(|p| p.slot.clone()).collect();
         // 派发时刻的"槽位 → 插件"快照：绑进授权后，热替换不会把在跑的 Agent 挪到新插件上
@@ -13765,7 +13872,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         labels.insert("rongos.role".into(), role.as_label().to_string());
         labels.insert("rongos.line".into(), line.unwrap_or_else(|| "main".into()));
         if let Err(msg) = abi::validate_labels(&labels) {
-            return FactoryResponse::Err { code: abi::EINVAL, message: msg };
+            return Err(FactoryResponse::Err { code: abi::EINVAL, message: msg });
         }
 
         let mut args = vec![
@@ -13781,8 +13888,22 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if profile.allow_exec {
             args.push("--allow-exec".into());
         }
+        let (mut context, skills) = match self.dispatch_context(space_id, actor, workflow_id, role, &workspace_canon, &bound, &bound_metadata) {
+            Ok(value) => value,
+            Err(message) => return Err(FactoryResponse::Err { code: abi::EPERM, message }),
+        };
+        if context.controlled {
+            args.push("--private-output".into());
+        } else if context.owner.is_some() && workflow_id.is_some() {
+            // 每次派发已有独立随机串。公开标签和 WAL 只记摘要，不能直接照抄标签交接。
+            let dispatch = sha256_hex(context.dispatch_id.as_bytes());
+            args.push("--handoff".into());
+            args.push(std::mem::replace(&mut context.dispatch_id, dispatch));
+        }
         args.push("--".into());
-        args.push(prompt.to_string());
+        if context.owner.is_some() {
+            labels.insert("rongos.task".into(), context.dispatch_id.clone());
+        }
 
         let bundle_path = self
             .worker_bundle_override
@@ -13798,9 +13919,24 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             labels,
             ro_mounts,
         };
+        Ok(PreparedDispatch {
+            spec, workspace: workspace_canon, slots: resolved_slots, tools: resolved_tools,
+            bound, metadata: bound_metadata, context, skills,
+        })
+    }
+
+    fn spawn_prepared(&mut self, task: PreparedDispatch, prompt: &str) -> FactoryResponse {
+        let PreparedDispatch { mut spec, workspace: workspace_canon, slots: resolved_slots,
+            tools: resolved_tools, bound, metadata: bound_metadata, context, skills } = task;
+        spec.args.push(format!("{prompt}{skills}"));
+        let effective_quota = spec.quota;
+        // 动态预算须在 spawn 前核对。重试时旧 Agent 被终止后，底座仍可能占用额度。
+        if let Err(err) = self.check_budget(&context.space_id, effective_quota.tokens) {
+            return err;
+        }
         match self.runtime.spawn(&spec) {
             Ok(aid) => {
-                if let Err(failure) = self.grant_tools(aid, resolved_slots, workspace_canon, bound, bound_metadata) {
+                if let Err(failure) = self.grant_tools(aid, resolved_slots, workspace_canon, bound, bound_metadata, context) {
                     // 派发失败：已起跑的 Agent 没有工单认领也没有授权，收回它，
                     // 不留控制面不认识的孤儿（aid 0 在 agentd 里查无此人，回收是空操作）。
                     if let Err(e) = self.runtime.kill_tree(aid) {
@@ -13832,6 +13968,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         line: Option<String>,
         author: &str,
     ) -> FactoryResponse {
+        if id.is_empty() || id.len() > 64 || self.workflows.get(&id).is_some() {
+            return FactoryResponse::Err { code: abi::EINVAL, message: "工单 ID 无效或已存在".into() };
+        }
         let line_val = line.unwrap_or_else(|| "main".into());
         let prompt = format!("[项目管理态] 需求工单 {id}: {title} — {description}");
         let aid = match self.dispatch_task(
@@ -13841,7 +13980,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             &prompt,
             None,
             Some(line_val.clone()),
-            true,
+            author, Some(&id),
         ) {
             FactoryResponse::Dispatched { aid, .. } => aid,
             err => return err,
@@ -13978,6 +14117,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Ok(o) => o,
             Err(msg) => return FactoryResponse::Err { code: abi::EIO, message: msg },
         };
+        let mut prepared = None;
         let resumed = match outcome {
             StageOutcome::Suspended => {
                 if let Err(msg) = self.runtime.resume(aid) {
@@ -13986,9 +14126,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 true
             }
             StageOutcome::Exited(ex) if exit_is_ok(&ex) => {
-                if let Err(err) = self.preflight_next_stage(id) {
-                    return err;
-                }
+                prepared = match self.preflight_next_stage(id, approver) {
+                    Ok(value) => value,
+                    Err(err) => return err,
+                };
                 false
             }
             StageOutcome::Exited(ex) => {
@@ -14067,7 +14208,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if resumed {
             return FactoryResponse::Workflow(self.workflows.get(id).unwrap().clone());
         }
-        self.advance_to_next(id, aid)
+        self.advance_to_next(id, aid, prepared)
     }
 
     /// 审批人若在该工单空间在岗担任 QA 岗位，返回待登记的会签记录（否则 `None`）
@@ -25952,7 +26093,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         FactoryResponse::Workflow(out)
     }
 
-    fn workflow_advance(&mut self, id: &str, artifact: Option<ArtifactRef>) -> FactoryResponse {
+    fn workflow_advance(&mut self, id: &str, artifact: Option<ArtifactRef>, operator: &str) -> FactoryResponse {
         let (prev_aid, cur_stage) = match self.workflows.get(id) {
             Some(w) => match w.status {
                 WorkItemStatus::Running { aid } => (aid, w.current_stage),
@@ -25971,11 +26112,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         let requires_approval = profile_for(primary_role_for_stage(cur_stage)).requires_approval;
         // 仅正常退出且直接推进时先预检，避免产线拒绝后重送产物重复登记。门禁仍在审批时预检。
-        if !requires_approval && matches!(outcome, StageOutcome::Exited(ex) if exit_is_ok(&ex)) {
-            if let Err(err) = self.preflight_next_stage(id) {
-                return err;
+        let prepared = if !requires_approval && matches!(outcome, StageOutcome::Exited(ex) if exit_is_ok(&ex)) {
+            match self.preflight_next_stage(id, operator) {
+                Ok(value) => value,
+                Err(err) => return err,
             }
-        }
+        } else { None };
         if let Some(art) = artifact {
             if let Err(msg) = self.workflows.record_artifact(id, cur_stage, art.clone()) {
                 return FactoryResponse::Err { code: abi::EINVAL, message: msg };
@@ -26045,7 +26187,53 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             return FactoryResponse::Workflow(out);
         }
-        self.advance_to_next(id, prev_aid)
+        self.advance_to_next(id, prev_aid, prepared)
+    }
+
+    // 撤权会移除 live 索引。按持久派发历史认定来源，复用过的 AID 无法证明日志归属。
+    fn ordinary_stage_log(&self, w: &WorkItem, aid: Aid) -> Option<String> {
+        let mut sources = self.knowledge.contexts.iter().filter(|c| c.aid == aid);
+        let c = sources.next()?;
+        if sources.next().is_some()
+            || c.controlled
+            || !c.searches.is_empty()
+            || !c.discarded.is_empty()
+            || c.workflow_id.as_ref() != Some(&w.id)
+            || c.stage != w.current_stage
+            || c.space_id != w.space_id
+        {
+            return None;
+        }
+        if c.owner.is_none() {
+            return self.runtime.logs(aid, 40).ok();
+        }
+        if c.dispatch_id.len() != 64 || c.owner != self.knowledge_owner(&w.space_id) {
+            return None;
+        }
+        // Wait 先摘 proc 再返回。只有对应退出已记录时才接受缺项，其他读错、
+        // 标签缺失、冲突或重复均拒绝。读日志前后都检查，仍只通过底座 Logs 取数。
+        let matching_proc = || match std::fs::read_to_string(self.proc_dir.join(aid.to_string())) {
+            Ok(text) => text.lines()
+                .filter_map(|l| l.strip_prefix("label.rongos.task="))
+                .eq(std::iter::once(c.dispatch_id.as_str()))
+                .then_some(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                && w.last_exit.is_some_and(|exit| exit.aid == aid) => Some(false),
+            Err(_) => None,
+        };
+        let present = matching_proc()?;
+        let text = self.runtime.logs(aid, 40).ok()?;
+        let still_present = matching_proc()?;
+        // Info 已记录退出时，Wait 可以在 Logs 期间摘项。反向变化仍拒绝。
+        if !present && still_present {
+            return None;
+        }
+        // 即使两次标签都匹配，追加文件也可能含另一进程的旧行，只认完整末帧。
+        const PREFIX: &str = "[rongos-handoff-v1] ";
+        let frame = text.strip_suffix('\n')?.rsplit('\n').next()?.strip_prefix(PREFIX)?;
+        let (source, nonce, tail): (Aid, String, String) = serde_json::from_str(frame).ok()?;
+        (source == aid && nonce.len() == 64 && sha256_hex(nonce.as_bytes()) == c.dispatch_id
+            && tail.lines().count() <= 40 && tail.chars().count() <= 4000).then_some(tail)
     }
 
     /// 阶段提示：标题、需求描述、产线、已登记产物，以及上下文 Agent 的日志尾部。
@@ -26068,7 +26256,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
         }
         if let Some((aid, label)) = context {
-            if let Ok(text) = self.runtime.logs(aid, 40) {
+            if let Some(text) = self.ordinary_stage_log(w, aid) {
                 let tail: String = text
                     .chars()
                     .rev()
@@ -26085,29 +26273,31 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         out
     }
 
-    fn workflow_retry_stage(&mut self, id: &str) -> FactoryResponse {
-        let (old_aid, stage, space_id, workspace, line) = match self.workflows.get(id) {
-            Some(w) => match w.status {
-                WorkItemStatus::Running { aid } => (
-                    aid,
-                    w.current_stage,
-                    w.space_id.clone(),
-                    w.workspace.clone(),
-                    w.line.clone(),
-                ),
-                ref other => {
-                    return FactoryResponse::Err {
-                        code: abi::EINVAL,
-                        message: format!("仅 Running 工单可重试当前阶段，当前 {other:?}"),
-                    };
-                }
-            },
-            None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
-        };
-        let role = primary_role_for_stage(stage);
-        if let Err(err) = self.dispatch_slots(&space_id, &mut profile_for(role), Some(&line)) {
-            return err;
+    fn confirm_retry_stopped(&self, aid: Aid) -> Result<(), FactoryResponse> {
+        let stopped = self.runtime.list().is_ok_and(|agents| agents.iter().all(|a| {
+            a.aid != aid || matches!(a.state, abi::AgentState::Zombie | abi::AgentState::Dead)
+        }));
+        if !stopped {
+            return Err(FactoryResponse::Err { code: abi::EAGAIN, message: "尚未确认旧阶段停止，请稍后重试".into() });
         }
+        Ok(())
+    }
+
+    fn workflow_retry_stage(&mut self, id: &str, operator: &str) -> FactoryResponse {
+        let Some(item) = self.workflows.get(id) else {
+            return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") };
+        };
+        let WorkItemStatus::Running { aid: old_aid } = item.status else {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: format!("仅 Running 工单可重试当前阶段，当前 {:?}", item.status),
+            };
+        };
+        let stage = item.current_stage;
+        let mut prepared = match self.prepare_stage(item, stage, operator) {
+            Ok(value) => value,
+            Err(err) => return err,
+        };
         let outcome = match self.stage_outcome(id, old_aid) {
             Ok(o) => o,
             Err(msg) => return FactoryResponse::Err { code: abi::EIO, message: msg },
@@ -26121,11 +26311,32 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     };
                 }
             }
+            StageOutcome::Unknown if prepared.context.files.is_some() => {
+                // 没有发出终止请求，须先确认停止，避免误撤运行中实例的授权和等待线程。
+                if let Err(err) = self.confirm_retry_stopped(old_aid) {
+                    return err;
+                }
+            }
             StageOutcome::Exited(_) | StageOutcome::Unknown => {}
         }
         if let Err(msg) = self.revoke_tools(old_aid) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
+        // 已请求异步终止时仍先撤权，再确认旧进程是否停止。
+        if prepared.context.files.is_some() && matches!(outcome, StageOutcome::Running | StageOutcome::Suspended) {
+            if let Err(err) = self.confirm_retry_stopped(old_aid) {
+                return err;
+            }
+        }
+        let prompt = self.stage_prompt(id, stage, Some((old_aid, "上一次尝试")));
+        // 容量已在终止前预检。旧 Agent 可能在停止前完成最后一次写入，按交付时的文件重新记账。
+        if prepared.context.files.is_some() {
+            prepared.context.files = match knowledge::workspace_files(&prepared.workspace) {
+                Ok(files) => Some(files),
+                Err(message) => return FactoryResponse::Err { code: abi::EPERM, message },
+            };
+        }
+        // 二次清单失败时仍保留上次真实退出结果及其 WAL 记录。
         if let Some(item) = self.workflows.get_mut(id) {
             item.last_exit = None;
         }
@@ -26133,8 +26344,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
 
-        let prompt = self.stage_prompt(id, stage, Some((old_aid, "上一次尝试")));
-        let new_aid = match self.dispatch_task(&space_id, role, &workspace, &prompt, None, Some(line), true) {
+        let new_aid = match self.spawn_prepared(prepared, &prompt) {
             FactoryResponse::Dispatched { aid, .. } => aid,
             err => return err,
         };
@@ -26162,33 +26372,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     /// 吊销上一阶段的工具授权并进入下一阶段；运维态之后收口为 Completed。
-    fn advance_to_next(&mut self, id: &str, prev_aid: Aid) -> FactoryResponse {
-        let (cur_stage, space_id, workspace, line) = match self.workflows.get(id) {
-            Some(w) => (
-                w.current_stage,
-                w.space_id.clone(),
-                w.workspace.clone(),
-                w.line.clone(),
-            ),
-            None => return FactoryResponse::Err { code: abi::ESRCH, message: format!("工单不存在: {id}") },
-        };
+    fn advance_to_next(&mut self, id: &str, prev_aid: Aid, prepared: Option<PreparedDispatch>) -> FactoryResponse {
+        let cur_stage = self.workflows.get(id).expect("已校验工单").current_stage;
         if let Err(msg) = self.revoke_tools(prev_aid) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
 
-        match next_stage(cur_stage) {
-            Some(next) => {
-                let role = primary_role_for_stage(next);
+        match prepared {
+            Some(task) => {
+                let role = task.context.role;
+                let next = task.context.stage;
                 let prompt = self.stage_prompt(id, next, Some((prev_aid, "上一阶段 Agent")));
-                let next_aid = match self.dispatch_task(
-                    &space_id,
-                    role,
-                    &workspace,
-                    &prompt,
-                    None,
-                    Some(line),
-                    true,
-                ) {
+                let next_aid = match self.spawn_prepared(task, &prompt) {
                     FactoryResponse::Dispatched { aid, .. } => aid,
                     err => return err,
                 };
@@ -26201,6 +26396,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 };
                 let item = self.workflows.get_mut(id).unwrap();
                 item.current_stage = next;
+                item.last_exit = None;
                 item.status = status.clone();
                 item.history.push(event.clone());
                 let out = item.clone();
@@ -26276,6 +26472,10 @@ where
         Deferred::Tool(call) => {
             let outcome = call.run(); // 锁外
             svc.lock().unwrap().finish_tool(call, outcome) // 锁内记账
+        }
+        Deferred::Knowledge(pending) => {
+            let reply = pending.run(|| svc.lock().unwrap().pending_current(&pending));
+            svc.lock().unwrap().finish_knowledge(pending, reply)
         }
         Deferred::Health(plugins) => {
             // 门闩与等待计数只在短持服务锁时克隆；探测期间既不持服务锁，也只占门闩。
@@ -26420,7 +26620,7 @@ mod tests {
         svc.tools.register(stdio_plugin("dev", "comp.ai_dev", "repo_search")).unwrap();
         for (wf, line, want) in [(false, "component", false), (true, "embedded", false),
                                  (true, "component", true)] {
-            match svc.dispatch_task("r", RoleKind::AiCode, &ws, "probe", None, Some(line.into()), wf) {
+            match svc.dispatch_task("r", RoleKind::AiCode, &ws, "probe", None, Some(line.into()), "root", wf.then_some("test")) {
                 FactoryResponse::Dispatched { resolved_tools, .. } =>
                     assert_eq!(resolved_tools.iter().any(|s| s == "comp.ai_dev@dev"), want, "{line} wf={wf}"),
                 other => panic!("dispatch failed: {other:?}"),
@@ -26428,12 +26628,12 @@ mod tests {
         }
         let plugin = svc.tools.active_by_slot.remove("comp.ai_dev").unwrap();
         let before = svc.runtime.spawned.lock().unwrap().len();
-        assert!(matches!(svc.dispatch_task("r", RoleKind::AiCode, &ws, "probe", None, Some("component".into()), true),
+        assert!(matches!(svc.dispatch_task("r", RoleKind::AiCode, &ws, "probe", None, Some("component".into()), "root", Some("test")),
             FactoryResponse::Err { code: abi::ESRCH, .. }));
         assert_eq!(svc.runtime.spawned.lock().unwrap().len(), before);
         svc.tools.register(plugin).unwrap();
         svc.spaces.spaces.get_mut("d").unwrap().allowed_slots = vec!["scm.git".into()];
-        assert!(matches!(svc.dispatch_task("r", RoleKind::AiCode, &ws, "probe", None, Some("component".into()), true),
+        assert!(matches!(svc.dispatch_task("r", RoleKind::AiCode, &ws, "probe", None, Some("component".into()), "root", Some("test")),
             FactoryResponse::Err { code: abi::EPERM, .. }));
         assert_eq!(svc.runtime.spawned.lock().unwrap().len(), before);
         std::fs::remove_dir_all(dir).unwrap();
@@ -26543,6 +26743,7 @@ mod tests {
                     assert_eq!(grant.bound[slot].id, id);
                     assert_eq!(grant.bound[slot].stage, stage);
                     assert_eq!(grant.bound_metadata[slot], AppPluginMetadata {
+                        bundle_digest: String::new(),
                         app_id: "org.example.line".into(), app_version: "1.0.0".into(), plugin_id: id.into(),
                     });
                 }
@@ -27991,9 +28192,9 @@ additionalProperties = false
         historical.workspace = "/var/lib/rongos/workspaces/deleted".into();
         let deleted = PathBuf::from(&historical.workspace);
         for op in [FactoryWalOp::WorkflowCreate(historical),
-            FactoryWalOp::ToolGrant { aid: 99, slots: vec![], workspace: deleted.clone() },
+            FactoryWalOp::ToolGrant { context: None, aid: 99, slots: vec![], workspace: deleted.clone() },
             FactoryWalOp::WorkflowCreate(other), FactoryWalOp::ToolGrant {
-            aid: 42, slots: vec![], workspace: legacy.into(),
+            aid: 42, slots: vec![], workspace: legacy.into(), context: None,
         }] {
             snapshot.apply(&op).unwrap();
             wal.append(&snapshot, &op).unwrap();
