@@ -129,6 +129,10 @@ if [ -d "./agents" ]; then
       name=$(basename "$d")
       install -Dm755 "$d/agent" "/opt/rongos/agents/$name/agent"
       install -Dm644 "$d/manifest.toml" "/opt/rongos/agents/$name/manifest.toml"
+      if [[ $name == preview ]]; then
+        [[ -x $d/busybox && ! -L $d/busybox ]] || { printf 'missing static preview shell\n' >&2; exit 1; }
+        install -Dm755 "$d/busybox" /opt/rongos/agents/preview/busybox
+      fi
     fi
   done
 fi
@@ -149,7 +153,8 @@ if [ "$AGENT_UID" -eq 0 ] || [ "$AGENT_GID" -eq 0 ]; then
   exit 1
 fi
 
-install -dm750 /etc/rongos /etc/rongos/secrets /var/lib/rongos/agents /var/lib/rongos/gateway
+install -dm750 /etc/rongos /etc/rongos/secrets /var/lib/rongos/agents
+install -dm700 /var/lib/rongos/gateway
 install -dm755 /var/log/rongos /var/log/rongos/agents /var/lib/rongos/workspaces /var/lib/rongos/models
 # 线 2(T7-4):记下这次安装自己装过的模型供给文件,卸载时只删它们。
 # 跳过模型供给时:已有记录保留不动(之前的安装装的,仍归它删);没有记录就写一个空记录,

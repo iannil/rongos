@@ -26,7 +26,7 @@ pub(in crate::scoped) fn pin(pid: u32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
-fn peer_pidfd(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+pub(super) fn peer_pidfd(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     let raw = super::socket_int(fd, libc::SO_PEERPIDFD)?;
     if raw < 0 {
         return Err(denied());

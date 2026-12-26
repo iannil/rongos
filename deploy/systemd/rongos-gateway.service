@@ -25,6 +25,7 @@ RestartSec=2
 RuntimeDirectory=rongos
 RuntimeDirectoryPreserve=yes
 StateDirectory=rongos/gateway
+StateDirectoryMode=0700
 LogsDirectory=rongos
 UMask=0077
 NoNewPrivileges=yes
@@ -38,6 +39,8 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 LockPersonality=yes
 ReadWritePaths=/run/rongos /var/lib/rongos/gateway /var/log/rongos
+# Only present when an operator provisions the optional usage projection.
+ReadWritePaths=-/run/rongos-factory-usage
 LimitNOFILE=65536
 
 [Install]

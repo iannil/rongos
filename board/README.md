@@ -46,17 +46,35 @@ sudo dd if=build-aarch64/rongos-board-aarch64.img of=/dev/<target> bs=4M status=
    - 校验 SHA-256 后写入非活跃槽（A↔B），`ab_state.env` 原子标记 `PENDING_SLOT`，并记录 `ACTIVE_VERSION` / `PENDING_VERSION` / `PENDING_DIGEST` / `BOARD_SERIAL` / `ENV`，以及批次字段 `PLAN_DIGEST` / `BATCH_ID` / `RETRY_CURSOR` / `BATCH_FROZEN` / `DEVICE_CONFIRMED`。
    - 仅在测试板名单内的板号可刷写（`--board-serial` 必填，名单每行一个板号，默认 `/etc/rongos/test-boards.list`）；`--expect-arch` 与镜像 ELF 头不符时拒绝且不写入。
    - 回执按环境写入 `<state-dir>/receipts-<env>.jsonl`（`staged` / `boot-confirmed` / `boot-reverted` / `batch-frozen` / `offline` / `rollback` / `reconciled`）；`--env` 分 QEMU、HIL 与真实板端三档归档。
-   - 可选 `--plan-digest <hex|sha256:hex>`、`--batch-id <ID>` 传送批准摘要与设备批次：同批次重复请求幂等返回 `already-staged`，摘要不一致拒绝；`--device-offline` 只记 `offline` 回执不改槽与状态；失败回退后冻结批次拒绝再刷。
+   - 从未绑定批次的设备可沿用旧调用和原格式回执。首次批次请求须同时提供 `--batch-id <ID>` 和 `--plan-digest <hex|sha256:hex>`。首次离线也会留下绑定记录。后续调用须匹配批次、规范化的计划摘要、板号和环境，授权解冻后仍保留绑定。每台设备和环境使用独立且固定的状态目录。
+   - 相同版本和镜像在待验时返回 `already-staged`，确认后返回 `already-confirmed`，均不重复写槽或追加 `staged`。待验请求冲突、已确认版本换镜像、旧版本迟到重放均拒绝。批次策略拒绝写入 `update-rejected` 或 `boot-rejected` 回执，保留原槽和状态。
 2. **试启与自动回滚**：
    - 每次启动早期调用 `rongos-boot-confirm.sh --boot-tick`；若连续 3 次未通过健康确认，自动清空 `PENDING_SLOT` 回滚至原 `ACTIVE_SLOT`，并追加 `boot-reverted` 回执（记录恢复与失败的槽及版本）；批次上下文下同时写入 `BATCH_FROZEN=boot-reverted` 并追加 `batch-frozen` 回执。
 3. **健康确认**：
-   - `agentd` 与 `gateway` 就绪并通过 `/healthz` 后，调用 `rongos-boot-confirm.sh --confirm` 永久切换 `ACTIVE_SLOT` 与 `ACTIVE_VERSION`，并追加 `boot-confirmed` 回执（含切换前的槽与版本）。
-   - 授权回退调用 `rongos-boot-confirm.sh --rollback --authorized-by <ACTOR>`：恢复至最近已验证槽、解冻批次并推进 `RETRY_CURSOR`，追加 `rollback` 回执。
-   - 离线回连调用 `rongos-boot-confirm.sh --reconcile`：只读状态并追加 `reconciled` 回执，输出 `RECONCILED:<slot> <version>` 核对真实设备版本。
+   - `agentd` 与 `gateway` 就绪并通过 `/healthz` 后，调用 `rongos-boot-confirm.sh --confirm` 永久切换 `ACTIVE_SLOT` 与 `ACTIVE_VERSION`，并追加 `boot-confirmed` 回执（含切换前的槽与版本）。批次暂存后须先执行本轮 `--boot-tick`。确认时校验试启计数和待验槽、版本、镜像摘要与本轮暂存记录一致。未试启返回 `boot-attempt-required`，保留待验状态。
+   - `--device-offline` 只追加 `offline` 回执，退出码 0 表示已记录失联。即使请求重复也不写槽、不改 `ab_state.env`。回连后先调用 `rongos-boot-confirm.sh --reconcile`，核对 `RECONCILED:<slot> <version>` 与设备实际版本。该命令按本地状态追加 `reconciled`，不改状态或解除冻结。首次离线尚无状态时默认 A 槽、版本为空，不能据此判定部署成功。对账前拒绝更新、确认和授权回退，本地试启计数与自动回退仍可用。
+   - `rongos-boot-confirm.sh --rollback --authorized-by <ACTOR> --approval-id <ID>` 可撤回待验槽，也可在自动回退已清空 `PENDING_SLOT` 后解冻。后者从同批次、本轮 `boot-reverted` 和 `staged` 回执恢复失败槽、版本和镜像摘要。授权操作保留最近已验证槽，追加 `rollback` 并推进一次 `RETRY_CURSOR`。无待验、无冻结时重复回退返回 `UNCHANGED`，旧授权无法撤销下一轮待验槽。
+   - 更新命令的 `--retry-cursor <N>` 缺省为 0。首次绑定从 0 开始，即使此前撤回过无批次的旧槽。回退后同批复测、重发、离线报告及换批均须传当前游标。旧轮次请求会被拒绝。同一批次内，版本首次确认的镜像摘要在解冻后仍有效。用新游标复测上一轮成功的版本时，只允许原摘要对应的镜像重新暂存，须再次试启并确认。只有状态已确认，且本轮确认回执与同批、同槽、同版本的镜像证据相符时，才能返回 `already-confirmed`。
+   - 两个脚本须同目录部署。请保护并一并备份 `ab_state.env` 和各环境 JSONL 回执。旧状态完全缺少批次字段时沿用默认值。冻结后缺少对应回退证据时先从可信备份恢复，勿清空状态重试。同一状态目录并发操作返回 `ab-state-busy`。异常断电若留下 `.ab-lock` 空目录，确认没有操作在运行并核查状态和回执后才可移除该空目录。
 4. **裸机本地推理**：
    - 真板卡无 QEMU 开销，`llama-server` 直接在用户态原生运行，挂载 `DATA` 分区的 `/models/model.gguf`，`rongos_nl=on` 与 `rongos_health=1` 开机自治运行。
 
 ---
+
+### A/B 批次授权、换批与旧状态迁移
+
+由可信运维流程在固定状态目录预置 `ab-approval`，每行一项授权，字段依次如下。空字段保留分隔符，摘要采用小写 `sha256:` 前缀格式。
+
+```text
+授权ID|执行UID|操作者|动作|环境|板号|原批次|原计划摘要|原游标|目标批次|目标计划摘要|版本|镜像摘要
+```
+
+脚本核对执行进程的有效 UID 和整行授权。状态目录和授权文件须归执行 UID 所有，不得是符号链接或允许组、其他用户写入。生产中应由受控服务账户运行，限制状态目录、槽路径和脚本调用权限，禁止非可信调用方指定任意目录或写入授权文件。操作者名是授权记录中的标签，脚本本身不能认证共享服务账户背后的个人。`approval-used` 在操作前记录授权 ID、UID 和变更内容。每项授权只能使用一次，后续写入失败需核对现场后签发新 ID。
+
+- `rollback` 的目标批次和目标计划摘要留空，版本及镜像摘要填本轮失败或待验镜像。
+- `switch` 用于已确认且无待验、冻结或未对账离线记录的完整批次。在原更新命令上加 `--switch-batch --approval-id <ID> --authorized-by <ACTOR> --retry-cursor <原游标>`，传入新的 `--batch-id`、`--plan-digest` 及目标镜像和版本。新批次游标从 0 开始，历史回执保留。暂存或迁移时用过的批次号都不能再次启用。
+- `migrate` 用于旧版只有批次或只有计划摘要的状态。授权行缺失的原字段留空。更新命令加 `--migrate-batch --approval-id <ID> --authorized-by <ACTOR>`，补齐缺项并保持原字段不变。待验时传原镜像及版本，匹配旧 `staged` 后追加 `batch-migrated`，不重写槽、不清试启次数。无待验时按授权暂存目标镜像。残缺绑定在迁移前不能签发批次成功回执。
+- 旧版首次失联即使只留下单字段 `offline` 回执，也可先 `--reconcile` 再迁移。用该回执的环境、板号、原批次、原计划摘要和原游标核验授权。离线目标不改变旧槽归属。旧槽仍待验时须先对原槽完成确认或授权回退，再执行迁移。
 
 ## 5. ThinkPad / 通用 x86_64 PC UEFI 裸机启动盘（M13）
 

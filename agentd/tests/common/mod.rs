@@ -10,6 +10,18 @@
 
 use std::time::Duration;
 
+// A socket path can exist between bind and listen. Never retry a business call.
+#[allow(dead_code)]
+fn wait_for_agentd(sock: &std::path::Path) {
+    for _ in 0..50 {
+        if std::os::unix::net::UnixStream::connect(sock).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("agentd socket 未就绪");
+}
+
 /// (allow(dead_code):common 为全部测试二进制共享,不引用它的二进制会报 dead_code)
 #[allow(dead_code)]
 pub fn boot_server(tmp: &std::path::Path) {
@@ -18,13 +30,7 @@ pub fn boot_server(tmp: &std::path::Path) {
     let sock2 = sock.clone();
     let pd = proc_dir.clone();
     std::thread::spawn(move || agentd::serve(&sock2, &pd, false).unwrap());
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(sock.exists(), "agentd socket 未就绪");
+    wait_for_agentd(&sock);
 }
 
 /// M3a:可注入 suspend 协作超时(集成注入短超时验降级;生产默认 5s 由 serve 包装)
@@ -36,13 +42,7 @@ pub fn boot_server_with_timeout(tmp: &std::path::Path, timeout: std::time::Durat
     let sock2 = sock.clone();
     let pd = proc_dir.clone();
     std::thread::spawn(move || agentd::serve_with_suspend_timeout(&sock2, &pd, false, timeout).unwrap());
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(sock.exists(), "agentd socket 未就绪");
+    wait_for_agentd(&sock);
 }
 
 /// 返回当前测试目标架构下的 debug 产物路径(双架构 x86_64 / aarch64 通用)。

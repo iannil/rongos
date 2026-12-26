@@ -50,6 +50,7 @@ fn fixture() -> Fixture {
         cv: Condvar::new(),
         proc_dir: dir.join("proc"),
         runtime_path: dir.join("runtime.json"),
+        exits: exit_queue::ExitQueue::new(&dir.join("runtime.json")),
         cgroup_enabled: false,
         suspend_timeout: Duration::ZERO,
         metrics: Arc::default(),

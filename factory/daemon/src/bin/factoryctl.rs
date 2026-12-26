@@ -1,4 +1,6 @@
 //! Factory operations use the caller's Unix socket identity. Local utilities run as the caller.
+#[path = "factoryctl/ide.rs"]
+mod ide;
 use abi::{read_msg, write_msg};
 use factory_core::governance::ActorRole;
 use factory_core::incident::{
@@ -17,20 +19,44 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 
+#[path = "../node_client.rs"]
+mod node_client;
+
 const USAGE: &str = "factoryctl [--jsonl] <command>
+  ide status <org> <change> [diff] | ide dispatch <org> <context>
+  ide <operation> --fields <one pipe-separated argument, e.g. alpha|chg-ide>
+    Escapes: \\n newline, \\t tab, \\r CR, \\q double quote, \\| pipe, \\\\ backslash. @ means no current diff.
+    Refresh status before editing. Review by a different actor. No patch is applied locally.
+  ide revise <org> <change> <context-version> <change-version> <previous-diff|@> <commit> <digest> <patch>
+  ide submit <org> <change> <context-version> <change-version> <previous-diff|@> <diff> <summary> <file>...
+  ide <accept|reject> <org> <change> <context-version> <diff> <confirmation> <reason>
   space ls | space create <department|project|release> <id> <name> <parent|-> <tokens>
   tool ls | tool health | tool reload | app reload | app resources | audit ls
   workflow ls | workflow approve <id> | workflow retry <id> | workflow reject <id> <reason>
-  asset search [keyword] | ticket ls | efficiency | sbom | req-specialists
+  asset search [keyword] | efficiency | sbom | req-specialists
+  requirements list | requirements confirm ORG SET REV ITEM
+  ticket ls | ticket open ID SPACE TITLE DETAIL | ticket triage ID OPS_OWNER
+  ticket resolve ID RESOLUTION | ticket close ID | ticket reject ID REASON
+  ticket delegate ID PRINCIPAL | ticket revoke ID | ticket history ID
+  events register <subscriber> <owner> <organization> | events unregister <subscriber>
+  events read <subscriber> <limit> | events ack <subscriber> <cursor>  (receipt from stdin)
+  events pull <after> <limit> | events confirm <legacy-subscriber> <cursor>  (admin maintenance)
+  workbench --json <FactoryRequest> (MarketListing, BlueprintCreate/List/Get/Diff, RolloutPlans/RolloutPlanView)
+  workbench --json '{\"BlueprintEdit\":{\"expected_seq\":2,\"edit\":{\"BlueprintUndo\":{\"blueprint_id\":\"demo\"}}}}'
+    expected_seq = length of Blueprint.history from the opened draft. Wrap BlueprintNodeAdd/NodeMove/NodeRemove,
+    BlueprintEdgeConnect/EdgeRemove/Lock/Validate/Save/Undo/Reopen. Re-read on conflict or after validation.
   knowledge <change|list|history> --json <input>
   operations report [--json <query>] | operations record --json <reading> | operations resolve --json <outcome>
   operations <reuse|propose|review|trace> --json <input>
   compliance desensitize  (reads text from stdin)
   model status | model route <route> | model use <id|none> | model upstream <provider> <url> <model>
   model candidates | model verify <label> [--observations <json-file>] | model route-status
+  budget <space_id> | dispatch-once <request_id> <space_id> <ai_req|ai_code|...> <workspace> <prompt> [tokens]
   price <simple|medium|complex> <main|embedded|component> [reusable_assets]
   line load <embedded|component> | token add <actor> <admin|architect|developer|ops_engineer|end_user>
   node register <id> <capacity> <teams> [sandbox] | node list | node heartbeat <id> <token> | node revoke <id>
+  node work <id> [--loop | <task> <attempt>]  (token from stdin, local UDS only)
+  task inspect <id> <space> <line> <team> <absolute-workspace>  (admin, duplicate file report)
   team set <team> <spaces> <lines> <department>
   task submit <id> <space> <line> <title> <priority> <team> [sandbox] | task list
   task claim <node> <token> | task result <node> <token> <task> <attempt> <digest> <summary> [--artifact <rel-path>]
@@ -63,23 +89,96 @@ fn call(req: Request) -> Result<Response, String> {
     read_msg::<Response>(&mut s).map_err(|e| format!("读取响应失败: {e}"))
 }
 
-fn route_status_live() -> Result<Value, String> {
-    let sock = abi::gateway_sock_path();
-    let mut s =
-        UnixStream::connect(&sock).map_err(|e| format!("无法连接 gateway ({sock}): {e}"))?;
-    write_msg(&mut s, &abi::GatewayRequest::RouteStatus)
-        .map_err(|e| format!("发送请求失败: {e}"))?;
-    let resp = read_msg::<abi::GatewayResponse>(&mut s)
-        .map_err(|e| format!("读取响应失败: {e}"))?;
-    serde_json::to_value(&resp).map_err(|e| e.to_string())
+/// 只公开 RouteStatus 的无密钥字段。错误文本、解码错误和其他帧可能含敏感信息。
+fn query_route_status() -> Result<Value, &'static str> {
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    let mut s = UnixStream::connect(abi::gateway_sock_path()).map_err(|_| "unreachable")?;
+    let timeout = Some(Duration::from_secs(3));
+    s.set_read_timeout(timeout).map_err(|_| "unreachable")?;
+    s.set_write_timeout(timeout).map_err(|_| "unreachable")?;
+    write_msg(&mut s, &abi::GatewayRequest::RouteStatus).map_err(|_| "unreachable")?;
+    let resp = read_msg::<abi::GatewayResponse>(&mut s).map_err(|e| match e.kind() {
+        ErrorKind::InvalidData | ErrorKind::Other | ErrorKind::UnexpectedEof => "invalid_response",
+        _ => "unreachable",
+    })?;
+    match resp {
+        abi::GatewayResponse::RouteStatus {
+            route,
+            provider,
+            model,
+            remote_configured,
+            api_key_present,
+            local_configured,
+            embedding_configured,
+            model_aliased,
+        } => {
+            if gateway::route::Route::parse(&route).is_none()
+                || [&provider, &model].iter().any(|label| {
+                    label.contains("://")
+                        || !factory_core::compliance::desensitize_check(label).is_empty()
+                })
+            {
+                return Err("invalid_response");
+            }
+            let mut snapshot = json!({
+                "route": route, "provider": provider, "model": model,
+                "remote_configured": remote_configured, "api_key_present": api_key_present,
+                "local_configured": local_configured, "embedding_configured": embedding_configured,
+                "model_aliased": model_aliased,
+            });
+            // 兼容原先读取 live.RouteStatus / route_status.RouteStatus 的消费者。
+            snapshot["RouteStatus"] = snapshot.clone();
+            Ok(snapshot)
+        }
+        abi::GatewayResponse::Err { .. } => Err("rejected"),
+        _ => Err("invalid_response"),
+    }
 }
 
-/// 查询网关实时路由状态；连接/发送/读失败不当作崩溃。
-fn query_route_status() -> Value {
-    match route_status_live() {
-        Ok(v) => json!({"live_available": true, "route_status": v}),
-        Err(e) => json!({"live_available": false, "error": e}),
+fn attach_route_status(response: &mut Value, field: &str) {
+    let live = query_route_status();
+    response["live_available"] = json!(live.is_ok());
+    match live {
+        Ok(snapshot) => response[field] = snapshot,
+        Err(reason) => {
+            response["live_error"] = json!(reason);
+            if field == "route_status" {
+                response["error"] = json!(reason);
+            }
+        }
     }
+}
+
+/// rongos-model status 会把本地配置原值写入摘要，即使网关不可达也要过滤。
+fn sanitize_model_status_line(line: &mut Value) {
+    use gateway::Provider;
+
+    let Some(text) = line.as_str() else { return };
+    if text.starts_with("rongos-model: RONGOS_LLM_ROUTE=") {
+        *line = json!("rongos-model: RONGOS_LLM_ROUTE 不是合法路由,按未设置处理");
+        return;
+    }
+    let Some(rest) = text.strip_prefix("rongos-model: upstream=") else {
+        return;
+    };
+    let (config, key) = rest.rsplit_once(" key=").unwrap_or((rest, ""));
+    let (url, provider) = config.rsplit_once(" provider=").unwrap_or((config, ""));
+    let upstream = if url == "none" { "none" } else { "[redacted]" };
+    let provider = match provider {
+        "anthropic" | "none" => provider,
+        // 保留网关支持的 OpenAI 兼容别名。未知值会默认映射到 Anthropic，不能直接回显。
+        s if matches!(Provider::from_env_str(s), Provider::OpenAi) => s,
+        _ => "[redacted]",
+    };
+    let key = match key {
+        "present" | "missing" => key,
+        _ => "[redacted]",
+    };
+    *line = json!(format!(
+        "rongos-model: upstream={upstream} provider={provider} key={key}"
+    ));
 }
 
 // Use the Portal allowlists and rongos-model's exit 5 convention (saved, reload pending).
@@ -87,13 +186,12 @@ fn model(args: &[&str]) -> Result<Value, String> {
     match args {
         ["status"] => {
             let mut response = http::query_models_status();
-            let live = query_route_status();
-            if live["live_available"].as_bool() == Some(true) {
-                response["live_available"] = Value::Bool(true);
-                response["live"] = live["route_status"].clone();
-            } else {
-                response["live_available"] = Value::Bool(false);
+            if let Some(lines) = response["status_lines"].as_array_mut() {
+                for line in lines {
+                    sanitize_model_status_line(line);
+                }
             }
+            attach_route_status(&mut response, "live");
             return Ok(response);
         }
         ["candidates"] => {
@@ -102,17 +200,9 @@ fn model(args: &[&str]) -> Result<Value, String> {
             return Ok(json!({"candidates": candidates, "store": path.to_string_lossy()}));
         }
         ["route-status"] => {
-            let live = query_route_status();
-            if live["live_available"].as_bool() == Some(true) {
-                return Ok(json!({
-                    "live_available": true,
-                    "route_status": live["route_status"].clone(),
-                }));
-            }
-            return Ok(json!({
-                "live_available": false,
-                "error": live.get("error").cloned().unwrap_or(Value::Null),
-            }));
+            let mut response = json!({});
+            attach_route_status(&mut response, "route_status");
+            return Ok(response);
         }
         ["verify", label, rest @ ..] => {
             let file = match rest {
@@ -209,14 +299,9 @@ fn model(args: &[&str]) -> Result<Value, String> {
     response["stdout"] = json!(String::from_utf8_lossy(&output.stdout).trim());
     response["stderr"] = json!(String::from_utf8_lossy(&output.stderr).trim());
     if let Some(route) = route {
-        let live = query_route_status();
-        response["live_available"] = live["live_available"].clone();
-        response["reloaded"] = json!(live
-            .get("route_status")
-            .and_then(|rs| rs.get("route"))
-            .and_then(Value::as_str)
-            == Some(route.as_str()));
-        response["live"] = live.get("route_status").cloned().unwrap_or(Value::Null);
+        response["live"] = Value::Null;
+        attach_route_status(&mut response, "live");
+        response["reloaded"] = json!(response["ok"] == true && response["live"]["route"] == route);
     }
     Ok(response)
 }
@@ -453,7 +538,9 @@ fn parse_operations(args: &[&str]) -> Result<Request, String> {
 
 fn execute(args: &[&str]) -> Result<Value, String> {
     let req = match args {
+        ["ide", rest @ ..] => ide::parse(rest)?,
         ["model", rest @ ..] => return model(rest),
+        ["workbench", "--json", body] => http::parse_workbench(body, false)?,
         ["rollout", rest @ ..] => parse_rollout(rest)?,
         ["incident", rest @ ..] => parse_incident(rest)?,
         ["compliance", "desensitize"] => {
@@ -495,6 +582,32 @@ fn execute(args: &[&str]) -> Result<Value, String> {
                 "component" => LineKind::Component,
                 _ => return Err(USAGE.into()),
             },
+        },
+        ["events", "register", subscriber, owner, organization] => Request::WorkflowEventRegister {
+            subscriber: (*subscriber).into(), owner: (*owner).into(), organization: (*organization).into(),
+        },
+        ["events", "unregister", subscriber] => Request::WorkflowEventUnregister {
+            subscriber: (*subscriber).into(),
+        },
+        ["events", "read", subscriber, limit] => Request::WorkflowEventRead {
+            subscriber: (*subscriber).into(),
+            limit: limit.parse().map_err(|_| USAGE.to_string())?,
+        },
+        ["events", "ack", subscriber, cursor] => {
+            let cursor = cursor.parse().map_err(|_| USAGE.to_string())?;
+            let mut receipt = String::new();
+            std::io::stdin().read_line(&mut receipt).map_err(|e| e.to_string())?;
+            Request::WorkflowEventAck {
+                subscriber: (*subscriber).into(), cursor, receipt: receipt.trim().into(),
+            }
+        }
+        ["events", "pull", after, limit] => Request::WorkflowEventPull {
+            after: after.parse().map_err(|_| USAGE.to_string())?,
+            limit: limit.parse().map_err(|_| USAGE.to_string())?,
+        },
+        ["events", "confirm", subscriber, cursor] => Request::WorkflowEventConfirm {
+            subscriber: (*subscriber).into(),
+            cursor: cursor.parse().map_err(|_| USAGE.to_string())?,
         },
         ["workflow", "ls"] => Request::WorkflowList,
         ["workflow", "approve", id] => Request::WorkflowApproveGate { id: (*id).into() },
@@ -549,7 +662,37 @@ fn execute(args: &[&str]) -> Result<Value, String> {
         }
         ["operations", rest @ ..] => parse_operations(rest)?,
         ["efficiency"] => Request::EfficiencyReport,
+        ["budget", space] => Request::SpaceBudget { space_id: (*space).into() },
+        ["dispatch-once", id, space, role, workspace, prompt, rest @ ..] if rest.len() <= 1 => {
+            let extra_quota = rest.first().map(|n| n.parse::<u64>()
+                .map(|tokens| abi::Quota {tokens, ..abi::Quota::unspecified()})
+                .map_err(|_| USAGE.to_string())).transpose()?;
+            Request::DispatchOnce {
+                request_id: (*id).into(), space_id: (*space).into(),
+                role: serde_json::from_value(Value::String((*role).into())).map_err(|_| USAGE.to_string())?,
+                workspace: (*workspace).into(), prompt: (*prompt).into(), extra_quota, line: None,
+            }
+        },
+        ["requirements", "list"] => Request::RequirementReviewList,
+        ["requirements", "confirm", org, set, rev, item] => Request::RequirementItemConfirm {
+            organization: (*org).into(),
+            set_id: (*set).into(),
+            rev: rev.parse().map_err(|_| USAGE.to_string())?,
+            item_id: (*item).into(),
+        },
         ["ticket", "ls"] => Request::TicketList,
+        ["ticket", "open", id, space, title, detail] => Request::TicketOpen {
+            id: (*id).into(), space_id: (*space).into(), reporter: String::new(),
+            reporter_party: factory_core::tickets::TicketParty::EndUser,
+            title: (*title).into(), detail: (*detail).into(),
+        },
+        ["ticket", "triage", id, owner] => Request::TicketTriage { id: (*id).into(), ops_owner: (*owner).into() },
+        ["ticket", "resolve", id, text] => Request::TicketResolve { id: (*id).into(), resolution: (*text).into() },
+        ["ticket", "close", id] => Request::TicketClose { id: (*id).into() },
+        ["ticket", "reject", id, reason] => Request::TicketReject { id: (*id).into(), reason: (*reason).into() },
+        ["ticket", "delegate", id, who] => Request::TicketDelegate { id: (*id).into(), principal: Some((*who).into()) },
+        ["ticket", "revoke", id] => Request::TicketDelegate { id: (*id).into(), principal: None },
+        ["ticket", "history", id] => Request::TicketHistory { id: (*id).into() },
         ["node", "register", id, capacity, teams, rest @ ..] => {
             let capacity = capacity.parse::<u32>().map_err(|_| USAGE.to_string())?;
             let sandbox_active = match rest {
@@ -566,6 +709,14 @@ fn execute(args: &[&str]) -> Result<Value, String> {
             }
         }
         ["node", "list"] => Request::NodeList,
+        ["node", "work", node, rest @ ..] => return node_client::work(node, rest),
+        ["task", "inspect", id, space, line, team, workspace] => Request::InspectionSubmit {
+            task: TaskRecord {
+                task_id: (*id).into(), space_id: (*space).into(), line: (*line).into(),
+                title: "Snapshot duplicate check".into(), priority: 0, team: (*team).into(),
+                sandbox_required: true, workspace: (*workspace).into(), state: TaskState::Queued,
+            },
+        },
         ["node", "heartbeat", id, token] => Request::NodeHeartbeat {
             node_id: (*id).into(),
             token: (*token).into(),
@@ -664,6 +815,13 @@ fn execute(args: &[&str]) -> Result<Value, String> {
         _ => return Err(USAGE.into()),
     };
     match call(req)? {
+        Response::IdeStatus(mut view) => {
+            // Keep exact patch bytes in JSON and show each line separately in IDE consoles.
+            if let Some(patch) = view["patch"].as_str() {
+                view["patch_lines"] = json!(patch.lines().collect::<Vec<_>>());
+            }
+            Ok(json!({"IdeStatus": view}))
+        }
         Response::Assets(assets) if args == ["sbom"] => Ok(json!(
             factory_core::ontology::build_sbom("factory", &assets)?
         )),

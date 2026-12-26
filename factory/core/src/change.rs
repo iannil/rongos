@@ -8,9 +8,8 @@
 //!   不参与——前者是流程态、后者随排版漂移）。未变化条目不得进变更集。
 //! - 影响闭包接线（3.05 第 2 步）：变更集条目作为本体图起点，用
 //!   `OntologyGraph::impact_closure_marked` 计算受影响对象。图由已落地数据确定性
-//!   构建（不发明平行体系）：条目 → 文档草案（document）→ 里程碑（milestone）→
-//!   版本计划（release）→ 派发项（ticket）；`extra` 图可并入调用方沿本体 API 注册的
-//!   设计（design）/提交（commit）/测试（test）实体。输出按 kind 分组，遗漏标注 =
+//!   构建：计划派发项（dispatch）与真实工单（ticket）分列；WAL 在同一快照上补入
+//!   设计、提交、用例、构建、实际发布及工单。输出按 kind 分组，遗漏标注 =
 //!   变更条目（新增/修改）的可达下游缺少测试实体。
 //! - 深度截断 = 影响未知（3.05 第 3 步）：闭包到 `max_depth` 截断时，边界上仍有
 //!   出边的可达对象标为影响未知（单列，不并入已知清单）。变更确认时已知受影响与
@@ -23,6 +22,8 @@
 //!   ——同键同摘要回放（`replayed`，不重复触发变更分析）、同键异文冲突拒绝；新修订
 //!   与内部导入共用 rev 单调约束（不回退、同 rev 拒换源）。按来源 ID 可查询该来源
 //!   的全部需求集/版本与历次变更（受影响的项目与版本从该查询面取得）。
+
+pub(crate) mod impact;
 
 use crate::event_receipt::apply_once;
 use crate::ids::is_safe_id;
@@ -53,20 +54,23 @@ pub const KIND_DOCUMENT: &str = "document";
 pub const KIND_MILESTONE: &str = "milestone";
 pub const KIND_RELEASE: &str = "release";
 pub const KIND_TICKET: &str = "ticket";
+pub const KIND_DISPATCH: &str = "dispatch";
 
 /// 受影响清单的固定分组（3.05 验收动作：受影响设计、提交、测试、发布及遗漏；
-/// 发布 = 里程碑 + 版本计划，文档单列）。`by_group` 恒含全部六组（空组保留），
+/// 发布 = 里程碑 + 版本计划，文档单列）。`by_group` 恒含全部七组（空组保留），
 /// 形状确定、可对账。
 pub const GROUP_DESIGN: &str = "design";
 pub const GROUP_COMMIT: &str = "commit";
 pub const GROUP_TEST: &str = "test";
 pub const GROUP_RELEASE: &str = "release";
-pub const GROUP_TICKET: &str = "ticket";
+pub const GROUP_TICKET: &str = KIND_TICKET;
+pub const GROUP_DISPATCH: &str = KIND_DISPATCH;
 pub const GROUP_DOCUMENT: &str = "document";
 /// 固定分组顺序（`by_group` 的初始化序；BTreeMap 按键排序输出）
-pub const GROUPS: [&str; 6] = [
+pub const GROUPS: [&str; 7] = [
     GROUP_COMMIT,
     GROUP_DESIGN,
+    GROUP_DISPATCH,
     GROUP_DOCUMENT,
     GROUP_RELEASE,
     GROUP_TEST,
@@ -112,8 +116,9 @@ pub struct Omission {
 /// 影响分析结果（3.05 第 2/3 步）：按 kind 分组的受影响清单 + 影响未知单列 + 遗漏。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ImpactReport {
-    /// 固定六组（commit/design/document/release/test/ticket），组内对象 ID 升序；
+    /// 固定七组（commit/design/dispatch/document/release/test/ticket），组内对象 ID 升序；
     /// extra 图注册的其他 kind 按其 kind 字面量追加成组
+    #[serde(deserialize_with = "read_impact_groups")]
     pub by_group: BTreeMap<String, Vec<String>>,
     /// 影响未知对象 ID（深度截断边界上仍有出边者；单列，不并入任何组）
     pub unknown: Vec<String>,
@@ -121,6 +126,17 @@ pub struct ImpactReport {
     pub truncated: bool,
     /// 遗漏（新增/修改条目的可达下游缺测试实体）
     pub omissions: Vec<Omission>,
+}
+
+// 旧版 daemon 没有工单来源，六组报告里的 ticket 全是计划派发项。
+// 不根据编号外观猜测：新版始终有 dispatch（即使为空）。
+fn read_impact_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
+    let mut groups = BTreeMap::<String, Vec<String>>::deserialize(d)?;
+    if !groups.contains_key(GROUP_DISPATCH) {
+        let dispatch = groups.insert(GROUP_TICKET.into(), Vec::new()).unwrap_or_default();
+        groups.insert(GROUP_DISPATCH.into(), dispatch);
+    }
+    Ok(groups)
 }
 
 /// 既有批准/冻结/签发态的失效留痕（撤批准标记：不删除、可追溯）。
@@ -201,6 +217,11 @@ pub struct SourceEntry {
     pub external: Option<ExternalUpdateRecord>,
     /// 该修订的变更记录状态（无变更记录为 None）
     pub change_state: Option<ChangeState>,
+    /// 直接返回在档分析，不用当前数据重新推测历史影响。
+    #[serde(default)]
+    pub prev_rev: Option<u64>,
+    #[serde(default)]
+    pub impact: Option<ImpactReport>,
 }
 
 /// 外部更新投递判定（沿 07.2 `Admission` 口径的外部面三态 + 内部已导入补记）。
@@ -305,9 +326,8 @@ pub fn diff_items(prev: &[RequirementItem], next: &[RequirementItem]) -> Vec<Ite
 /// - 文档草案（document）：条目 -documented_in-> 草案；
 /// - 里程碑（milestone）：条目 -packed_into-> 里程碑；
 /// - 版本计划（release）：里程碑 -released_via-> 计划；
-/// - 派发项（ticket）：计划 -dispatches-> 派发项，且条目 -dispatched_as-> 派发项。
-/// `extra` 图先并入（调用方沿本体 API 注册的 design/commit/test 等），已落地数据
-/// 后写（同 ID 冲突以已落地数据为准）。派发项实体 ID = `{计划 ID}.{序号:04}`。
+/// - 派发项（dispatch）：计划 -dispatches-> 派发项，且条目 -dispatched_as-> 派发项。
+/// `extra` 图最后并入，落地对象保留原 ID，重名扩展节点的边独立。派发项实体 ID = `{计划 ID}.{序号:04}`。
 pub fn build_set_graph(
     requirements: &RequirementStore,
     plans: &PlanStore,
@@ -321,16 +341,6 @@ pub fn build_set_graph(
         .ok_or_else(|| format!("需求集版本不存在: {}", RequirementStore::key(organization, set_id, rev)))?
         .clone();
     let mut graph = OntologyGraph::default();
-    // extra 先并入：调用方沿本体 API 注册的设计/提交/测试等实体与关系；
-    // 已落地数据后写（同 ID 冲突以已落地数据为准——insert 覆盖，语义即此）。
-    if let Some(extra) = extra {
-        for entity in extra.entities.values() {
-            graph.add_entity(entity.clone())?;
-        }
-        for rel in &extra.relations {
-            graph.add_relation(rel.clone())?;
-        }
-    }
     // 已落地实体间的 ID 冲突（里程碑/计划/条目同 ID）是配置错误：显式失败不静默覆盖
     let mut landed: BTreeMap<String, String> = BTreeMap::new();
     let mut add_landed =
@@ -371,8 +381,9 @@ pub fn build_set_graph(
         )?;
     }
     let draft_id = format!("{set_id}-draft-{rev:04}");
-    let has_draft = plans.drafts.contains_key(&PlanStore::draft_key(organization, set_id, rev));
-    if has_draft {
+    let draft = plans.drafts.get(&PlanStore::draft_key(organization, set_id, rev))
+        .filter(|d| d.organization == organization && d.space_id == record.space_id && d.set_id == set_id && d.rev == rev);
+    if draft.is_some() {
         add_landed(
             &mut graph,
             &draft_id,
@@ -395,7 +406,7 @@ pub fn build_set_graph(
     for milestone in plans
         .milestones
         .values()
-        .filter(|m| m.organization == organization && m.set_id == set_id && m.rev == rev)
+        .filter(|m| m.organization == organization && m.space_id == record.space_id && m.set_id == set_id && m.rev == rev)
     {
         add_landed(
             &mut graph,
@@ -408,7 +419,7 @@ pub fn build_set_graph(
     for plan in plans
         .plans
         .values()
-        .filter(|p| p.organization == organization && p.set_id == set_id && p.rev == rev)
+        .filter(|p| p.organization == organization && p.space_id == record.space_id && p.set_id == set_id && p.rev == rev)
     {
         add_landed(
             &mut graph,
@@ -426,20 +437,24 @@ pub fn build_set_graph(
             to: to.to_string(),
         })
     };
-    if has_draft {
-        for item in &record.items {
-            relate(&mut graph, &item.item_id, "documented_in", &draft_id)?;
+    if let Some(draft) = draft {
+        // 只认实际段落；裁决后序号可重排，回链键始终是原条目 ID。
+        for section in &draft.sections {
+            relate(&mut graph, &section.item_id, "documented_in", &draft_id)?;
         }
     }
-    if let Some(baseline_id) = &baseline_id {
+    if let Some(frozen) = &record.frozen {
         for item in &record.items {
-            relate(&mut graph, &item.item_id, "approved_in", baseline_id)?;
+            // 旧版基线全量冻结。缺少快照只能用于历史追溯，不能授权新签发。
+            if frozen.approved_item_ids.as_ref().is_none_or(|ids| ids.contains(&item.item_id)) {
+                relate(&mut graph, &item.item_id, "approved_in", &frozen.baseline_id)?;
+            }
         }
     }
     for milestone in plans
         .milestones
         .values()
-        .filter(|m| m.organization == organization && m.set_id == set_id && m.rev == rev)
+        .filter(|m| m.organization == organization && m.space_id == record.space_id && m.set_id == set_id && m.rev == rev)
     {
         for item_id in &milestone.item_ids {
             relate(&mut graph, item_id, "packed_into", &milestone.milestone_id)?;
@@ -451,7 +466,7 @@ pub fn build_set_graph(
     for plan in plans
         .plans
         .values()
-        .filter(|p| p.organization == organization && p.set_id == set_id && p.rev == rev)
+        .filter(|p| p.organization == organization && p.space_id == record.space_id && p.set_id == set_id && p.rev == rev)
     {
         relate(&mut graph, &plan.milestone_id, "released_via", &plan.plan_id)?;
         for entry in &plan.entries {
@@ -467,13 +482,16 @@ pub fn build_set_graph(
             add_landed(
                 &mut graph,
                 &dispatch_id,
-                KIND_TICKET,
+                KIND_DISPATCH,
                 format!("派发项 {}（{}，组 {}）", entry.item_id, plan.plan_id, entry.group),
                 base_attrs(&[("plan_id", plan.plan_id.clone()), ("item_id", entry.item_id.clone())]),
             )?;
             relate(&mut graph, &plan.plan_id, "dispatches", &dispatch_id)?;
             relate(&mut graph, &entry.item_id, "dispatched_as", &dispatch_id)?;
         }
+    }
+    if let Some(extra) = extra {
+        impact::merge(&mut graph, extra)?;
     }
     Ok(graph)
 }
@@ -512,8 +530,7 @@ impl ChangeStore {
     }
 
     /// 计算变更分析（纯函数，不落状态）：条目 diff + 影响闭包 + 分组 + 遗漏。
-    /// `extra` 图仅在进程内调用方持有（daemon 恒为 None——daemon 不注册本体实体，
-    /// 分析因此对 WAL 重放确定）。
+    /// daemon 与 WAL 在同一快照上构造 extra，不接受请求携带的关系。
     #[allow(clippy::too_many_arguments)]
     pub fn compute_analysis(
         &self,
@@ -562,18 +579,23 @@ impl ChangeStore {
 
         // 逐变更条目求带截断标记的影响闭包；同一对象被多个起点以不同深度命中时按最保守处理
         //（任何一条起点把它标为影响未知，就不并入已知组）。
+        let mut truncated = false;
         let mut known_set: BTreeSet<String> = BTreeSet::new();
         let mut unknown_set: BTreeSet<String> = BTreeSet::new();
         let mut per_item_reachable: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for change in &changes {
             let marked = graph.impact_closure_marked(&change.item_id, max_depth);
+            truncated |= marked.truncated;
             let mut reachable = BTreeSet::new();
             for id in &marked.known {
+                if graph.entities[id].kind == impact::UNRESOLVED {
+                    unknown_set.insert(id.clone());
+                    continue;
+                }
                 reachable.insert(id.clone());
                 known_set.insert(id.clone());
             }
             for id in &marked.unknown {
-                reachable.insert(id.clone());
                 unknown_set.insert(id.clone());
             }
             per_item_reachable.insert(change.item_id.clone(), reachable);
@@ -583,6 +605,8 @@ impl ChangeStore {
             known_set.remove(id);
         }
 
+        let display_id = |id: &String| graph.entities[id].attrs.get(impact::OBJECT_ID).unwrap_or(id).clone();
+        let unknown: BTreeSet<_> = unknown_set.iter().map(display_id).collect();
         let mut by_group: BTreeMap<String, Vec<String>> =
             GROUPS.iter().map(|g| ((*g).to_string(), Vec::new())).collect();
         for id in &known_set {
@@ -592,14 +616,19 @@ impl ChangeStore {
                 .map(|e| e.kind.as_str())
                 .unwrap_or("unknown_kind");
             let group = graph_group_of(kind);
-            by_group.entry(group).or_default().push(id.clone());
+            // 只在输出时投影显示 ID；未知提交与已知用例可能同名，二者并非同一节点。
+            let object = display_id(id);
+            if kind == "work_item" {
+                by_group.entry(GROUP_TICKET.into()).or_default().push(object.clone());
+            }
+            by_group.entry(group).or_default().push(object);
         }
         for ids in by_group.values_mut() {
             ids.sort();
             ids.dedup();
         }
-        let unknown: Vec<String> = unknown_set.into_iter().collect();
-        // 遗漏：新增/修改的变更条目可达下游（已知 ∪ 未知）没有任何测试实体
+        let unknown: Vec<String> = unknown.into_iter().collect();
+        // 遗漏：新增/修改的变更条目可达下游没有已知测试实体，未知不能消除遗漏
         let mut omissions = Vec::new();
         for change in &changes {
             if matches!(change.kind, ChangeKind::Removed) {
@@ -611,7 +640,7 @@ impl ChangeStore {
                     graph
                         .entities
                         .get(id)
-                        .map(|e| e.kind == missing_kind)
+                        .map(|e| e.kind == missing_kind && known_set.contains(id))
                         .unwrap_or(false)
                 });
                 if !present {
@@ -626,7 +655,7 @@ impl ChangeStore {
 
         let impact = ImpactReport {
             by_group,
-            truncated: !unknown.is_empty(),
+            truncated,
             unknown,
             omissions,
         };
@@ -694,8 +723,8 @@ impl ChangeStore {
 
     /// 变更确认（3.05 第 3 步）：接受变更——上一版的冻结基线与已签发草案（若在）
     /// 批准态显式失效（撤批准标记，不删除、可追溯），已知受影响与影响未知的对象
-    /// 一律不得保留原批准（fail-closed：本域的批准对象只有基线与草案，且任一条目
-    /// 变更即同时落在两者的影响闭包内）。确认与 WAL 重放共用同一校验。
+    /// 一律不得保留原批准。即使仅改动裁决淘汰项，确认后也须对新版重新签署。
+    /// 影响报告单独按冻结时批准的条目和实际文档段落建立关联。
     pub fn confirm(
         &mut self,
         requirements: &mut RequirementStore,
@@ -795,6 +824,19 @@ impl ChangeStore {
         Ok(record)
     }
 
+    /// 尚未冻结时允许先确认变更，稍后由真实冻结闭环。历史冻结必须能通过当前批准集合校验。
+    pub fn check_revision_approval(
+        requirements: &RequirementStore,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+    ) -> Result<(), String> {
+        if let Some(record) = requirements.get(organization, set_id, rev).filter(|r| r.is_frozen()) {
+            record.approved_items()?;
+        }
+        Ok(())
+    }
+
     /// 重新签署闭环（归档 `revised`）：Confirmed 的变更记录在其新 rev 基线冻结后
     /// 转 Revised（冻结路径与确认路径都会调用——谁后到谁闭环）。
     pub fn note_revised(
@@ -805,6 +847,21 @@ impl ChangeStore {
         rev: u64,
         by: &str,
         at_ms: u64,
+    ) -> Result<Option<ChangeRecord>, String> {
+        self.record_revised(requirements, organization, set_id, rev, by, at_ms, None)
+    }
+
+    /// 旧版已发生的闭环只在恢复裸 WAL 时保留，不能由新请求指定。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_revised(
+        &mut self,
+        requirements: &RequirementStore,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+        by: &str,
+        at_ms: u64,
+        history: Option<crate::wal::LegacyRequirement>,
     ) -> Result<Option<ChangeRecord>, String> {
         let key = Self::key(organization, set_id, rev);
         let Some(record) = self.changes.get_mut(&key) else {
@@ -824,6 +881,9 @@ impl ChangeStore {
                 "变更 {key} 的新版本基线 {} 处于失效态，不能闭环为 revised",
                 frozen.baseline_id
             ));
+        }
+        if history.is_none() {
+            Self::check_revision_approval(requirements, organization, set_id, rev)?;
         }
         record.state = ChangeState::Revised {
             by: by.to_string(),
@@ -914,6 +974,28 @@ impl ChangeStore {
         at_ms: u64,
         max_depth: usize,
     ) -> Result<ExternalDelivery, String> {
+        self.deliver_external_with_graph(requirements, plans, organization, space_id, set_id, source_id,
+            rev, source_anchor, source_text, items, delivered_by, at_ms, max_depth, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deliver_external_with_graph(
+        &mut self,
+        requirements: &mut RequirementStore,
+        plans: &PlanStore,
+        organization: &str,
+        space_id: &str,
+        set_id: &str,
+        source_id: &str,
+        rev: u64,
+        source_anchor: &str,
+        source_text: &str,
+        items: &[ItemPlan],
+        delivered_by: &str,
+        at_ms: u64,
+        max_depth: usize,
+        extra: Option<&OntologyGraph>,
+    ) -> Result<ExternalDelivery, String> {
         if delivered_by.trim().is_empty() {
             return Err(format!(
                 "外部更新投递人不能为空: {}",
@@ -985,14 +1067,23 @@ impl ChangeStore {
                         organization,
                         set_id,
                         rev,
-                        None,
+                        extra,
                         max_depth,
                         delivered_by,
                         at_ms,
-                    )?;
+                    ).and_then(|record| {
+                        self.record_analysis(record.clone())?;
+                        Ok(record)
+                    });
+                    match computed {
+                        Ok(record) => analysis = Some(record),
+                        Err(err) => {
+                            // 本次 import 只新增了此键；WAL 跳过无效操作时也不能残留新版本。
+                            requirements.sets.remove(&RequirementStore::key(organization, set_id, rev));
+                            return Err(err);
+                        }
+                    }
                     analysis_key = Some(Self::key(organization, set_id, rev));
-                    self.record_analysis(computed.clone())?;
-                    analysis = Some(computed);
                 }
                 let record = ExternalUpdateRecord {
                     organization: organization.to_string(),
@@ -1032,16 +1123,18 @@ impl ChangeStore {
                 .external
                 .get(&Self::external_key(&r.organization, &r.set_id, source_id, r.rev))
                 .cloned();
-            let change_state = self
-                .get(&r.organization, &r.set_id, r.rev)
-                .map(|c| c.state.clone());
+            let change = self.get(&r.organization, &r.set_id, r.rev).filter(|c| {
+                c.organization == r.organization && c.space_id == r.space_id && c.set_id == r.set_id && c.next_rev == r.rev
+            });
             out.push(SourceEntry {
                 organization: r.organization.clone(),
                 space_id: r.space_id.clone(),
                 set_id: r.set_id.clone(),
                 rev: r.rev,
                 external,
-                change_state,
+                change_state: change.map(|c| c.state.clone()),
+                prev_rev: change.map(|c| c.prev_rev),
+                impact: change.map(|c| c.impact.clone()),
             });
         }
         out.sort_by(|a, b| {
@@ -1094,6 +1187,7 @@ mod tests {
                 })
                 .unwrap();
         }
+        store.confirm_fixture_items("set-c", 1, 2_000);
         store.freeze_baseline("alpha", "set-c", 1, "carol", 2_000).unwrap();
         (store, PlanStore::default())
     }
@@ -1174,6 +1268,63 @@ mod tests {
     }
 
     #[test]
+    fn impact_rejected_external_analysis_does_not_leave_a_revision() {
+        let (mut requirements, plans) = frozen_env();
+        let mut changes = ChangeStore::default();
+        let result = changes.deliver_external(&mut requirements, &plans, "alpha", "proj-a", "set-c",
+            "external", 2, "p4#1", V2_TEXT, &v2_items(), "alice", 5_000, MAX_IMPACT_DEPTH + 1);
+        assert!(result.is_err());
+        assert!(requirements.get("alpha", "set-c", 2).is_none());
+        assert_eq!(changes, ChangeStore::default());
+    }
+
+    #[test]
+    fn impact_plan_id_cannot_capture_evidence_edges() {
+        let (mut requirements, mut plans) = frozen_env();
+        plans.schedule_milestone(&requirements, "alpha", "set-c", 1, "impact.3", "iter-1", "rel-1", 9, "erin", 3_000).unwrap();
+        import_v2(&mut requirements, V2_TEXT, &v2_items());
+        let mut extra = OntologyGraph::default();
+        for (id, kind) in [("set-c-0001", KIND_REQUIREMENT_ITEM), ("impact.3", KIND_COMMIT), ("impact.4", "build")] {
+            extra.add_entity(OntologyEntity {
+                id: id.into(), kind: kind.into(), label: id.into(),
+                attrs: BTreeMap::from([(impact::OBJECT_ID.into(), "unrelated".into())]),
+            }).unwrap();
+        }
+        for (from, to) in [("set-c-0001", "impact.3"), ("impact.3", "impact.4")] {
+            extra.add_relation(OntologyRelation { from: from.into(), relation: "impacts".into(), to: to.into() }).unwrap();
+        }
+        let report = ChangeStore::default().compute_analysis(
+            &requirements, &plans, "alpha", "set-c", 2, Some(&extra), 8, "alice", 7_000,
+        ).unwrap().impact;
+        assert_eq!(report.by_group["release"], ["impact.3", "set-c-b0001"]);
+        assert!(!report.by_group.contains_key("build"));
+    }
+
+    #[test]
+    fn impact_dispatches_are_not_tickets_even_in_legacy_snapshots() {
+        let (mut requirements, mut plans) = frozen_env();
+        plans.schedule_milestone(&requirements, "alpha", "set-c", 1, "ms-1", "iter-1", "rel-1", 9, "erin", 3_000).unwrap();
+        plans.build_version_plan(&requirements, "alpha", "set-c", 1, "ms-1", "vp-1", "dev", [9, 9], "erin", 3_100).unwrap();
+        import_v2(&mut requirements, V2_TEXT, &v2_items());
+        let analyze = |plans: &PlanStore| ChangeStore::default().compute_analysis(
+            &requirements, plans, "alpha", "set-c", 2, None, 8, "alice", 7_000,
+        ).unwrap().impact;
+        let report = analyze(&plans);
+        assert!(report.by_group["ticket"].is_empty(), "计划编号不能冒充工单");
+        assert_eq!(report.by_group["dispatch"], ["vp-1.0001", "vp-1.0002", "vp-1.0003"]);
+        let mut legacy = serde_json::to_value(&report).unwrap();
+        let groups = legacy["by_group"].as_object_mut().unwrap();
+        let ids = groups.remove("dispatch").unwrap();
+        groups.insert("ticket".into(), ids);
+        assert_eq!(serde_json::from_value::<ImpactReport>(legacy).unwrap(), report);
+        plans.plans.values_mut().next().unwrap().space_id = "elsewhere".into();
+        plans.milestones.values_mut().next().unwrap().space_id = "elsewhere".into();
+        let scoped = analyze(&plans);
+        assert_eq!(scoped.by_group["release"], ["set-c-b0001"]);
+        assert!(scoped.by_group["dispatch"].is_empty());
+    }
+
+    #[test]
     fn analysis_groups_by_kind_marks_omissions_and_unknown() {
         let (mut requirements, mut plans) = frozen_env();
         // 落下游：里程碑（容量 9 装下三条）→ 版本计划 → 草案生成并签发
@@ -1228,10 +1379,11 @@ mod tests {
         assert_eq!(record.changes.len(), 1, "只改了第 2 条");
         let impact = &record.impact;
         // 变更条目 set-c-0002 的下游：草案（document，深度 1）、里程碑（release，深度 1）
-        // → 版本计划（release，深度 2）→ 全部派发项（ticket；0002 另有直达边）
+        // → 版本计划（release，深度 2）→ 全部派发项（dispatch；0002 另有直达边）
         assert_eq!(impact.by_group[GROUP_DOCUMENT], vec!["set-c-draft-0001"]);
         assert_eq!(impact.by_group[GROUP_RELEASE], vec!["ms-1", "set-c-b0001", "vp-1"]);
-        assert_eq!(impact.by_group[GROUP_TICKET], vec!["vp-1.0001", "vp-1.0002", "vp-1.0003"]);
+        assert!(impact.by_group[GROUP_TICKET].is_empty());
+        assert_eq!(impact.by_group[GROUP_DISPATCH], vec!["vp-1.0001", "vp-1.0002", "vp-1.0003"]);
         // 第 1 条的测试/设计实体不在变更下游（0001 未变），组为空
         assert!(impact.by_group[GROUP_TEST].is_empty());
         assert!(impact.by_group[GROUP_DESIGN].is_empty());
@@ -1242,7 +1394,7 @@ mod tests {
         );
         // 深度充足：无截断
         assert!(!impact.truncated && impact.unknown.is_empty());
-        // 固定六组恒在
+        // 固定七组恒在
         assert_eq!(impact.by_group.keys().collect::<Vec<_>>(), GROUPS.iter().collect::<Vec<_>>());
 
         // 深度 2 截断：里程碑/草案/直达派发项（深度 1）已知，版本计划（深度 2、
@@ -1252,7 +1404,8 @@ mod tests {
             .unwrap();
         assert!(shallow.impact.truncated);
         assert_eq!(shallow.impact.unknown, vec!["vp-1"], "{:?}", shallow.impact);
-        assert_eq!(shallow.impact.by_group[GROUP_TICKET], vec!["vp-1.0002"], "未知不并入已知组，直达派发项已知");
+        assert!(shallow.impact.by_group[GROUP_TICKET].is_empty());
+        assert_eq!(shallow.impact.by_group[GROUP_DISPATCH], vec!["vp-1.0002"], "未知不并入已知组，直达派发项已知");
         assert_eq!(shallow.impact.by_group[GROUP_RELEASE], vec!["ms-1", "set-c-b0001"], "基线与里程碑（深度 1）已知");
 
         // 确定性：同输入不同分析人/时刻，变更集与影响面一致；同键回放；同键异容拒绝
@@ -1374,6 +1527,7 @@ mod tests {
                 })
                 .unwrap();
         }
+        requirements.confirm_fixture_items("set-c", 2, 10_000);
         requirements.freeze_baseline("alpha", "set-c", 2, "carol", 10_000).unwrap();
         let closed = changes
             .note_revised(&requirements, "alpha", "set-c", 2, "carol", 10_000)
@@ -1413,9 +1567,17 @@ mod tests {
                 })
                 .unwrap();
         }
+        requirements.confirm_fixture_items("set-c", 2, 9_000);
         requirements.freeze_baseline("alpha", "set-c", 2, "carol", 9_000).unwrap();
         let confirmed = changes.confirm(&mut requirements, &mut plans, "alpha", "set-c", 2, "carol", 9_500).unwrap();
         assert!(matches!(confirmed.state, ChangeState::Confirmed { .. }), "确认时未联动闭环");
+        let mut historical = requirements.clone();
+        for item in &mut historical.sets.get_mut("alpha@set-c:2").unwrap().items {
+            item.confirmed = None;
+        }
+        let mut pending = changes.clone();
+        assert!(pending.note_revised(&historical, "alpha", "set-c", 2, "carol", 9_600).is_err());
+        assert_eq!(pending, changes, "历史冻结不能产生新的重新签署");
         let closed = changes
             .note_revised(&requirements, "alpha", "set-c", 2, "carol", 9_600)
             .unwrap()

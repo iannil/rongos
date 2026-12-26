@@ -39,8 +39,189 @@ chmod +x "$work/bin/systemctl"
 export HOST_TRACE=$work/host-called
 cp "$work/bin/systemctl" "$work/isolated-control"
 printf '#!/bin/sh\ntouch "$HOST_TRACE"\nexit 70\n' > "$work/bin/systemctl"
-cargo build --manifest-path "$repo/Cargo.toml" -p rongos-app --offline --quiet
+cargo build --manifest-path "$repo/Cargo.toml" -p rongos-app -p factory-core --offline --quiet
 export RONGOS_APP_BIN=${CARGO_TARGET_DIR:-$repo/target}/debug/rongos-app
+# Recompute with the same V2 implementation used to verify originals at assembly.
+rustc --edition=2021 --extern factory_core="${RONGOS_APP_BIN%/*}/libfactory_core.rlib" \
+  -L "dependency=${RONGOS_APP_BIN%/*}/deps" -o "$work/component-digest" - <<'RS'
+use factory_core::assets::{AssetKind, AssetRecord};
+use factory_core::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp};
+fn main() {
+    let dir = std::path::PathBuf::from(std::env::args_os().nth(1).unwrap());
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--register")) {
+        // Compact the first four records into both snapshot maps. Leave two only in the WAL.
+        let mut state = FactoryStateSnapshot::default();
+        let mut wal = FactoryWal::new(dir.join("factory.state.json"), 4);
+        for (id, version, path, kind) in [
+            ("uart", "1", "drivers/uart", AssetKind::Component),
+            ("uart", "2", "devices/uart2", AssetKind::Component),
+            ("notes", "1", "drivers/uart-data", AssetKind::Dataset),
+            ("docs", "1", "components/docs", AssetKind::Knowledge),
+            ("adc", "1", "sensors/adc", AssetKind::Component),
+            ("aux", "1", "kb/aux", AssetKind::Component),
+        ] {
+            let op = FactoryWalOp::AssetRegister(AssetRecord {
+                id: id.into(), name: id.into(), version: version.into(), kind, rel_path: path.into(),
+                source_line: "embedded".into(), space_id: "lab".into(), shared_verified: false, tags: vec![],
+            });
+            state.apply(&op).unwrap();
+            wal.append(&state, &op).unwrap();
+        }
+        assert_eq!(wal.load().unwrap().assets, state.assets);
+        return;
+    }
+    println!("{}", factory_core::assembler::component_digest(&dir).unwrap());
+}
+RS
+python3 -I - "$repo" "$work" <<'PY'
+import json, os, stat, subprocess, sys, unittest
+from pathlib import Path
+repo, work = map(Path, sys.argv[1:])
+fixtures = work / 'migration-cases'
+os.environ.pop('RONGOS_USAGE_CONFIG', None)
+
+def migrate(root):
+    result = subprocess.run([sys.executable, '-I', repo / 'deploy/migrate-factory.py', root,
+                             repo / 'deploy/tools.d'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise AssertionError(result.stdout.decode(errors='replace'))
+    return result.stdout
+
+class Migration(unittest.TestCase):
+    def test_private_or_unrecognized_ledger_stays_with_gateway(self):
+        old = {'accounts': {'1': {'parent': 0, 'remaining': 23, 'used_tokens': 7,
+                                 'labels': {'rongos.space': 'project'}, 'upstream': 'local'}},
+               'space_tokens': {'project': 7}}
+        usage = {'gateway_uid': 0, 'reader_uid': 62001, 'generation': 1, 'scope': 'factory',
+                 'spaces': ['project'], 'epoch': 1, 'period': '2026-12', 'registrar_uid': 0,
+                 'seq': 3, 'committed_ms': 1000, 'in_flight': {}, 'closing': [], 'resolved': {},
+                 'proofs': {'1': {'space': 'project', 'instance': 1, 'limit': 30,
+                                  'used': 7, 'pending': 3, 'settled_seq': None}},
+                 'exit_nonces': {'1': list(range(16))}, 'tickets': {'1': [1, 1]}}
+        pending = [{'id': 1, 'aid': 1, 'held': 3, 'upstream': 'embedding',
+                    'model': 'fixture', 'reason': 'pending'}]
+        cases = {
+            'managed': json.dumps(dict(old, usage=usage, reconciliations=pending,
+                                       reconciliation_high_water=1)),
+            'usage-only': json.dumps(dict(old, usage=usage)),
+            'pending': json.dumps(dict(old, reconciliations=pending)),
+            'watermark': json.dumps(dict(old, reconciliation_high_water=1)),
+            'receipt': json.dumps(old), 'lock': json.dumps(old),
+            'text': 'legacy-ledger', 'truncated': '{"accounts":{},"usage":{"proofs":',
+            'unknown': '{"accounts":{},"future_private":true}',
+            'duplicate': '{"accounts":{"1":{"proofs":{}}},"accounts":{}}',
+            'nested': '{"accounts":{"1":{"exit_nonces":[1]}}}',
+            'wrong-type': '{"space_tokens":{"project":false}}',
+        }
+        for name, text in cases.items():
+            for conflict in (False, True):
+                with self.subTest(case=name, conflict=conflict):
+                    root = fixtures / f'{name}-{conflict}'
+                    var = root / 'var/lib/rongos'
+                    source = var / 'gateway/ledger.json'
+                    target = var / 'apps/org.rongos.factory/gateway-ledger.json'
+                    source.parent.mkdir(parents=True)
+                    source.write_text(text)
+                    if name in ('receipt', 'lock'):
+                        source.with_suffix('.usage' if name == 'receipt' else '.usage-lock').touch()
+                    if conflict:
+                        target.parent.mkdir(parents=True)
+                        target.write_bytes(b'local history')
+                    self.assertNotIn(text.encode(), migrate(root))
+                    self.assertTrue((target.parent / '.legacy-imported').is_file())
+                    self.assertEqual(source.read_text(), text)
+                    for path in (var / 'apps').rglob('*'):
+                        if path.is_file():
+                            self.assertNotIn(text.encode(), path.read_bytes(), path)
+                    self.assertFalse((target.parent / 'legacy-backups').exists())
+                    self.assertEqual(target.read_bytes() if target.exists() else None,
+                                     b'local history' if conflict else None)
+
+    def test_legacy_history_conflict(self):
+        root = fixtures / 'history-conflict'
+        var = root / 'var/lib/rongos'
+        source = var / 'gateway/ledger.json'
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'{"space_tokens":{"project":42}}\n')
+        target = var / 'apps/org.rongos.factory/gateway-ledger.json'
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'local history')
+        migrate(root)
+        self.assertEqual(target.read_bytes(), b'local history')
+        backup, = target.parent.glob('legacy-backups/*/legacy/gateway/ledger.json')
+        self.assertEqual(backup.read_bytes(), source.read_bytes())
+
+    def test_registered_component_paths(self):
+        root = fixtures / 'asset-catalog'
+        var = root / 'var/lib/rongos'
+        data = var / 'apps/org.rongos.factory'
+        helper = work / 'component-digest'
+        subprocess.run([helper, var / 'factory', '--register'], check=True)
+        originals = {'drivers/uart': (0o755, 0o711), 'devices/uart2': (0o654, 0o610),
+                     'sensors/adc': (0o645, 0o601), 'kb/aux': (0o654, 0o610)}
+        expected = {}
+        for relative, (mode, _) in originals.items():
+            directory = var / 'shared' / relative
+            directory.mkdir(parents=True)
+            hook = directory / 'hook.sh'
+            hook.write_bytes(b'#!/bin/sh\nexit 0\n')
+            hook.chmod(mode)
+            expected[relative] = subprocess.check_output([helper, directory])
+        private = ['shared/drivers/uart-data/notes', 'shared/components/docs/notes']
+        for name in private:
+            path = var / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'private data')
+            path.chmod(0o654)
+        migrate(root)
+        for relative, (_, mode) in originals.items():
+            with self.subTest(component=relative):
+                target = data / 'shared' / relative
+                self.assertEqual(subprocess.check_output([helper, target]), expected[relative])
+                self.assertEqual(stat.S_IMODE((target / 'hook.sh').stat().st_mode), mode)
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
+        copies = [data / name for name in private] + [var / 'apps/org.rongos.toolsvc/knowledge/aux/hook.sh']
+        for path in copies:
+            with self.subTest(private=path.relative_to(var)):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        # A completed import never repairs or overwrites a user's later changes.
+        edited = data / 'shared/drivers/uart/hook.sh'
+        edited.write_bytes(b'local edits')
+        edited.chmod(0o600)
+        migrate(root)
+        self.assertEqual(edited.read_bytes(), b'local edits')
+        self.assertEqual(stat.S_IMODE(edited.stat().st_mode), 0o600)
+        self.assertFalse((data / 'legacy-backups').exists())
+
+    def test_component_original(self):
+        root = fixtures / 'original'
+        var = root / 'var/lib/rongos'
+        data = var / 'apps/org.rongos.factory'
+        component = Path('shared/components/driver')
+        source, target = var / component, data / component
+        (source / 'bin').mkdir(parents=True)
+        for mode in (0o755, 0o654, 0o645, 0o644):
+            entry = source / 'bin' / f'{mode:o}'
+            entry.write_bytes(b'component original')
+            entry.chmod(mode)
+        kb = var / 'shared/kb/doc'
+        kb.parent.mkdir()
+        kb.write_bytes(b'private')
+        kb.chmod(0o654)
+        def digest(path):
+            return subprocess.check_output([work / 'component-digest', path])
+        expected = digest(source)
+        migrate(root)
+        self.assertEqual(digest(target), expected)
+        for path in (data / 'shared', target.parent, target, target / 'bin'):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+        for entry in (target / 'bin').iterdir():
+            self.assertEqual(stat.S_IMODE(entry.stat().st_mode), 0o600 | (int(entry.name, 8) & 0o111))
+        for path in (data / 'shared/kb/doc', var / 'apps/org.rongos.toolsvc/knowledge/doc'):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+unittest.main(argv=['migration'])
+PY
 manager() { "$RONGOS_APP_BIN" --root "$root" "$@"; }
 factory=$repo/deploy/install-factory.sh
 fac=$VAR/apps/org.rongos.factory
@@ -55,7 +236,9 @@ printf legacy-state > "$VAR/factory/factory.state.json"
 printf legacy-audit > "$VAR/factory/audit.jsonl"
 printf legacy-space > "$VAR/spaces/space.json"
 printf legacy-workspace > "$VAR/workspaces/workspace.json"
-printf legacy-ledger > "$VAR/gateway/ledger.json"
+# The pre-usage gateway serialized accounts, space totals and an empty reconciliation list.
+printf '%s\n' '{"accounts":{"1":{"parent":0,"remaining":93,"labels":{"rongos.space":"project"},"used_tokens":7,"upstream":"local"}},"space_tokens":{"project":7},"reconciliations":[]}' > "$work/legacy-ledger.json"
+cp "$work/legacy-ledger.json" "$VAR/gateway/ledger.json"
 printf 'RONGOS_FACTORY_METRICS_ADDR=127.0.0.1:9110\nRONGOS_FACTORY_SOCK=/old\n' > "$ETC/factoryd.env"
 printf 'auth_token_file = "/etc/rongos/toolsvc.token"\nlegacy = true\n' > "$ETC/tools.d/stage1-kb-docs.toml"
 printf managed-state > "$fac/factory.state.json"
@@ -85,7 +268,9 @@ grep -Fq 'disable --now rongos-toolsvc.service' "$TRACE"
 test ! -e "$fac/factory.state.wal.jsonl"
 cmp "$VAR/factory/factory.state.wal.jsonl" "$fac/legacy-backups/"*/legacy/factory/factory.state.wal.jsonl
 mv "$TRACE" "$work/migration.log"
-for pair in actors.toml:actors tokens.toml:tokens spaces/space.json:space workspaces/workspace.json:workspace gateway-ledger.json:ledger audit.jsonl:audit shared/kb/legacy.md:kb; do
+cmp "$work/legacy-ledger.json" "$VAR/gateway/ledger.json"
+cmp "$work/legacy-ledger.json" "$fac/gateway-ledger.json"
+for pair in actors.toml:actors tokens.toml:tokens spaces/space.json:space workspaces/workspace.json:workspace audit.jsonl:audit shared/kb/legacy.md:kb; do
   test "$(<"$fac/${pair%:*}")" = "legacy-${pair#*:}"
 done
 cmp "$ETC/toolsvc.token" "$tool/toolsvc.token"
@@ -97,7 +282,8 @@ cmp "$fac/toolsvc.token" "$tool/toolsvc.token"
 cmp "$VAR/factory/factory.state.json" "$fac/legacy-backups/"*/legacy/factory/factory.state.json
 cmp "$repo/deploy/tools.d/stage1-kb-docs.toml" "$fac/legacy-backups/"*/managed/tools.d/stage1-kb-docs.toml
 grep -Fxq 'RONGOS_FACTORY_SOCK=/run/rongos/apps/org.rongos.factory/factoryd.sock' "$config"
-grep -Fxq 'RONGOS_GATEWAY_LEDGER=/var/lib/rongos/apps/org.rongos.factory/gateway-ledger.json' "$config"
+grep -Fxq 'RONGOS_FACTORY_USAGE_CONFIG=/etc/rongos-factory-usage/client.json' "$config"
+if grep -q '^RONGOS_GATEWAY_LEDGER=' "$config"; then exit 1; fi
 grep -Fxq 'RONGOS_MEMORY_ROOT=/var/lib/rongos/apps/org.rongos.factory/memory' "$config"
 grep -Fxq 'RONGOS_FACTORY_METRICS_ADDR=127.0.0.1:9110' "$config"
 grep -Fxq 'RONGOS_MANAGED_KB=1' "$config"

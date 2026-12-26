@@ -10,7 +10,7 @@ VERSION="${1:?version}"; ARCH="${2:?arch}"; OUT="${3:?outdir}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 case "$ARCH" in x86_64|aarch64) ;; *) echo "error: arch 只能是 x86_64 或 aarch64" >&2; exit 2 ;; esac
 REL="$ROOT/target/${ARCH}-unknown-linux-musl/release"
-AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker"
+AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker preview"
 DOCS="README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md"
 
 assert_no_secrets() {
@@ -57,6 +57,8 @@ for a in $AGENTS; do
   install -m755 "$REL/$a" "$stage/agents/$a/agent"
   install -m644 "$ROOT/agents/$a/manifest.toml" "$stage/agents/$a/manifest.toml"
 done
+install -m755 "$ROOT/build/preview-busybox-$ARCH" "$stage/agents/preview/busybox"
+python3 -I "$ROOT/packaging/preview-digest.py" "$stage/agents/preview"
 install -m755 "$ROOT/deploy/install-host.sh" "$ROOT/deploy/install-app.sh" "$ROOT/deploy/uninstall-app.sh" "$stage/deploy/"
 install -m644 "$ROOT/deploy/app-common.sh" "$ROOT/deploy/publish-units.py" "$ROOT/deploy/install-rapp.py" "$stage/deploy/"
 install -m755 "$ROOT/packaging/build-rongos-app.sh" "$stage/packaging/build-rongos-app.sh"

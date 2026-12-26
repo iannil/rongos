@@ -45,7 +45,16 @@ sudo ./deploy/uninstall-app.sh org.rongos.factory
 
 `install-factory.sh` 使用 `packaging/build-rongos-app.sh` 构建 `factory.app` 和 `toolsvc.app`。tarball 安装需要 Bash 和 Python 3。deb 与 rpm 将组装输入放在 `/usr/share/rongos`，并在安装时调用相同的脚本。已有 App ID 走 `rongos-app upgrade`，失败时脚本返回非零。两个应用各自提交升级，后一个失败时前一个可能已经升级。`agentd`、`gateway` 和 `llama-server` 仍由系统包管理。
 
-首次导入前脚本会停用旧服务，临时屏蔽两个旧单元并核实其已停止，无法确认时中止。原有本地单元保留为 `.legacy`；导入失败后保持屏蔽，重试成功后仅替换安装器创建的屏蔽链接。卸载核实服务已停止后可清理这些链接，管理员创建或替换的屏蔽保持不变。快照与 WAL 成对迁移或成对保留在备份中。首次安装会保留旧文件并复制工厂状态、审计日志、空间、工作区、共享资源、工具清单、身份和令牌到 `/var/lib/rongos/apps/org.rongos.factory`。`factoryd.env` 原文保留为 `legacy-factoryd.env`，门户监听设置写入 `/etc/rongos/apps/org.rongos.factory/service.env`。工厂按状态文件所在目录查找 `audit.jsonl` 和 `spaces/`。`gateway-ledger.json` 是旧账本的迁移快照，后续不会同步网关的新记账。知识库和令牌也复制到 `org.rongos.toolsvc` 的数据目录，各应用读取本地副本。已有数据冲突时保留应用副本，首次导入的旧工具清单优先，另一份存入 `legacy-backups/`。升级保留管理员设置和已编辑清单。
+首次导入前脚本会停用旧服务，临时屏蔽两个旧单元并核实其已停止，无法确认时中止。原有本地单元保留为 `.legacy`；导入失败后保持屏蔽，重试成功后仅替换安装器创建的屏蔽链接。卸载核实服务已停止后可清理这些链接，管理员创建或替换的屏蔽保持不变。快照与 WAL 成对迁移或成对保留在备份中。首次安装会保留旧文件并复制工厂状态、审计日志、空间、工作区、共享资源、工具清单、身份和令牌到 `/var/lib/rongos/apps/org.rongos.factory`。`factoryd.env` 原文保留为 `legacy-factoryd.env`，门户监听设置写入 `/etc/rongos/apps/org.rongos.factory/service.env`。工厂按状态文件所在目录查找 `audit.jsonl` 和 `spaces/`。知识库和令牌也复制到 `org.rongos.toolsvc` 的数据目录，各应用读取本地副本。已有数据冲突时保留应用副本，首次导入的旧工具清单优先，另一份存入 `legacy-backups/`。升级保留管理员设置和已编辑清单。
+
+首次迁移只把能确认是旧格式的 `/var/lib/rongos/gateway/ledger.json` 复制为工厂的 `gateway-ledger.json`，供离线查阅。旧快照须包含 `accounts` 或 `space_tokens` 表，允许带空的 `reconciliations` 列表。若同目录有 `ledger.usage` 或 `ledger.usage-lock`，或快照含 `usage`、对账记录、未知字段或损坏内容，脚本会跳过账本，原件留在网关，工厂目录和冲突备份都不会收到副本。已有的工厂历史文件保持原样。历史副本不参与实时准入、定价和指标。
+
+只读计量需要另行授权，安装脚本不会开通服务或代配身份。管理器的应用配置目录维持 0700，不在其中放读者配置。服务单元会遮蔽 `/etc/rongos` 和 `/run/rongos`，故单独建立 `/etc/rongos-factory-usage`（root:rongos-factory 0750），`client.json` 使用 root:rongos-factory 0640；以服务 UID 验证可读。由管理员在根用户控制、无组写和其他人写权限、无符号链接的 `/etc/rongos-factory-usage/client.json` 放置网关授权文件 `RONGOS_USAGE_CONFIG` 中的 **client 对象本身**（不复制 owners 或账本），允许独立工厂服务账户读取。`service.env` 中的 `RONGOS_FACTORY_USAGE_CONFIG` 指向此文件。客户端必须使用服务进程的非零 `reader_uid`，且不同于 `gateway_uid`，socket 两端均填 `/run/rongos-factory-usage/usage.sock`。每次开机先由受信管理者建立 `/run/rongos-factory-usage`，属主为网关 UID、组为 rongos-factory、模式 2750；setgid 让网关创建的 0660 套接字继承读者组。只用此专用只读 UDS，不给应用挂通用网关、账本或管理套接字；账期、授权代次、epoch、scope、空间全集及超时等与服务端一致。部门池必须覆盖全部当前及归档空间。先核实历史累计、在途登记和未决请求，再开通；无可信来源时保留无池派发，有池返回 EAGAIN。单控制面部署，须与业务快照一起备份和恢复状态文件旁的 `factory.state.usage-v1/` 和 `factory.state.usage-initialized`；换代、账户复用、丢失或不确定启动结果须停用并由运维对账，禁止删检查点重置。
+
+网关使用 0700 私有账本目录，仅在已预置专用运行目录时允许写入计量套接字。授权字段、新账初始化和停机对账见[网关计量说明](../gateway/USAGE.md)。正式工厂服务仍受激活门禁限制。取样还需要独立核对运行实例，当前托管单元无法访问通用 agentd 端点，未接通受限实例证明时返回 `EAGAIN`。不要为此放开通用管理套接字或改用 root 运行工厂。
+
+用 `factoryctl budget <space_id>` 查询，`factoryctl efficiency` 查看 `usage.status` 和 `usage.seq`。有池直接派发用 `factoryctl dispatch-once <request_id> <space_id> ai_req <workspace> <prompt> [tokens]`；重试传相同身份、标识和内容，回执不是新授权。旧 `DispatchTask` 无客户端请求标识，每次都是独立任务，不适合自动重试。
+
 
 安装后服务**不自动启动**（`rongos-llama.service` 是例外：它随包启用，没有模型时空转，见下节）。没有外网 key 也能启动，只是外网 LLM 调用不可用（网关会打一行警告）；放好密钥再启动：
 

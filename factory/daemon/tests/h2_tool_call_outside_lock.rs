@@ -297,6 +297,7 @@ fn health_check_begin_only_snapshots_the_registry() {
         Deferred::Immediate(other) => panic!("健康探测应只取快照: {other:?}"),
         Deferred::Tool(_) => panic!("健康探测不应产生工具调用"),
         Deferred::Knowledge(_) => panic!("健康探测不得发起受控检索"),
+        Deferred::Inspection(_) => panic!("健康探测不得发起节点检查"),
     };
     assert_eq!(plugins.len(), 1);
     let reports: Vec<_> = plugins.iter().map(ToolPlugin::health_check).collect();

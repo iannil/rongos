@@ -62,6 +62,12 @@ pub(crate) enum LaunchMode<'a> {
     Managed(&'a std::sync::Mutex<Table>, &'a mut Option<crate::cgroup::Prepared>),
 }
 
+unsafe fn report_denied(pipe: i32) -> ! {
+    let e = libc::EPERM as u8;
+    libc::write(pipe, (&e as *const u8).cast(), 1);
+    libc::_exit(127);
+}
+
 /// argv0 仅用于进程参数。打开和执行始终使用 entry，不能按显示名重开。
 pub(crate) fn fork_exec_named(
     entry: &Path,
@@ -108,12 +114,22 @@ pub(crate) fn fork_exec_named(
     for a in args {
         argv.push(CString::new(a.as_str()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "参数含 NUL"))?);
     }
-    let mut envs: Vec<CString> = std::env::vars_os()
+    // An isolated root requires real managed quotas, pinned logs, an unprivileged
+    // identity and exactly one bind. Never degrade to ordinary fork on failure.
+    let strict = sandbox.isolate_pid;
+    if strict && !(matches!(&mode, LaunchMode::Managed(_, cg) if cg.is_some())
+        && sandbox.isolate_net && sandbox.isolate_mnt && sandbox.isolate_uts_ipc
+        && sandbox.seccomp && sandbox.no_new_privs && log_fd.is_some()
+        && [sandbox.uid, sandbox.gid].iter().all(|id| matches!(id, Some(v) if *v > 0 && *v < u32::MAX))
+        && ro_mounts.len() == 1)
+    { return Err(io::Error::from(io::ErrorKind::PermissionDenied)); }
+    let mut envs: Vec<CString> = std::env::vars_os().filter(|_| !strict)
         // std Command::env 语义:被覆盖键的继承项先剔除,不留同名重复条目
         .filter(|(k, _)| !env.iter().any(|(o, _)| k.as_os_str() == OsStr::new(*o)))
         .filter_map(|(k, v)| CString::new(format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).ok())
         .collect();
     for (k, v) in env {
+        if strict && *k != abi::ENV_AID { continue; }
         envs.push(CString::new(format!("{k}={v}")).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "环境值含 NUL"))?);
     }
     // cgroup 入组:调用方传 cgroup 目录,实际写入其下 cgroup.procs 文件
@@ -172,6 +188,10 @@ pub(crate) fn fork_exec_named(
     let mut argv_p: Vec<*const libc::c_char> = argv.iter().map(|c| c.as_ptr()).collect();
     argv_p.push(std::ptr::null());
     let mut envp_p: Vec<*const libc::c_char> = envs.iter().map(|c| c.as_ptr()).collect();
+    #[cfg(target_os = "linux")]
+    let mut host_pid = *b"RONGOS_HOST_PID=00000000000\0";
+    #[cfg(target_os = "linux")]
+    if strict { envp_p.push(std::ptr::null()); }
     envp_p.push(std::ptr::null());
     #[cfg(target_os = "linux")]
     let empty = b"\0";
@@ -180,6 +200,15 @@ pub(crate) fn fork_exec_named(
         LaunchMode::Managed(table, _) => Some(table.lock().unwrap()),
         LaunchMode::Standalone(_) => None,
     };
+    // CLONE_NEWPID must be set at process creation, not by unshare in the
+    // already-forked child. The supervised pid is the namespace init: when
+    // it exits (including SIGKILL), the kernel reaps all remaining processes.
+    #[cfg(target_os = "linux")]
+    let pid = if strict {
+        unsafe { libc::syscall(libc::SYS_clone, libc::CLONE_NEWPID | libc::SIGCHLD,
+            0usize, 0usize, 0usize, 0usize) as libc::pid_t }
+    } else { unsafe { libc::fork() } };
+    #[cfg(not(target_os = "linux"))]
     let pid = unsafe { libc::fork() };
     match pid {
         -1 => {
@@ -196,7 +225,8 @@ pub(crate) fn fork_exec_named(
                 // 把自身 pid 手写十进制进栈缓冲(不可分配),写入 cgroup.procs;失败不阻止启动
                 let mut buf = [0u8; 16];
                 let mut i = buf.len();
-                let mut v = libc::getpid() as u32;
+                // Writing zero moves the caller, not PID 1 of the parent namespace.
+                let mut v = if strict { 0 } else { libc::getpid() as u32 };
                 loop {
                     i -= 1;
                     buf[i] = b'0' + (v % 10) as u8;
@@ -204,16 +234,19 @@ pub(crate) fn fork_exec_named(
                     if v == 0 { break; }
                 }
                 let cfd = libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                let mut attached = false;
                 if cfd >= 0 {
-                    let _ = libc::write(cfd, buf[i..].as_ptr() as *const libc::c_void, buf.len() - i);
+                    attached = libc::write(cfd, buf[i..].as_ptr().cast(), buf.len() - i) == (buf.len() - i) as isize;
                     libc::close(cfd);
                 }
+                if strict && !attached { report_denied(pipe_w); }
             }
             // M10:per-agent stdout/stderr 重定向到日志文件(在降权/seccomp 之前打开 fd,再 dup2 至 1/2)
             if let Some(fd) = log_fd {
                 // 管理路径只复制已固定文件，不再按可变路径打开。原 fd 带 CLOEXEC。
-                libc::dup2(fd, 1);
-                libc::dup2(fd, 2);
+                let stdout = libc::dup2(fd, 1);
+                let stderr = libc::dup2(fd, 2);
+                if strict && (stdout < 0 || stderr < 0) { report_denied(pipe_w); }
             } else if let Some(lp) = &log_c {
                 let lfd = libc::open(
                     lp.as_ptr(),
@@ -225,6 +258,19 @@ pub(crate) fn fork_exec_named(
                     libc::dup2(lfd, 2);
                     libc::close(lfd);
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if strict {
+                // /proc belongs to the supervising namespace, before chroot.
+                let digits = &mut host_pid[b"RONGOS_HOST_PID=".len()..];
+                let size = libc::readlink(b"/proc/self\0".as_ptr().cast(), digits.as_mut_ptr().cast(), digits.len()-1);
+                if size <= 0 || size as usize >= digits.len()-1 { report_denied(pipe_w); }
+                digits[size as usize] = 0;
+                envp_p[envs.len()] = host_pid.as_ptr().cast();
+                let null = libc::open(b"/dev/null\0".as_ptr().cast(), libc::O_RDONLY);
+                if null < 0 || libc::dup2(null, 0) < 0
+                    || libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) != 0
+                { report_denied(pipe_w); }
             }
             // M7/M10/A1:沙箱隔离(unshare namespaces / private tmpfs / ro_mounts / setgid+setuid / NO_NEW_PRIVS / seccomp-bpf)
             if sandbox.is_active() {

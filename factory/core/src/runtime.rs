@@ -1,10 +1,24 @@
 //! 面向底座 `librongos` 的抽象边界（便于单测 mock 与未来多节点调度演进）
 
 use abi::{AgentInfo, AgentSpec, AgentState, Aid, ExitReason, ExitStatus};
+pub use librongos::{control_deadline, with_control_deadline};
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex};
 
+/// 只有运行时明确确认没有启动才能撤销预留；连接错误或未知错误一律保留占用。
+pub enum SpawnFailure {
+    Rejected(String),
+    Unknown(String),
+}
+
 pub trait RuntimeClient: Send + Sync {
+    fn spawn_checked(&self, spec: &AgentSpec) -> Result<Aid, SpawnFailure> {
+        self.spawn(spec).map_err(SpawnFailure::Unknown)
+    }
+    /// Materialize the one local read-only root. Unknown transports cannot run previews.
+    fn preview_mounts(&self, _input:&crate::preview_input::Input)->Result<Vec<abi::MountSpec>,String>{
+        Err("runtime does not support isolated preview inputs".into())
+    }
     fn spawn(&self, spec: &AgentSpec) -> Result<Aid, String>;
     fn suspend(&self, aid: Aid, deep: bool) -> Result<(), String>;
     fn resume(&self, aid: Aid) -> Result<(), String>;
@@ -28,6 +42,16 @@ fn abi_error_text(e: librongos::AbiError) -> String {
 }
 
 impl RuntimeClient for LocalLibrongosClient {
+    fn spawn_checked(&self, spec: &AgentSpec) -> Result<Aid, SpawnFailure> {
+        librongos::spawn(spec).map_err(|e| match e {
+            librongos::AbiError::Io(_) => SpawnFailure::Unknown(abi_error_text(e)),
+            _ => SpawnFailure::Rejected(abi_error_text(e)),
+        })
+    }
+
+    fn preview_mounts(&self, input:&crate::preview_input::Input)->Result<Vec<abi::MountSpec>,String>{
+        Ok(vec![input.local_mount()?])
+    }
     fn spawn(&self, spec: &AgentSpec) -> Result<Aid, String> {
         librongos::spawn(spec).map_err(abi_error_text)
     }
@@ -117,6 +141,8 @@ impl MockRuntimeClient {
 }
 
 impl RuntimeClient for MockRuntimeClient {
+    // No local filesystem or kernel mount in the in-memory transport.
+    fn preview_mounts(&self, _input:&crate::preview_input::Input)->Result<Vec<abi::MountSpec>,String>{Ok(Vec::new())}
     fn spawn(&self, spec: &AgentSpec) -> Result<Aid, String> {
         let mut g = self.spawned.lock().unwrap();
         g.push(spec.clone());

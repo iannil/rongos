@@ -49,6 +49,21 @@ pub struct MembershipRecord {
     pub policy_version: u64,
 }
 
+/// 质量决策只接受同组织、同空间的有效 QA 岗位。服务以实时成员目录为源，
+/// 核心新操作以持久化的同一批成员记录核对；两端使用同一决策时刻（秒）。
+pub fn active_qa<'a>(
+    records: impl IntoIterator<Item = &'a MembershipRecord>,
+    revoked: &RevocationWatermark,
+    organization: &str,
+    space: &str,
+    now: u64,
+) -> Vec<(String, String)> {
+    records.into_iter().filter(|m| {
+        m.organization == organization && m.space == space && m.post == "qa"
+            && m.term.active(now) && !revoked.is_revoked(m)
+    }).map(|m| (m.principal.clone(), m.space.clone())).collect()
+}
+
 /// 组织与成员关系表。组织 → 部门空间根的绑定决定每棵树的归属，成员关系记录按全键存放。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MembershipStore {
@@ -59,14 +74,15 @@ pub struct MembershipStore {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MembershipsFile {
     #[serde(default)]
     organization: Vec<OrganizationEntry>,
-    #[serde(default)]
-    membership: Vec<MembershipEntry>,
+    membership: Option<Vec<MembershipEntry>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OrganizationEntry {
     id: String,
     #[serde(default)]
@@ -75,6 +91,7 @@ struct OrganizationEntry {
 
 /// 文件条目把任期摊平成两个时间字段，避免 TOML 数组表里的嵌套表
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MembershipEntry {
     organization: String,
     space: String,
@@ -260,6 +277,15 @@ impl MembershipStore {
         self.memberships.iter().cloned().collect()
     }
 
+    /// 重启后仅用旧岗位键、版本和任期比对撤销。旧记录不带组织映射，不发布为授权目录。
+    pub fn revoked_since(&self, baseline: &[MembershipRecord], now: u64) -> Vec<MembershipRecord> {
+        if self.memberships.iter().eq(baseline) {
+            return Vec::new();
+        }
+        let old = Self { memberships: baseline.iter().cloned().collect(), ..Self::empty() };
+        crate::revocation::revoked_between(&old, self, now)
+    }
+
     /// 新表里是否原样保留这条记录（完整键相同：含任期与策略版本）。
     /// 原样保留的记录即使任期自然到期也不算撤销。
     pub(crate) fn contains_exact(&self, record: &MembershipRecord) -> bool {
@@ -341,18 +367,34 @@ impl MembershipStore {
     /// 读取成员关系表。文件不存在视为空表；解析失败或可被组/其他用户写入都返回 `Err`。
     /// 只校验文件内部自洽；与空间目录之间的漂移在查询时显式失败。
     pub fn load(path: &Path) -> Result<Self, String> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::empty()),
+        Ok(Self::load_optional(path)?.unwrap_or_else(Self::empty))
+    }
+
+    /// 只有打开时 NotFound 才返回 None。权限检查和读取使用同一文件描述符，
+    /// 以免原子替换时检查到另一份清单；有效空表仍是 Some。
+    pub fn load_optional(path: &Path) -> Result<Option<Self>, String> {
+        use std::io::Read;
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("读取成员关系表 {} 失败: {e}", path.display())),
         };
-        check_not_group_or_other_writable(path)?;
+        check_not_group_or_other_writable(&file, path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(|e| format!("读取成员关系表 {} 失败: {e}", path.display()))?;
         let parsed: MembershipsFile =
             toml::from_str(&text).map_err(|e| format!("解析成员关系表 {} 失败: {e}", path.display()))?;
-        Self::from_file(parsed, path)
+        Self::from_file(parsed, path).map(Some)
     }
 
     fn from_file(file: MembershipsFile, path: &Path) -> Result<Self, String> {
+        // 旧格式允许只声明组织与部门映射。没有完整映射时必须显式声明清单，
+        // 防止空文件、仅注释或截断的组织条目被解读为全员撤岗。
+        if file.membership.is_none()
+            && (file.organization.is_empty() || file.organization.iter().any(|o| o.departments.is_empty()))
+        {
+            return Err(format!("成员关系表 {} 缺少成员清单或完整组织映射", path.display()));
+        }
         let mut store = Self::empty();
         for org in file.organization {
             if !is_safe_id(&org.id, 48) {
@@ -372,7 +414,7 @@ impl MembershipStore {
             let roots = store.organizations.entry(org.id.clone()).or_default();
             roots.extend(org.departments.iter().cloned());
         }
-        for entry in file.membership {
+        for entry in file.membership.unwrap_or_default() {
             let record = entry.into_record();
             validate_record_fields(&record).map_err(|e| format!("成员关系表 {}: {e}", path.display()))?;
             if !store.organizations.contains_key(&record.organization) {
@@ -403,7 +445,7 @@ impl MembershipStore {
                     departments: roots.iter().cloned().collect(),
                 })
                 .collect(),
-            membership: self
+            membership: Some(self
                 .memberships
                 .iter()
                 .map(|record| MembershipEntry {
@@ -415,7 +457,7 @@ impl MembershipStore {
                     not_after: record.term.not_after,
                     policy_version: record.policy_version,
                 })
-                .collect(),
+                .collect()),
         };
         let text =
             toml::to_string_pretty(&file).map_err(|e| format!("序列化成员关系表 {} 失败: {e}", path.display()))?;
@@ -431,10 +473,9 @@ impl MembershipStore {
     }
 }
 
-fn check_not_group_or_other_writable(path: &Path) -> Result<(), String> {
+fn check_not_group_or_other_writable(file: &std::fs::File, path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("读取 {} 的权限失败: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("读取 {} 的权限失败: {e}", path.display()))?;
     if meta.permissions().mode() & 0o022 != 0 {
         return Err(format!("{} 可被组或其他用户写入，拒绝加载", path.display()));
     }

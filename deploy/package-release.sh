@@ -207,7 +207,7 @@ $entries"
         grep -q "/bin/rongos-model$" "$list" || fail "$t 缺 bin/rongos-model"
         grep -q "/bin/llama-server$" "$list" || fail "$t 缺 bin/llama-server"
         grep -q "deploy/systemd/rongos-llama.service$" "$list" || fail "$t 缺 deploy/systemd/rongos-llama.service"
-        for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker; do
+        for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker preview; do
           grep -q "/agents/$a/agent$" "$list" || fail "$t 缺 Agent $a"
         done ;;
     esac

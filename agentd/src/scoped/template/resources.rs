@@ -40,6 +40,7 @@ fn profile(
             uid: Some(uid),
             gid: Some(gid),
             isolate_net: true,
+            isolate_pid: false,
             isolate_mnt: true,
             isolate_uts_ipc: true,
             no_new_privs: true,

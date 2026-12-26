@@ -328,11 +328,16 @@ fn p2_real_agentd_gateway_factoryd_worker_mcp_e2e() {
 
     // 校验 gateway 账本精准按 rongos.space=rel-p2 归集真实 Token（20+10 + 35+15 + 20+5 = 105）
     let snap = shared_svc.lock().unwrap().efficiency_snapshot();
+    // This legacy, single-identity gateway has no managed live projection.
+    // Verify the actual durable charges independently, never feed them to admission.
+    assert_eq!(snap.usage.status, factory_core::budget::UsageStatus::Unavailable);
+    assert!(snap.tokens_by_space.is_empty());
+    let charges = gateway::ledger::load(&ledger_path).space_tokens;
     assert_eq!(
-        snap.tokens_by_space.get("rel-p2").copied(),
+        charges.get("rel-p2").copied(),
         Some(105),
         "gateway 应按 rel-p2 精准归集 105 tokens: {:?}",
-        snap.tokens_by_space
+        charges
     );
 
     // 校验落盘 audit.jsonl 记录了真实 MCP tool_proxy 调用

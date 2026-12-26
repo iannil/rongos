@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static SYNC_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn sync(proc_dir: &Path, agents: &[AgentInfo]) {
+    sync_registered(proc_dir, agents, |_| true);
+}
+
+pub(crate) fn sync_registered(proc_dir: &Path, agents: &[AgentInfo], registered: impl Fn(abi::Aid) -> bool) {
     let _ = std::fs::create_dir_all(proc_dir);
     let mut live: HashSet<String> = HashSet::with_capacity(agents.len());
     for a in agents {
@@ -22,6 +26,11 @@ pub fn sync(proc_dir: &Path, agents: &[AgentInfo]) {
             a.pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into()),
             a.quota.cpu_ms, a.quota.mem_bytes, a.quota.wall_ms, a.quota.tokens,
         );
+        // Process ownership remains visible for management denials. This
+        // separate restriction comes from agentd, never from caller labels.
+        if !registered(a.aid) {
+            text.push_str("gateway=offline\n");
+        }
         for (k, v) in &a.labels {
             text.push_str(&format!("label.{k}={v}\n"));
         }

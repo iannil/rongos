@@ -24,12 +24,16 @@ jobs:
         run: sudo mkdir -p /var/lib/rongos/agents && sudo chown -R "$USER":"$USER" /var/lib/rongos
       - name: Run workspace unit & integration tests (x86_64-musl)
         run: cargo test --target x86_64-unknown-linux-musl
+      - name: Check blueprint evidence tooling
+        run: make test-blueprint-evidence
       - name: Check system isolation and App Bundle CLI workflows
         run: make test-system-layer-without-apps test-app-bundle-lifecycle test-app-bundles
       - name: Exercise staged installation and packaging
         run: |
           bash deploy/tests/app_install_migration.sh
           bash packaging/tests/app_distribution_assets.sh
+      - name: Verify QEMU test disk isolation and restart continuity
+        run: sh tests/host/qemu-test-disks.sh
       - name: Run M9 A/B update & rollback scenario
         run: ./tests/scenarios/ab_update.sh
 

@@ -1,6 +1,7 @@
 """Import legacy state once. Never source an environment file or execute a payload."""
 import filecmp
 import fcntl
+import json
 import os
 import pwd
 from pathlib import Path
@@ -18,6 +19,7 @@ factory = var / 'apps/org.rongos.factory'
 tools = var / 'apps/org.rongos.toolsvc'
 config = etc / 'apps/org.rongos.factory'
 marker = factory / '.legacy-imported'
+component_roots = set()
 backup = None
 os.umask(0o077)
 
@@ -81,9 +83,12 @@ def publish(path, contents):
         try:
             if isinstance(contents, Path):
                 with contents.open('rb') as source:
+                    mode = os.fstat(source.fileno()).st_mode
                     shutil.copyfileobj(source, tmp)
-                if contents.stat().st_mode & 0o100:
-                    os.fchmod(tmp.fileno(), 0o700)
+                # V2 binds all three execute bits for component originals. Keep
+                # read/write owner-only and never extend this to KB or credentials.
+                original = factory in path.parents and not component_roots.isdisjoint(contents.parents)
+                os.fchmod(tmp.fileno(), 0o600 | (mode & (0o111 if original else 0o100)))
             else:
                 tmp.write(contents)
             tmp.flush()
@@ -125,6 +130,110 @@ def migrate(src, dst, legacy_tools=False):
             preserve(src, Path('legacy') / src.relative_to(etc if etc in src.parents else var))
             return
     publish(dst, src)
+
+
+def legacy_ledger(raw):
+    # Accept only the pre-metering snapshot fields. A permissive JSON decoder
+    # could otherwise hide a private record behind a second key in the raw copy.
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError('duplicate ledger field')
+        return fields
+
+    def uint(value, bits=64):
+        return type(value) is int and 0 <= value < 1 << bits
+
+    try:
+        data = json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        return False
+    tables = {'accounts', 'space_tokens'}
+    if (not isinstance(data, dict) or not tables.intersection(data) or
+            data.keys() - tables - {'reconciliations'} or data.get('reconciliations', []) != []):
+        return False
+    totals, accounts = data.get('space_tokens', {}), data.get('accounts', {})
+    if not isinstance(totals, dict) or not isinstance(accounts, dict):
+        return False
+    for aid, account in accounts.items():
+        if (not re.fullmatch(r'0|[1-9][0-9]{0,9}', aid) or not uint(int(aid), 32) or
+                not isinstance(account, dict) or
+                account.keys() - {'parent', 'remaining', 'labels', 'used_tokens', 'upstream'}):
+            return False
+        remaining, labels = account.get('remaining'), account.get('labels', {})
+        if (not uint(account.get('parent', 0), 32) or not uint(account.get('used_tokens', 0)) or
+                (remaining is not None and not (type(remaining) is int and -2**63 <= remaining < 2**63)) or
+                not isinstance(labels, dict) or not all(isinstance(v, str) for v in labels.values()) or
+                account.get('upstream') not in (None, 'remote', 'local', 'embedding')):
+            return False
+    return all(uint(n) for n in totals.values())
+
+
+def import_gateway_history():
+    src, dst = var / 'gateway/ledger.json', factory / 'gateway-ledger.json'
+    check(src)
+    check(dst)
+    if not src.exists() or any(os.path.lexists(src.with_suffix(s)) for s in ('.usage', '.usage-lock')):
+        return
+    if not src.is_file() or (dst.exists() and not dst.is_file()):
+        raise SystemExit('invalid gateway ledger path')
+    # The gateway may replace its snapshot while installing the factory. Publish
+    # only the bytes we checked, including on the conflict backup path.
+    raw = src.read_bytes()
+    if not legacy_ledger(raw):
+        print('Skipping private or unrecognized gateway ledger during legacy import', file=sys.stderr)
+        return
+    if not dst.exists():
+        publish(dst, raw)
+    elif dst.read_bytes() != raw:
+        preserve(raw, 'legacy/gateway/ledger.json')
+
+
+def registered_component_roots():
+    # Read only the quiesced legacy files checked by import_factory_state. A
+    # registration selects a copy mode, never a path to open or a new mount.
+    def decode(raw):
+        try:
+            obj = json.loads(raw.decode('utf-8'))
+        except (ValueError, RecursionError):
+            return {}
+        return obj if isinstance(obj, dict) else {}
+
+    def collect(records, asset):
+        if not isinstance(asset, dict) or not isinstance(asset.get('kind'), str):
+            return
+        rel = asset.get('rel_path')
+        if not isinstance(rel, str) or '..' in rel:
+            return
+        parts = rel.split('/')
+        if len(parts) <= 8 and all(re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,47}', p) for p in parts):
+            records.add((asset['kind'], var / 'shared' / rel))
+
+    snapshot = var / 'factory/factory.state.json'
+    wal = var / 'factory/factory.state.wal.jsonl'
+    state = decode(snapshot.read_bytes()) if snapshot.is_file() else {}
+    catalog = state.get('assets')
+    saved, pending = set(), set()
+    if isinstance(catalog, dict):
+        for key in ('assets', 'versions'):
+            table = catalog.get(key)
+            if isinstance(table, dict):
+                for asset in table.values():
+                    collect(saved, asset)
+    if wal.is_file():
+        with wal.open('rb') as stream:
+            for line in stream:
+                row = decode(line)
+                # FactoryWal replays only rows after the last matching marker.
+                if isinstance(row.get('__compacted__'), str) and row['__compacted__'] == state.get('compaction_id'):
+                    pending.clear()
+                elif row.keys() == {'AssetRegister'}:
+                    collect(pending, row['AssetRegister'])
+    records = saved | pending
+    if not records:
+        # Pre-catalog layouts used the conventional component subtree.
+        return {var / 'shared/components'}
+    return {directory for kind, directory in records if kind == 'component'}
 
 
 def import_factory_state():
@@ -218,9 +327,10 @@ if not marker.exists():
     import_factory_state()
     migrate(var / 'spaces', factory / 'spaces')
     migrate(var / 'workspaces', factory / 'workspaces')
+    component_roots = registered_component_roots()
     migrate(var / 'shared', factory / 'shared')
     migrate(var / 'shared/kb', tools / 'knowledge')
-    migrate(var / 'gateway/ledger.json', factory / 'gateway-ledger.json')
+    import_gateway_history()
     migrate(etc / 'tools.d', factory / 'tools.d', legacy_tools=True)
     migrate(etc / 'toolsvc.token', tools / 'toolsvc.token')
     for src in defaults.glob('*.toml'):
@@ -257,12 +367,13 @@ settings = {
     'RONGOS_FACTORY_TOKENS': base + '/tokens.toml',
     'RONGOS_TOOLS_DIR': base + '/tools.d',
     'RONGOS_MANAGED_KB': '1',
-    'RONGOS_GATEWAY_LEDGER': base + '/gateway-ledger.json',
+    'RONGOS_FACTORY_USAGE_CONFIG': '/etc/rongos-factory-usage/client.json',
     'RONGOS_SHARED_ROOT': base + '/shared',
     'RONGOS_WORKSPACES_ROOT': base + '/workspaces',
     'RONGOS_MEMORY_ROOT': base + '/memory',
 }
-lines = [line for line in old.splitlines() if line.partition('=')[0].strip() not in settings]
+managed_keys = set(settings) | {'RONGOS_GATEWAY_LEDGER'}
+lines = [line for line in old.splitlines() if line.partition('=')[0].strip() not in managed_keys]
 legacy = etc / 'factoryd.env'
 check(legacy)
 if not marker.exists() and legacy.is_file():

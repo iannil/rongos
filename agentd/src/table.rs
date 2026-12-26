@@ -291,6 +291,10 @@ impl Table {
     /// 兜底回收:移除超过宽限的 Zombie 记录(语义等同 wait:出表即 ESRCH)。
     /// 返回 (aid, cgroup 目录) 由调用方在锁外销毁 cgroup(publish 同款纪律)。
     pub fn reap_expired_zombies(&mut self, now: Instant) -> Vec<(Aid, Option<PathBuf>)> {
+        self.take_expired_zombies(now).into_iter().map(|a| (a.aid, a.cgroup)).collect()
+    }
+
+    pub(crate) fn take_expired_zombies(&mut self, now: Instant) -> Vec<Agent> {
         let expired: Vec<Aid> = self
             .agents
             .values()
@@ -300,10 +304,7 @@ impl Table {
             .collect();
         expired
             .iter()
-            .map(|aid| {
-                let a = self.agents.remove(aid).expect("刚收集的 aid 必在表中");
-                (a.aid, a.cgroup)
-            })
+            .map(|aid| self.agents.remove(aid).expect("刚收集的 aid 必在表中"))
             .collect()
     }
 

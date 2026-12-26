@@ -11,7 +11,7 @@
 use abi::{AgentSpec, Aid, ExitStatus, MountSpec, Quota};
 use crate::auth::{ActorDirectory, TokenStore};
 use crate::cred::UdsCaller;
-use factory_core::assembler::{assemble_in_market, AssemblyResult};
+use factory_core::assembler::{assemble_in_market, verify_original, verify_plan_originals, AssemblyResult};
 use factory_core::assets::{AssetCatalog, AssetKind, AssetRecord};
 use factory_core::dsl::{ComponentDsl, DslInterfaces};
 use factory_core::blueprint::{
@@ -42,7 +42,7 @@ use factory_core::market::{
     AUDIT_LABEL_MARKET_VERSION, AUDIT_LABEL_ASSET_REGISTER,
 };
 use factory_core::preview::{
-    bytes_digest, localize, log_digest_and_tail, preview_quota, run_preview_agent,
+    bytes_digest, localize, log_digest_and_tail, preview_quota, run_bound_preview_agent,
     PreviewIsolation, PreviewNodeEvidence, PreviewNodeRef, PreviewRecord, PreviewReleaseRecord,
     PreviewStore, PreviewWalOp, RevocationNotice, AUDIT_LABEL_PREVIEW,
     AUDIT_LABEL_PREVIEW_SELF_APPROVAL, AUDIT_LABEL_PREVIEW_STALE, AUDIT_LABEL_PREVIEW_UNHEALTHY,
@@ -82,7 +82,7 @@ use factory_core::governance::{
 use factory_core::ids::is_safe_id;
 use factory_core::lines::{AssemblyError, AssemblyPlan, DeploymentManifest, DeployTarget, LineKind};
 use factory_core::metrics::{
-    compute_efficiency, estimate_pricing_calibrated, read_gateway_space_tokens, EfficiencySnapshot,
+    compute_efficiency, estimate_pricing_calibrated, EfficiencySnapshot,
     PricingEstimate, PricingRequest,
 };
 use factory_core::roles::{profile_for, RoleKind, RoleProfile, Stage};
@@ -95,13 +95,13 @@ use factory_core::snapshot::{create_workspace_snapshot, SnapshotManifest};
 use factory_core::runtime::{wait_error_is_transient, RuntimeClient};
 use factory_core::budget::{self, BudgetStatus, BudgetStore};
 use factory_core::change::{
-    AnalysisAdmission, ChangeKind, ChangeRecord, ChangeState, ChangeStore, ExternalAdmission,
+    ChangeKind, ChangeRecord, ChangeState, ChangeStore, ExternalAdmission,
     ExternalDelivery, ExternalDeliveryStatus, InvalidatedApproval, SourceEntry,
     AUDIT_LABEL_REQ_APPROVAL_INVALIDATED, AUDIT_LABEL_REQ_CHANGE_ANALYZED, AUDIT_LABEL_REQ_REVISED,
     DEFAULT_IMPACT_MAX_DEPTH,
 };
 use factory_core::compliance::{ReqSpecialist, SrsInput};
-use factory_core::membership::MembershipStore;
+use factory_core::membership::{MembershipRecord, MembershipStore};
 use factory_core::planning::{
     DispatchAction, DraftSection, LinkedDraft, Milestone, PlanStore, PoolEntry, VersionPlan,
     POOL_REASON_CAPACITY,
@@ -112,7 +112,7 @@ use factory_core::requirements::{
     AdjudicationOutcome, FindingKind, AUDIT_LABEL_REQ_FROZEN, AUDIT_LABEL_REQ_OPEN_CONFLICT,
     AUDIT_LABEL_REQ_REPORT_REJECTED,
 };
-use factory_core::revocation::{revoked_between, RevocationKey, RevocationWatermark};
+use factory_core::revocation::{RevocationKey, RevocationWatermark};
 use factory_core::review_scope::may_sign;
 use factory_core::space::{cap_quota, Space, SpaceKind, SpaceStore};
 use factory_core::standards::{
@@ -145,7 +145,7 @@ use factory_core::promotion::{
     AUDIT_LABEL_RECHECK_FAILED, AUDIT_LABEL_REPLAY_DENIED, AUDIT_LABEL_TEST_GATE_BLOCKED,
     AUDIT_LABEL_UNASSESSED,
 };
-use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore};
+use factory_core::tickets::{Ticket, TicketParty, TicketStatus, TicketStore, TicketStep};
 use factory_core::release::{
     check_report_resubmission, promote_with_report_gate, report_gate, requirement_coverage,
     requirement_coverage_for_items, GatedPromotion, GatedPromotionRecord, PipelineFailure, PipelineFailureKind,
@@ -159,7 +159,7 @@ use factory_core::incident::{
     IncidentEvidence, IncidentReport, IncidentStore, KnowledgeEntry, TimelineEntry,
 };
 use factory_core::rollout::{
-    batch_verdict, drift_check, may_execute, plan_digest_of, BatchRecord, BatchState, BatchVerdict,
+    drift_check, plan_digest_of, BatchRecord, BatchState, BatchVerdict,
     DriftItem, EnvState, EnvironmentRecord, PlanRecord, PlanState, RollbackPoint, RolloutReceipt,
     RolloutStore,
 };
@@ -198,9 +198,15 @@ pub mod http;
 pub mod limits;
 pub mod feedback;
 mod knowledge;
+mod node_work;
+mod ide;
+pub use ide::IdeEdit;
 mod controlled;
 use factory_core::knowledge as kb;
 pub mod operations;
+mod subscription;
+mod ticket;
+mod usage;
 pub use apps::{AppDiscovery, EnabledApp};
 pub use rongos_app;
 
@@ -289,6 +295,18 @@ pub enum FactoryRequest {
     /// 签发 HTTP 访问令牌（仅 Admin），令牌原文只在响应里出现一次
     TokenAdd { actor: String, role: ActorRole },
     DispatchTask {
+        space_id: String,
+        role: RoleKind,
+        workspace: String,
+        prompt: String,
+        #[serde(default)]
+        extra_quota: Option<Quota>,
+        #[serde(default)]
+        line: Option<String>,
+    },
+    /// 带重试键的有池派发，重试仍须通过同一角色及空间授权。
+    DispatchOnce {
+        request_id: String,
         space_id: String,
         role: RoleKind,
         workspace: String,
@@ -408,8 +426,16 @@ pub enum FactoryRequest {
         #[serde(default = "default_event_pull_limit")]
         limit: u32,
     },
-    /// 07.3 订阅者游标确认：推进保留水位 = 全部订阅者已确认游标的最小值，
-    /// 水位前的已确认事件从快照裁剪（回执索引保留，判重不受影响）
+    WorkflowEventRegister { subscriber: String, owner: String, organization: String },
+    WorkflowEventUnregister { subscriber: String },
+    /// 仅从服务端确认位置读取，重拉替换上一页回执。
+    WorkflowEventRead {
+        subscriber: String,
+        #[serde(default)]
+        limit: u32,
+    },
+    WorkflowEventAck { subscriber: String, cursor: u64, receipt: String },
+    /// 管理员维护旧游标，不可用于受管订阅。
     WorkflowEventConfirm {
         subscriber: String,
         cursor: u64,
@@ -463,6 +489,8 @@ pub enum FactoryRequest {
         specialist: ReqSpecialist,
         reason: String,
     },
+    /// 逐条复核清单只列出当前可确认的项目，管理员也不跨域。
+    RequirementReviewList,
     /// 需求集查询：可按需求集 ID 过滤；非 Admin 按可见域过滤
     RequirementList {
         #[serde(default)]
@@ -1027,6 +1055,9 @@ pub enum FactoryRequest {
     TicketClose {
         id: String,
     },
+    TicketReject { id: String, reason: String },
+    TicketDelegate { id: String, principal: Option<String> },
+    TicketHistory { id: String },
     TicketList,
     // —— 特色分厂（嵌入式生产线 / 构件式生产线）与云边端组装部署 ——
     LineLoadPack {
@@ -1235,6 +1266,15 @@ pub enum FactoryRequest {
         candidate_id: String,
     },
     // —— 08.2 共享上下文、差异确认、隔离构建与测试执行 ——
+    IdeStatus { organization: String, change_id: String, diff_id: Option<String> },
+    IdeWrite {
+        organization: String,
+        change_id: String,
+        context_version: u64,
+        change_version: u64,
+        previous_diff: Option<String>,
+        edit: IdeEdit,
+    },
     /// 共享上下文登记（关联工单/需求条目须同空间存在；派发人 = 认证调用方）
     BuildContextRegister {
         organization: String,
@@ -1691,6 +1731,8 @@ pub enum FactoryRequest {
         reason: String,
     },
     // —— 10.2 蓝图：候选推荐、画布连线与 CLI 共用同一蓝图，显式锁定、拓扑验证与按锁物化 ——
+    /// 工作台条件编辑。只允许一层，内部请求仍经过原有权限和 WAL 派发。
+    BlueprintEdit { expected_seq: u64, edit: serde_json::Value },
     /// 新建蓝图（内容为空；来源只作 provenance 与历史，不进规范化）
     BlueprintCreate {
         organization: String,
@@ -1918,6 +1960,10 @@ pub enum FactoryRequest {
     TeamProfileSet { profile: TeamProfile },
     /// 任务提交（Admin/Architect）：进入 Queued 待调度
     TaskSubmit { task: TaskRecord },
+    /// Admin approves the current workspace for the fixed, offline Worker operation.
+    InspectionSubmit { task: TaskRecord },
+    /// UDS only. No caller-supplied executable, worker arguments, paths or result.
+    NodeWork { node_id: String, token: String, cursor: Option<(String, u64)> },
     /// 任务领取（节点凭据）：先落租约再投递；成功返回 `TaskClaim(Some(..))`
     TaskClaim { node_id: String, token: String },
     /// 结果回传（节点凭据）：仅当前租约可提交，旧尝试号/跨节点/无租约拒绝为 stale
@@ -2022,6 +2068,26 @@ pub enum FactoryRequest {
     IncidentView { incident_id: String },
 }
 
+impl FactoryRequest {
+    // 只有修改既存草稿或盖校验戳的工作台操作可以带条件。禁止嵌套或包装其他请求。
+    fn blueprint_edit_id(&self) -> Option<&str> {
+        use FactoryRequest::*;
+        match self {
+            BlueprintNodeAdd { blueprint_id, .. }
+            | BlueprintNodeMove { blueprint_id, .. }
+            | BlueprintNodeRemove { blueprint_id, .. }
+            | BlueprintEdgeConnect { blueprint_id, .. }
+            | BlueprintEdgeRemove { blueprint_id, .. }
+            | BlueprintLock { blueprint_id, .. }
+            | BlueprintSave { blueprint_id }
+            | BlueprintUndo { blueprint_id }
+            | BlueprintReopen { blueprint_id, .. }
+            | BlueprintValidate { blueprint_id } => Some(blueprint_id),
+            _ => None,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -2104,7 +2170,7 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::LineLoadPack { kind } => {
             Some((Action::ToolManage, format!("line:{kind:?}")))
         }
-        FactoryRequest::DispatchTask { space_id, .. } => {
+        FactoryRequest::DispatchTask { space_id, .. } | FactoryRequest::DispatchOnce { space_id, .. } => {
             Some((Action::WorkflowCreate, format!("dispatch:{space_id}")))
         }
         FactoryRequest::WorkflowCreate { id, .. } => {
@@ -2153,17 +2219,28 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Some((Action::WorkflowAdvance, format!("event:{event_id}")))
         }
         FactoryRequest::WorkflowEventPull { .. } => Some((Action::MetricsRead, "events:read".into())),
-        // 07.3 订阅游标确认：推进事件日志保留水位（状态写），按工作流推进动作授权
-        FactoryRequest::WorkflowEventConfirm { subscriber, .. } => {
-            Some((Action::WorkflowAdvance, format!("events:confirm:{subscriber}")))
+        FactoryRequest::WorkflowEventRegister { subscriber, owner, organization } => {
+            Some((Action::MembershipManage, format!("events:register:{subscriber}:{organization}:{owner}")))
         }
-        // 06.1 需求工作台：导入按创建类动作，确认/报告提交按推进类动作，
+        FactoryRequest::WorkflowEventUnregister { subscriber } => {
+            Some((Action::MembershipManage, format!("events:unregister:{subscriber}")))
+        }
+        FactoryRequest::WorkflowEventRead { subscriber, .. } => {
+            Some((Action::WorkflowAdvance, format!("events:page:{subscriber}")))
+        }
+        FactoryRequest::WorkflowEventAck { subscriber, cursor, .. } => {
+            Some((Action::WorkflowAdvance, format!("events:ack:{subscriber}:{cursor}")))
+        }
+        FactoryRequest::WorkflowEventConfirm { subscriber, cursor } => {
+            Some((Action::MembershipManage, format!("events:confirm:{subscriber}:{cursor}")))
+        }
+        // 06.1 需求工作台：导入按创建类动作，复核与确认单独授权，报告提交按推进类动作，
         // 报告驳回按驳回类动作（角色闸门），查询按只读动作（成员可见域在派发层过滤）
         FactoryRequest::RequirementImport { organization, set_id, rev, .. } => {
             Some((Action::WorkflowCreate, format!("requirement:{organization}@{set_id}:{rev}")))
         }
         FactoryRequest::RequirementItemConfirm { organization, set_id, rev, item_id } => {
-            Some((Action::WorkflowAdvance, format!("requirement:{organization}@{set_id}:{rev}#{item_id}")))
+            Some((Action::RequirementItemConfirm, format!("requirement:{organization}@{set_id}:{rev}#{item_id}")))
         }
         FactoryRequest::RequirementReportSubmit { organization, set_id, rev, specialist, attempt, .. } => {
             Some((
@@ -2176,6 +2253,9 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
                 Action::RejectGate,
                 format!("req-report:{organization}@{set_id}:{rev}:{}", specialist.as_label()),
             ))
+        }
+        FactoryRequest::RequirementReviewList => {
+            Some((Action::RequirementItemConfirm, "requirement:review".into()))
         }
         FactoryRequest::RequirementList { .. } => {
             Some((Action::MetricsRead, "requirement:list".into()))
@@ -2413,7 +2493,10 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::TicketEscalateToWorkflow { ticket_id, .. } => {
             Some((Action::TicketEscalate, format!("ticket:{ticket_id}")))
         }
-        FactoryRequest::TicketResolve { id, .. } | FactoryRequest::TicketClose { id } => {
+        FactoryRequest::TicketHistory { id } => Some((Action::MetricsRead, format!("ticket:{id}"))),
+        FactoryRequest::TicketReject { id, .. } | FactoryRequest::TicketDelegate { id, .. }
+        | FactoryRequest::TicketClose { id } => Some((Action::TicketAccept, format!("ticket:{id}"))),
+        FactoryRequest::TicketResolve { id, .. } => {
             Some((Action::TicketResolve, format!("ticket:{id}")))
         }
         FactoryRequest::Feedback(input) => Some((feedback::action(input), "operations:feedback".into())),
@@ -2551,7 +2634,9 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::MetricsRead,
             format!("build-context:{organization}:{context_id}"),
         )),
-        FactoryRequest::BuildChangeRegister { organization, change_id, .. } => Some((
+        // Source patches require a development role, beyond MetricsRead alone.
+        FactoryRequest::IdeStatus { organization, change_id, .. }
+        | FactoryRequest::BuildChangeRegister { organization, change_id, .. } => Some((
             Action::WorkflowCreate,
             format!("build-change:{organization}:{change_id}"),
         )),
@@ -2562,7 +2647,12 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
             Action::WorkflowAdvance,
             format!("build-change:{organization}:{change_id}"),
         )),
-        FactoryRequest::BuildDiffRegister { organization, diff_id, .. } => Some((
+        FactoryRequest::IdeWrite { organization, change_id, edit: IdeEdit::Revise { .. }, .. } => Some((
+            Action::WorkflowAdvance,
+            format!("build-change:{organization}:{change_id}"),
+        )),
+        FactoryRequest::IdeWrite { organization, edit: IdeEdit::Submit { diff_id, .. }, .. }
+        | FactoryRequest::BuildDiffRegister { organization, diff_id, .. } => Some((
             Action::WorkflowCreate,
             format!("build-diff:{organization}:{diff_id}"),
         )),
@@ -2736,6 +2826,7 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         )),
         // —— 10.2 蓝图（穷举，无兜底臂）：创建 / 从提案生成按创建动作，其余写按推进动作，
         // 查询按只读动作（可见域在处理器里按 `list_scope` 过滤）——
+        FactoryRequest::BlueprintEdit { .. } => Some((Action::WorkflowAdvance, "blueprint-edit".into())),
         FactoryRequest::BlueprintCreate { blueprint_id, .. }
         | FactoryRequest::BlueprintFromProposal { blueprint_id, .. } => {
             Some((Action::WorkflowCreate, format!("blueprint:{blueprint_id}")))
@@ -2823,6 +2914,9 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::TeamProfileSet { profile } => {
             Some((Action::SpaceManage, format!("team:{}", profile.team)))
         }
+        FactoryRequest::InspectionSubmit { task } => {
+            Some((Action::ToolManage, format!("task:{}", task.task_id)))
+        }
         FactoryRequest::TaskSubmit { task } => {
             Some((Action::AssetPromote, format!("task:{}", task.task_id)))
         }
@@ -2833,6 +2927,7 @@ pub fn required_action(req: &FactoryRequest, workflows: &WorkflowStore) -> Optio
         FactoryRequest::TaskList => Some((Action::MetricsRead, "task:list".into())),
         // 节点凭据鉴权（sha256 + constant_time_eq），不走角色层；凭据校验失败即身份不符
         FactoryRequest::NodeHeartbeat { .. }
+        | FactoryRequest::NodeWork { .. }
         | FactoryRequest::TaskClaim { .. }
         | FactoryRequest::TaskResultSubmit { .. } => None,
         // 14.3 个人记忆：主体隔离门禁在处理器内按 caller actor/role 裁决（已认证即可访问自己的记忆）
@@ -2989,6 +3084,7 @@ pub enum FactoryResponse {
     Countersigns(Vec<CountersignRecord>),
     Ticket(Ticket),
     Tickets(Vec<Ticket>),
+    TicketHistory(factory_core::tickets::TicketHistory),
     Template(WorkflowTemplate),
     Templates(Vec<WorkflowTemplate>),
     TemplateInstance(TemplateInstance),
@@ -3004,6 +3100,11 @@ pub enum FactoryResponse {
     EventLog {
         entries: Vec<EventLogEntry>,
         next_cursor: u64,
+    },
+    EventPage {
+        entries: Vec<EventLogEntry>,
+        next_cursor: u64,
+        receipt: Option<String>,
     },
     /// 07.3 订阅游标确认结果：推进后的保留水位（seq ≤ 水位的已确认事件已裁剪）
     EventRetention {
@@ -3152,6 +3253,7 @@ pub enum FactoryResponse {
     DesignInvalidations(Vec<InvalidatedObject>),
     DesignContradictions(Vec<InterfaceContradiction>),
     // —— 08.2 共享上下文、差异确认、隔离构建与测试执行回执 ——
+    IdeStatus(serde_json::Value),
     BuildContext(BuildContext),
     BuildChange(CodeChange),
     BuildDiff(ChangeDiff),
@@ -3249,6 +3351,8 @@ pub enum FactoryResponse {
     Tasks(Vec<TaskRecord>),
     /// 领取结果：`Some` 为已落租约的派发，`None` 形态保留但当前实现以 Err 说明拒绝
     TaskClaim(Option<ClaimedTask>),
+    InspectionRunning { task_id: String, attempt: u64 },
+    InspectionIdle,
     /// 结果提交回执：`status` 正常为 `accepted`
     TaskResult {
         status: TaskResultStatus,
@@ -3399,6 +3503,7 @@ pub enum Deferred<E: ToolExecutor> {
     Immediate(FactoryResponse),
     Tool(PreparedCall<E>),
     Knowledge(controlled::Pending<E>),
+    Inspection(node_work::Pending),
     Health(Vec<ToolPlugin>),
 }
 
@@ -3440,6 +3545,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub memberships: MembershipStore,
     /// 05.3 成员关系表文件路径：按每请求重载（fail-closed）与岗位变化撤销审计的依据
     pub memberships_path: Option<PathBuf>,
+    memberships_configured: bool,
+    membership_baseline: Vec<MembershipRecord>,
     /// 05.3 撤销水位（WAL/快照侧；恢复备份后先比对它，撤销优先）
     pub revocations: RevocationWatermark,
     /// 05.3 岗位会签台账（WAL/快照侧）
@@ -3497,6 +3604,8 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub leases: Vec<LeaseRecord>,
     /// 14.2 调度域：结项结果（WAL/快照侧，仅当前最大尝试号可写）
     pub task_results: BTreeMap<String, TaskResult>,
+    inspections: BTreeMap<String, factory_core::wal::InspectionApproval>,
+    running_inspections: BTreeMap<String, node_work::Running>,
     /// 14.2 调度域：节点最近心跳（内存表，不落盘；重启后缺省 0 → 首请求即失联暂停）
     last_heartbeat: BTreeMap<String, u64>,
     /// 14.2 调度域：心跳失联超时（构造字段，默认 60_000；不加环境变量）
@@ -3517,7 +3626,9 @@ pub struct FactoryService<R: RuntimeClient, E: ToolExecutor = LocalToolExecutor>
     pub runtime: Arc<R>,
     pub spaces_root: PathBuf,
     pub proc_dir: PathBuf,
+    /// 旧导入路径，仅为兼容迁移工具保留，不参与在线决策。
     pub gateway_ledger_path: PathBuf,
+    usage: Mutex<usage::Session>,
     pub tools_dir: PathBuf,
     pub app_registry_path: PathBuf,
     app_resources: Vec<apps::AppResource>,
@@ -3692,6 +3803,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 Some(state_path.with_file_name("kb-private")),
             _ => return Err("受控知识库配置无效".into()),
         };
+        let usage = Mutex::new(usage::Session::new(&state_path));
         let wal = FactoryWal::new(state_path, 32);
         let mut recovered = wal.load().map_err(|e| e.to_string())?;
         migrate_bundle_workspaces(&wal, &mut recovered, &workspaces_root)?;
@@ -3838,6 +3950,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             actors_path: None,
             memberships: MembershipStore::empty(),
             memberships_path: None,
+            // 旧快照和 WAL 没有标记，但已有撤销水位也能证明曾加载过成员源。
+            memberships_configured: recovered.memberships_configured || !recovered.membership_baseline.is_empty()
+                || !recovered.revocations.entries().is_empty(),
+            membership_baseline: recovered.membership_baseline,
             revocations: recovered.revocations.clone(),
             countersigns: recovered.countersigns.clone(),
             templates: recovered.templates,
@@ -3867,6 +3983,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             tasks: recovered.tasks,
             leases: recovered.leases,
             task_results: recovered.task_results,
+            inspections: recovered.inspections,
+            running_inspections: BTreeMap::new(),
             last_heartbeat: BTreeMap::new(),
             scheduler_heartbeat_timeout_ms: DEFAULT_SCHEDULER_HEARTBEAT_TIMEOUT_MS,
             scheduler_lease_ttl_ms: DEFAULT_SCHEDULER_LEASE_TTL_MS,
@@ -3883,6 +4001,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             spaces_root,
             proc_dir,
             gateway_ledger_path,
+            usage,
             tools_dir,
             shared_root,
             workspaces_root,
@@ -3942,17 +4061,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         Ok(self)
     }
 
-    /// 加载组织与成员关系表（05.1 读侧管线）。文件不存在视为空表；
+    /// 首次未配置时允许空表。已配置但文件缺失时允许服务启动，按请求拒绝直至恢复。
     /// 解析失败或权限不对则启动失败，不降级。
     /// 05.3：加载（启动重载与备份恢复）先比对撤销水位，策略版本不高于水位的记录不生效
     /// 并留 `revoked` 审计；路径记下供每请求重载。
     pub fn with_memberships(mut self, memberships_path: &Path) -> Result<Self, String> {
-        let mut loaded = MembershipStore::load(memberships_path)?;
-        let dropped = loaded.retain_effective(&self.revocations);
-        for record in dropped {
-            self.record_revoked_membership(&record)?;
+        if let Some(loaded) = MembershipStore::load_optional(memberships_path)? {
+            self.accept_memberships(loaded, "factoryd", None, None).map_err(|(_, msg)| msg)?;
         }
-        self.memberships = loaded;
         self.memberships_path = Some(memberships_path.to_path_buf());
         Ok(self)
     }
@@ -4092,11 +4208,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 detail
             }
         };
-        let now = now_secs();
-        let mut loaded = match MembershipStore::load(&path) {
-            Ok(store) => store,
-            Err(e) => {
-                let msg = public_error(format!("成员关系目录不可用，拒绝放行（fail-closed）: {e}"));
+        let loaded = match MembershipStore::load_optional(&path) {
+            Ok(Some(store)) => store,
+            Ok(None) if !self.memberships_configured => return None,
+            Ok(None) | Err(_) => {
+                // 解析错误可能含其他组织的记录，不进入响应和调用方可读的拒绝审计。
+                let msg = public_error(format!("成员关系目录不可用，拒绝放行（fail-closed）: {}", path.display()));
                 let (action, target) = governed.cloned().unwrap_or((
                     Action::MembershipManage,
                     format!("membership:{}", path.display()),
@@ -4114,7 +4231,22 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 return Some(FactoryResponse::Err { code: abi::EPERM, message: msg });
             }
         };
-        for record in revoked_between(&self.memberships, &loaded, now) {
+        self.accept_memberships(loaded, actor, role, governed).err()
+            .map(|(code, msg)| FactoryResponse::Err { code, message: public_error(msg) })
+    }
+
+    /// 启动与热加载共用。先按最后一次有效岗位比对并落盘撤销，再更新基线和授权目录。
+    fn accept_memberships(
+        &mut self,
+        mut loaded: MembershipStore,
+        actor: &str,
+        role: Option<ActorRole>,
+        governed: Option<&(Action, String)>,
+    ) -> Result<(), (u16, String)> {
+        for record in loaded.revoked_since(&self.membership_baseline, now_secs()) {
+            if self.revocations.is_revoked(&record) {
+                continue;
+            }
             let op = FactoryWalOp::RevocationAdvance {
                 organization: record.organization.clone(),
                 space: record.space.clone(),
@@ -4124,7 +4256,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             };
             let mut snap = self.snapshot();
             if let Err(msg) = snap.apply(&op) {
-                let msg = public_error(format!("撤销水位记录未通过校验，未落盘: {msg}"));
+                eprintln!("factoryd: 撤销水位记录未通过校验: {msg}");
+                let msg = "撤销水位记录未通过校验，未落盘".to_string();
                 let (action, target) = governed.cloned().unwrap_or((
                     Action::MembershipManage,
                     format!("membership:{}:{}:{}", record.organization, record.space, record.post),
@@ -4137,12 +4270,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     allowed: false,
                     reason: msg.clone(),
                 }) {
-                    return Some(FactoryResponse::Err { code: abi::EIO, message: public_error(err) });
+                    return Err((abi::EIO, err));
                 }
-                return Some(FactoryResponse::Err { code: abi::EINVAL, message: msg });
+                return Err((abi::EINVAL, msg));
             }
             if let Err(msg) = self.wal_append(snap, &op) {
-                return Some(FactoryResponse::Err { code: abi::EIO, message: public_error(msg) });
+                return Err((abi::EIO, msg));
             }
             self.revocations.advance(&RevocationKey::of(&record), record.policy_version);
             if let Err(e) = self.record_audit(GovernanceAudit {
@@ -4161,16 +4294,27 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     record.policy_version
                 ),
             }) {
-                return Some(FactoryResponse::Err { code: abi::EIO, message: public_error(e) });
+                return Err((abi::EIO, e));
             }
         }
         for record in loaded.retain_effective(&self.revocations) {
             if let Err(e) = self.record_revoked_membership(&record) {
-                return Some(FactoryResponse::Err { code: abi::EIO, message: public_error(e) });
+                return Err((abi::EIO, e));
             }
         }
+        let baseline = loaded.records();
+        if !self.memberships_configured || self.membership_baseline != baseline {
+            let mut snap = self.snapshot();
+            let op = FactoryWalOp::MembershipBaseline(baseline.clone());
+            snap.apply(&op).map_err(|msg| (abi::EINVAL, msg))?;
+            if let Err(e) = self.wal_append(snap, &op) {
+                return Err((abi::EIO, e));
+            }
+            self.membership_baseline = baseline;
+            self.memberships_configured = true;
+        }
         self.memberships = loaded;
-        None
+        Ok(())
     }
 
     /// 让阶段退出等待线程能把退出状态写回本服务。
@@ -4323,6 +4467,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             compaction_id: None,
             countersigns: self.countersigns.clone(),
             revocations: self.revocations.clone(),
+            memberships_configured: self.memberships_configured,
+            membership_baseline: self.membership_baseline.clone(),
             templates: self.templates.clone(),
             template_instances: self.template_instances.clone(),
             events: self.events.clone(),
@@ -4344,6 +4490,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             tasks: self.tasks.clone(),
             leases: self.leases.clone(),
             task_results: self.task_results.clone(),
+            inspections: self.inspections.clone(),
             rollouts: self.rollouts.clone(),
             incidents: self.incidents.clone(),
             knowledge: self.knowledge.clone(),
@@ -4379,7 +4526,20 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     /// 把一条记录写进 WAL。`snap` 必须已经包含这条记录：调用点要么先改内存再落盘，
     /// 要么像 `grant_tools` / `revoke_tools` 那样先在副本上算出落盘后的状态。
     fn wal_append(&mut self, snap: FactoryStateSnapshot, op: &FactoryWalOp) -> Result<(), String> {
-        match self.wal.append(&snap, op) {
+        self.wal_append_ref(&snap, op)
+    }
+
+    fn wal_append_ref(&mut self, snap: &FactoryStateSnapshot, op: &FactoryWalOp) -> Result<(), String> {
+        let written = if matches!(op, FactoryWalOp::ToolGrant { dispatch_receipt: Some(_), .. }) {
+            // grant_tools 目前只在副本上 apply 过授权；内存仍是正确的压缩前像。
+            self.wal.append_receipted_grant(&self.snapshot(), op)
+        } else if matches!(op, FactoryWalOp::TicketUpdated { workflow: Some(_), .. }) {
+            // 转研发布失败将杀树，不能先发布再因压缩失败补偿一个可重放的工单。
+            self.wal.append_ticket_claim(&self.snapshot(), op)
+        } else {
+            self.wal.append(snap, op)
+        };
+        match written {
             Ok(()) => Ok(()),
             Err(e) => Err(self.halt(format!("WAL 持久化失败: {e}"))),
         }
@@ -4397,21 +4557,24 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         bound: BTreeMap<String, ToolPlugin>,
         bound_metadata: BTreeMap<String, AppPluginMetadata>,
         mut context: kb::TaskContext,
+        dispatch_receipt: Option<String>,
     ) -> Result<(), GrantFailure> {
         if self.proxy.grants.contains_key(&aid) {
             self.revoke_tools(aid).map_err(GrantFailure::Persist)?;
             return Err(GrantFailure::Invalid("AID 与在用授权冲突".into()));
         }
         context.aid = aid;
-        let op = FactoryWalOp::ToolGrant { aid, slots: slots.clone(), workspace: workspace.clone(), context: Some(Box::new(context)) };
+        let op = FactoryWalOp::ToolGrant { aid, dispatch_receipt, slots: slots.clone(), workspace: workspace.clone(), context: Some(Box::new(context)) };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
             return Err(GrantFailure::Invalid(format!("工具授权记录未通过校验，未落盘: {msg}")));
         }
         let ledger = snap.knowledge.clone();
+        let budgets = snap.budgets.clone();
         if let Err(msg) = self.wal_append(snap, &op) {
             return Err(GrantFailure::Persist(msg));
         }
+        self.budgets = budgets;
         self.knowledge = ledger;
         self.proxy.grant_task(aid, workspace, bound, bound_metadata);
         Ok(())
@@ -4442,8 +4605,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     pub fn efficiency_snapshot(&self) -> EfficiencySnapshot {
-        let space_tokens = read_gateway_space_tokens(&self.gateway_ledger_path);
-        compute_efficiency(&self.spaces, &self.workflows, &self.assets, &self.tickets, space_tokens)
+        let (usage, tokens) = self.measured_tokens(None);
+        let mut result = compute_efficiency(&self.spaces, &self.workflows, &self.assets, &self.tickets, tokens);
+        result.usage = usage;
+        result
     }
 
     /// UDS 入口的第一阶段（持锁）：停机检查、身份与防伪、授权审计、并发上限与七步校验。
@@ -4496,6 +4661,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
         match self.actors.resolve(caller.uid) {
             Some((actor, role)) => {
+                if let FactoryRequest::NodeWork { node_id, token, cursor } = request {
+                    if let Some(denied) = self.reload_memberships(&actor, Some(role), None) {
+                        return Deferred::Immediate(denied);
+                    }
+                    return self.node_work(caller.uid, actor, role, node_id, token, cursor);
+                }
                 let mut deferred = self.begin_as(&actor, role, request);
                 if let Deferred::Knowledge(job) = &mut deferred {
                     job.reader = controlled::Reader::Uid(caller.uid);
@@ -4554,7 +4725,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// 校验 `Bearer <令牌>`。失败时落一条审计并返回原因。
     pub fn snapshot_assets(&self) -> Vec<AssetRecord> {
-        self.assets.assets.values().cloned().collect()
+        self.assets.records().cloned().collect()
     }
 
     pub fn authenticate_http(
@@ -4592,7 +4763,25 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// 第二阶段（持锁）：RBAC 授权与两条治理审计，然后按请求分流。
     pub fn begin_as(&mut self, actor: &str, role: ActorRole, request: FactoryRequest) -> Deferred<E> {
+        // UDS 和 HTTP 均先解出单一编辑，再按内部请求执行同一套 RBAC 和空间强制。
+        let (request, expected_seq) = match request {
+            FactoryRequest::BlueprintEdit { expected_seq, edit } => {
+                match serde_json::from_value::<FactoryRequest>(edit) {
+                    Ok(inner) if inner.blueprint_edit_id().is_some() => (inner, Some(expected_seq)),
+                    _ => return Deferred::Immediate(self.reject_with_audit(
+                        actor, role, Action::WorkflowAdvance, "blueprint-edit".into(), "蓝图编辑请求无效".into(),
+                    )),
+                }
+            }
+            other => (other, None),
+        };
         let governed = required_action(&request, &self.workflows);
+        let budget_action = matches!(&request, FactoryRequest::SpaceBudget {..}
+            | FactoryRequest::DispatchTask {..} | FactoryRequest::DispatchOnce {..}
+            | FactoryRequest::WorkflowCreate {..} | FactoryRequest::WorkflowAdvance {..}
+            | FactoryRequest::WorkflowRetryStage {..} | FactoryRequest::WorkflowApproveGate {..}
+            | FactoryRequest::TicketEscalateToWorkflow {..})
+            .then(|| governed.clone()).flatten();
         // 05.3 成员关系目录每请求重载（fail-closed）；目录不可用或记录被撤权的本次请求一律拒绝
         if let Some(denied) = self.reload_memberships(actor, Some(role), governed.as_ref()) {
             return Deferred::Immediate(denied);
@@ -4617,7 +4806,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             if let Some((code, message, scope_target)) =
                 self.enforce_request_scope(actor, role, &request)
             {
-                if code == abi::EPERM {
+                if code == abi::EPERM || matches!(action, Action::TicketAccept | Action::RequirementItemConfirm) {
                     if let Err(e) = self.record_audit(GovernanceAudit {
                         actor: actor.into(),
                         actor_role: Some(role),
@@ -4630,6 +4819,32 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     }
                 }
                 return Deferred::Immediate(FactoryResponse::Err { code, message });
+            }
+            // 历史冻结不等于当前获批。先过成员权限，再在写入成功审计前拒绝非法闭环。
+            if let FactoryRequest::RequirementChangeConfirm { organization, set_id, rev } = &request {
+                if let Err(reason) = ChangeStore::check_revision_approval(&self.requirements, organization, set_id, *rev) {
+                    return Deferred::Immediate(self.reject_with_audit(actor, role, action, target, reason));
+                }
+            }
+            if action == Action::TicketAccept {
+                if let Err(reason) = self.check_ticket_decision(&request) {
+                    return Deferred::Immediate(self.reject_with_audit(actor, role, action, target, reason));
+                }
+            }
+            // 只追加的历史覆盖未保存变更、移动、撤销和重开。比较与 dispatch_inner
+            // 同持服务锁，不能在两者之间被另一窗口写入。原快照与 WAL 无需迁移。
+            if let (Some(seq), Some(id)) = (expected_seq, request.blueprint_edit_id()) {
+                if self.blueprints.blueprints.get(id).is_some_and(|b| b.history.len() as u64 != seq) {
+                    let message = "蓝图已变更，请重新打开草稿后再操作".to_owned();
+                    let audit = GovernanceAudit {
+                        actor: actor.into(), actor_role: Some(role), action, target,
+                        allowed: false, reason: message.clone(),
+                    };
+                    if let Err(message) = self.record_audit(audit) {
+                        return Deferred::Immediate(FactoryResponse::Err { code: abi::EIO, message });
+                    }
+                    return Deferred::Immediate(FactoryResponse::Err { code: abi::EAGAIN, message });
+                }
             }
             // 09.3 审批时刻重核（I-1）：已绑定制品摘要的审批对象（05 工单门禁 / 07 模板
             // 审批节点）在审批决策前按同一 `recheck` 在决策时刻重算（批准人 = 认证调用方，
@@ -4657,15 +4872,145 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 message: "Tool Proxy 只能经 UDS 调用".into(),
             }),
             FactoryRequest::KnowledgeHistory(q) => self.begin_history(q, actor, role),
-            other => Deferred::Immediate(self.dispatch_inner(other, actor, role)),
+            other => {
+                let mut response = self.dispatch_inner(other, actor, role);
+                if let (Some((action, target)), FactoryResponse::Err {code, message}) = (budget_action, &mut response) {
+                    if *code == abi::EAGAIN
+                        || (*code == abi::EPERM && message.contains("预算"))
+                        || (*code == abi::EINVAL && message.starts_with("部门 ") && message.contains("预算池"))
+                    {
+                        // 授权通过不代表预算准入成功；拒绝也须审计，非管理员不回显部门明细。
+                        if role != ActorRole::Admin && message.starts_with("部门 ") {
+                            *message = "预算池无法担保本次派发".into();
+                        }
+                        return Deferred::Immediate(self.reject_code_with_audit(actor, role, action, target, *code, message.clone()));
+                    }
+                }
+                Deferred::Immediate(response)
+            }
         }
+    }
+
+    // 空间 ID 可在组织改挂后沿用，不能用现成员权限读取旧组织的历史。
+    // 在管理员豁免和序号比较之前执行，拒绝路径统一由 begin_as 落审计。
+    fn blueprint_owner_denial(&self, req: &FactoryRequest) -> Option<(u16, String, String)> {
+        use FactoryRequest::*;
+        let (org, space, target) = match req {
+            // 显式指定空间的入口也要求已绑定组织。空间不存在、目录漂移和组织不匹配
+            // 仍按既有 scope_check_space / provenance_scope_denial 的错误码和审计处理。
+            BlueprintCreate { space_id, .. }
+            | BlueprintFromProposal { space_id, .. }
+            | BlueprintList { space_id, .. } => {
+                if matches!(self.memberships.organization_of(&self.spaces, space_id), Ok(None)) {
+                    let (_, target) = required_action(req, &self.workflows)?;
+                    return Some((abi::EPERM, "蓝图所属空间尚未绑定组织".into(), target));
+                }
+                return None;
+            }
+            PreviewGet { preview_id } | PreviewReleaseSubmit { preview_id, .. } => {
+                let record = self.previews.previews.get(preview_id)?;
+                (&record.organization, &record.space_id, format!("blueprint-preview:{preview_id}"))
+            }
+            _ => {
+                let id = match req {
+                    BlueprintGet { blueprint_id }
+                    | BlueprintMaterialize { blueprint_id }
+                    | BlueprintDiff { blueprint_id, .. }
+                    | BlueprintCompareMaterialization { blueprint_id, .. }
+                    | PreviewRun { blueprint_id, .. }
+                    | PreviewList { blueprint_id }
+                    | PreviewReleaseList { blueprint_id } => blueprint_id.as_str(),
+                    _ => req.blueprint_edit_id()?,
+                };
+                let bp = self.blueprints.blueprints.get(id)?;
+                (&bp.organization, &bp.space_id, format!("blueprint:{id}"))
+            }
+        };
+        match self.memberships.organization_of(&self.spaces, space) {
+            Ok(Some(current)) if current == *org => None,
+            _ => Some((abi::EPERM, "蓝图或预览原始归属与当前空间不符".into(), target)),
+        }
+    }
+
+    // 空间可见性不证明历史记录仍属于现在的组织。目录改挂或失去绑定时隔离旧记录。
+    fn requirement_org_matches(&self, organization: &str, space_id: &str) -> bool {
+        match self.memberships.organization_of(&self.spaces, space_id) {
+            Ok(Some(current)) => organization == current,
+            Ok(None) => organization.is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    // 仅原始单租户安装的首次导入、同键重放和管理员读回可用。正式解绑、
+    // 空目录和归档后同名重建都不等于从未配置过。
+    fn legacy_requirement_space(&self, space: &str) -> bool {
+        !self.memberships_configured && self.memberships.organizations().is_empty()
+            && self.spaces.get(space).is_some() && self.budgets.archived_department(space).is_none()
+    }
+
+    fn requirement_owner_denial(&self, request: &FactoryRequest) -> Option<(u16, String, String)> {
+        use FactoryRequest::*;
+        let (organization, set_id, rev) = match request {
+            RequirementImport { organization, space_id, set_id, rev, .. }
+            | RequirementExternalUpdate { organization, space_id, set_id, rev, .. } => {
+                // 仅允许没有谱系或唯一首版与原组织、空间完全一致的旧式导入。
+                // 来源和内容仍须通过 admit_import 判定，不能以此添加修订或外部更新。
+                if matches!(request, RequirementImport { rev: 1, .. })
+                    && self.legacy_requirement_space(space_id)
+                    && self.requirements.sets.values().filter(|r| r.set_id == *set_id)
+                        .all(|r| r.rev == 1 && r.organization == *organization && r.space_id == *space_id)
+                {
+                    return None;
+                }
+                // 新版本尚无记录。先核原谱系，再核目标空间，不能沿用通用未挂组织豁免。
+                let target = format!("requirement:{organization}@{set_id}:{rev}");
+                if self.requirements.sets.values().any(|record| {
+                    record.organization == *organization && record.set_id == *set_id
+                        && !self.requirement_org_matches(organization, &record.space_id)
+                }) {
+                    return Some((abi::EPERM, "成员拦截：需求谱系原组织与当前空间归属不一致".into(), target));
+                }
+                if !organization.is_empty() && self.spaces.get(space_id).is_some()
+                    && !matches!(self.memberships.organization_of(&self.spaces, space_id), Ok(Some(_)))
+                {
+                    return Some((abi::EPERM, "成员拦截：无法核验需求空间的组织归属".into(), target));
+                }
+                // 空间不存在、已绑定其他组织及跨空间谱系仍走既有明确错误码和校验。
+                return None;
+            }
+            RequirementReportSubmit { organization, set_id, rev, .. }
+            | RequirementReportReject { organization, set_id, rev, .. }
+            | RequirementAdjudicate { organization, set_id, rev, .. }
+            | RequirementFreeze { organization, set_id, rev }
+            | MilestoneSchedule { organization, set_id, rev, .. }
+            | RequirementDraftGenerate { organization, set_id, rev }
+            | RequirementDraftIssue { organization, set_id, rev, .. }
+            | RequirementVersionPlan { organization, set_id, rev, .. }
+            | RequirementDispatchUpdate { organization, set_id, rev, .. }
+            | RequirementChangeAnalyze { organization, set_id, rev, .. }
+            | RequirementChangeConfirm { organization, set_id, rev } => (organization, set_id, *rev),
+            _ => return None,
+        };
+        let record = self.requirements.get(organization, set_id, rev)?;
+        (!self.requirement_org_matches(&record.organization, &record.space_id)).then(|| (
+            abi::EPERM, "成员拦截：原需求组织与当前空间归属不一致".into(),
+            format!("requirement:{organization}@{set_id}:{rev}"),
+        ))
+    }
+
+    // 06.1 逐条确认要求直接任职，祖先可见性、未挂组织和管理员身份均不能代替。
+    fn requirement_member(&self, actor: &str, record: &RequirementSetRecord, now: u64) -> bool {
+        matches!(self.memberships.organization_of(&self.spaces, &record.space_id),
+            Ok(Some(org)) if org == record.organization)
+            && self.memberships.active_memberships(&record.space_id, now).iter()
+                .any(|m| m.organization == record.organization && m.principal == actor)
     }
 
     /// 05.2 请求路径空间强制：对带空间目标的请求做三重校验中的成员与对象两层
     /// （角色层已由 `required_action` + `authorize` 完成）。返回 `Some((code, message, target))`
     /// 表示拒绝：对象缺失是 `ESRCH`，成员/签署不满足是 `EPERM`，目录漂移显式 `EINVAL`；
     /// `target` 是带对象标识的审计目标（供成员/签署层拒绝落审计，比 `required_action`
-    /// 的通用读目标更具体）。Admin（root 是系统管理员而非成员关系主体）不受成员层约束；
+    /// 的通用读目标更具体）。除逐条确认等专门检查外，Admin 不受成员层约束；
     /// 未挂组织的空间树不在多组织隔离模型内，沿用既有 RBAC。
     fn enforce_request_scope(
         &self,
@@ -4673,8 +5018,40 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         role: ActorRole,
         req: &FactoryRequest,
     ) -> Option<(u16, String, String)> {
+        if let Some(denial) = self.subscription_denial(actor, req) {
+            return Some(denial);
+        }
+        if let Some(denial) = self.ticket_denial(actor, role, req) {
+            return Some(denial);
+        }
+        if let Some(denial) = self.ide_owner_error(req) {
+            return Some(denial);
+        }
         if let Some(denial) = self.original_owner_error(req) {
             return Some(denial);
+        }
+        if let Some(denial) = self.blueprint_owner_denial(req) {
+            return Some(denial);
+        }
+        if let Some(denial) = self.requirement_owner_denial(req) {
+            return Some(denial);
+        }
+        if let FactoryRequest::TaskCancel { task_id, .. } = req {
+            if self.inspections.contains_key(task_id)
+                && !self.tasks.get(task_id).is_some_and(|task| self.inspection_visible(actor, task))
+            {
+                return Some((abi::EPERM, "检查任务不在当前授权范围内".into(), format!("task:{task_id}")));
+            }
+        }
+        if let FactoryRequest::RequirementItemConfirm { organization, set_id, rev, item_id } = req {
+            let target = format!("requirement:{organization}@{set_id}:{rev}#{item_id}");
+            let Some(record) = self.requirements.get(organization, set_id, *rev) else {
+                return Some((abi::ESRCH, "需求集版本不存在".into(), target));
+            };
+            if !self.requirement_member(actor, record, now_secs()) {
+                return Some((abi::EPERM, format!("成员拦截({AUDIT_LABEL_SELF_OR_FOREIGN}): 仅本组织本空间当前成员可确认"), target));
+            }
+            return None;
         }
         if role == ActorRole::Admin {
             return None;
@@ -4683,8 +5060,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         match req {
             // 直接点名空间的读写：空间即对象
             FactoryRequest::SpaceEffectiveQuota { space_id }
-            | FactoryRequest::SpaceBudget { space_id, .. }
-            | FactoryRequest::DispatchTask { space_id, .. }
+            => self.scope_check_space(actor, space_id, now).err()
+                .map(|(code, message)| (code, message, format!("space:{space_id}"))),
+            FactoryRequest::SpaceBudget { space_id } => {
+                // 水位是全部门聚合；不能借可见项目查询兄弟空间或已归档空间。
+                let target = format!("budget:{space_id}");
+                if let Err((code, message)) = self.scope_check_space(actor, space_id, now) {
+                    return Some((code, message, target));
+                }
+                let dept = self.spaces.department_of(space_id).ok()?;
+                let complete = budget::department_members(&self.spaces, &self.budgets, &dept)
+                    .iter().all(|s| self.scope_check_space(actor, s, now).is_ok());
+                (!complete).then(|| (abi::EPERM, "无权读取完整部门水位".into(), target))
+            }
+            FactoryRequest::DispatchTask { space_id, .. }
+            | FactoryRequest::DispatchOnce { space_id, .. }
             | FactoryRequest::WorkflowCreate { space_id, .. }
             | FactoryRequest::TicketOpen { space_id, .. } => self
                 .scope_check_space(actor, space_id, now)
@@ -4777,8 +5167,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 .scope_check_space(actor, space_id, now)
                 .err()
                 .map(|(code, message)| (code, message, format!("requirement:{organization}@{set_id}:{rev}"))),
-            FactoryRequest::RequirementItemConfirm { organization, set_id, rev, .. }
-            | FactoryRequest::RequirementReportSubmit { organization, set_id, rev, .. }
+            FactoryRequest::RequirementReportSubmit { organization, set_id, rev, .. }
             | FactoryRequest::RequirementReportReject { organization, set_id, rev, .. }
             | FactoryRequest::RequirementAdjudicate { organization, set_id, rev, .. }
             | FactoryRequest::RequirementFreeze { organization, set_id, rev }
@@ -5131,6 +5520,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::TicketTriage { id, .. }
             | FactoryRequest::TicketResolve { id, .. }
             | FactoryRequest::TicketClose { id }
+            | FactoryRequest::TicketReject { id, .. }
+            | FactoryRequest::TicketDelegate { id, .. }
+            | FactoryRequest::TicketHistory { id }
             | FactoryRequest::TicketEscalateToWorkflow { ticket_id: id, .. } => {
                 let Some(t) = self.tickets.tickets.get(id) else {
                     return Some((abi::ESRCH, format!("运行工单不存在: {id}"), format!("ticket:{id}")));
@@ -5409,7 +5801,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
             }
             // 变更引用的读写：先反查变更所在空间
-            FactoryRequest::BuildChangeRevise { organization, change_id, .. }
+            FactoryRequest::IdeStatus { organization, change_id, .. }
+            | FactoryRequest::IdeWrite { organization, change_id, .. }
+            | FactoryRequest::BuildChangeRevise { organization, change_id, .. }
             | FactoryRequest::BuildChangePause { organization, change_id, .. }
             | FactoryRequest::BuildChangeResume { organization, change_id, .. }
             | FactoryRequest::BuildChangeRollback { organization, change_id, .. }
@@ -5657,7 +6051,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 .err()
                 .map(|(code, message)| (code, message, format!("space:{space_id}"))),
             // —— 14.2 调度域：任务提交按任务所属空间校验成员可见性；取消先反查任务空间 ——
-            FactoryRequest::TaskSubmit { task } => self
+            FactoryRequest::InspectionSubmit { task } | FactoryRequest::TaskSubmit { task } => self
                 .scope_check_space(actor, &task.space_id, now)
                 .err()
                 .map(|(code, message)| (code, message, format!("task:{}", task.task_id))),
@@ -5974,22 +6368,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         author: &str,
         now: u64,
     ) -> Result<(), (u16, String)> {
-        if self
-            .memberships
-            .organization_of(&self.spaces, space_id)
-            .ok()
-            .flatten()
-            .is_none()
-        {
+        let Some(org) = self.memberships.organization_of(&self.spaces, space_id)
+            .map_err(|msg| (abi::EINVAL, format!("成员关系表与空间目录漂移: {msg}")))? else {
             return Ok(());
-        }
-        let qa: Vec<(&str, &str)> = self
-            .memberships
-            .active_memberships(space_id, now)
-            .iter()
-            .filter(|record| record.post == QA_POST)
-            .map(|record| (record.principal.as_str(), space_id))
-            .collect();
+        };
+        let active = self.promotion_qa(&org, space_id, now);
+        let qa: Vec<_> = active.iter().map(|(actor, space)| (actor.as_str(), space.as_str())).collect();
         if may_sign(actor, author, space_id, &qa) {
             return Ok(());
         }
@@ -6046,14 +6430,45 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let Some(visible) = self.list_scope(actor, role)? else {
             return Ok(self.audits.clone());
         };
+        let legacy = !self.memberships_configured && self.memberships.organizations().is_empty();
         Ok(self
             .audits
             .iter()
             .filter(|audit| {
-                audit.actor == actor
-                    || self
-                        .audit_target_space(audit)
-                        .is_some_and(|space| visible.contains(&space))
+                if let Some(t) = audit.target.strip_prefix("ticket:").and_then(|id| self.tickets.get(id)) {
+                    if !self.current_ticket(t) { return false; }
+                }
+                if let Some(failure) = audit.target.strip_prefix("pipeline-handoff:").and_then(|id| id.split(':').next()) {
+                    if let Some(h) = self.releases.handoff_of(failure) {
+                        if !self.tickets.get(&h.ticket_id).is_some_and(|t| self.current_ticket(t)) { return false; }
+                    }
+                }
+                let space = self.audit_target_space(audit);
+                // 改挂后空间 ID 和行为人均可不变。先核原组织，再允许本人或可见域读明细。
+                if let Some((kind, id)) = audit.target.split_once(':') {
+                    let build = kind.starts_with("build-")
+                        || matches!(kind, "isolated-build" | "test-run" | "test-case" | "performance-baseline");
+                    if build || kind == "blueprint" || kind.starts_with("blueprint-") || kind == "preview-notice-list" {
+                        // 含组织的目标已经 audit_target_space 与对象交叉核对。派发层短目标从原记录取组织。
+                        let original = match kind {
+                            "blueprint" if !id.contains(':') => self.blueprints.blueprints.get(id).map(|b| b.organization.as_str()),
+                            "blueprint-preview" => self.previews.previews.get(id).map(|p| p.organization.as_str()),
+                            _ => id.split_once(':').map(|(org, _)| org),
+                        };
+                        let Some(org) = original.filter(|org| !org.is_empty()) else { return false; };
+                        let Some(space) = space.as_deref() else {
+                            // 竞争失败的差异等没有落库对象，仅保留本人在原组织的拒绝记录。
+                            return build && !audit.allowed && audit.actor == actor && (legacy
+                                || visible.iter().any(|s| self.current_requirement_owner(org, s)));
+                        };
+                        match self.memberships.organization_of(&self.spaces, space) {
+                            Ok(Some(owner)) if owner == org => {}
+                            Ok(None) if build && legacy => {}
+                            _ => return false,
+                        }
+                    }
+                }
+                audit.actor == actor || space.is_some_and(|space| visible.contains(&space))
             })
             .cloned()
             .collect())
@@ -6071,7 +6486,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             .sets
             .values()
             .filter(|set| {
-                set.organization == organization && set.items.iter().any(|item| item.item_id == item_id)
+                set.organization == organization && self.requirement_org_matches(organization, &set.space_id)
+                    && set.items.iter().any(|item| item.item_id == item_id)
             })
             .map(|set| set.space_id.clone())
             .find(|space| !space.is_empty())
@@ -6118,7 +6534,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         match kind {
             "space" | "budget" | "dispatch" => Some(id.to_string()),
             "workflow" | "gate" => self.workflows.get(id).map(|w| w.space_id.clone()),
-            "ticket" => self.tickets.tickets.get(id).map(|t| t.space_id.clone()),
+            "ticket" => self.tickets.get(id).filter(|t| self.current_ticket(t)).map(|t| t.space_id.clone()),
             "asset" => self.assets.assets.get(id).map(|a| a.space_id.clone()),
             "template" => {
                 // 注册审计形如 template:<ID>@<版本>；模板执行审计带 #<步骤> 后缀
@@ -6145,17 +6561,23 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 let (organization, rest) = id.split_once('@')?;
                 let (set_id, tail) = rest.split_once(':')?;
                 let rev: u64 = tail.split([':', '#']).next()?.parse().ok()?;
-                self.requirements.get(organization, set_id, rev).map(|r| r.space_id.clone())
+                self.requirements.get(organization, set_id, rev)
+                    .filter(|r| self.requirement_org_matches(&r.organization, &r.space_id))
+                    .map(|r| r.space_id.clone())
             }
             "milestone" => {
                 // 06.2 里程碑审计形如 milestone:<里程碑 ID>：反查里程碑所属空间
-                self.plans.milestones.get(id).map(|m| m.space_id.clone())
+                self.plans.milestones.get(id)
+                    .filter(|m| self.requirement_org_matches(&m.organization, &m.space_id))
+                    .map(|m| m.space_id.clone())
             }
             "plan" => {
                 // 06.2 计划审计形如 plan:<计划 ID>[#<条目>]（派发更新带条目后缀）：
                 // 先剥掉条目后缀再反查计划所属空间
                 let key = id.split('#').next().unwrap_or(id);
-                self.plans.plans.get(key).map(|p| p.space_id.clone())
+                self.plans.plans.get(key)
+                    .filter(|p| self.requirement_org_matches(&p.organization, &p.space_id))
+                    .map(|p| p.space_id.clone())
             }
             "standard" | "doc438c" => {
                 // 09.1 标准/导出模板审计形如 standard:<ID>@<版本> / doc438c:<ID>@<版本>：
@@ -6823,12 +7245,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             .assets
             .retain(|_, a| !a.space_id.is_empty() && visible.contains(&a.space_id));
         let mut tickets = self.tickets.clone();
-        tickets.tickets.retain(|_, t| visible.contains(&t.space_id));
-        let space_tokens = read_gateway_space_tokens(&self.gateway_ledger_path)
-            .into_iter()
-            .filter(|(space, _)| visible.contains(space))
-            .collect();
-        Ok(compute_efficiency(&spaces, &workflows, &assets, &tickets, space_tokens))
+        tickets.tickets.retain(|_, t| visible.contains(&t.space_id) && self.current_ticket(t));
+        let (usage, tokens) = self.measured_tokens(Some(&visible));
+        let mut result = compute_efficiency(&spaces, &workflows, &assets, &tickets, tokens);
+        result.usage = usage;
+        Ok(result)
     }
 
     /// 05.3 `/api/v1/sbom` 只读聚合路径的资产口径：与 `AssetSearch` 同一可见域——
@@ -6959,6 +7380,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 let reply = pending.run(|| self.pending_current(&pending));
                 self.finish_knowledge(pending, reply)
             }
+            Deferred::Inspection(job) => {
+                let observation = job.observe(self.runtime.as_ref());
+                self.finish_inspection(job, observation)
+            }
             Deferred::Health(plugins) => probe_health(&self.health_gate, &self.health_waiters, &plugins),
         }
     }
@@ -7076,14 +7501,17 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         message: format!("空间 {space_id} 仍有活体 Agent {active:?}，禁止归档"),
                     };
                 }
-                // 归档前记下所属部门：账本里该空间的历史消耗仍计入部门预算池
-                if let Ok(dept) = self.spaces.department_of(&space_id) {
-                    self.budgets.archive(&space_id, &dept);
+                // 部门账归属、空间删除及历史工单撤权必须在同一条 WAL 生效。
+                let op = FactoryWalOp::SpaceArchive { space_id };
+                let mut snap = self.snapshot();
+                if let Err(message) = snap.apply(&op) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message };
                 }
-                self.spaces.spaces.remove(&space_id);
-                if let Err(msg) = self.persist_wal(&FactoryWalOp::SpaceArchive { space_id }) {
-                    return FactoryResponse::Err { code: abi::EIO, message: msg };
+                let next = (snap.spaces.clone(), snap.budgets.clone(), snap.tickets.clone());
+                if let Err(message) = self.wal_append(snap, &op) {
+                    return FactoryResponse::Err { code: abi::EIO, message };
                 }
+                (self.spaces, self.budgets, self.tickets) = next;
                 FactoryResponse::Ok
             }
             FactoryRequest::SpaceList => match self.list_scope(actor, role) {
@@ -7143,6 +7571,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 message: "ToolHealthCheck 由 begin_as 处理".into(),
             },
             FactoryRequest::TokenAdd { actor, role } => self.token_add(&actor, role),
+            request @ FactoryRequest::DispatchOnce { .. } => self.dispatch_once(request, actor, role),
             FactoryRequest::DispatchTask {
                 space_id,
                 role,
@@ -7159,7 +7588,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 description,
                 workspace,
                 line,
-            } => self.workflow_create(id, space_id, title, description, workspace, line, actor),
+            } => self.workflow_create(id, space_id, title, description, workspace, line, actor, None),
             FactoryRequest::WorkflowList => match self.list_scope(actor, role) {
                 Ok(scope) => FactoryResponse::Workflows(self.workflows.list().into_iter()
                     .filter(|w| scope.as_ref().is_none_or(|visible| visible.contains(&w.space_id))
@@ -7282,8 +7711,20 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
+            FactoryRequest::WorkflowEventRegister { subscriber, owner, organization } => {
+                self.register_subscription(subscriber, owner, organization)
+            }
+            FactoryRequest::WorkflowEventUnregister { subscriber } => {
+                self.unregister_subscription(subscriber)
+            }
+            FactoryRequest::WorkflowEventRead { subscriber, limit } => {
+                self.read_subscription(&subscriber, limit, actor)
+            }
+            FactoryRequest::WorkflowEventAck { subscriber, cursor, receipt } => {
+                self.ack_subscription(subscriber, cursor, &receipt)
+            }
             FactoryRequest::WorkflowEventConfirm { subscriber, cursor } => {
-                self.workflow_event_confirm(&subscriber, cursor)
+                self.save_subscription(FactoryWalOp::EventCursorConfirm { subscriber, cursor })
             }
 
             FactoryRequest::RequirementImport {
@@ -7362,6 +7803,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     self.plans
                         .milestones
                         .values()
+                        .filter(|m| self.requirement_org_matches(&m.organization, &m.space_id))
                         .filter(|m| set_id.as_deref().is_none_or(|id| m.set_id == id))
                         .cloned()
                         .collect(),
@@ -7372,6 +7814,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         .milestones
                         .values()
                         .filter(|m| visible.contains(&m.space_id))
+                        .filter(|m| self.requirement_org_matches(&m.organization, &m.space_id))
                         .filter(|m| set_id.as_deref().is_none_or(|id| m.set_id == id))
                         .cloned()
                         .collect(),
@@ -7419,6 +7862,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     self.changes
                         .changes
                         .values()
+                        .filter(|c| self.requirement_org_matches(&c.organization, &c.space_id))
                         .filter(|c| set_id.as_deref().is_none_or(|id| c.set_id == id))
                         .cloned()
                         .collect(),
@@ -7429,8 +7873,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         .changes
                         .values()
                         .filter(|c| visible.contains(&c.space_id))
+                        .filter(|c| self.requirement_org_matches(&c.organization, &c.space_id))
                         .filter(|c| set_id.as_deref().is_none_or(|id| c.set_id == id))
                         .cloned()
+                        .map(|mut c| {
+                            self.scope_impact_tickets(&c.space_id, &mut c.impact);
+                            c
+                        })
                         .collect(),
                 ),
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
@@ -7936,11 +8385,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             FactoryRequest::PolicyReplay { replay_id, work_order_id } => {
                 self.policy_replay(&replay_id, &work_order_id, actor, role)
             }
+            FactoryRequest::RequirementReviewList => {
+                let now = now_secs();
+                FactoryResponse::Requirements(self.requirements.list().into_iter()
+                    .filter(|r| self.requirement_member(actor, r, now))
+                    .cloned().collect())
+            }
             FactoryRequest::RequirementList { set_id } => match self.list_scope(actor, role) {
                 Ok(None) => FactoryResponse::Requirements(
                     self.requirements
                         .list()
                         .into_iter()
+                        .filter(|r| self.requirement_org_matches(&r.organization, &r.space_id)
+                            || (r.rev == 1 && self.legacy_requirement_space(&r.space_id)))
                         .filter(|r| set_id.as_deref().is_none_or(|id| r.set_id == id))
                         .cloned()
                         .collect(),
@@ -7951,6 +8408,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         .list()
                         .into_iter()
                         .filter(|r| visible.contains(&r.space_id))
+                        .filter(|r| self.requirement_org_matches(&r.organization, &r.space_id))
                         .filter(|r| set_id.as_deref().is_none_or(|id| r.set_id == id))
                         .cloned()
                         .collect(),
@@ -7995,7 +8453,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     return self.market_in_memory_failed(msg);
                 }
                 // 只把入库后的记录回给客户端：不回显客户端原记录
-                let stored = match self.assets.assets.get(&asset.id).cloned() {
+                let key = factory_core::market::version_key(&asset.id, &asset.version);
+                let stored = match self.assets.selected(&key).cloned() {
                     Some(rec) => rec,
                     None => {
                         return self.market_in_memory_failed(format!("资产入库后读取失败: {}", asset.id))
@@ -8079,12 +8538,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
             FactoryRequest::PriceEstimate(req) => {
-                let space_tokens = read_gateway_space_tokens(&self.gateway_ledger_path);
-                FactoryResponse::Pricing(estimate_pricing_calibrated(
-                    &req,
-                    &self.workflows,
-                    &space_tokens,
-                ))
+                let visible = match self.list_scope(actor, role) {
+                    Ok(visible) => visible,
+                    Err(message) => return FactoryResponse::Err { code: abi::EINVAL, message },
+                };
+                let (usage, tokens) = self.measured_tokens(visible.as_ref());
+                let mut workflows = self.workflows.clone();
+                workflows.items.retain(|_, w| tokens.contains_key(&w.space_id));
+                let mut estimate = estimate_pricing_calibrated(&req, &workflows, &tokens);
+                estimate.usage = usage;
+                FactoryResponse::Pricing(estimate)
             }
             FactoryRequest::Feedback(input) => self.feedback_write(input, actor, role),
             FactoryRequest::FeedbackTrace(filter) => self.feedback_trace(filter, actor, role),
@@ -8109,41 +8572,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 let ticket = Ticket {
                     id,
                     space_id,
-                    reporter,
-                    reporter_party,
+                    reporter: if role == ActorRole::EndUser || reporter.trim().is_empty() { actor.into() } else { reporter },
+                    reporter_party: if role == ActorRole::EndUser { TicketParty::EndUser } else { reporter_party },
                     title,
                     detail,
                     status: TicketStatus::Open,
                 };
-                let op = match self.knowledge_owner(&ticket.space_id) {
-                    Some(owner) => FactoryWalOp::ScopedTicket { ticket: ticket.clone(), owner },
-                    None => FactoryWalOp::TicketOpen(ticket.clone()),
-                };
-                let mut snap = self.snapshot();
-                if let Err(message) = snap.apply(&op) {
-                    return FactoryResponse::Err { code: abi::EINVAL, message };
-                }
-                let tickets = snap.tickets.clone();
-                if let Err(message) = self.wal_append(snap, &op) {
-                    return FactoryResponse::Err { code: abi::EIO, message };
-                }
-                self.tickets = tickets;
-                if let FactoryWalOp::ScopedTicket { owner, .. } = op {
-                    self.knowledge.sources.insert(ticket.id.clone(), owner);
-                }
-                FactoryResponse::Ticket(ticket)
+                let owner = self.knowledge_owner(&ticket.space_id);
+                let submitter = if role == ActorRole::EndUser && owner.is_some() {
+                    self.ticket_member(&ticket.space_id, actor)
+                } else { None };
+                self.commit_ticket(&ticket.id, FactoryWalOp::TicketSubmitted { ticket: ticket.clone(), owner, submitter, actor: actor.into(), at_ms: now_ms() })
             }
-            FactoryRequest::TicketTriage { id, ops_owner } => {
-                match self.tickets.triage(&id, ops_owner.clone()).cloned() {
-                    Ok(t) => {
-                        if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketTriage { id, ops_owner }) {
-                            return FactoryResponse::Err { code: abi::EIO, message: msg };
-                        }
-                        FactoryResponse::Ticket(t)
-                    }
-                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
-                }
-            }
+            FactoryRequest::TicketTriage { id, ops_owner } => self.update_ticket(&id, actor, TicketStep::Triaged { ops_owner }, None),
             FactoryRequest::TicketEscalateToWorkflow {
                 ticket_id,
                 workflow_id,
@@ -8160,55 +8601,23 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     }
                 };
                 let mut tickets = self.tickets.clone();
-                let updated = match tickets.escalate(&ticket_id, workflow_id.clone()) {
-                    Ok(t) => t.clone(),
-                    Err(message) => return FactoryResponse::Err { code: abi::EINVAL, message },
-                };
-                let wf_resp = self.workflow_create(
-                    workflow_id.clone(),
-                    space_id,
-                    format!("[运维转研] {title}"),
-                    detail,
-                    workspace,
-                    line,
-                    actor,
-                );
-                if let FactoryResponse::Err { .. } = wf_resp {
-                    return wf_resp;
+                if let Err(message) = tickets.escalate(&ticket_id, workflow_id.clone()) {
+                    return FactoryResponse::Err { code: abi::EINVAL, message };
                 }
-                let mut snap = self.snapshot();
-                snap.tickets = tickets.clone();
-                let op = FactoryWalOp::TicketEscalate { id: ticket_id, workflow_id };
-                if let Err(message) = self.wal_append(snap, &op) {
-                    return FactoryResponse::Err { code: abi::EIO, message };
-                }
-                self.tickets = tickets;
-                FactoryResponse::Ticket(updated)
+                self.workflow_create(workflow_id, space_id, format!("[运维转研] {title}"), detail, workspace, line, actor, Some(&ticket_id))
             }
-            FactoryRequest::TicketResolve { id, resolution } => {
-                match self.tickets.resolve(&id, resolution.clone()).cloned() {
-                    Ok(t) => {
-                        if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketResolve { id, resolution }) {
-                            return FactoryResponse::Err { code: abi::EIO, message: msg };
-                        }
-                        FactoryResponse::Ticket(t)
-                    }
-                    Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
-                }
-            }
-            FactoryRequest::TicketClose { id } => match self.tickets.close(&id).cloned() {
-                Ok(t) => {
-                    if let Err(msg) = self.persist_wal(&FactoryWalOp::TicketClose { id }) {
-                        return FactoryResponse::Err { code: abi::EIO, message: msg };
-                    }
-                    FactoryResponse::Ticket(t)
-                }
-                Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            FactoryRequest::TicketResolve { id, resolution } => self.update_ticket(&id, actor, TicketStep::Resolved { resolution }, None),
+            FactoryRequest::TicketClose { id } => self.update_ticket(&id, actor, TicketStep::Closed, None),
+            FactoryRequest::TicketReject { id, reason } => self.update_ticket(&id, actor, TicketStep::Rejected { reason }, None),
+            FactoryRequest::TicketDelegate { id, principal } => self.update_ticket(&id, actor, TicketStep::Delegated { principal }, None),
+            FactoryRequest::TicketHistory { id } => match self.tickets.history(&id) {
+                Some(history) => FactoryResponse::TicketHistory(history),
+                None => FactoryResponse::Err { code: abi::ESRCH, message: "运行工单不存在".into() },
             },
             FactoryRequest::TicketList => match self.list_scope(actor, role) {
                 Ok(scope) => FactoryResponse::Tickets(self.tickets.list().into_iter()
                     .filter(|t| scope.as_ref().is_none_or(|visible| visible.contains(&t.space_id))
-                        && self.ticket_owner_matches(t))
+                        && if role == ActorRole::Admin { self.ticket_owner_matches(t) } else { self.current_ticket(t) })
                     .cloned().collect()),
                 Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
             },
@@ -8232,7 +8641,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 let target = format!("deploy:{}", plan.app_id);
                 match plan.build_deployment_in_market(&self.assets, &self.market, require_verified, now_ms())
                 {
-                    Ok(manifest) => FactoryResponse::Deployment(manifest),
+                    Ok(manifest) => {
+                        if require_verified {
+                            if let Err(msg) = verify_plan_originals(&plan, &self.assets, &self.market, &self.shared_root) {
+                                return self.assembly_reject_with_audit(actor, role, target, AssemblyError::Invalid(msg));
+                            }
+                        }
+                        FactoryResponse::Deployment(manifest)
+                    }
                     Err(err) => self.assembly_reject_with_audit(actor, role, target, err),
                 }
             }
@@ -8264,6 +8680,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     plan.build_deployment_in_market(&self.assets, &self.market, true, at_ms)
                 {
                     return self.assembly_reject_with_audit(actor, role, target, err);
+                }
+                if let Err(msg) = verify_plan_originals(&plan, &self.assets, &self.market, &self.shared_root) {
+                    return self.assembly_reject_with_audit(actor, role, target, AssemblyError::Invalid(msg));
                 }
                 let usages = match self.market.assembly_consumption(
                     &self.assets,
@@ -8576,6 +8995,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 actor,
                 role,
             ),
+            FactoryRequest::IdeWrite {
+                organization, change_id, context_version, change_version, previous_diff, edit,
+            } => self.ide_write(&organization, &change_id, context_version, change_version,
+                previous_diff.as_deref(), edit, actor, role),
+            FactoryRequest::IdeStatus { organization, change_id, diff_id } => {
+                self.ide_status(&organization, &change_id, diff_id.as_deref(), actor, role)
+            }
             FactoryRequest::BuildContextDispatch { organization, context_id, source } => {
                 self.build_context_dispatch(&organization, &context_id, source, actor, role)
             }
@@ -9236,6 +9662,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 self.market_version_revoke(&component_id, &version, &reason, actor, role)
             }
             // —— 10.2 蓝图：写路径 WAL-first（单一 BlueprintApply 变体），查询按 list_scope 过滤 ——
+            FactoryRequest::BlueprintEdit { .. } => FactoryResponse::Err {
+                code: abi::EINVAL, message: "未解包的蓝图编辑请求".into(),
+            },
             FactoryRequest::BlueprintCreate {
                 organization,
                 space_id,
@@ -9519,9 +9948,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
             FactoryRequest::NodeRevoke { node_id } => self.scheduler_node_revoke(&node_id),
             FactoryRequest::TeamProfileSet { profile } => self.scheduler_team_profile_set(profile),
+            FactoryRequest::NodeWork { node_id, .. } => self.audit_node_error(actor, role, &node_id,
+                FactoryResponse::Err { code: abi::EPERM, message: "node work requires local UDS".into() }),
+            FactoryRequest::InspectionSubmit { task } => {
+                let id = task.task_id.clone();
+                let resp = self.submit_inspection(task);
+                self.audit_node_error(actor, role, &id, resp)
+            }
             FactoryRequest::TaskSubmit { task } => self.scheduler_task_submit(task),
             FactoryRequest::TaskClaim { node_id, token } => {
-                self.scheduler_task_claim(&node_id, &token)
+                self.scheduler_task_claim(&node_id, &token, None)
             }
             FactoryRequest::TaskResultSubmit {
                 node_id,
@@ -9531,15 +9967,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 digest,
                 summary,
                 artifact_rel_path,
-            } => self.scheduler_task_result_submit(
-                &node_id,
-                &token,
-                &task_id,
-                attempt,
-                &digest,
-                &summary,
-                artifact_rel_path.as_deref(),
-            ),
+            } => {
+                let resp = self.scheduler_task_result_submit(
+                    &node_id, &token, &task_id, attempt, &digest, &summary,
+                    artifact_rel_path.as_deref(), false,
+                );
+                self.audit_node_error(actor, role, &node_id, resp)
+            }
             FactoryRequest::TaskCancel { task_id, reason } => {
                 self.scheduler_task_cancel(&task_id, &reason)
             }
@@ -9577,6 +10011,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         self.tasks = snap.tasks;
         self.leases = snap.leases;
         self.task_results = snap.task_results;
+        self.inspections = snap.inspections;
+        self.retire_inspections();
         Ok(())
     }
 
@@ -9616,6 +10052,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             .map(|n| n.node_id.clone())
             .collect();
         for node_id in lost {
+            self.expire_inspections_for(&node_id)?;
             self.scheduler_commit(&FactoryWalOp::NodeState {
                 node_id: node_id.clone(),
                 state: NodeState::Suspended,
@@ -9641,25 +10078,24 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// 预算门禁：任务所属部门的 04 池必须存在，且复用 `check_budget`（部门池 + 在途配额）。
     /// 池缺失或超限一律拒绝（文案含 `budget`），任务保持 Queued。
-    fn scheduler_check_budget(&self, space_id: &str) -> Result<(), String> {
-        let dept = self
-            .spaces
-            .department_of(space_id)
-            .map_err(|msg| format!("budget 校验失败: {msg}"))?;
+    fn scheduler_check_budget(&self, space_id: &str, inspection: bool) -> Result<(), (u16, String)> {
+        let invalid = |_| (abi::EPERM, "budget 校验失败".to_owned());
+        let dept = self.spaces.department_of(space_id).map_err(invalid)?;
         if self.budgets.pool(&dept).is_none() {
-            return Err(format!(
-                "budget 拒绝: 部门 {dept} 未设置预算池，任务 {space_id} 不得分配"
-            ));
+            return Err((abi::EPERM, "budget 拒绝: 未设置部门预算池".into()));
         }
-        let quota = self
-            .spaces
-            .effective_quota(space_id)
-            .map_err(|msg| format!("budget 校验失败: {msg}"))?;
-        match self.check_budget(space_id, quota.tokens) {
-            Ok(()) => Ok(()),
-            Err(FactoryResponse::Err { message, .. }) => Err(format!("budget 拒绝: {message}")),
-            Err(_) => Err("budget 拒绝: 预算校验不通过".into()),
-        }
+        let quota = self.spaces.effective_quota(space_id).map_err(invalid)?;
+        // The inspection launch applies this same role cap before reserving tokens.
+        let quota = if inspection {
+            cap_quota(&quota, &profile_for(RoleKind::AiTest).default_quota)
+        } else {
+            quota
+        };
+        // 领取节点不是部门读者；不回传用量、余额、账户或其他空间。
+        self.check_budget(space_id, quota.tokens).map_err(|err| match err {
+            FactoryResponse::Err { code: abi::EAGAIN, .. } => (abi::EAGAIN, "budget 计量不可用".into()),
+            _ => (abi::EPERM, "budget 拒绝: 预算校验不通过".into()),
+        })
     }
 
     /// 节点注册：签发一次性明文 token（仅响应出现一次），WAL 只存 sha256；
@@ -9702,6 +10138,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Ok(n) => n,
             Err(resp) => return resp,
         };
+        let last = self.last_heartbeat.get(node_id).copied().unwrap_or(0);
+        if should_suspend(last, now_ms(), self.scheduler_heartbeat_timeout_ms) {
+            if let Err(resp) = self.expire_inspections_for(node_id) { return resp; }
+        }
         match node.state {
             NodeState::Revoked => FactoryResponse::Err {
                 code: abi::EPERM,
@@ -9845,7 +10285,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     /// 以领取节点为候选集调 `pick_node`（团队资质/沙箱/容量/Active）→ 7 预算门禁 →
     /// 8 `make_lease`（attempt=next_attempt，TTL=租约配置）→ 9 先 `persist_wal(TaskLease)`
     /// 成功后才返回领取结果。
-    fn scheduler_task_claim(&mut self, node_id: &str, token: &str) -> FactoryResponse {
+    fn scheduler_task_claim(&mut self, node_id: &str, token: &str, inspection: Option<(&str, ActorRole)>) -> FactoryResponse {
         let node = match self.resolve_node_credential(node_id, token) {
             Ok(n) => n,
             Err(resp) => return resp,
@@ -9893,11 +10333,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         let mut queued: Vec<TaskRecord> = self
             .tasks
             .values()
-            .filter(|t| t.state == TaskState::Queued)
+            .filter(|t| t.state == TaskState::Queued
+                && self.inspections.contains_key(&t.task_id) == inspection.is_some())
             .cloned()
             .collect();
         queued.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.task_id.cmp(&b.task_id)));
         if queued.is_empty() {
+            if inspection.is_some() { return FactoryResponse::InspectionIdle; }
             return FactoryResponse::Err {
                 code: abi::EAGAIN,
                 message: "没有可领取的 Queued 任务".into(),
@@ -9907,19 +10349,52 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         // pick_node 接线：候选集只放领取节点，使其返回的节点/拒绝维度即对该节点的判定。
         let only = BTreeMap::from([(node_id.to_string(), node)]);
         let mut refusals: Vec<String> = Vec::new();
+        let mut inaccessible = false;
+        let mut drift = None;
         for task in queued {
+            if let Some(caller) = inspection {
+                if only[node_id].teams.contains(&task.team) && self.inspection_access(caller, &task).is_err() {
+                    inaccessible = true;
+                    continue;
+                }
+            }
             match pick_node(&task, &only, &self.teams, &held_by_node, now) {
                 Ok(assignment) => {
-                    if let Err(msg) = self.scheduler_check_budget(&task.space_id) {
-                        return FactoryResponse::Err { code: abi::EPERM, message: msg };
+                    if let Some((actor, role)) = inspection.filter(|_| inaccessible) {
+                        if let Err(message) = self.record_audit(GovernanceAudit {
+                            actor: actor.into(), actor_role: Some(role), action: Action::ToolManage,
+                            target: format!("inspection:{node_id}"), allowed: false,
+                            reason: "skipped out-of-scope inspection candidates".into(),
+                        }) { return FactoryResponse::Err { code: abi::EIO, message }; }
                     }
+                    if let Err((code, message)) = self.scheduler_check_budget(&task.space_id, inspection.is_some()) {
+                        if let Err(message) = self.record_audit(GovernanceAudit {
+                            actor: format!("node:{node_id}"), actor_role: None, action: Action::WorkflowCreate,
+                            target: format!("budget:{}", task.space_id), allowed: false, reason: message.clone(),
+                        }) { return FactoryResponse::Err {code: abi::EIO, message}; }
+                        return FactoryResponse::Err { code, message };
+                    }
+                    let approved = if let Some((actor, role)) = inspection {
+                        match self.inspection_snapshot(&task) {
+                            Ok(snapshot) => Some(snapshot),
+                            Err(resp) => {
+                                if let Err(message) = self.record_audit(GovernanceAudit {
+                                    actor: actor.into(), actor_role: Some(role), action: Action::ToolManage,
+                                    target: format!("inspection:{}", task.task_id), allowed: false,
+                                    reason: "skipped invalid inspection snapshot".into(),
+                                }) { return FactoryResponse::Err { code: abi::EIO, message }; }
+                                drift = Some(resp);
+                                continue;
+                            }
+                        }
+                    } else { None };
                     let attempt = next_attempt(&self.leases, &task.task_id);
                     let lease = make_lease(&task, node_id, attempt, now, self.scheduler_lease_ttl_ms);
                     let op = FactoryWalOp::TaskLease { lease };
                     if let Err(resp) = self.scheduler_commit(&op) {
                         return resp;
                     }
-                    let snapshot = self.claim_snapshot_for(&task);
+                    let snapshot = approved.or_else(|| self.claim_snapshot_for(&task));
                     return FactoryResponse::TaskClaim(Some(ClaimedTask {
                         node_id: node_id.into(),
                         task,
@@ -9932,6 +10407,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 Err(refusal) => refusals.push(refusal.reason),
             }
         }
+        if let Some(resp) = drift { return resp; }
+        if inaccessible {
+            return FactoryResponse::Err { code: abi::EPERM, message: "inspection outside caller scope".into() };
+        }
+        // A work loop with no matching team or capacity stays idle without
+        // exposing unrelated task ids or team details.
+        if inspection.is_some() { return FactoryResponse::InspectionIdle; }
         FactoryResponse::Err {
             code: abi::EINVAL,
             message: format!("没有该节点可承接的 Queued 任务: {}", refusals.join("; ")),
@@ -9950,6 +10432,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         digest: &str,
         summary: &str,
         artifact_rel_path: Option<&str>,
+        from_worker: bool,
     ) -> FactoryResponse {
         let node = match self.resolve_node_credential(node_id, token) {
             Ok(n) => n,
@@ -9994,8 +10477,15 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }),
             }
         };
-        if let Some(resp) = reject(check(now_ms())) {
-            return resp;
+        // Authenticate before looking at the execution mode. No caller can
+        // distinguish a foreign lease, a managed result, or an absent task.
+        if !matches!(check(now_ms()), CommitOutcome::Accepted)
+            || self.inspections.contains_key(task_id) != from_worker
+        {
+            return FactoryResponse::Err {
+                code: abi::EINVAL,
+                message: "stale: no_lease（任务没有当前 Held 租约）".into(),
+            };
         }
         if digest.trim().is_empty() {
             return FactoryResponse::Err {
@@ -10327,17 +10817,15 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Err(resp) = self.scheduler_suspend_lost_nodes() {
             return resp;
         }
-        match self.list_scope(actor, role) {
-            Ok(None) => FactoryResponse::Tasks(self.tasks.values().cloned().collect()),
-            Ok(Some(visible)) => FactoryResponse::Tasks(
-                self.tasks
-                    .values()
-                    .filter(|t| visible.contains(&t.space_id))
-                    .cloned()
-                    .collect(),
-            ),
-            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
-        }
+        let visible = match self.list_scope(actor, role) {
+            Ok(visible) => visible,
+            Err(message) => return FactoryResponse::Err { code: abi::EINVAL, message },
+        };
+        FactoryResponse::Tasks(self.tasks.values().filter(|task| {
+            visible.as_ref().is_none_or(|ids| ids.contains(&task.space_id))
+                && (!self.inspections.contains_key(&task.task_id)
+                    || self.inspection_visible(actor, task))
+        }).cloned().collect())
     }
 
     // —— 08.1 设计工作台：WAL-first 写路径处理器（候选/元素/接口/原型/绑定/依赖/评审/冻结/回执）
@@ -11867,6 +12355,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         actor: &str,
         role: ActorRole,
     ) -> Result<(), FactoryResponse> {
+        // Gate new requests here so historical WAL operations remain replayable.
+        if let Err(reason) = self.check_build_submission(op) {
+            return Err(self.reject_with_audit(actor, role, action, target, format!("{label}: {reason}")));
+        }
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(op) {
             let reason = if msg.starts_with(AUDIT_LABEL_BUILD_MISSING_REPORT)
@@ -13649,34 +14141,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
     }
 
-    /// 空间所属部门的预算水位。读不到底座在途 Agent 或 gateway 账本时拒绝回答（EAGAIN），
-    /// 不给猜出来的数字。
-    fn budget_status(&self, space_id: &str) -> Result<BudgetStatus, FactoryResponse> {
-        let dept = match self.spaces.department_of(space_id) {
-            Ok(dept) => dept,
-            Err(msg) => return Err(FactoryResponse::Err { code: abi::ESRCH, message: msg }),
-        };
-        let live = match self.runtime.list() {
-            Ok(live) => live,
-            Err(e) => {
-                return Err(FactoryResponse::Err {
-                    code: abi::EAGAIN,
-                    message: format!("无法确认部门 {dept} 的在途 Agent（底座查询失败: {e}），拒绝预算判断"),
-                })
-            }
-        };
-        let view = match budget::read_budget_view(&self.gateway_ledger_path) {
-            Ok(view) => view,
-            Err(e) => {
-                return Err(FactoryResponse::Err {
-                    code: abi::EAGAIN,
-                    message: format!("无法读取 gateway 账本（{e}），拒绝预算判断"),
-                })
-            }
-        };
-        Ok(budget::status(&self.budgets, &self.spaces, &view, &live, &dept))
-    }
-
     /// 派发前的预算池校验。部门没有池时不做任何读取，直接放行。
     fn check_budget(&self, space_id: &str, requested: u64) -> Result<(), FactoryResponse> {
         let dept = match self.spaces.department_of(space_id) {
@@ -13926,17 +14390,39 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     fn spawn_prepared(&mut self, task: PreparedDispatch, prompt: &str) -> FactoryResponse {
+        let identity = task.context.workflow_id.as_ref().map(|id| {
+            let attempt = self.workflows.get(id).map(|w| w.history.len());
+            let key = serde_json::to_vec(&(id, attempt, task.context.stage)).expect("typed workflow");
+            let args = serde_json::to_vec(&(&task.context.actor, &task.context.space_id, prompt, task.spec.quota)).expect("typed dispatch");
+            (format!("workflow:{}", sha256_hex(&key)), sha256_hex(&args))
+        });
+        self.spawn_with_key(task, prompt, identity)
+    }
+
+    fn spawn_with_key(&mut self, task: PreparedDispatch, prompt: &str, identity: Option<(String, String)>) -> FactoryResponse {
+        use factory_core::runtime::SpawnFailure;
         let PreparedDispatch { mut spec, workspace: workspace_canon, slots: resolved_slots,
             tools: resolved_tools, bound, metadata: bound_metadata, context, skills } = task;
         spec.args.push(format!("{prompt}{skills}"));
         let effective_quota = spec.quota;
         // 动态预算须在 spawn 前核对。重试时旧 Agent 被终止后，底座仍可能占用额度。
-        if let Err(err) = self.check_budget(&context.space_id, effective_quota.tokens) {
-            return err;
+        let receipt = identity.as_ref().filter(|(key,_)| key.starts_with("once:"))
+            .map(|(_, fingerprint)| fingerprint.clone());
+        let hold = match self.reserve_spawn(&context.space_id, effective_quota, identity) {
+            Ok(hold) => hold,
+            Err(err) => return err,
+        };
+        if hold.is_some() {
+            spec.require_metered_registration();
         }
-        match self.runtime.spawn(&spec) {
+        let key = hold.as_deref();
+        match self.runtime.spawn_checked(&spec) {
             Ok(aid) => {
-                if let Err(failure) = self.grant_tools(aid, resolved_slots, workspace_canon, bound, bound_metadata, context) {
+                if let Err(err) = self.bind_spawn(key, aid, receipt.as_ref().map(|_| resolved_tools.clone())) {
+                    let _ = self.runtime.kill_tree(aid);
+                    return err;
+                }
+                if let Err(failure) = self.grant_tools(aid, resolved_slots, workspace_canon, bound, bound_metadata, context, receipt) {
                     // 派发失败：已起跑的 Agent 没有工单认领也没有授权，收回它，
                     // 不留控制面不认识的孤儿（aid 0 在 agentd 里查无此人，回收是空操作）。
                     if let Err(e) = self.runtime.kill_tree(aid) {
@@ -13952,9 +14438,30 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                         }
                     };
                 }
+                // 回执与 ToolGrant 同笔落盘，授权成功后没有第二次可失败的检查点写。
                 FactoryResponse::Dispatched { aid, effective_quota, resolved_tools }
             }
-            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
+            Err(SpawnFailure::Rejected(message)) => {
+                if let Err(err) = self.cancel_spawn(key) { return err; }
+                FactoryResponse::Err { code: abi::EINVAL, message }
+            }
+            Err(SpawnFailure::Unknown(message)) => FactoryResponse::Err {
+                code: if key.is_some() { abi::EAGAIN } else { abi::EINVAL }, message,
+            },
+        }
+    }
+
+    /// 已经拉起但工单未能持久认领。WAL 不可信时不再追加操作，服务保持停机，
+    /// 本地权限立即失效；杀树也不代替网关结算，未决预留继续保留。
+    fn abandon_stage(&mut self, aid: Aid) {
+        if self.halted.is_none() {
+            let _ = self.revoke_tools(aid);
+        }
+        self.proxy.revoke(aid);
+        self.knowledge.live.remove(&aid);
+        self.watched.remove(&aid);
+        if let Err(e) = self.runtime.kill_tree(aid) {
+            eprintln!("factoryd: 无法回收未认领的阶段 aid={aid}: {e}");
         }
     }
 
@@ -13967,6 +14474,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         workspace: String,
         line: Option<String>,
         author: &str,
+        ticket: Option<&str>,
     ) -> FactoryResponse {
         if id.is_empty() || id.len() > 64 || self.workflows.get(&id).is_some() {
             return FactoryResponse::Err { code: abi::EINVAL, message: "工单 ID 无效或已存在".into() };
@@ -14006,10 +14514,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }],
             last_exit: None,
         };
+        if let Some(ticket) = ticket {
+            let resp = self.update_ticket(ticket, author, TicketStep::Escalated { workflow_id: id.clone() }, Some(item));
+            if matches!(resp, FactoryResponse::Ticket(_)) {
+                self.watch_stage_agent(&id, aid);
+            } else {
+                self.abandon_stage(aid);
+            }
+            return resp;
+        }
         if let Err(msg) = self.workflows.create(item.clone()) {
+            self.abandon_stage(aid);
             return FactoryResponse::Err { code: abi::EINVAL, message: msg };
         }
         if let Err(msg) = self.persist_wal(&FactoryWalOp::WorkflowCreate(item.clone())) {
+            self.abandon_stage(aid);
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
         self.watch_stage_agent(&id, aid);
@@ -14214,19 +14733,18 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     /// 审批人若在该工单空间在岗担任 QA 岗位，返回待登记的会签记录（否则 `None`）
     fn qa_countersign(&self, id: &str, approver: &str) -> Option<CountersignRecord> {
         let w = self.workflows.get(id)?;
-        let now = now_secs();
-        let post = self
-            .memberships
-            .active_memberships(&w.space_id, now)
-            .into_iter()
-            .find(|record| record.principal == approver && record.post == QA_POST)
-            .map(|record| record.post.clone())?;
+        let at_ms = now_ms();
+        let organization = self.memberships.organization_of(&self.spaces, &w.space_id).ok()??;
+        if !self.promotion_qa(&organization, &w.space_id, at_ms / 1000).iter().any(|(actor, _)| actor == approver) {
+            return None;
+        }
+        let post = QA_POST.to_owned();
         Some(CountersignRecord {
             principal: approver.to_string(),
             post,
             space_id: w.space_id.clone(),
             object: id.to_string(),
-            ts_ms: now_ms(),
+            ts_ms: at_ms,
         })
     }
 
@@ -14419,29 +14937,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         Ok(())
     }
 
-    /// 07.3 订阅者游标确认（保留水位）：沿 `template_register` 惯例——先在快照副本上
-    /// 重放 `EventCursorConfirm` 过同一校验（订阅者标识、游标只增不减且不超过最新
-    /// 序号；确认与裁剪对 WAL 重放是确定性的），再落 WAL，最后改内存。校验失败只拒
-    /// 本次请求，落盘失败已停机。返回推进后的保留水位。
-    fn workflow_event_confirm(&mut self, subscriber: &str, cursor: u64) -> FactoryResponse {
-        let op = FactoryWalOp::EventCursorConfirm { subscriber: subscriber.to_string(), cursor };
-        let mut snap = self.snapshot();
-        if let Err(msg) = snap.apply(&op) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("订阅游标确认未通过校验，未落盘: {msg}"),
-            };
-        }
-        if let Err(msg) = self.wal_append(snap, &op) {
-            return FactoryResponse::Err { code: abi::EIO, message: msg };
-        }
-        // 校验只取决于游标确认本身（确定性），副本上已通过；防御性显式失败而不是吞掉
-        match self.events.confirm(subscriber, cursor) {
-            Ok(watermark) => FactoryResponse::EventRetention { watermark },
-            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
-        }
-    }
-
     /// 06.1 需求集导入（3.01/6.05 数据面）：拆分在 core 确定性完成；同（组织+需求集+
     /// 来源+版本）重复导入不重建需求——回放原结果（`replayed` 审计，条目确认状态与
     /// 专家报告全部保持），同键异文冲突拒绝（`digest-conflict` 审计）；同来源新版本
@@ -14613,10 +15108,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("条目确认未通过校验，未落盘: {msg}"),
-            };
+            return self.reject_with_audit(
+                actor, role, Action::RequirementItemConfirm,
+                format!("requirement:{organization}@{set_id}:{rev}#{item_id}"),
+                format!("条目确认未通过校验，未落盘: {msg}"),
+            );
         }
         if let Err(msg) = self.wal_append(snap, &op) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
@@ -14631,7 +15127,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Err(e) = self.record_audit(GovernanceAudit {
             actor: actor.into(),
             actor_role: Some(role),
-            action: Action::WorkflowAdvance,
+            action: Action::RequirementItemConfirm,
             target: format!("requirement:{organization}@{set_id}:{rev}#{item_id}"),
             allowed: true,
             reason: format!(
@@ -14971,7 +15467,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         if record.frozen.is_none() && !record.freezable() {
             let reason = format!(
-                "{AUDIT_LABEL_REQ_OPEN_CONFLICT}: 未裁决冲突或报告缺份/异版，拒绝冻结 {organization}@{set_id}:{rev}: {}",
+                "{AUDIT_LABEL_REQ_OPEN_CONFLICT}: 逐条确认、冲突裁决或三报告不完整，拒绝冻结 {organization}@{set_id}:{rev}: {}",
                 record.freeze_blockers()
             );
             if let Err(e) = self.record_audit(GovernanceAudit {
@@ -14996,10 +15492,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("基线冻结未通过校验，未落盘: {msg}"),
-            };
+            return self.reject_with_audit(actor, role, Action::ApproveDesignGate, target,
+                format!("基线冻结未通过校验，未落盘: {msg}"));
         }
         if let Err(msg) = self.wal_append(snap, &op) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
@@ -15096,10 +15590,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("里程碑排期未通过校验，未落盘: {msg}"),
-            };
+            return self.reject_with_audit(actor, role, Action::WorkflowCreate, format!("milestone:{milestone_id}"),
+                format!("里程碑排期未通过校验，未落盘: {msg}"));
         }
         if let Err(msg) = self.wal_append(snap, &op) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
@@ -15173,10 +15665,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("文档草案生成未通过校验，未落盘: {msg}"),
-            };
+            return self.reject_with_audit(actor, role, Action::WorkflowAdvance, format!("req-draft:{organization}@{set_id}:{rev}"),
+                format!("文档草案生成未通过校验，未落盘: {msg}"));
         }
         if let Err(msg) = self.wal_append(snap, &op) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
@@ -15221,101 +15711,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     ) -> FactoryResponse {
         let target = format!("req-draft:{organization}@{set_id}:{rev}");
         // 缺项/回链闸门前置（只读，不落状态）：拒绝路径不写 WAL
-        let Some(record) = self.requirements.get(organization, set_id, rev) else {
+        if self.requirements.get(organization, set_id, rev).is_none() {
             return FactoryResponse::Err {
                 code: abi::ESRCH,
                 message: format!("需求集版本不存在: {organization}@{set_id}:{rev}"),
             };
-        };
-        let Some(baseline) = record.frozen.as_ref() else {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("需求集 {organization}@{set_id}:{rev} 未冻结为基线，无批准条目可签发"),
-            };
-        };
-        let mut covered: Vec<&str> = Vec::new();
-        for section in sections {
-            match record.items.iter().find(|i| i.item_id == section.item_id) {
-                None => {
-                    let reason = format!(
-                        "回链不可核: 草案段 {} 不属于基线 {} 的任何批准条目，拒绝签发",
-                        section.item_id, baseline.baseline_id
-                    );
-                    if let Err(e) = self.record_audit(GovernanceAudit {
-                        actor: actor.into(),
-                        actor_role: Some(role),
-                        action: Action::ApproveDesignGate,
-                        target,
-                        allowed: false,
-                        reason: reason.clone(),
-                    }) {
-                        return FactoryResponse::Err { code: abi::EIO, message: e };
-                    }
-                    return FactoryResponse::Err { code: abi::EINVAL, message: reason };
-                }
-                Some(item) => {
-                    if section.text != item.text || section.acceptance != item.acceptance {
-                        let reason = format!(
-                            "回链不可核: 草案段 {} 与基线条目不一致（文本或验收被改动），拒绝签发",
-                            section.item_id
-                        );
-                        if let Err(e) = self.record_audit(GovernanceAudit {
-                            actor: actor.into(),
-                            actor_role: Some(role),
-                            action: Action::ApproveDesignGate,
-                            target,
-                            allowed: false,
-                            reason: reason.clone(),
-                        }) {
-                            return FactoryResponse::Err { code: abi::EIO, message: e };
-                        }
-                        return FactoryResponse::Err { code: abi::EINVAL, message: reason };
-                    }
-                    if covered.contains(&section.item_id.as_str()) {
-                        let reason = format!(
-                            "回链不可核: 草案段 {} 重复出现（一条目一段），拒绝签发",
-                            section.item_id
-                        );
-                        if let Err(e) = self.record_audit(GovernanceAudit {
-                            actor: actor.into(),
-                            actor_role: Some(role),
-                            action: Action::ApproveDesignGate,
-                            target,
-                            allowed: false,
-                            reason: reason.clone(),
-                        }) {
-                            return FactoryResponse::Err { code: abi::EIO, message: e };
-                        }
-                        return FactoryResponse::Err { code: abi::EINVAL, message: reason };
-                    }
-                    covered.push(section.item_id.as_str());
-                }
-            }
         }
-        let missing: Vec<String> = record
-            .items
-            .iter()
-            .filter(|item| !covered.contains(&item.item_id.as_str()))
-            .map(|item| item.item_id.clone())
-            .collect();
-        if !missing.is_empty() {
-            let reason = format!(
-                "缺项阻止签发: 基线 {} 有批准条目在草案中无对应段，拒绝签发: {}",
-                baseline.baseline_id,
-                missing.join("、")
-            );
-            if let Err(e) = self.record_audit(GovernanceAudit {
-                actor: actor.into(),
-                actor_role: Some(role),
-                action: Action::ApproveDesignGate,
-                target,
-                allowed: false,
-                reason: reason.clone(),
-            }) {
-                return FactoryResponse::Err { code: abi::EIO, message: e };
-            }
-            return FactoryResponse::Err { code: abi::EINVAL, message: reason };
-        }
+        // 校验只在 PlanStore::issue_draft 执行，在线预检和 WAL 使用同一裁决集合。
         let at = now_ms();
         let op = FactoryWalOp::RequirementDraftIssue {
             organization: organization.into(),
@@ -15327,10 +15729,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("文档草案签发未通过校验，未落盘: {msg}"),
-            };
+            return self.reject_with_audit(actor, role, Action::ApproveDesignGate, target,
+                format!("文档草案签发未通过校验，未落盘: {msg}"));
         }
         if let Err(msg) = self.wal_append(snap, &op) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
@@ -15391,10 +15791,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("版本计划未通过校验，未落盘: {msg}"),
-            };
+            return self.reject_with_audit(actor, role, Action::WorkflowCreate, format!("plan:{plan_id}"),
+                format!("版本计划未通过校验，未落盘: {msg}"));
         }
         if let Err(msg) = self.wal_append(snap, &op) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
@@ -15471,16 +15869,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         };
         let mut snap = self.snapshot();
         if let Err(msg) = snap.apply(&op) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("派发项更新未通过校验，未落盘: {msg}"),
-            };
+            return self.reject_with_audit(actor, role, Action::WorkflowAdvance, format!("plan:{plan_id}#{item_id}"),
+                format!("派发项更新未通过校验，未落盘: {msg}"));
         }
         if let Err(msg) = self.wal_append(snap, &op) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
         // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
-        let plan = match self.plans.dispatch_update(organization, set_id, rev, plan_id, item_id, action.clone(), at) {
+        let plan = match self.plans.dispatch_update(&self.requirements, organization, set_id, rev, plan_id, item_id, action.clone(), at) {
             Ok(plan) => plan,
             Err(msg) => {
                 return FactoryResponse::Err {
@@ -15541,27 +15937,29 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         role: ActorRole,
     ) -> FactoryResponse {
         let target = format!("req-change:{organization}@{set_id}:{rev}");
-        if self.requirements.get(organization, set_id, rev).is_none() {
+        let Some(requirement) = self.requirements.get(organization, set_id, rev) else {
             return FactoryResponse::Err {
                 code: abi::ESRCH,
                 message: format!("需求集版本不存在: {organization}@{set_id}:{rev}"),
             };
+        };
+        if role != ActorRole::Admin && !self.current_requirement_owner(organization, &requirement.space_id) {
+            return self.reject_code_with_audit(actor, role, Action::WorkflowAdvance, target, abi::EPERM,
+                "需求变更与空间当前组织不一致，拒绝分析或回放".into());
         }
         let depth = if max_depth == 0 { DEFAULT_IMPACT_MAX_DEPTH } else { max_depth as usize };
         let at = now_ms();
-        match self.changes.admit_analysis(
-            &self.requirements,
-            &self.plans,
-            organization,
-            set_id,
-            rev,
-            None,
-            depth,
-            actor,
-            at,
-        ) {
-            Err(msg) => FactoryResponse::Err { code: abi::EINVAL, message: msg },
-            Ok(AnalysisAdmission::Replayed(existing)) => {
+        match self.changes.get(organization, set_id, rev).cloned() {
+            Some(mut existing) => {
+                if existing.organization != organization || existing.space_id != requirement.space_id
+                    || existing.set_id != set_id || existing.next_rev != rev
+                {
+                    return self.reject_code_with_audit(actor, role, Action::WorkflowAdvance, target,
+                        abi::EPERM, "在档分析与需求归属不一致，拒绝回放".into());
+                }
+                if role != ActorRole::Admin {
+                    self.scope_impact_tickets(&existing.space_id, &mut existing.impact);
+                }
                 if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: actor.into(),
                     actor_role: Some(role),
@@ -15577,7 +15975,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 }
                 FactoryResponse::RequirementChange(existing)
             }
-            Ok(AnalysisAdmission::Fresh(record)) => {
+            None => {
                 let op = FactoryWalOp::RequirementChangeAnalyze {
                     organization: organization.into(),
                     set_id: set_id.into(),
@@ -15588,21 +15986,17 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 };
                 let mut snap = self.snapshot();
                 if let Err(msg) = snap.apply(&op) {
-                    return FactoryResponse::Err {
-                        code: abi::EINVAL,
-                        message: format!("变更分析未通过校验，未落盘: {msg}"),
-                    };
+                    return self.reject_with_audit(actor, role, Action::WorkflowAdvance, target,
+                        format!("变更分析未通过校验，未落盘: {msg}"));
                 }
-                if let Err(msg) = self.wal_append(snap, &op) {
+                let Some(record) = snap.changes.get(organization, set_id, rev).cloned() else {
+                    return self.reject_with_audit(actor, role, Action::WorkflowAdvance, target,
+                        "变更分析未生成记录，未落盘".into());
+                };
+                if let Err(msg) = self.wal_append_ref(&snap, &op) {
                     return FactoryResponse::Err { code: abi::EIO, message: msg };
                 }
-                // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
-                if let Err(msg) = self.changes.record_analysis(record.clone()) {
-                    return FactoryResponse::Err {
-                        code: abi::EINVAL,
-                        message: format!("变更分析落盘后内存写入失败（内部不一致）: {msg}"),
-                    };
-                }
+                self.changes = snap.changes;
                 if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: actor.into(),
                     actor_role: Some(role),
@@ -15765,7 +16159,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 return FactoryResponse::Err { code: abi::EIO, message: e };
             }
         }
-        FactoryResponse::RequirementChange(closed.unwrap_or(confirmed))
+        // 与列表和回放一致：历史工单归属变化只影响回执副本，不改写归档分析。
+        let mut receipt = closed.unwrap_or(confirmed);
+        self.scope_impact_tickets(&receipt.space_id, &mut receipt.impact);
+        FactoryResponse::RequirementChange(receipt)
     }
 
     /// 06.3 外部需求更新投递（9.06）：按（来源 ID × 修订号）去重——同键同摘要回放
@@ -15887,39 +16284,16 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     max_depth: depth,
                 };
                 let mut snap = self.snapshot();
-                if let Err(msg) = snap.apply(&op) {
-                    return FactoryResponse::Err {
-                        code: abi::EINVAL,
-                        message: format!("外部需求更新未通过校验，未落盘: {msg}"),
-                    };
-                }
-                if let Err(msg) = self.wal_append(snap, &op) {
+                let delivery = match snap.apply_external_update(&op) {
+                    Ok(delivery) => delivery,
+                    Err(msg) => return self.reject_with_audit(actor, role, Action::WorkflowCreate, target,
+                        format!("外部需求更新未通过校验，未落盘: {msg}")),
+                };
+                if let Err(msg) = self.wal_append_ref(&snap, &op) {
                     return FactoryResponse::Err { code: abi::EIO, message: msg };
                 }
-                // WAL-first 后进内存；副本上已过同一套校验，防御性显式失败而不是吞掉
-                let delivery = match self.changes.deliver_external(
-                    &mut self.requirements,
-                    &self.plans,
-                    organization,
-                    space_id,
-                    set_id,
-                    source_id,
-                    rev,
-                    source_anchor,
-                    source_text,
-                    items,
-                    actor,
-                    at,
-                    depth,
-                ) {
-                    Ok(delivery) => delivery,
-                    Err(msg) => {
-                        return FactoryResponse::Err {
-                            code: abi::EINVAL,
-                            message: format!("外部需求更新落盘后内存写入失败（内部不一致）: {msg}"),
-                        }
-                    }
-                };
+                self.requirements = snap.requirements;
+                self.changes = snap.changes;
                 let reason = if delivery.status == ExternalDeliveryStatus::Replayed {
                     format!(
                         "{AUDIT_LABEL_EVENT_REPLAYED}: 外部需求更新 {organization}@{set_id}:{source_id}:{rev} 是内部已导入修订的外部补投（同源同文），补记回执，不重建、不重复分析"
@@ -15957,6 +16331,30 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
     }
 
+    // 空间 ID 可在目录重载后改挂组织。可见性只证明对当前空间有权，不证明能读取旧组织记录。
+    fn current_requirement_owner(&self, organization: &str, space: &str) -> bool {
+        matches!(self.memberships.organization_of(&self.spaces, space), Ok(Some(org)) if org == organization)
+    }
+
+    // 旧快照的分析可能早于工单归属校验。只裁剪输出副本，不改写历史分析，也不借用同名的另一种工单。
+    fn scope_impact_tickets(&self, space: &str, impact: &mut factory_core::change::ImpactReport) {
+        let work = impact.by_group.get("work_item").cloned().unwrap_or_default();
+        let current_work = |id: &String| self.workflows.get(id)
+            .is_some_and(|w| w.space_id == space && self.workflow_owner_matches(w));
+        if let Some(ids) = impact.by_group.get_mut("work_item") {
+            ids.retain(current_work);
+        }
+        if let Some(ids) = impact.by_group.get_mut("ticket") {
+            ids.retain(|id| {
+                if work.contains(id) {
+                    current_work(id)
+                } else {
+                    self.tickets.get(id).is_some_and(|t| t.space_id == space && self.current_ticket(t))
+                }
+            });
+        }
+    }
+
     /// 06.3 按来源定位（9.06）：该来源交付的全部需求集/版本与历次变更状态；非 Admin
     /// 只看到可见空间内的条目（受影响的项目和版本从该查询面取得）。
     fn requirement_source_query(&mut self, source_id: &str, actor: &str, role: ActorRole) -> FactoryResponse {
@@ -15964,9 +16362,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Ok(entries) => entries,
             Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
         };
+        let entries: Vec<_> = entries.into_iter()
+            .filter(|entry| self.requirement_org_matches(&entry.organization, &entry.space_id)).collect();
         let entries = match self.list_scope(actor, role) {
             Ok(None) => entries,
-            Ok(Some(visible)) => entries.into_iter().filter(|e| visible.contains(&e.space_id)).collect(),
+            Ok(Some(visible)) => entries.into_iter()
+                .filter(|e| visible.contains(&e.space_id) && self.current_requirement_owner(&e.organization, &e.space_id))
+                .map(|mut e| {
+                    if let Some(impact) = &mut e.impact {
+                        self.scope_impact_tickets(&e.space_id, impact);
+                    }
+                    e
+                })
+                .collect(),
             Err(msg) => return FactoryResponse::Err { code: abi::EINVAL, message: msg },
         };
         FactoryResponse::RequirementSource(entries)
@@ -16904,7 +17312,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Err(msg) = self.wal_append(snap, &op) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
-        let changes = match self.provenance.register_binding(binding.clone()) {
+        let changes = match self.provenance.register_build_binding(binding.clone(), &self.builds, &self.designs) {
             Ok(changes) => changes,
             Err(msg) => {
                 return FactoryResponse::Err {
@@ -17346,13 +17754,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
 
     /// 09.3 晋升/重核判定用的 QA（主体, 空间）对：从成员关系表派生当前在岗 QA，
     /// 不采信调用方请求（05.3 成员关系是唯一身份来源；`may_sign` 语义同 05）。
-    fn promotion_qa(&self, space_id: &str) -> Vec<(String, String)> {
-        self.memberships
-            .active_memberships(space_id, now_secs())
-            .iter()
-            .filter(|record| record.post == QA_POST)
-            .map(|record| (record.principal.clone(), space_id.to_string()))
-            .collect()
+    fn promotion_qa(&self, organization: &str, space_id: &str, now: u64) -> Vec<(String, String)> {
+        factory_core::membership::active_qa(
+            self.memberships.active_memberships(space_id, now),
+            &self.revocations, organization, space_id, now,
+        )
     }
 
     /// 09.3 重核报告的归档标签：过期 → `expired`，未评定 → `unassessed`，通过 → `evidence`，
@@ -17528,6 +17934,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 return denied;
             }
         }
+        let at_ms = now_ms();
         let request = PromotionRequest {
             promotion_id: promotion_id.into(),
             organization: organization.into(),
@@ -17537,8 +17944,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             to_stage,
             object_type: object_type.into(),
             signer: actor.into(),
-            qa: self.promotion_qa(space_id),
-            at_ms: now_ms(),
+            qa: self.promotion_qa(organization, space_id, at_ms / 1000),
+            at_ms,
         };
         let outcome =
             match self.promotion_gated_commit(request, AUDIT_LABEL_PROMOTION_REJECTED, "逐级晋升", actor, role) {
@@ -17607,6 +18014,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             );
             return Some(self.deny_audit(actor, role, action, audit_target, msg));
         };
+        let at_ms = now_ms();
         let ctx = RecheckContext {
             organization: binding.organization.clone(),
             space_id: binding.space_id.clone(),
@@ -17615,8 +18023,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             artifact_digest: binding.artifact_digest.clone(),
             author: entry.author.clone(),
             signer: actor.into(),
-            qa: self.promotion_qa(&binding.space_id),
-            now: now_ms(),
+            qa: self.promotion_qa(&binding.organization, &binding.space_id, at_ms / 1000),
+            now: at_ms,
         };
         let report = self.promotions.recheck(&ctx, &self.standards, &self.provenance);
         if report.outcome != RecheckOutcome::Passed {
@@ -17724,6 +18132,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 return denied;
             }
         }
+        let at_ms = now_ms();
         let request = ApprovalRequest {
             approval_id: approval_id.into(),
             organization: organization.into(),
@@ -17733,8 +18142,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             artifact_digest: artifact_digest.into(),
             subject: subject.into(),
             signer: actor.into(),
-            qa: self.promotion_qa(space_id),
-            at_ms: now_ms(),
+            qa: self.promotion_qa(organization, space_id, at_ms / 1000),
+            at_ms,
         };
         let op = FactoryWalOp::QualityApprove(request.clone());
         let mut snap = self.snapshot();
@@ -17752,7 +18161,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Err(msg) = self.wal_append(snap, &op) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
-        let (record, report) = match self.promotions.approve(&request, &self.standards, &self.provenance) {
+        let (record, report) = match self.promotions.approve_for_build(&request, &self.standards, &self.provenance, &self.builds, &self.designs) {
             Ok(outcome) => outcome,
             Err(msg) => {
                 return FactoryResponse::Err {
@@ -17815,6 +18224,27 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 format!("{label}: {marker} 未通过校验，未落盘: {msg}")
             };
             return Err(self.reject_with_audit(actor, role, action, target, reason));
+        }
+        // 授权、属主、质量和重复登记先按快照校验，再查实际文件；不把磁盘检查
+        // 放进 WAL 重放。单独的市场元数据不代表已绑定的可执行目录。
+        let bound = match op {
+            FactoryWalOp::AssetRegister(a) => Some((&a.id, &a.version)),
+            FactoryWalOp::MarketVersionRegister(v) => Some((&v.component_id, &v.version)),
+            FactoryWalOp::MarketEncapsulate(v) => Some((&v.component_id, &v.version)),
+            FactoryWalOp::MarketVersionPromote { component_id, version, .. } => Some((component_id, version)),
+            FactoryWalOp::MarketConsume(v) if v.executable => Some((&v.component_id, &v.version)),
+            _ => None,
+        };
+        if let Some((id, version)) = bound {
+            let key = factory_core::market::version_key(id, version);
+            if snap.assets.selected(&key).is_some()
+                && snap.market.version(id, version).is_some_and(|v| v.category.executable())
+            {
+                if let Err(msg) = verify_original(&key, &snap.assets, &snap.market, &self.shared_root) {
+                    return Err(self.reject_with_audit(actor, role, action, target,
+                        format!("{label}: {marker} 未通过校验，未落盘: {msg}")));
+                }
+            }
         }
         if let Err(msg) = self.wal_append(snap, op) {
             return Err(FactoryResponse::Err { code: abi::EIO, message: msg });
@@ -19992,6 +20422,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 Ok(record) => record,
                 Err(msg) => return self.reject_with_audit(actor, role, ACTION, target, msg),
             };
+        if let Err(msg) = verify_plan_originals(&record.plan, &self.assets, &self.market, &self.shared_root) {
+            return self.reject_with_audit(actor, role, ACTION, target, msg);
+        }
         if let Err(resp) = self.blueprint_apply(
             blueprint_id,
             BlueprintWalOp::Materialize {
@@ -20427,11 +20860,27 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         Ok(())
     }
 
+    /// Called only for the freshly created preview directory, after consumption
+    /// is durable. A cleanup failure must not hide the original denial.
+    fn reject_preview_input(
+        &mut self,
+        actor: &str,
+        role: ActorRole,
+        target: String,
+        preview_dir: &Path,
+        detail: String,
+    ) -> FactoryResponse {
+        let cleanup = std::fs::remove_dir_all(preview_dir).err()
+            .map(|e| format!("；清理本次预览目录失败: {e}")).unwrap_or_default();
+        self.reject_with_audit(actor, role, Action::WorkflowAdvance, target,
+            format!("{AUDIT_LABEL_PREVIEW}: {detail}{cleanup}"))
+    }
+
     /// 10.3 沙箱预览（写路径，**顺序即语义**）：
     /// 1 取蓝图范围 → 2 预览 ID 合法且未占用 → 3 拓扑验证（不改状态）→ 4 按锁物化（纯）→
     /// 5 预览目录（`<空间>/preview/<预览 ID>`，不碰生产 dist；已存在即拒绝复用）→ 6 组装（失败删目录）→
     /// 7 预览配额封顶 + 预算（失败删目录）→ 8 使用记录落账（预览也是消费）→ 9 入口脚本摘要 →
-    /// 10 `AgentSpec`（非生产凭据：无 Tool Proxy 槽位、无只读挂载、不继承）→ 11 沙箱试跑 +
+    /// 10 `AgentSpec`（非生产凭据：无 Tool Proxy 槽位、只读绑定本次预览、不继承）→ 11 沙箱试跑 +
     /// 故障定位 → 12 WAL-first 提交 + 审计 → 13 返回记录（失败记在记录里，不是 `Err`）。
     #[allow(clippy::too_many_arguments)]
     fn preview_run(
@@ -20519,6 +20968,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 return self.reject_code_with_audit(actor, role, ACTION, target, abi::EINVAL, msg)
             }
         };
+        if !self.spaces_root.canonicalize().is_ok_and(|r| r.join(space_id) == space_dir) {
+            return self.reject_with_audit(actor, role, ACTION, target,
+                format!("{AUDIT_LABEL_PREVIEW}: 空间目录不能是别名"));
+        }
         let preview_root = space_dir.join("preview");
         if std::fs::symlink_metadata(&preview_root).is_err() {
             if let Err(e) = std::fs::DirBuilder::new().mode(0o750).create(&preview_root) {
@@ -20652,8 +21105,11 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             }
         };
         let quota = preview_quota(&space_quota);
-        if let Err(resp) = self.check_budget(space_id, quota.tokens) {
+        if let Err(mut resp) = self.check_budget(space_id, quota.tokens) {
             let _ = std::fs::remove_dir_all(&preview_dir);
+            if let FactoryResponse::Err { message, .. } = &mut resp {
+                if role != ActorRole::Admin { *message = "预算池无法担保本次预览".into(); }
+            }
             if let FactoryResponse::Err { message, .. } = &resp {
                 if let Err(e) = self.record_audit(GovernanceAudit {
                     actor: actor.into(),
@@ -20728,55 +21184,99 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }
         // 9. 入口脚本摘要
         let run_script = PathBuf::from(&assembled.output_dir).join("run.sh");
-        let run_script_bytes = match std::fs::read(&run_script) {
+        let run_script_bytes = match factory_core::preview_script::generate(
+            Path::new(&assembled.output_dir), &record, &self.market,
+        ).and_then(|script| {
+            std::fs::write(&run_script, &script).map_err(|e| e.to_string())?;
+            Ok(script.into_bytes())
+        }) {
             Ok(bytes) => bytes,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&preview_dir);
-                return self.reject_code_with_audit(
-                    actor,
-                    role,
-                    ACTION,
-                    target,
-                    abi::EINVAL,
-                    format!("读取预览入口脚本失败 ({}): {e}", run_script.display()),
-                )
+            Err(message) => {
+                return self.reject_preview_input(actor, role, target, &preview_dir,
+                    format!("预览入口校验失败: {message}"));
             }
         };
         let run_script_digest = bytes_digest(&run_script_bytes);
-        // 10. AgentSpec：非生产凭据——不调 `grant_tools`、不传 `--tool-proxy`、不带 `--allow-exec`、
-        // 无只读挂载、不继承父配额
+        // 10. Bind only this authorized materialization, never the production tree.
+        use factory_core::preview_input::{bundle, tree_digest, Input, MOUNT};
+        let staged = (|| -> Result<_, String> {
+            let app=Path::new(&assembled.output_dir);
+            if app != preview_dir.join(&record.plan.app_id) || app.canonicalize().ok().as_deref()!=Some(app) {
+                return Err("预览产物越界".into());
+            }
+            let tree=tree_digest(app)?;
+            let input=Input::stage(&self.shared_root, app, &tree)?;
+            let mounts=self.runtime.preview_mounts(&input)?;
+            Ok((tree, input, mounts))
+        })();
+        let (tree, input, ro_mounts)=match staged {
+            Ok(data)=>data,
+            Err(msg) => {
+                return self.reject_preview_input(actor, role, target, &preview_dir,
+                    format!("预览只读根准备失败: {msg}"));
+            }
+        };
         let mut labels = BTreeMap::new();
         labels.insert("rongos.space".into(), space_id.to_string());
         labels.insert("rongos.stage".into(), "qa".to_string());
         labels.insert("rongos.role".into(), "ai-test".to_string());
         labels.insert("rongos.line".into(), "preview".to_string());
         labels.insert("rongos.preview".into(), preview_id.to_string());
+        labels.insert("rongos.tree".into(), tree);
+        labels.insert("rongos.entry".into(), run_script_digest.clone());
+        labels.insert("rongos.input".into(), "preview-ro-v2".into());
         if let Err(msg) = abi::validate_labels(&labels) {
             let _ = std::fs::remove_dir_all(&preview_dir);
             return self.reject_code_with_audit(actor, role, ACTION, target, abi::EINVAL, msg);
         }
-        let spec = AgentSpec {
-            bundle_path: self
-                .worker_bundle_override
-                .clone()
-                .unwrap_or_else(|| profile_for(RoleKind::AiTest).bundle_path),
+        let mut spec = AgentSpec {
+            bundle_path: bundle(&self.shared_root).into(),
             parent: 0,
             quota,
             inherit: false,
             priority: 0,
             args: vec![
-                run_script.to_string_lossy().into_owned(),
+                format!("{MOUNT}/{}/run.sh", record.plan.app_id),
                 "--healthcheck".into(),
             ],
             labels: labels.clone(),
-            ro_mounts: Vec::new(),
+            ro_mounts,
         };
         // 11. 沙箱试跑 + 故障定位
-        let exec = run_preview_agent(
+        let identity = (format!("preview:{preview_id}"), sha256_hex(&serde_json::to_vec(
+            &(actor, role, organization, space_id, blueprint_id, &run_script_digest)).expect("typed preview")));
+        let hold = match self.reserve_spawn(space_id, quota, Some(identity)) {
+            Ok(hold) => hold,
+            Err(FactoryResponse::Err { code, message }) => {
+                let _ = std::fs::remove_dir_all(&preview_dir);
+                let reason = if role == ActorRole::Admin { message } else { "预算池无法担保本次预览".into() };
+                return self.reject_code_with_audit(actor, role, ACTION, target, code, reason);
+            }
+            Err(err) => return err,
+        };
+        if hold.is_some() {
+            spec.require_metered_registration();
+        }
+        let exec = run_bound_preview_agent(
             self.runtime.as_ref(),
             &spec,
+            &input,
             quota.wall_ms + PREVIEW_REAP_GRACE_MS,
         );
+        // 已有 aid 即使后来授权失败也必须绑定；只有运行时确证未启动才撤销。
+        let settlement = if exec.aid != 0 {
+            self.bind_spawn(hold.as_deref(), exec.aid, None)
+        } else if exec.spawn_rejected {
+            self.cancel_spawn(hold.as_deref())
+        } else {
+            Ok(())
+        };
+        if let Err(err) = settlement {
+            let code = match err { FactoryResponse::Err { code, .. } => code, _ => abi::EIO };
+            return self.reject_code_with_audit(
+                actor, role, ACTION, target, code, "预览预算状态未确认，保留占用".into(),
+            );
+        }
         let refs: Vec<PreviewNodeRef> = record
             .nodes
             .iter()
@@ -20821,6 +21321,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             output_dir: assembled.output_dir.clone(),
             quota,
             isolation: PreviewIsolation {
+                receipts: exec.log.lines().filter(|l| l.starts_with("node_start=")
+                    || l.starts_with("app_healthy=") || factory_core::preview::is_terminal(l))
+                    .take(factory_core::blueprint::MAX_BLUEPRINT_NODES + 2).map(str::to_owned).collect(),
+                business_truncated: exec.log.lines().any(|l| l.starts_with("business_output truncated=true ")),
                 inherit: spec.inherit,
                 ro_mounts: spec.ro_mounts.len(),
                 labels: spec.labels.clone(),
@@ -20869,13 +21373,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             ),
             None => "无".to_string(),
         };
-        if let Err(resp) = self.preview_ok_audit(
-            actor,
-            role,
-            ACTION,
+        // Failed hooks are authorized runs with a recorded fault. A denied
+        // spawn or rejected sandbox entry is not an authorized run.
+        let denied = exec.spawn_error.is_some()
+            || (preview_record.exit_code == Some(126) && !preview_record.nodes.iter().any(|n| n.started));
+        if let Err(message) = self.record_audit(GovernanceAudit {
+            actor: actor.into(),
+            actor_role: Some(role),
+            action: ACTION,
             target,
-            format!(
-                "{AUDIT_LABEL_PREVIEW}: 沙箱预览（10.3 / 1.27 / 7.07 / 9.07）：{actor} 预览蓝图 {blueprint_id}（预览 {preview_id}，{} 个节点，顺序 {}）——退出码 {:?}，信号 {:?}，退出原因 {}，超时 {}，健康 {}，故障 {}，资源回收 {}（Agent 级；cgroup 由 agentd 负责），使用记录 {:?}",
+            allowed: !denied,
+            reason: format!(
+                "{AUDIT_LABEL_PREVIEW}: 沙箱预览（10.3 / 1.27 / 7.07 / 9.07）aid={} tree={} entry={}：{actor} 预览蓝图 {blueprint_id}（预览 {preview_id}，{} 个节点，顺序 {}）——退出码 {:?}，信号 {:?}，退出原因 {}，超时 {}，健康 {}，故障 {}，资源回收 {}（仅本机绑定执行核对 cgroup），使用记录 {:?}",
+                exec.aid, spec.labels["rongos.tree"], preview_record.run_script_digest,
                 preview_record.nodes.len(),
                 preview_record.order.join(","),
                 preview_record.exit_code,
@@ -20887,8 +21397,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 preview_record.reclaimed,
                 preview_record.usage_ids
             ),
-        ) {
-            return resp;
+        }) {
+            return FactoryResponse::Err { code: abi::EIO, message };
         }
         // 13. 预览跑完就是跑完：失败是记录里的 `healthy=false` + `fault`，不是 `Err`
         FactoryResponse::Preview(preview_record)
@@ -20951,6 +21461,26 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             Ok(release) => release,
             Err(msg) => return self.reject_with_audit(actor, role, ACTION, target, msg),
         };
+        // check_release 已核对锁和授权，发布写入前重新读取共享目录，不以健康预览代替原件。
+        for component in &release.components {
+            let key = factory_core::market::version_key(&component.component_id, &component.version);
+            if let Err(msg) = verify_original(&key, &self.assets, &self.market, &self.shared_root) {
+                return self.reject_with_audit(actor, role, ACTION, target, msg);
+            }
+        }
+        // Never backfill proof into old WAL rows. Historical previews and releases
+        // remain queryable; only new approvals require an intact isolated input.
+        let labels = &record.isolation.labels;
+        let intact = labels.get("rongos.input").map(String::as_str) == Some("preview-ro-v2")
+            && labels.get("rongos.entry") == Some(&record.run_script_digest)
+            && labels.get("rongos.tree").is_some_and(|expected| {
+                factory_core::preview_input::tree_digest(Path::new(&record.output_dir))
+                    .is_ok_and(|actual| &actual == expected)
+            });
+        if !intact {
+            return self.reject_with_audit(actor, role, ACTION, target,
+                format!("preview-stale: 预览 {preview_id} 缺少只读输入证据或产物已变更，须重新预览"));
+        }
         let inner = PreviewWalOp::RecordRelease(release.clone());
         let op = FactoryWalOp::PreviewApply { op: inner.clone() };
         if let Err(resp) = self.preview_commit(
@@ -21921,6 +22451,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 return denied;
             }
         }
+        let at_ms = now_ms();
         let request = PromotionRequest {
             promotion_id: promotion_id.into(),
             organization: organization.into(),
@@ -21930,8 +22461,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             to_stage,
             object_type: object_type.into(),
             signer: actor.into(),
-            qa: self.promotion_qa(space_id),
-            at_ms: now_ms(),
+            qa: self.promotion_qa(organization, space_id, at_ms / 1000),
+            at_ms,
         };
         let outcome = match self.promotion_gated_commit(
             request,
@@ -21998,13 +22529,17 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             released_by: actor.into(),
             at_ms: now_ms(),
         };
-        let op = FactoryWalOp::ReleaseRegister(record.clone());
+        let qa = self.promotion_qa(organization, space_id, record.at_ms / 1000);
+        let op = FactoryWalOp::ReleaseRegisterChecked { record: record.clone(), qa: qa.clone() };
         if let Err(resp) =
             self.release_commit(&op, ACTION, target.clone(), AUDIT_LABEL_RELEASE_RECORD, "发布登记", actor, role)
         {
             return resp;
         }
-        if let Err(msg) = self.releases.register_release(&self.promotions, &self.builds, &self.designs, record.clone()) {
+        if let Err(msg) = self.releases.register_release(
+            &self.promotions, &self.builds, &self.designs, &self.requirements,
+            &self.standards, &self.provenance, &qa, record.clone(),
+        ) {
             return FactoryResponse::Err {
                 code: abi::EINVAL,
                 message: format!("发布登记落盘后内存写入失败（内部不一致）: {msg}"),
@@ -22156,8 +22691,21 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 format!("{label}: {marker} 未通过校验，未落盘: {msg}"),
             ));
         }
-        if let Err(msg) = self.wal_append(snap, op) {
-            return Err(FactoryResponse::Err { code: abi::EIO, message: msg });
+        // 13.3 也复用本函数。仅跳过 13.1 的幂等请求，其他操作沿用原落盘路径。
+        if matches!(op, FactoryWalOp::RolloutBatchStart { .. }
+            | FactoryWalOp::RolloutBatchState { .. }
+            | FactoryWalOp::RolloutBatchActivate { .. }
+            | FactoryWalOp::RolloutReceiptAssess { .. }
+            | FactoryWalOp::RolloutRollback { .. }) && snap.rollouts == self.rollouts
+        {
+            return Ok(());
+        }
+        let updated = (snap.rollouts != self.rollouts).then(|| snap.rollouts.clone());
+        if let Err(message) = self.wal_append(snap, op) {
+            return Err(FactoryResponse::Err { code: abi::EIO, message });
+        }
+        if let Some(rollouts) = updated {
+            self.rollouts = rollouts;
         }
         Ok(())
     }
@@ -22184,6 +22732,27 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         Ok(())
     }
 
+    // Only installations which have never had a directory can rely on role-only access.
+    // Once configured, an empty directory is a deliberate removal, including for Admin.
+    fn rollout_owner_denial(
+        &mut self,
+        organization: &str,
+        space_id: &str,
+        action: Action,
+        target: String,
+        actor: &str,
+        role: ActorRole,
+    ) -> Option<FactoryResponse> {
+        if (self.memberships_configured || !self.memberships.organizations().is_empty())
+            && matches!(self.memberships.organization_of(&self.spaces, space_id), Ok(None))
+        {
+            return Some(self.deny_audit(
+                actor, role, action, target, "成员拦截：发布空间缺少有效组织归属".into(),
+            ));
+        }
+        self.provenance_scope_denial(organization, space_id, action, target, actor, role)
+    }
+
     /// 13.1 设置发布环境（仅 Admin）：org/space/env_id/name 由 core 校验；同 env_id 整体替换。
     fn rollout_environment_set(
         &mut self,
@@ -22196,7 +22765,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             "rollout-env:{}:{}:{}",
             environment.organization, environment.space_id, environment.env_id
         );
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &environment.organization,
             &environment.space_id,
             ACTION,
@@ -22205,6 +22774,14 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             role,
         ) {
             return denied;
+        }
+        // A valid new owner does not authorize replacing an old organization's environment.
+        if let Some(old) = self.rollouts.environments.get(&environment.env_id).cloned() {
+            if let Some(denied) = self.rollout_owner_denial(
+                &old.organization, &old.space_id, ACTION, target.clone(), actor, role,
+            ) {
+                return denied;
+            }
         }
         let op = FactoryWalOp::RolloutEnvironmentSet { env: environment.clone() };
         if let Err(resp) = self.rollout_commit(
@@ -22217,12 +22794,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             role,
         ) {
             return resp;
-        }
-        if let Err(msg) = self.rollouts.set_environment(environment.clone()) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("发布环境落盘后内存写入失败（内部不一致）: {msg}"),
-            };
         }
         if let Err(resp) = self.rollout_ok_audit(
             actor,
@@ -22244,7 +22815,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     /// 13.1 设置回退点：环境须存在；`verified=true` 时验真者/验真时间绑定调用方与 now_ms
-    /// （不能冒名）；`verified=false` 时清空；同 id 整体替换（可从未验证改为已验证）。
+    /// （不能冒名）；`verified=false` 时清空；同 id 仅允许相同目标撤销或重新验真。
     fn rollout_rollback_point_set(
         &mut self,
         point: RollbackPoint,
@@ -22268,7 +22839,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 );
             }
         };
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &env.organization,
             &env.space_id,
             ACTION,
@@ -22277,6 +22848,12 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             role,
         ) {
             return denied;
+        }
+        if self.rollouts.rollback_points.get(&point.point_id).is_some_and(|old| old.env_id != point.env_id) {
+            return self.reject_with_audit(
+                actor, role, ACTION, target,
+                format!("{AUDIT_LABEL_ROLLOUT_ROLLBACK_POINT}: 回退点不可变更环境归属（rollback-point）"),
+            );
         }
         let mut normalized = point;
         if normalized.verified {
@@ -22297,12 +22874,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             role,
         ) {
             return resp;
-        }
-        if let Err(msg) = self.rollouts.set_rollback_point(normalized.clone()) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("回退点落盘后内存写入失败（内部不一致）: {msg}"),
-            };
         }
         if let Err(resp) = self.rollout_ok_audit(
             actor,
@@ -22354,7 +22925,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             "rollout-plan:{}:{}:{}",
             plan.organization, plan.space_id, plan.plan_id
         );
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &plan.organization,
             &plan.space_id,
             ACTION,
@@ -22445,12 +23016,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         ) {
             return resp;
         }
-        if let Err(msg) = self.rollouts.submit_plan(normalized.clone()) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("发布计划落盘后内存写入失败（内部不一致）: {msg}"),
-            };
-        }
         let stored = match self.rollouts.plans.get(&plan_id).cloned() {
             Some(plan) => plan,
             None => {
@@ -22504,7 +23069,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 );
             }
         };
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &organization,
             &space_id,
             ACTION,
@@ -22531,12 +23096,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             role,
         ) {
             return resp;
-        }
-        if let Err(msg) = self.rollouts.approve_plan(plan_id, actor, approved_at_ms, valid_until_ms) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("发布计划落盘后内存写入失败（内部不一致）: {msg}"),
-            };
         }
         let plan = match self.rollouts.plans.get(plan_id).cloned() {
             Some(plan) => plan,
@@ -22583,7 +23142,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 );
             }
         };
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &plan.organization,
             &plan.space_id,
             action,
@@ -22660,7 +23219,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     ) -> FactoryResponse {
         let action = Action::MetricsRead;
         let target = format!("rollout-plans:{organization}:{space_id}");
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             organization,
             space_id,
             action,
@@ -22710,9 +23269,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         FactoryResponse::RolloutPlans(plans)
     }
 
-    /// 13.1 创建发布批次：执行前闸门 `may_execute`（回退点已验证/审批未过期/执行与批准
-    /// 分离/摘要完整）→ 归一化（Planned、attempt≥1、reason 清空、同 id 归属不同计划拒绝）
-    /// → 两步 WAL（Create → Active；两步之间崩溃后重试可自愈：create 幂等 + Active 同态幂等）。
+    /// 建批和首次激活共用一条 WAL。相同创建请求只读回现状，不会触发重试。
     fn rollout_batch_create(
         &mut self,
         batch: BatchRecord,
@@ -22733,7 +23290,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 );
             }
         };
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &plan.organization,
             &plan.space_id,
             ACTION,
@@ -22755,116 +23312,19 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 ),
             );
         }
-        if let Err(msg) = may_execute(&plan, &self.rollouts.rollback_points, actor, now_ms()) {
-            return self.reject_with_audit(
-                actor,
-                role,
-                ACTION,
-                target,
-                format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 执行前闸门拒绝，未落盘: {msg}"),
-            );
-        }
-        if batch.state != BatchState::Planned {
-            return self.reject_with_audit(
-                actor,
-                role,
-                ACTION,
-                target,
-                format!(
-                    "{AUDIT_LABEL_ROLLOUT_BATCH}: 新创建批次必须为 Planned（state），未落盘: {:?}",
-                    batch.state
-                ),
-            );
-        }
-        if batch.attempt < 1 {
-            return self.reject_with_audit(
-                actor,
-                role,
-                ACTION,
-                target,
-                format!(
-                    "{AUDIT_LABEL_ROLLOUT_BATCH}: 批次尝试号必须从 1 起，未落盘: {}",
-                    batch.attempt
-                ),
-            );
-        }
         let mut batch = batch;
         batch.reason = None;
-        if let Some(existing) = self.rollouts.batches.get(&batch.batch_id) {
-            if existing.plan_id != batch.plan_id {
-                return self.reject_with_audit(
-                    actor,
-                    role,
-                    ACTION,
-                    target,
-                    format!(
-                        "{AUDIT_LABEL_ROLLOUT_BATCH}: 发布批次 {} 已存在且归属其他计划 {}，未落盘",
-                        batch.batch_id, existing.plan_id
-                    ),
-                );
-            }
-        }
         let batch_id = batch.batch_id.clone();
         let plan_id = batch.plan_id.clone();
-        let op_create = FactoryWalOp::RolloutBatchCreate { batch: batch.clone() };
-        let op_active = FactoryWalOp::RolloutBatchState {
-            batch_id: batch_id.clone(),
-            state: BatchState::Active,
-            reason: None,
+        let op = FactoryWalOp::RolloutBatchStart {
+            batch,
+            executor: actor.into(),
+            at_ms: now_ms(),
         };
-        // 先在快照副本上预检两步都合法，避免第一步落盘后才在第二步被拒
-        let mut probe = self.snapshot();
-        if let Err(msg) = probe.apply(&op_create) {
-            return self.reject_with_audit(
-                actor,
-                role,
-                ACTION,
-                target,
-                format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 创建批次未通过校验，未落盘: {msg}"),
-            );
-        }
-        if let Err(msg) = probe.apply(&op_active) {
-            return self.reject_with_audit(
-                actor,
-                role,
-                ACTION,
-                target,
-                format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 激活批次未通过校验，未落盘: {msg}"),
-            );
-        }
-        // 第一步：批次创建落盘（计划 Approved → Executing）
-        let mut snap_create = self.snapshot();
-        if let Err(msg) = snap_create.apply(&op_create) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("创建批次预检后重放失败（内部不一致）: {msg}"),
-            };
-        }
-        if let Err(msg) = self.wal_append(snap_create, &op_create) {
-            return FactoryResponse::Err { code: abi::EIO, message: msg };
-        }
-        if let Err(msg) = self.rollouts.create_batch(batch.clone()) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("发布批次落盘后内存写入失败（内部不一致）: {msg}"),
-            };
-        }
-        // 第二步：批次激活落盘（Planned → Active；同态 Active 幂等）
-        let mut snap_active = self.snapshot();
-        if let Err(msg) = snap_active.apply(&op_active) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("创建批次落盘后激活校验失败（内部不一致）: {msg}"),
-            };
-        }
-        if let Err(msg) = self.wal_append(snap_active, &op_active) {
-            return FactoryResponse::Err { code: abi::EIO, message: msg };
-        }
-        if let Err(msg) = self.rollouts.set_batch_state(&batch_id, BatchState::Active, None) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("发布批次激活落盘后内存写入失败（内部不一致）: {msg}"),
-            };
+        if let Err(resp) = self.rollout_commit(
+            &op, ACTION, target.clone(), AUDIT_LABEL_ROLLOUT_BATCH, "创建批次", actor, role,
+        ) {
+            return resp;
         }
         let stored = match self.rollouts.batches.get(&batch_id).cloned() {
             Some(batch) => batch,
@@ -22931,7 +23391,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 );
             }
         };
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &plan.organization,
             &plan.space_id,
             ACTION,
@@ -22941,10 +23401,26 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         ) {
             return denied;
         }
-        let op = FactoryWalOp::RolloutBatchState {
-            batch_id: batch_id.to_string(),
-            state,
-            reason: reason.clone(),
+        let op = match state {
+            BatchState::Completed | BatchState::RolledBack => {
+                return self.reject_with_audit(
+                    actor, role, ACTION, target,
+                    format!("{AUDIT_LABEL_ROLLOUT_BATCH}: 终态须由回执裁定或授权回退产生（state）"),
+                );
+            }
+            BatchState::Active => {
+                if let Some(msg) = self.rollout_env_scope_violation(&plan) {
+                    return self.reject_with_audit(
+                        actor, role, ACTION, target, format!("{AUDIT_LABEL_ROLLOUT_BATCH}: {msg}"),
+                    );
+                }
+                FactoryWalOp::RolloutBatchActivate {
+                    batch_id: batch_id.into(), executor: actor.into(), at_ms: now_ms(),
+                }
+            }
+            _ => FactoryWalOp::RolloutBatchState {
+                batch_id: batch_id.into(), state, reason: reason.clone(),
+            },
         };
         if let Err(resp) = self.rollout_commit(
             &op,
@@ -22956,12 +23432,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             role,
         ) {
             return resp;
-        }
-        if let Err(msg) = self.rollouts.set_batch_state(batch_id, state, reason.clone()) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("发布批次状态落盘后内存写入失败（内部不一致）: {msg}"),
-            };
         }
         let updated = match self.rollouts.batches.get(batch_id).cloned() {
             Some(batch) => batch,
@@ -22979,7 +23449,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             target,
             format!(
                 "{AUDIT_LABEL_ROLLOUT_BATCH}: 批次状态迁移（13.1）：{actor} 将批次 {batch_id} 迁为 {state:?}（原因 {}，attempt {}，计划 {}）",
-                reason.as_deref().unwrap_or("-"),
+                updated.reason.as_deref().unwrap_or("-"),
                 updated.attempt,
                 updated.plan_id
             ),
@@ -22990,8 +23460,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
     }
 
     /// 13.1 记录实际设备回执：core 校验（批次存在、offline&&healthy 拒绝、完全相同幂等）；
-    /// 落盘后若批次仍为 Active，按 `batch_verdict` 自动迁移（Expand→Completed / Freeze→Frozen /
-    /// Pause→Paused）；非 Active 批次只落回执不迁移（防止违规迁移与重复冻结）。
+    /// 缺报时继续收集本轮证据。冻结和暂停补录不自动激活，完成后反证撤销放行。
     fn rollout_receipt_record(
         &mut self,
         receipt: RolloutReceipt,
@@ -23027,7 +23496,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 );
             }
         };
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &plan.organization,
             &plan.space_id,
             ACTION,
@@ -23037,93 +23506,43 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         ) {
             return denied;
         }
-        let op_receipt = FactoryWalOp::RolloutReceiptRecord { receipt: receipt.clone() };
+        if let Some(msg) = self.rollout_env_scope_violation(&plan) {
+            return self.reject_with_audit(
+                actor, role, ACTION, target, format!("{AUDIT_LABEL_ROLLOUT_RECEIPT}: {msg}"),
+            );
+        }
+        // 提交者、批准者不能为自己的发布提供放行凭据，仍可上报失败和漂移。
+        if receipt.healthy && !receipt.offline && receipt.artifact_digest == plan.artifact_digest
+            && receipt.version == plan.version_label && (actor == plan.approved_by || actor == plan.submitted_by)
+        {
+            return self.reject_with_audit(
+                actor, role, ACTION, target,
+                format!("{AUDIT_LABEL_ROLLOUT_RECEIPT}: 健康回执录入与提交、批准须分离（separation）"),
+            );
+        }
+        let at_ms = now_ms();
+        let op = FactoryWalOp::RolloutReceiptAssess { receipt: receipt.clone(), at_ms };
         if let Err(resp) = self.rollout_commit(
-            &op_receipt,
-            ACTION,
-            target.clone(),
-            AUDIT_LABEL_ROLLOUT_RECEIPT,
-            "记录回执",
-            actor,
-            role,
+            &op, ACTION, target.clone(), AUDIT_LABEL_ROLLOUT_RECEIPT, "记录回执", actor, role,
         ) {
             return resp;
         }
-        if let Err(msg) = self.rollouts.record_receipt(receipt.clone()) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("回执落盘后内存写入失败（内部不一致）: {msg}"),
-            };
-        }
-        let before = match self.rollouts.batches.get(&receipt.batch_id).cloned() {
-            Some(batch) => batch,
-            None => {
-                return FactoryResponse::Err {
-                    code: abi::EINVAL,
-                    message: format!(
-                        "回执落盘后读取批次失败（内部不一致）: {}",
-                        receipt.batch_id
-                    ),
-                };
-            }
-        };
-        let verdict = batch_verdict(&before, &plan, &self.rollouts.receipts, now_ms());
-        let mut final_batch = before.clone();
-        if before.state == BatchState::Active {
-            let (next_state, next_reason) = match &verdict {
-                BatchVerdict::Expand => (BatchState::Completed, None),
-                BatchVerdict::Freeze(reason) => (BatchState::Frozen, Some(reason.clone())),
-                BatchVerdict::Pause(reason) => (BatchState::Paused, Some(reason.clone())),
-            };
-            let op_state = FactoryWalOp::RolloutBatchState {
-                batch_id: receipt.batch_id.clone(),
-                state: next_state,
-                reason: next_reason.clone(),
-            };
-            let mut snap = self.snapshot();
-            if let Err(msg) = snap.apply(&op_state) {
-                return FactoryResponse::Err {
-                    code: abi::EINVAL,
-                    message: format!("回执落盘后批次状态迁移校验失败（内部不一致）: {msg}"),
-                };
-            }
-            if let Err(msg) = self.wal_append(snap, &op_state) {
-                return FactoryResponse::Err { code: abi::EIO, message: msg };
-            }
-            if let Err(msg) =
-                self.rollouts.set_batch_state(&receipt.batch_id, next_state, next_reason)
-            {
-                return FactoryResponse::Err {
-                    code: abi::EINVAL,
-                    message: format!("回执裁定迁移落盘后内存写入失败（内部不一致）: {msg}"),
-                };
-            }
-            final_batch = match self.rollouts.batches.get(&receipt.batch_id).cloned() {
-                Some(batch) => batch,
-                None => {
-                    return FactoryResponse::Err {
-                        code: abi::EINVAL,
-                        message: format!(
-                            "回执裁定迁移后读取批次失败（内部不一致）: {}",
-                            receipt.batch_id
-                        ),
-                    };
-                }
-            };
-        }
+        let final_batch = self.rollouts.batches[&receipt.batch_id].clone();
+        let verdict = self.rollouts.receipt_verdict(&final_batch, at_ms);
         if let Err(resp) = self.rollout_ok_audit(
             actor,
             role,
             ACTION,
             target,
             format!(
-                "{AUDIT_LABEL_ROLLOUT_RECEIPT}: 记录实际回执（13.1）：{actor} 记录设备 {} 对批次 {} 的尝试 {} 回执（healthy {}，offline {}，版本 {}，计划摘要 {}）→ 裁定 {:?}，批次状态 {:?}（原因 {}）",
+                "{AUDIT_LABEL_ROLLOUT_RECEIPT}: 记录实际回执（13.1）：{actor} 记录设备 {} 对批次 {} 的尝试 {} 回执（healthy {}，offline {}，版本 {}，制品摘要 {}，计划摘要 {}）→ 裁定 {:?}，批次状态 {:?}（原因 {}）",
                 receipt.device_id,
                 receipt.batch_id,
                 receipt.attempt,
                 receipt.healthy,
                 receipt.offline,
                 receipt.version,
+                receipt.artifact_digest,
                 receipt.plan_digest,
                 verdict,
                 final_batch.state,
@@ -23183,7 +23602,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 ),
             );
         }
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &plan.organization,
             &plan.space_id,
             ACTION,
@@ -23228,14 +23647,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 role,
             ) {
                 return resp;
-            }
-            if let Err(msg) =
-                self.rollouts.set_batch_state(batch_id, BatchState::Paused, Some(reason))
-            {
-                return FactoryResponse::Err {
-                    code: abi::EINVAL,
-                    message: format!("漂移暂停落盘后内存写入失败（内部不一致）: {msg}"),
-                };
             }
             final_batch = match self.rollouts.batches.get(batch_id).cloned() {
                 Some(batch) => batch,
@@ -23319,7 +23730,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 ),
             );
         }
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &plan.organization,
             &plan.space_id,
             ACTION,
@@ -23358,12 +23769,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             role,
         ) {
             return resp;
-        }
-        if let Err(msg) = self.rollouts.apply_rollback(plan_id, batch_id, actor, at_ms) {
-            return FactoryResponse::Err {
-                code: abi::EINVAL,
-                message: format!("授权回退落盘后内存写入失败（内部不一致）: {msg}"),
-            };
         }
         let plan_now = match self.rollouts.plans.get(plan_id).cloned() {
             Some(plan) => plan,
@@ -23422,7 +23827,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 );
             }
         };
-        if let Some(denied) = self.provenance_scope_denial(
+        if let Some(denied) = self.rollout_owner_denial(
             &plan.organization,
             &plan.space_id,
             action,
@@ -23501,6 +23906,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 );
             }
         };
+        if !self.current_ticket(&ticket) {
+            return self.reject_code_with_audit(actor, role, ACTION, target, abi::EPERM,
+                format!("{AUDIT_LABEL_INCIDENT_OPEN}: 事件来源工单归属不可用"));
+        }
         if ticket.space_id != incident.space_id {
             return self.reject_with_audit(
                 actor,
@@ -24424,6 +24833,10 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         {
             return denied;
         }
+        if !self.handoff_scope_matches(organization, &space_id) {
+            return self.reject_code_with_audit(actor, role, ACTION, target, abi::EPERM,
+                format!("{AUDIT_LABEL_PIPELINE_HANDOFF}: 故障原始组织已解绑"));
+        }
         let at = now_ms();
         let op = FactoryWalOp::PipelineFailureTicketHandoff {
             failure_id: failure_id.into(),
@@ -24681,6 +25094,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 ),
             );
         };
+        let at_ms = now_ms();
         let ctx = RecheckContext {
             organization: organization.into(),
             space_id: space_id.into(),
@@ -24689,8 +25103,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             artifact_digest: artifact_digest.into(),
             author: entry.author,
             signer: actor.into(),
-            qa: self.promotion_qa(space_id),
-            now: now_ms(),
+            qa: self.promotion_qa(organization, space_id, at_ms / 1000),
+            now: at_ms,
         };
         // 只读显示面：签署独立性按已记录的实际签署人判定（不按读者身份）
         let report = self.promotions.recheck_display(&ctx, &self.standards, &self.provenance);
@@ -24761,6 +25175,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 ),
             );
         };
+        let at_ms = now_ms();
         let ctx = RecheckContext {
             organization: organization.into(),
             space_id: space_id.into(),
@@ -24769,8 +25184,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             artifact_digest: artifact_digest.into(),
             author: entry.author,
             signer: actor.into(),
-            qa: self.promotion_qa(space_id),
-            now: now_ms(),
+            qa: self.promotion_qa(organization, space_id, at_ms / 1000),
+            now: at_ms,
         };
         let mut export = self.promotions.status_export(&ctx, &self.standards, &self.provenance);
         if let Some(visible) = visible {
@@ -25105,7 +25520,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         if let Err(msg) = self.wal_append(snap, &op) {
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
-        if let Err(msg) = self.promotions.register_test_result(record.clone()) {
+        if let Err(msg) = self.promotions.register_test_for_build(record.clone(), &self.builds) {
             return FactoryResponse::Err {
                 code: abi::EINVAL,
                 message: format!("测试结果记录落盘后内存写入失败（内部不一致）: {msg}"),
@@ -26365,6 +26780,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             status,
             event,
         }) {
+            self.abandon_stage(new_aid);
             return FactoryResponse::Err { code: abi::EIO, message: msg };
         }
         self.watch_stage_agent(id, new_aid);
@@ -26406,6 +26822,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                     status,
                     event,
                 }) {
+                    self.abandon_stage(next_aid);
                     return FactoryResponse::Err { code: abi::EIO, message: msg };
                 }
                 self.watch_stage_agent(id, next_aid);
@@ -26477,6 +26894,11 @@ where
             let reply = pending.run(|| svc.lock().unwrap().pending_current(&pending));
             svc.lock().unwrap().finish_knowledge(pending, reply)
         }
+        Deferred::Inspection(job) => {
+            let runtime = svc.lock().unwrap().runtime.clone();
+            let observation = job.observe(runtime.as_ref());
+            svc.lock().unwrap().finish_inspection(job, observation)
+        }
         Deferred::Health(plugins) => {
             // 门闩与等待计数只在短持服务锁时克隆；探测期间既不持服务锁，也只占门闩。
             let (gate, waiters) = {
@@ -26526,6 +26948,8 @@ fn keep_last<T>(v: &mut Vec<T>, cap: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod product_decisions;
+    use product_decisions::sign_product;
     use crate::auth::{ActorDirectory, TokenStore};
     use factory_core::build::{AUDIT_LABEL_BUILD_COVERED, AUDIT_LABEL_BUILD_REBUILT};
     use factory_core::promotion::{AssuranceItem, RecheckItem, RecheckStatus};
@@ -28013,14 +28437,11 @@ additionalProperties = false
 
     #[test]
     fn a3_and_a4_pricing_tickets_lines_and_efficiency_e2e() {
-        let dir = std::env::temp_dir().join(format!("rongos-a34-e2e-{}", std::process::id()));
+        let dir = PathBuf::from("/tmp").join(format!("rongos-a34-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let fake_ledger = dir.join("ledger.json");
-        std::fs::write(&fake_ledger, r#"{"accounts":{},"space_tokens":{"dept-ops":12345}}"#).unwrap();
-
         let mut svc = mk_svc(&dir);
-        svc.gateway_ledger_path = fake_ledger;
+        let _gateway = local_usage(&mut svc, &dir, &["dept-ops"], &[("dept-ops", 12345)]);
         svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(Space {
             id: "dept-ops".into(),
             name: "运维部".into(),
@@ -28192,8 +28613,8 @@ additionalProperties = false
         historical.workspace = "/var/lib/rongos/workspaces/deleted".into();
         let deleted = PathBuf::from(&historical.workspace);
         for op in [FactoryWalOp::WorkflowCreate(historical),
-            FactoryWalOp::ToolGrant { context: None, aid: 99, slots: vec![], workspace: deleted.clone() },
-            FactoryWalOp::WorkflowCreate(other), FactoryWalOp::ToolGrant {
+            FactoryWalOp::ToolGrant { dispatch_receipt: None, context: None, aid: 99, slots: vec![], workspace: deleted.clone() },
+            FactoryWalOp::WorkflowCreate(other), FactoryWalOp::ToolGrant { dispatch_receipt: None,
             aid: 42, slots: vec![], workspace: legacy.into(), context: None,
         }] {
             snapshot.apply(&op).unwrap();
@@ -29133,6 +29554,8 @@ additionalProperties = false
     /// `Dead` 视为记录已被回收，不再列出。
     #[derive(Default)]
     struct TrackingRuntime {
+        gateway: Mutex<Option<Arc<gateway::usage::LocalGateway>>>,
+        failure: Mutex<Option<String>>,
         inner: MockRuntimeClient,
         states: Mutex<BTreeMap<Aid, abi::AgentState>>,
     }
@@ -29159,8 +29582,19 @@ additionalProperties = false
     }
 
     impl RuntimeClient for TrackingRuntime {
+        fn spawn_checked(&self, spec: &abi::AgentSpec) -> Result<Aid, factory_core::runtime::SpawnFailure> {
+            use factory_core::runtime::SpawnFailure;
+            self.spawn(spec).map_err(|msg| if msg == "preflight refused" {
+                SpawnFailure::Rejected(msg)
+            } else { SpawnFailure::Unknown(msg) })
+        }
+
         fn spawn(&self, spec: &abi::AgentSpec) -> Result<Aid, String> {
+            if let Some(err) = self.failure.lock().unwrap().take() { return Err(err); }
             let aid = self.inner.spawn(spec)?;
+            if let Some(gateway) = &*self.gateway.lock().unwrap() {
+                gateway.register(aid, &spec.labels["rongos.space"], spec.quota.tokens).unwrap();
+            }
             self.states.lock().unwrap().insert(aid, abi::AgentState::Running);
             Ok(aid)
         }
@@ -29208,7 +29642,7 @@ additionalProperties = false
 
     /// 预算测试环境：部门空间 dept-x（单 Agent 上限 100000）、工作区、账本路径（初始不存在）。
     fn budget_env(name: &str) -> (PathBuf, FactoryService<TrackingRuntime, MockExec>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("rongos-{name}-{}", std::process::id()));
+        let dir = PathBuf::from("/tmp").join(format!("rongos-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("workspaces").join("wf");
         std::fs::create_dir_all(&ws).unwrap();
@@ -29229,6 +29663,25 @@ additionalProperties = false
             FactoryResponse::Ok
         ));
         (dir, svc, ws)
+    }
+
+    fn local_usage<R: RuntimeClient + 'static>(svc: &mut FactoryService<R, MockExec>, dir: &Path,
+        spaces: &[&str], spent: &[(&str,u64)]) -> Arc<gateway::usage::LocalGateway> {
+        let gateway = Arc::new(gateway::usage::LocalGateway::start(dir, spaces.iter().map(|s| s.to_string()).collect()).unwrap());
+        for (i, &(space, tokens)) in spent.iter().enumerate() {
+            let aid = 1000 + i as u32;
+            gateway.register(aid, space, tokens).unwrap();
+            gateway.debit(aid, tokens).unwrap();
+            gateway.unregister(aid).unwrap();
+        }
+        svc.use_local_gateway(&gateway);
+        gateway
+    }
+
+    fn connect_budget(svc: &mut FactoryService<TrackingRuntime, MockExec>, dir: &Path) -> Arc<gateway::usage::LocalGateway> {
+        let gateway = local_usage(svc, dir, &["dept-x"], &[]);
+        *svc.runtime.gateway.lock().unwrap() = Some(gateway.clone());
+        gateway
     }
 
     fn set_budget(svc: &mut FactoryService<TrackingRuntime, MockExec>, space_id: &str, token_budget: u64) {
@@ -29271,11 +29724,223 @@ additionalProperties = false
     }
 
     #[test]
+    fn historical_ledger_never_authorizes_or_reports_current_balance() {
+        let (dir, mut svc, ws) = budget_env("f02-old");
+        set_budget(&mut svc, "dept-x", 50_000);
+        for old in ["{}", r#"{"accounts":{},"space_tokens":{"dept-x":40}}"#,
+            r#"{"scope":"live","epoch":1,"seq":1,"sampled_ms":1,"used_by_aid":{},"space_tokens":{"dept-x":1}}"#] {
+            std::fs::write(dir.join("ledger.json"), old).unwrap();
+            let resp = dispatch_ai_req(&mut svc, "dept-x", &ws);
+            assert!(matches!(resp, FactoryResponse::Err {code: abi::EAGAIN,..}), "D: {resp:?}");
+            assert!(matches!(svc.budget_status("dept-x"), Err(FactoryResponse::Err {code: abi::EAGAIN,..})));
+            assert!(svc.scheduler_check_budget("dept-x", false).is_err());
+            assert!(svc.efficiency_snapshot().tokens_by_space.is_empty());
+            assert!(svc.runtime.spawned.lock().unwrap().is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_offline_never_emits_a_zero_metric_or_calibrates() {
+        let (dir, mut svc, _) = budget_env("f02-metrics");
+        std::fs::write(dir.join("ledger.json"), r#"{"space_tokens":{"dept-x":100}}"#).unwrap();
+        let snapshot = svc.efficiency_snapshot();
+        let text = snapshot.render_prometheus();
+        assert!(text.contains("rongos_factory_usage_available 0"));
+        assert!(!text.contains("rongos_factory_space_tokens_total"));
+        let response = svc.handle_uds(UdsCaller::root(None), FactoryRequest::PriceEstimate(
+            serde_json::from_str(r#"{"complexity":"simple","line":"main"}"#).unwrap()));
+        let result = serde_json::to_value(response).unwrap();
+        assert_eq!(result["Pricing"]["usage"]["status"], "unavailable");
+        assert_eq!(result["Pricing"]["calibrated_from_history"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn f02_request(ws: &Path, id: &str, tokens: u64) -> FactoryRequest {
+        FactoryRequest::DispatchOnce {
+            request_id: id.into(), space_id: "dept-x".into(), role: RoleKind::AiReq,
+            workspace: ws.to_string_lossy().into_owned(), prompt: "计量测试".into(), line: None,
+            extra_quota: Some(Quota {tokens, ..Quota::unspecified()}),
+        }
+    }
+
+    #[test]
+    fn f02_concurrent_admission_settlement_and_idempotent_replay() {
+        let (dir, mut svc, ws) = budget_env("f02-pool");
+        set_budget(&mut svc, "dept-x", 100);
+        let gateway = connect_budget(&mut svc, &dir);
+        gateway.register(999, "dept-x", 20).unwrap();
+        gateway.debit(999, 20).unwrap();
+        gateway.unregister(999).unwrap();
+        let first = f02_request(&ws,"r1",50);
+        let dispatch = svc.handle_uds(UdsCaller::root(None),first.clone());
+        assert!(matches!(dispatch,FactoryResponse::Dispatched {aid:1, effective_quota:Quota{tokens:50,..},..}),"{dispatch:?}");
+        gateway.debit(1,20).unwrap();
+        let status = svc.budget_status("dept-x").unwrap();
+        assert_eq!((status.used,status.reserved,status.available),(40,30,Some(30)));
+        assert_eq!(status.usage.seq, svc.efficiency_snapshot().usage.seq);
+        assert_eq!(svc.efficiency_snapshot().tokens_by_space["dept-x"],40);
+        let svc = Arc::new(Mutex::new(svc));
+        let workers = ["r2","r3"].map(|id| {
+            let svc = svc.clone();
+            let req = f02_request(&ws,id,20);
+            std::thread::spawn(move || svc.lock().unwrap().handle_uds(UdsCaller::root(None),req))
+        });
+        let results = workers.map(|h| h.join().unwrap());
+        assert_eq!(results.iter().filter(|r| matches!(r, FactoryResponse::Dispatched {aid:2,..})).count(),1,"{results:?}");
+        assert_eq!(results.iter().filter(|r| matches!(r, FactoryResponse::Err {code:abi::EPERM,..})).count(),1);
+        let mut svc = svc.lock().unwrap();
+        assert_eq!(svc.budget_status("dept-x").unwrap().available,Some(10));
+        assert!(matches!(svc.handle_uds(UdsCaller::root(None),first.clone()), FactoryResponse::Dispatched {aid:1,..}));
+        assert!(matches!(svc.handle_uds(UdsCaller::root(None),f02_request(&ws,"r1",1)), FactoryResponse::Err {code:abi::EPERM,..}));
+        svc.actors = ActorDirectory::from_entries(vec![(1001,"other".into(),ActorRole::Developer)]).unwrap();
+        assert!(matches!(svc.handle_uds(scoped_caller(1001),first.clone()),FactoryResponse::Err {code:abi::EPERM,..}));
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(),2);
+        for aid in [1,2] {
+            svc.runtime.set_state(aid,abi::AgentState::Dead);
+            assert!(svc.budget_status("dept-x").is_err());
+            gateway.unregister(aid).unwrap();
+        }
+        assert_eq!(svc.budget_status("dept-x").unwrap().available,Some(60));
+        let mut restarted = mk_svc(&dir);
+        restarted.use_local_gateway(&gateway);
+        assert!(matches!(restarted.handle_uds(UdsCaller::root(None),first),FactoryResponse::Dispatched {aid:1,..}));
+        assert!(restarted.runtime.spawned.lock().unwrap().is_empty());
+        assert_eq!(restarted.budget_status("dept-x").unwrap().available,Some(60));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_live_refresh_disconnect_restart_and_scope_completeness() {
+        use factory_core::budget::UsageStatus;
+        let (dir, mut svc, ws) = budget_env("f02-refresh");
+        set_budget(&mut svc, "dept-x", 100);
+        let gateway = local_usage(&mut svc, &dir, &["dept-x"], &[("dept-x",10)]);
+        let first = svc.budget_status("dept-x").unwrap();
+        assert_eq!(first.available,Some(90));
+        gateway.register(8,"dept-x",20).unwrap();
+        assert!(svc.budget_status("dept-x").is_err(),"未知活跃账户");
+        gateway.debit(8,20).unwrap();
+        gateway.unregister(8).unwrap();
+        let next = svc.budget_status("dept-x").unwrap();
+        assert_eq!(next.available,Some(70));
+        assert!(next.usage.seq > first.usage.seq);
+        drop(gateway);
+        let snapshot = svc.efficiency_snapshot();
+        assert_eq!(snapshot.usage.status,UsageStatus::Stale);
+        assert!(snapshot.tokens_by_space.is_empty());
+        assert!(!snapshot.render_prometheus().contains("rongos_factory_space_tokens_total"));
+        assert!(matches!(dispatch_ai_req(&mut svc,"dept-x",&ws),FactoryResponse::Err {code:abi::EAGAIN,..}));
+        let gateway = local_usage(&mut svc,&dir,&["dept-x"], &[]);
+        assert_eq!(svc.budget_status("dept-x").unwrap().available,Some(70));
+        assert!(gateway.client().validate_managed().is_err());
+        assert!(matches!(svc.handle_uds(UdsCaller::root(None),FactoryRequest::SpaceCreate(project_space("missing","dept-x"))),FactoryResponse::Ok));
+        assert!(svc.budget_status("dept-x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_fix2_failed_compaction_halts_and_cannot_replay_a_compensated_grant() {
+        let (dir, mut svc, ws) = budget_env("f02-compact");
+        set_budget(&mut svc, "dept-x", 100);
+        let gateway = connect_budget(&mut svc, &dir);
+        let path = dir.join("factory.state.json");
+        // 强制下一条授权触发压缩；目录占用 tmp，令快照替换可靠地失败。
+        svc.wal = FactoryWal::new(path.clone(), 1);
+        let fault = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&fault).unwrap();
+        let req = f02_request(&ws, "failed", 50);
+        let response = svc.handle_uds(UdsCaller::root(None), req.clone());
+        assert!(matches!(response, FactoryResponse::Err {code:abi::EIO,..}), "{response:?}");
+        assert!(svc.is_halted());
+        assert!(!svc.proxy.grants.contains_key(&1));
+        assert_eq!(*svc.runtime.killed_trees.lock().unwrap(), vec![1]);
+        drop(svc);
+        std::fs::remove_dir(&fault).unwrap();
+        gateway.unregister(1).unwrap();
+        let mut restarted = mk_svc(&dir);
+        restarted.use_local_gateway(&gateway);
+        assert_eq!(restarted.budget_status("dept-x").unwrap().available, Some(100));
+        let retry = restarted.handle_uds(UdsCaller::root(None), req);
+        assert!(matches!(retry, FactoryResponse::Err {code:abi::EAGAIN,..}), "{retry:?}");
+        assert!(restarted.runtime.spawned.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_review_missing_grant_commit_never_replays_success_or_respawns() {
+        let (dir, mut svc, ws) = budget_env("f02-ack");
+        set_budget(&mut svc,"dept-x",100);
+        let _gateway = connect_budget(&mut svc,&dir);
+        let request = f02_request(&ws,"ack",50);
+        assert!(matches!(svc.handle_uds(UdsCaller::root(None),request.clone()),FactoryResponse::Dispatched {aid:1,..}));
+        let committed = svc.wal.load().unwrap().budgets;
+        // 磁盘上已有拟返回的工具列表，但缺少 WAL 授权提交，不能把它当作成功回执。
+        svc.budgets = BudgetStore::default();
+        svc.budgets.set("dept-x",100);
+        assert!(matches!(svc.handle_uds(UdsCaller::root(None),request.clone()),FactoryResponse::Err {code:abi::EAGAIN,..}));
+        svc.budgets = committed;
+        assert!(matches!(svc.handle_uds(UdsCaller::root(None),request),FactoryResponse::Dispatched {aid:1,..}));
+        assert_eq!(svc.runtime.spawned.lock().unwrap().len(),1);
+        svc.abandon_stage(1);
+        assert!(!svc.proxy.grants.contains_key(&1));
+        assert_eq!(*svc.runtime.killed_trees.lock().unwrap(),vec![1]);
+        assert_eq!(svc.budget_status("dept-x").unwrap().reserved,50);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_review_last_overdraft_does_not_poison_the_projection() {
+        let (dir, mut svc, _) = budget_env("f02-limit");
+        set_budget(&mut svc,"dept-x",100);
+        let gateway = connect_budget(&mut svc,&dir);
+        gateway.register(8,"dept-x",50).unwrap();
+        gateway.debit(8,51).unwrap();
+        gateway.unregister(8).unwrap();
+        let st = svc.budget_status("dept-x").unwrap();
+        assert_eq!((st.used,st.reserved,st.available),(51,0,Some(49)));
+        assert!(matches!(svc.check_budget("dept-x",50),Err(FactoryResponse::Err {code:abi::EPERM,..})));
+        assert_eq!(svc.efficiency_snapshot().tokens_by_space["dept-x"],51);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_unknown_spawn_is_not_released_on_restart() {
+        let (dir, mut svc, ws) = budget_env("f02-timeout");
+        set_budget(&mut svc, "dept-x", 20_000);
+        let gateway = connect_budget(&mut svc, &dir);
+        *svc.runtime.failure.lock().unwrap() = Some("preflight refused".into());
+        assert!(matches!(dispatch_ai_req(&mut svc,"dept-x",&ws), FactoryResponse::Err {code:abi::EINVAL,..}));
+        assert_eq!(svc.budget_status("dept-x").unwrap().available,Some(20_000));
+        *svc.runtime.failure.lock().unwrap() = Some("Io(timeout)".into());
+        assert!(matches!(dispatch_ai_req(&mut svc,"dept-x",&ws), FactoryResponse::Err {..}));
+        drop(svc);
+        let mut restarted = mk_svc(&dir);
+        restarted.use_local_gateway(&gateway);
+        assert!(matches!(restarted.check_budget("dept-x", 20_000), Err(FactoryResponse::Err {code: abi::EAGAIN,..})));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_missing_or_unwritable_checkpoint_stops_admission() {
+        let (dir, mut svc, ws) = budget_env("f02-io");
+        set_budget(&mut svc, "dept-x", 20_000);
+        let _gateway = connect_budget(&mut svc, &dir);
+        svc.check_budget("dept-x",20_000).unwrap();
+        let path = dir.join("factory.state.usage-v1/committed.json");
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(dispatch_ai_req(&mut svc,"dept-x",&ws), FactoryResponse::Err {code: abi::EAGAIN,..}));
+        assert!(svc.runtime.spawned.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_department_without_a_pool_dispatches_as_before() {
         let (dir, mut svc, ws) = budget_env("h5-nopool");
         // 账本文件不存在：没有池就不读它，派发照常
         let resp = dispatch_ai_req(&mut svc, "dept-x", &ws);
         assert!(matches!(resp, FactoryResponse::Dispatched { aid: 1, .. }), "{resp:?}");
+        assert!(!svc.runtime.spawned.lock().unwrap()[0].labels.contains_key(abi::REQUIRE_METERED_REGISTRATION));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -29283,11 +29948,13 @@ additionalProperties = false
     fn a_pool_admits_dispatches_until_the_budget_is_spoken_for() {
         let (dir, mut svc, ws) = budget_env("h5-pool");
         set_budget(&mut svc, "dept-x", 60_000);
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let gateway = connect_budget(&mut svc, &dir);
         for expected_aid in 1..=3 {
             let resp = dispatch_ai_req(&mut svc, "dept-x", &ws);
             assert!(matches!(resp, FactoryResponse::Dispatched { aid, .. } if aid == expected_aid), "{resp:?}");
         }
+        assert!(svc.runtime.spawned.lock().unwrap().iter().all(|spec|
+            spec.labels.get(abi::REQUIRE_METERED_REGISTRATION).map(String::as_str) == Some("1")));
         // 第四次：已用 0 + 在途占用 60000 + 请求 20000 > 60000
         let refused = dispatch_ai_req(&mut svc, "dept-x", &ws);
         match &refused {
@@ -29299,8 +29966,10 @@ additionalProperties = false
         }
         assert_eq!(svc.runtime.spawned.lock().unwrap().len(), 3, "被拒的派发不得拉起 Agent");
 
-        // 在途 Agent 的记录被回收后，占用释放，又能派发一个
+        // 仅进程消失不结算；网关确认终态后才允许继续派发。
         svc.runtime.set_state(3, abi::AgentState::Dead);
+        assert!(matches!(dispatch_ai_req(&mut svc, "dept-x", &ws), FactoryResponse::Err {code: abi::EAGAIN,..}));
+        gateway.unregister(3).unwrap();
         let again = dispatch_ai_req(&mut svc, "dept-x", &ws);
         assert!(matches!(again, FactoryResponse::Dispatched { aid: 4, .. }), "{again:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -29310,14 +29979,10 @@ additionalProperties = false
     fn tokens_already_spent_by_a_live_agent_are_counted_once() {
         let (dir, mut svc, ws) = budget_env("h5-spent");
         set_budget(&mut svc, "dept-x", 50_000);
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let gateway = connect_budget(&mut svc, &dir);
         assert!(matches!(dispatch_ai_req(&mut svc, "dept-x", &ws), FactoryResponse::Dispatched { aid: 1, .. }));
         // aid 1 已花掉 15000：账本已用 15000，它的剩余配额只有 5000
-        std::fs::write(
-            dir.join("ledger.json"),
-            r#"{"accounts":{"1":{"parent":0,"remaining":5000,"labels":{"rongos.space":"dept-x"},"used_tokens":15000}},"space_tokens":{"dept-x":15000}}"#,
-        )
-        .unwrap();
+        gateway.debit(1, 15_000).unwrap();
         // 15000 + 5000 + 20000 = 40000 ≤ 50000；若在途按全额 20000 计则 55000 会被拒
         let resp = dispatch_ai_req(&mut svc, "dept-x", &ws);
         assert!(matches!(resp, FactoryResponse::Dispatched { aid: 2, .. }), "{resp:?}");
@@ -29332,7 +29997,7 @@ additionalProperties = false
             FactoryResponse::Ok
         ));
         set_budget(&mut svc, "dept-x", 50_000);
-        std::fs::write(dir.join("ledger.json"), r#"{"space_tokens":{"proj-a":40000}}"#).unwrap();
+        let gateway = local_usage(&mut svc, &dir, &["dept-x", "proj-a"], &[("proj-a", 40_000)]);
         let refused = dispatch_ai_req(&mut svc, "proj-a", &ws);
         assert!(matches!(refused, FactoryResponse::Err { code, .. } if code == abi::EPERM), "{refused:?}");
 
@@ -29358,7 +30023,7 @@ additionalProperties = false
             dir.join("workspaces"),
         )
         .expect("重启后状态可加载");
-        restarted.gateway_ledger_path = dir.join("ledger.json");
+        restarted.use_local_gateway(&gateway);
         let st = match restarted.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceBudget { space_id: "dept-x".into() }) {
             FactoryResponse::Budget(st) => st,
             other => panic!("重启后预算查询应成功，得到 {other:?}"),
@@ -29426,7 +30091,7 @@ additionalProperties = false
             FactoryResponse::Ok
         ));
         set_budget(&mut svc, "dept-x", 50_000);
-        std::fs::write(dir.join("ledger.json"), r#"{"space_tokens":{"dept-y":900000}}"#).unwrap();
+        let _gateway = local_usage(&mut svc, &dir, &["dept-x", "dept-y"], &[("dept-y", 900_000)]);
         let resp = dispatch_ai_req(&mut svc, "dept-x", &ws);
         assert!(matches!(resp, FactoryResponse::Dispatched { aid: 1, .. }), "{resp:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -29445,7 +30110,7 @@ additionalProperties = false
         assert!(matches!(corrupt, FactoryResponse::Err { code, .. } if code == abi::EAGAIN), "{corrupt:?}");
         assert!(svc.runtime.spawned.lock().unwrap().is_empty(), "读不到账本时不得拉起 Agent");
         // 账本可读后恢复派发
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let _gateway = connect_budget(&mut svc, &dir);
         let ok = dispatch_ai_req(&mut svc, "dept-x", &ws);
         assert!(matches!(ok, FactoryResponse::Dispatched { aid: 1, .. }), "{ok:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -29453,13 +30118,13 @@ additionalProperties = false
 
     #[test]
     fn an_unqueryable_runtime_refuses_dispatch_under_a_pool() {
-        let dir = std::env::temp_dir().join(format!("rongos-h5-runtime-{}", std::process::id()));
+        let dir = PathBuf::from("/tmp").join(format!("rongos-h5-runtime-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("workspaces").join("wf");
         std::fs::create_dir_all(&ws).unwrap();
         let mut svc = svc_with_list(&dir, Err("agentd 不可达".into()));
         svc.gateway_ledger_path = dir.join("ledger.json");
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let _gateway = local_usage(&mut svc, &dir, &["dept-x"], &[]);
         assert!(matches!(
             svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sample_space("dept-x"))),
             FactoryResponse::Ok
@@ -29489,7 +30154,7 @@ additionalProperties = false
     fn an_unlimited_request_is_refused_under_a_pool() {
         let (dir, mut svc, _ws) = budget_env("h5-unlimited");
         set_budget(&mut svc, "dept-x", 50_000);
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let _gateway = connect_budget(&mut svc, &dir);
         let refused = svc.check_budget("dept-x", 0);
         assert!(matches!(refused, Err(FactoryResponse::Err { code, .. }) if code == abi::EINVAL), "{refused:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -29497,14 +30162,15 @@ additionalProperties = false
 
     #[test]
     fn a_live_unlimited_agent_blocks_dispatch_under_a_pool() {
-        let dir = std::env::temp_dir().join(format!("rongos-h5-unbounded-{}", std::process::id()));
+        let dir = PathBuf::from("/tmp").join(format!("rongos-h5-unbounded-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("workspaces").join("wf");
         std::fs::create_dir_all(&ws).unwrap();
         // agent_in_space 的配额是 Quota::unspecified()，即单 Agent 不限
         let mut svc = svc_with_list(&dir, Ok(vec![agent_in_space(7, "dept-x")]));
         svc.gateway_ledger_path = dir.join("ledger.json");
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let gateway = local_usage(&mut svc, &dir, &["dept-x"], &[]);
+        gateway.register(7, "dept-x", 0).unwrap();
         assert!(matches!(
             svc.handle_uds(UdsCaller::root(None), FactoryRequest::SpaceCreate(sample_space("dept-x"))),
             FactoryResponse::Ok
@@ -29540,7 +30206,7 @@ additionalProperties = false
     fn a_workflow_is_not_created_when_the_budget_refuses_its_first_agent() {
         let (dir, mut svc, ws) = budget_env("h5-wf-create");
         set_budget(&mut svc, "dept-x", 10_000);
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let _gateway = connect_budget(&mut svc, &dir);
         let resp = svc.handle_uds(
             UdsCaller::root(None),
             FactoryRequest::WorkflowCreate {
@@ -29562,7 +30228,7 @@ additionalProperties = false
     fn advancing_into_a_stage_the_budget_cannot_cover_is_refused() {
         let (dir, mut svc, ws) = budget_env("h5-advance");
         set_budget(&mut svc, "dept-x", 20_000);
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let _gateway = connect_budget(&mut svc, &dir);
         let created = svc.handle_uds(
             UdsCaller::root(None),
             FactoryRequest::WorkflowCreate {
@@ -29593,7 +30259,7 @@ additionalProperties = false
     fn retrying_a_stage_waits_for_the_killed_agent_to_leave_the_runtime() {
         let (dir, mut svc, ws) = budget_env("h5-retry");
         set_budget(&mut svc, "dept-x", 20_000);
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let gateway = connect_budget(&mut svc, &dir);
         let created = svc.handle_uds(
             UdsCaller::root(None),
             FactoryRequest::WorkflowCreate {
@@ -29619,6 +30285,7 @@ additionalProperties = false
 
         // 记录回收后重试成功
         svc.runtime.set_state(1, abi::AgentState::Dead);
+        gateway.unregister(1).unwrap();
         match retry(&mut svc) {
             FactoryResponse::Workflow(item) => assert_eq!(item.status, WorkItemStatus::Running { aid: 2 }),
             other => panic!("重试应成功，得到 {other:?}"),
@@ -29630,7 +30297,7 @@ additionalProperties = false
     fn concurrent_dispatches_cannot_overspend_the_pool() {
         let (dir, mut svc, ws) = budget_env("h5-concurrent");
         set_budget(&mut svc, "dept-x", 60_000);
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let _gateway = connect_budget(&mut svc, &dir);
         let svc = Arc::new(Mutex::new(svc));
         let ws = ws.to_string_lossy().into_owned();
         let handles: Vec<_> = (0..8)
@@ -29664,7 +30331,7 @@ additionalProperties = false
     fn setting_a_budget_needs_space_manage_and_survives_restart() {
         let (dir, mut svc, _ws) = budget_env("h5-set");
         svc.actors = ActorDirectory::from_entries(vec![(1001, "dev-tom".into(), ActorRole::Developer)]).unwrap();
-        std::fs::write(dir.join("ledger.json"), "{}").unwrap();
+        let gateway = local_usage(&mut svc, &dir, &["dept-x", "proj-a"], &[]);
 
         // Developer 没有 SpaceManage
         let denied = svc.handle_uds(
@@ -29707,7 +30374,7 @@ additionalProperties = false
         )
         .expect("重启后状态可加载");
         assert_eq!(restarted.budgets.pool("dept-x"), Some(50_000));
-        restarted.gateway_ledger_path = dir.join("ledger.json");
+        restarted.use_local_gateway(&gateway);
 
         // 查询项目空间：返回所属部门 dept-x 的水位
         let st = match restarted.handle_uds(
@@ -29826,7 +30493,8 @@ role = "end_user"
 
     /// 05.3 文件化治理环境：actors/tokens/memberships 都落文件（每请求重载的路径）
     fn governed_env(name: &str) -> GovEnv {
-        let dir = std::env::temp_dir().join(format!("rongos-factoryd-gov-{name}-{}", std::process::id()));
+        let dir = if matches!(name,"filter" | "f02-preview" | "f02-io-pv") { PathBuf::from("/tmp") } else { std::env::temp_dir() }
+            .join(format!("rongos-factoryd-gov-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("workspaces").join("wf");
         std::fs::create_dir_all(&ws).unwrap();
@@ -31653,8 +32321,11 @@ role = "end_user"
         ));
         assert_eq!(env.svc.events.committed(), 3);
 
+        // 旧确认入口为管理员维护专用；普通推进者即使对全部事件可见也不能直接确认。
+        assert!(matches!(confirm_cursor(&mut env.svc, 1001, "sub-slow", 1),
+            FactoryResponse::Err { code: abi::EPERM, .. }));
         // 慢订阅者确认 1：水位推进到 1，seq 1 从日志裁剪（不再占快照）
-        let resp = confirm_cursor(&mut env.svc, 1001, "sub-slow", 1);
+        let resp = confirm_cursor(&mut env.svc, 0, "sub-slow", 1);
         let FactoryResponse::EventRetention { watermark } = resp else { panic!("{resp:?}") };
         assert_eq!(watermark, 1);
         assert_eq!(env.svc.events.watermark(), 1);
@@ -31677,18 +32348,18 @@ role = "end_user"
         assert_eq!(env.svc.events.committed(), 3);
 
         // 快订阅者确认 3：水位被慢订阅者钉在 1（最小值）
-        let FactoryResponse::EventRetention { watermark } = confirm_cursor(&mut env.svc, 1001, "sub-fast", 3) else {
+        let FactoryResponse::EventRetention { watermark } = confirm_cursor(&mut env.svc, 0, "sub-fast", 3) else {
             panic!()
         };
         assert_eq!(watermark, 1, "水位 = 全部订阅者的最小游标");
         assert_eq!(env.svc.events.len(), 2);
         // 非法游标：回退与超最新序号拒绝（不落盘、不停机）
-        let regress = confirm_cursor(&mut env.svc, 1001, "sub-fast", 2);
+        let regress = confirm_cursor(&mut env.svc, 0, "sub-fast", 2);
         assert!(
             matches!(&regress, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("只增不减")),
             "{regress:?}"
         );
-        let beyond = confirm_cursor(&mut env.svc, 1001, "sub-fast", 99);
+        let beyond = confirm_cursor(&mut env.svc, 0, "sub-fast", 99);
         assert!(
             matches!(&beyond, FactoryResponse::Err { code, message } if *code == abi::EINVAL && message.contains("超过最新序号")),
             "{beyond:?}"
@@ -31697,7 +32368,7 @@ role = "end_user"
         assert_eq!(env.svc.events.watermark(), 1);
 
         // 慢订阅者补齐到 3：水位推进到 3，全部已确认事件裁剪
-        let FactoryResponse::EventRetention { watermark } = confirm_cursor(&mut env.svc, 1001, "sub-slow", 3) else {
+        let FactoryResponse::EventRetention { watermark } = confirm_cursor(&mut env.svc, 0, "sub-slow", 3) else {
             panic!()
         };
         assert_eq!(watermark, 3);
@@ -32136,9 +32807,8 @@ role = "end_user"
     #[test]
     fn audit_list_and_efficiency_report_narrow_to_the_visible_domain() {
         let mut env = governed_env("filter");
-        let ledger = env.dir.join("ledger.json");
-        std::fs::write(&ledger, r#"{"accounts":{},"space_tokens":{"proj-a":100,"proj-b":200,"dept-b":7}}"#).unwrap();
-        env.svc.gateway_ledger_path = ledger;
+        let _gateway = local_usage(&mut env.svc, &env.dir, &["proj-a", "proj-b", "dept-b"],
+            &[("proj-a",100), ("proj-b",200), ("dept-b",7)]);
 
         // 两个组织各一份工单、运行工单与资产
         let _ = scoped_create(&mut env.svc, 0, "wf-a", "proj-a", &env.ws);
@@ -32231,8 +32901,28 @@ role = "end_user"
             gina_audits.iter().all(|a| a.actor == "gina"),
             "无可见域的 EndUser 只看到自己的审计"
         );
+        assert!(matches!(env.svc.handle_uds(scoped_caller(1001), FactoryRequest::SpaceBudget {space_id:"proj-a".into()}),
+            FactoryResponse::Err {code:abi::EPERM,..}));
+        for w in env.svc.workflows.items.values_mut() { w.status = WorkItemStatus::Completed; }
+        let estimate = |svc: &mut FactoryService<MockRuntimeClient, MockExec>, uid| {
+            match svc.handle_uds(scoped_caller(uid), FactoryRequest::PriceEstimate(
+                serde_json::from_str(r#"{"complexity":"simple","line":"main"}"#).unwrap())) {
+                FactoryResponse::Pricing(p) => p,
+                other => panic!("{other:?}"),
+            }
+        };
+        let a = estimate(&mut env.svc, 1001);
+        let b = estimate(&mut env.svc, 1002);
+        assert_eq!((a.history_sample_count, a.estimated_tokens), (1, 15_050));
+        assert_eq!((b.history_sample_count, b.estimated_tokens), (1, 15_100));
+        assert_eq!(a.usage.seq, alice_ef.usage.seq);
+        assert!(!estimate(&mut env.svc, 1007).calibrated_from_history);
+        drop(_gateway);
+        assert!(!estimate(&mut env.svc, 1001).calibrated_from_history);
         let _ = std::fs::remove_dir_all(&env.dir);
     }
+
+    include!("ticket_tests.rs");
 
     #[test]
     fn ticket_open_keeps_membership_requirement_for_non_admin_callers() {
@@ -32320,6 +33010,40 @@ role = "end_user"
                 failure: failure.map(|f| f.to_string()),
             },
         )
+    }
+
+    #[test]
+    fn legacy_requirement_seed_replays_and_lists_only_while_never_configured() {
+        let (dir, mut svc, _) = wf_env("legacy-seed-replay");
+        let root = UdsCaller::root(None);
+        let seed = || req_import("seed-a", 1, "alpha", "dept-1");
+        let FactoryResponse::Requirement(original) = svc.handle_uds(root, seed()) else { panic!("seed failed") };
+        drop(svc);
+        let mut svc = mk_svc(&dir);
+        let replay = svc.handle_uds(root, seed());
+        assert!(matches!(&replay, FactoryResponse::Requirement(r) if *r == original), "{replay:?}");
+        assert!(svc.audits.last().unwrap().reason.contains(AUDIT_LABEL_EVENT_REPLAYED));
+        let list = || FactoryRequest::RequirementList { set_id: Some("seed-a".into()) };
+        assert!(matches!(svc.handle_uds(root, list()), FactoryResponse::Requirements(rows) if rows == [original]));
+        let mut conflict = seed();
+        if let FactoryRequest::RequirementImport { source_anchor, .. } = &mut conflict {
+            *source_anchor = "p4#1".into();
+        }
+        assert!(matches!(svc.handle_uds(root, conflict), FactoryResponse::Err { code: abi::EINVAL, .. }));
+        assert!(matches!(svc.handle_uds(root, FactoryRequest::SpaceCreate(sample_space("dept-2"))), FactoryResponse::Ok));
+        for req in [req_import("seed-a", 1, "alpha", "dept-2"), req_import("seed-a", 2, "alpha", "dept-1"),
+                    req_import("seed-a", 1, "beta", "dept-1")] {
+            assert!(matches!(svc.handle_uds(root, req), FactoryResponse::Err { .. }));
+        }
+        let members = dir.join("members.toml");
+        std::fs::write(&members, "membership = []\n").unwrap();
+        let mut svc = svc.with_memberships(&members).unwrap();
+        assert!(matches!(svc.handle_uds(root, seed()), FactoryResponse::Err { code: abi::EPERM, .. }));
+        assert!(matches!(svc.handle_uds(root, list()), FactoryResponse::Requirements(rows) if rows.is_empty()));
+        drop(svc);
+        let mut svc = mk_svc(&dir);
+        assert!(matches!(svc.handle_uds(root, seed()), FactoryResponse::Err { code: abi::EPERM, .. }));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 06.1 端到端（3.01/6.05）：导入拆分 + 锚点回指 + 逐条确认 + 重复导入不重建
@@ -32602,6 +33326,82 @@ role = "end_user"
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 
+    #[test]
+    fn requirement_reassignment_cannot_transfer_review_freeze_or_issue() {
+        let mut env = governed_env("req-reassignment");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        for set in ["req-a", "req-b"] {
+            assert!(matches!(env.svc.handle_uds(alice, req_import(set, 1, "alpha", "proj-a")), FactoryResponse::Requirement(_)));
+            submit_all_three(&mut env.svc, alice, set);
+            confirm_project_items(&mut env.svc, set, 1);
+        }
+        let freeze = |set: &str| FactoryRequest::RequirementFreeze { organization: "alpha".into(), set_id: set.into(), rev: 1 };
+        assert!(matches!(env.svc.handle_uds(alice, freeze("req-a")), FactoryResponse::Requirement(_)));
+        let FactoryResponse::Draft(draft) = env.svc.handle_uds(alice, FactoryRequest::RequirementDraftGenerate {
+            organization: "alpha".into(), set_id: "req-a".into(), rev: 1,
+        }) else { panic!("草案生成失败") };
+        write_memberships_file(&env.memberships_path, &[("beta", "proj-a", "bob", "qa", 2, None)]);
+        let reassigned = std::fs::read_to_string(&env.memberships_path).unwrap()
+            .replace("dept-a", "tmp-dept").replace("dept-b", "dept-a").replace("tmp-dept", "dept-b");
+        std::fs::write(&env.memberships_path, reassigned).unwrap();
+        for request in [FactoryRequest::RequirementList { set_id: None }, FactoryRequest::RequirementReviewList] {
+            assert!(matches!(env.svc.handle_uds(bob, request), FactoryResponse::Requirements(rows) if rows.is_empty()));
+        }
+        assert!(!audits_of(&mut env.svc, bob).iter().any(|a| a.actor == "alice" && a.target.contains("alpha@req-")));
+        for request in [freeze("req-b"), FactoryRequest::RequirementDraftIssue {
+            organization: "alpha".into(), set_id: "req-a".into(), rev: 1, sections: draft.sections,
+        }] {
+            assert!(matches!(env.svc.handle_uds(bob, request), FactoryResponse::Err { code: abi::EPERM, .. }));
+        }
+        assert!(env.svc.requirements.get("alpha", "req-b", 1).unwrap().frozen.is_none());
+        assert!(env.svc.plans.drafts.values().all(|d| d.issued.is_none()));
+        assert!(env.svc.audits.iter().filter(|a| a.actor == "bob" && !a.allowed && a.reason.contains("组织")).count() >= 2);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn requirement_confirm_is_a_current_project_membership_action_only() {
+        let mut env = governed_env("req-confirm");
+        let gina = scoped_caller(1007);
+        let mut members = standard_members();
+        members.push(("alpha", "proj-a", "gina", "user", 1, None));
+        write_memberships_file(&env.memberships_path, &members);
+        assert!(matches!(env.svc.handle_uds(scoped_caller(1001), req_import("req-a", 1, "alpha", "proj-a")),
+            FactoryResponse::Requirement(_)));
+        let confirm = |id: &str| FactoryRequest::RequirementItemConfirm {
+            organization: "alpha".into(), set_id: "req-a".into(), rev: 1, item_id: id.into(),
+        };
+        let result = env.svc.handle_uds(gina, confirm("req-a-0001"));
+        assert!(matches!(&result, FactoryResponse::Requirement(r)
+            if r.items[0].confirmed.as_ref().unwrap().by == "gina" && r.items[1].confirmed.is_none()), "{result:?}");
+        assert!(matches!(req_submit(&mut env.svc, gina, ReqSpecialist::Doc, 1, 12, "文档", None),
+            FactoryResponse::Err { code: abi::EPERM, .. }));
+        assert!(matches!(env.svc.handle_uds(gina, FactoryRequest::WorkflowAdvance { id: "wf-x".into(), artifact: None }),
+            FactoryResponse::Err { code: abi::EPERM, .. }));
+        assert!(matches!(env.svc.handle_uds(UdsCaller::root(None), confirm("req-a-0002")),
+            FactoryResponse::Err { code: abi::EPERM, .. }));
+        assert!(matches!(env.svc.handle_uds(gina, confirm("req-a-0001")),
+            FactoryResponse::Err { code: abi::EINVAL, .. }));
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.actor == "gina" && a.reason.contains("重复确认")));
+        // 上级部门可见不代表本项目任职。撤权首次和后续访问、重启后均拒绝。
+        let mut parent = standard_members();
+        parent.push(("alpha", "dept-a", "gina", "user", 2, None));
+        write_memberships_file(&env.memberships_path, &parent);
+        for _ in 0..2 {
+            assert!(matches!(env.svc.handle_uds(gina, confirm("req-a-0002")),
+                FactoryResponse::Err { code: abi::EPERM, .. }));
+        }
+        let mut recovered = restart_governed(&env);
+        assert!(matches!(recovered.handle_uds(gina, confirm("req-a-0002")),
+            FactoryResponse::Err { code: abi::EPERM, .. }));
+        let items = &recovered.requirements.get("alpha", "req-a", 1).unwrap().items;
+        assert_eq!(items[0].confirmed.as_ref().unwrap().by, "gina");
+        assert!(items[1].confirmed.is_none());
+        assert!(recovered.audits.iter().any(|a| !a.allowed && a.actor == "gina" && a.reason.contains("成员拦截")));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
     /// 06.1 角色闸门与可见域：EndUser 不得导入/提交报告（RBAC），Developer 不得驳回
     /// （RejectGate）；跨组织导入/确认被成员层拦截并留审计；组织与空间所属组织不
     /// 一致显式 EINVAL；列表按空间可见域过滤。
@@ -32738,6 +33538,16 @@ role = "end_user"
         }
     }
 
+    fn confirm_project_items(svc: &mut FactoryService<MockRuntimeClient, MockExec>, set: &str, rev: u64) {
+        let items = svc.requirements.get("alpha", set, rev).unwrap().items.clone();
+        for item in items {
+            let result = svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementItemConfirm {
+                organization: "alpha".into(), set_id: set.into(), rev, item_id: item.item_id,
+            });
+            assert!(matches!(result, FactoryResponse::Requirement(_)), "{result:?}");
+        }
+    }
+
     /// 06.2 端到端：裁决→冻结（含 open-conflict 拒绝路径与 three-reports 审计）、
     /// 冻结后只读、角色闸门（Developer 不得冻结、EndUser 不得裁决、外组织成员拦截）。
     #[test]
@@ -32854,6 +33664,12 @@ role = "end_user"
             FactoryResponse::Err { code, .. } if code == abi::EINVAL
         ));
 
+        let unconfirmed = env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementFreeze {
+            organization: "alpha".into(), set_id: "req-c".into(), rev: 1,
+        });
+        assert!(matches!(unconfirmed, FactoryResponse::Err { code: abi::EINVAL, ref message } if message.contains("未确认")));
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.target == "requirement:alpha@req-c:1" && a.reason.contains("未确认")));
+        confirm_project_items(&mut env.svc, "req-c", 1);
         // 冻结成功：three-reports 审计 + 基线（编号/冻结人/三份快照）
         let frozen = env.svc.handle_uds(
             scoped_caller(1001),
@@ -32936,6 +33752,7 @@ role = "end_user"
             FactoryResponse::Err { code, message } if code == abi::EINVAL && message.contains("未冻结")
         ));
         submit_all_three(&mut env.svc, scoped_caller(1001), "req-a");
+        confirm_project_items(&mut env.svc, "req-a", 1);
         assert!(matches!(
             env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementFreeze {
                 organization: "alpha".into(), set_id: "req-a".into(), rev: 1,
@@ -33028,6 +33845,7 @@ role = "end_user"
             FactoryResponse::Err { code, .. } if code == abi::EINVAL
         ));
         submit_all_three(&mut env.svc, scoped_caller(1001), "req-a");
+        confirm_project_items(&mut env.svc, "req-a", 1);
         assert!(matches!(
             env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementFreeze {
                 organization: "alpha".into(), set_id: "req-a".into(), rev: 1,
@@ -33047,6 +33865,17 @@ role = "end_user"
             assert!(draft.body.contains(&format!("## {}（第 {} 条）", section.item_id, section.ordinal)));
         }
         assert!(draft.issued.is_none());
+
+        // 完整草案也不能替旧基线补签。拒绝必须有审计，且不得落签发态。
+        let key = RequirementStore::key("alpha", "req-a", 1);
+        let receipt = env.svc.requirements.sets.get_mut(&key).unwrap().items[1].confirmed.take().unwrap();
+        let legacy = env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementDraftIssue {
+            organization: "alpha".into(), set_id: "req-a".into(), rev: 1, sections: draft.sections.clone(),
+        });
+        assert!(matches!(legacy, FactoryResponse::Err { code: abi::EINVAL, ref message } if message.contains("未确认")));
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.target == "req-draft:alpha@req-a:1" && a.reason.contains("未确认")));
+        assert!(env.svc.plans.drafts[&PlanStore::draft_key("alpha", "req-a", 1)].issued.is_none());
+        env.svc.requirements.sets.get_mut(&key).unwrap().items[1].confirmed = Some(receipt);
 
         // 缺项签发：漏掉 0004 → EINVAL，错误显式列出缺项条目 ID，审计 allowed=false
         let missing = env.svc.handle_uds(
@@ -33136,6 +33965,7 @@ role = "end_user"
             FactoryResponse::Requirement(_)
         ));
         submit_all_three(&mut env.svc, scoped_caller(1001), "req-a");
+        confirm_project_items(&mut env.svc, "req-a", 1);
         assert!(matches!(
             env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementFreeze {
                 organization: "alpha".into(), set_id: "req-a".into(), rev: 1,
@@ -33260,8 +34090,13 @@ role = "end_user"
     #[test]
     fn requirement_planning_survives_restart_via_wal_replay() {
         let mut env = governed_env("req-plan-restart");
+        let mut import = conflict_import("req-c", 1);
+        if let FactoryRequest::RequirementImport { source_text, items, .. } = &mut import {
+            source_text.push_str("\n3. 独立保留项");
+            items.push(ItemPlan { acceptance: vec!["断网后可用".into()], capacity: 1, ..Default::default() });
+        }
         assert!(matches!(
-            env.svc.handle_uds(scoped_caller(1001), conflict_import("req-c", 1)),
+            env.svc.handle_uds(scoped_caller(1001), import),
             FactoryResponse::Requirement(_)
         ));
         submit_all_three(&mut env.svc, scoped_caller(1001), "req-c");
@@ -33273,6 +34108,7 @@ role = "end_user"
             }),
             FactoryResponse::Requirement(_)
         ));
+        confirm_project_items(&mut env.svc, "req-c", 1);
         assert!(matches!(
             env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementFreeze {
                 organization: "alpha".into(), set_id: "req-c".into(), rev: 1,
@@ -33301,6 +34137,7 @@ role = "end_user"
             .unwrap()
             .sections
             .clone();
+        assert_eq!(sections.iter().map(|s| s.item_id.as_str()).collect::<Vec<_>>(), ["req-c-0001", "req-c-0003"]);
         assert!(matches!(
             env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementDraftIssue {
                 organization: "alpha".into(), set_id: "req-c".into(), rev: 1, sections,
@@ -33326,7 +34163,7 @@ role = "end_user"
         assert!(matches!(
             env.svc.handle_uds(scoped_caller(1001), FactoryRequest::RequirementDispatchUpdate {
                 organization: "alpha".into(), set_id: "req-c".into(), rev: 1,
-                plan_id: "vp-1".into(), item_id: "req-c-0002".into(),
+                plan_id: "vp-1".into(), item_id: "req-c-0003".into(),
                 action: DispatchAction::Block { reason: "上游接口未定".into() },
             }),
             FactoryResponse::Plan(_)
@@ -33418,6 +34255,501 @@ role = "end_user"
     /// 旧版 → 重新评审（三报告 + 冻结）→ `revised` 闭环 → 新版重新签署下游 → 两代留存可查
     /// → 重启（WAL 重放）一致。
     #[test]
+    fn requirement_impact_follows_persisted_release_and_handoff_after_restart() {
+        let mut env = governed_env("req-impact-chain");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let erin = scoped_caller(1005);
+        let digest = "sha256:rel-art";
+        let svc = &mut env.svc;
+        let r = svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        build_controlled_interface(svc, alice, "cand-a", "set-a-0001");
+        build_open_chain(svc, alice, carol);
+        release_covered_build(svc, alice, digest);
+        release_quality_standard(svc, alice);
+        release_quality_digest(svc, alice, erin, digest, "as-rel");
+        let r = svc.handle_uds(alice, gated_promotion("pr-c", digest, LibraryStage::Controlled));
+        assert!(matches!(r, FactoryResponse::PromotionReportGated { .. }), "{r:?}");
+        quality_test_result(svc, alice, "bld-rel", "tr-rel", digest, 0, &[("t-1", true)]);
+        quality_gate(svc, alice, "ev-rel", digest);
+        release_qa_approve_in(svc, carol, "proj-a", "qa-rel", digest);
+        sign_product(svc, "proj-a", digest);
+        let r = svc.handle_uds(alice, gated_promotion("pr-p", digest, LibraryStage::Product));
+        assert!(matches!(r, FactoryResponse::PromotionReportGated { .. }), "{r:?}");
+        let r = svc.handle_uds(alice, release_reg("rel-1", "1.0.0", digest));
+        assert!(matches!(r, FactoryResponse::Release(_)), "{r:?}");
+        let r = svc.handle_uds(carol, FactoryRequest::BuildMergeRecord {
+            organization: "alpha".into(), merge_id: "mrg-a".into(), change_id: "chg-a".into(),
+            confirmation_id: "cfm-a".into(), context_version: 1, commit_id: "merged:1".into(),
+            commit_digest: "dg-m1".into(), artifact_digest: digest.into(),
+        });
+        assert!(matches!(r, FactoryResponse::BuildMerge(_)), "{r:?}");
+        let r = svc.handle_uds(erin, failure_reg("f-1", "bld-rel", "rel-run-2", PipelineFailureKind::RunFailed));
+        assert!(matches!(r, FactoryResponse::PipelineFailure(_)), "{r:?}");
+        let r = svc.handle_uds(alice, FactoryRequest::PipelineFailureTicketHandoff {
+            failure_id: "f-1".into(), ticket_id: "t-ops-1".into(), organization: "alpha".into(),
+        });
+        assert!(matches!(r, FactoryResponse::PipelineFailureHandoff { .. }), "{r:?}");
+        let FactoryRequest::RequirementImport { source_text, items, .. } = req_import("set-a", 2, "alpha", "proj-a") else { unreachable!() };
+        let update = FactoryRequest::RequirementExternalUpdate {
+            organization: "alpha".into(), space_id: "proj-a".into(), set_id: "set-a".into(),
+            source_id: "pm-ext".into(), rev: 2, source_anchor: "p2#1".into(),
+            source_text: source_text.replace("支持离线推理", "支持离线批量推理"), items, max_depth: 0,
+        };
+        let r = svc.handle_uds(alice, update.clone());
+        let FactoryResponse::RequirementExternalUpdate(delivery) = r else { panic!("{r:?}") };
+        let analysis = delivery.analysis.unwrap();
+        assert_eq!(analysis.changes.len(), 1);
+        let impact = &analysis.impact;
+        assert_eq!(impact.by_group["design"], ["cand-a"]);
+        assert_eq!(impact.by_group["commit"], ["merged:1", "p0"]);
+        assert_eq!(impact.by_group["test"], ["case-rel"]);
+        assert_eq!(impact.by_group["release"], ["rel-1"]);
+        assert_eq!(impact.by_group["ticket"], ["t-ops-1"]);
+        assert!(!impact.truncated && impact.omissions.is_empty());
+        // 对独立快照重新分析：仅空间相同但历史归属冲突，或归档后同名重建，不能再联到旧工单。
+        let mut conflicts = Vec::new();
+        for retired in [false, true] {
+            let mut snap = svc.snapshot();
+            snap.changes.changes.clear();
+            if retired {
+                let space = snap.spaces.get("proj-a").unwrap().clone();
+                snap.apply(&FactoryWalOp::SpaceArchive { space_id: "proj-a".into() }).unwrap();
+                snap.apply(&FactoryWalOp::SpaceCreate(space)).unwrap();
+            } else {
+                snap.knowledge.sources.insert("t-ops-1".into(), factory_core::knowledge::Owner {
+                    organization: "beta".into(), space_id: "proj-a".into(), project: "proj-a".into(),
+                });
+            }
+            snap.apply(&FactoryWalOp::RequirementChangeAnalyze {
+                organization: "alpha".into(), set_id: "set-a".into(), next_rev: 2,
+                max_depth: 8, by: "alice".into(), at_ms: 10,
+            }).unwrap();
+            let impact = &snap.changes.get("alpha", "set-a", 2).unwrap().impact;
+            assert_eq!(impact.by_group["release"], ["rel-1"]);
+            conflicts.push(impact.by_group["ticket"].clone());
+        }
+        assert!(conflicts.iter().all(Vec::is_empty), "{conflicts:?}");
+        let mut restarted = restart_governed(&env);
+        assert_eq!(restarted.changes.get("alpha", "set-a", 2), Some(&analysis));
+        let r = restarted.handle_uds(alice, update);
+        let FactoryResponse::RequirementExternalUpdate(replay) = r else { panic!("{r:?}") };
+        assert_eq!(replay.status, ExternalDeliveryStatus::Replayed);
+        assert!(replay.analysis.is_none());
+        let r = restarted.handle_uds(alice, FactoryRequest::RequirementSourceQuery { source_id: "pm-ext".into() });
+        let FactoryResponse::RequirementSource(rows) = r else { panic!("{r:?}") };
+        assert_eq!(rows.len(), 1);
+        let row = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(row["prev_rev"], 1);
+        assert_eq!(row["impact"]["by_group"]["ticket"][0], "t-ops-1");
+        assert_eq!(row["impact"]["by_group"]["release"][0], "rel-1");
+        assert_eq!(row["impact"]["by_group"]["build"][0], "bld-rel");
+        assert_eq!(row["impact"]["by_group"]["project"][0], "proj-1");
+        assert_eq!(row["impact"]["by_group"]["release_version"][0], "1.0.0");
+        // 兼容压缩过的旧分析，读时不能把历史归属冲突工单重新暴露给成员。
+        restarted.knowledge.sources.insert("t-ops-1".into(), factory_core::knowledge::Owner {
+            organization: "beta".into(), space_id: "proj-a".into(), project: "proj-a".into(),
+        });
+        let r = restarted.handle_uds(alice, FactoryRequest::RequirementSourceQuery { source_id: "pm-ext".into() });
+        let FactoryResponse::RequirementSource(rows) = r else { panic!("{r:?}") };
+        assert!(rows[0].impact.as_ref().unwrap().by_group["ticket"].is_empty());
+        let r = restarted.handle_uds(alice, FactoryRequest::RequirementChangeList { set_id: Some("set-a".into()) });
+        let FactoryResponse::RequirementChanges(rows) = r else { panic!("{r:?}") };
+        assert!(rows[0].impact.by_group["ticket"].is_empty());
+        let r = restarted.handle_uds(alice, FactoryRequest::RequirementChangeAnalyze {
+            organization: "alpha".into(), set_id: "set-a".into(), rev: 2, max_depth: 8,
+        });
+        let FactoryResponse::RequirementChange(existing) = r else { panic!("{r:?}") };
+        assert!(existing.impact.by_group["ticket"].is_empty());
+        assert_eq!(restarted.changes.get("alpha", "set-a", 2), Some(&analysis));
+        let r = restarted.handle_uds(carol, FactoryRequest::RequirementChangeConfirm {
+            organization: "alpha".into(), set_id: "set-a".into(), rev: 2,
+        });
+        let FactoryResponse::RequirementChange(confirmed) = r else { panic!("{r:?}") };
+        assert!(matches!(confirmed.state, ChangeState::Confirmed { .. }));
+        assert!(confirmed.impact.by_group["ticket"].is_empty());
+        assert_eq!(restarted.changes.get("alpha", "set-a", 2).unwrap().impact, analysis.impact);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    fn impact_reassign_project(env: &GovEnv) {
+        write_memberships_file(&env.memberships_path, &[("beta", "proj-a", "bob", "qa", 2, None)]);
+        let policy = std::fs::read_to_string(&env.memberships_path).unwrap()
+            .replace("dept-a", "swapped").replace("dept-b", "dept-a").replace("swapped", "dept-b");
+        std::fs::write(&env.memberships_path, policy).unwrap();
+    }
+
+    #[test]
+    fn lineage_historical_freeze_does_not_authorize_new_revised_closure() {
+        use std::io::Write;
+        for compact in [false, true] {
+            let mut env = governed_env(if compact { "lineage-snapshot" } else { "lineage-wal" });
+            let alice = scoped_caller(1001);
+            let set = "req-history";
+            for rev in [1, 2] {
+                assert!(matches!(env.svc.handle_uds(alice, clean_import(set, rev, "src-1", rev == 2)), FactoryResponse::Requirement(_)));
+                submit_reports_rev(&mut env.svc, alice, set, rev);
+                if rev == 1 {
+                    confirm_project_items(&mut env.svc, set, rev);
+                    assert!(matches!(env.svc.handle_uds(alice, FactoryRequest::RequirementFreeze {
+                        organization: "alpha".into(), set_id: set.into(), rev,
+                    }), FactoryResponse::Requirement(_)));
+                }
+            }
+            assert!(matches!(env.svc.handle_uds(alice, FactoryRequest::RequirementChangeAnalyze {
+                organization: "alpha".into(), set_id: set.into(), rev: 2, max_depth: 8,
+            }), FactoryResponse::RequirementChange(_)));
+            let append_old = |op: FactoryWalOp| {
+                let file = std::fs::OpenOptions::new().append(true).create(true).open(env.svc.wal.wal_path()).unwrap();
+                writeln!(&file, "{}", serde_json::to_string(&op).unwrap()).unwrap();
+            };
+            append_old(FactoryWalOp::RequirementFreeze {
+                organization: "alpha".into(), set_id: set.into(), rev: 2, frozen_by: "alice".into(), at_ms: 11,
+            });
+            if compact { env.svc.wal.compact(&env.svc.wal.load().unwrap()).unwrap(); }
+            let mut recovered = restart_governed(&env);
+            let current = recovered.requirements.get("alpha", set, 2).unwrap();
+            assert!(current.is_frozen() && current.items.iter().all(|item| item.confirmed.is_none()));
+            let before = recovered.snapshot();
+            let confirm_op = FactoryWalOp::RequirementChangeConfirm {
+                organization: "alpha".into(), set_id: set.into(), next_rev: 2, by: "alice".into(), at_ms: 12,
+            };
+            let mut preflight = before.clone();
+            assert!(preflight.apply(&confirm_op).unwrap_err().contains("未确认"));
+            assert_eq!(preflight.changes, before.changes);
+            assert_eq!(preflight.requirements, before.requirements, "拒绝时不得撤销前版批准");
+            let start = recovered.audits.len();
+            let response = recovered.handle_uds(alice, FactoryRequest::RequirementChangeConfirm {
+                organization: "alpha".into(), set_id: set.into(), rev: 2,
+            });
+            assert!(matches!(&response, FactoryResponse::Err { code: abi::EINVAL, message } if message.contains("未确认")), "{response:?}");
+            assert!(recovered.audits[start..].iter().any(|a| !a.allowed && a.reason.contains("未确认")));
+            assert!(!recovered.audits[start..].iter().any(|a| a.allowed && a.reason.starts_with(AUDIT_LABEL_REQ_REVISED)));
+            assert!(!recovered.audits[start..].iter().any(|a| a.allowed && a.target == "req-change:alpha@req-history:2"));
+            // 注入本应被预检挡住的新格式确认行，重放仍不得产生闭环或撤销前版批准。
+            recovered.wal.append(&before, &confirm_op).unwrap();
+            let again = restart_governed(&env);
+            assert_eq!(again.changes, before.changes);
+            assert_eq!(again.requirements, before.requirements);
+            // 旧系统已经完成的闭环仍要还原，不新增在线签署审计。
+            append_old(confirm_op);
+            let closed = restart_governed(&env);
+            assert!(matches!(closed.changes.get("alpha", set, 2).unwrap().state, ChangeState::Revised { at_ms: 12, .. }));
+            assert!(closed.requirements.get("alpha", set, 2).unwrap().items.iter().all(|item| item.confirmed.is_none()));
+            closed.wal.compact(&closed.snapshot()).unwrap();
+            assert_eq!(restart_governed(&env).changes, closed.changes);
+            let _ = std::fs::remove_dir_all(&env.dir);
+        }
+    }
+
+    #[test]
+    fn lineage_unbound_department_denies_new_import_and_external_revision() {
+        let mut env = governed_env("lineage-unbound");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let set = "req-unbound";
+        assert!(matches!(env.svc.handle_uds(alice, clean_import(set, 1, "src-1", false)), FactoryResponse::Requirement(_)));
+        let before = (env.svc.requirements.clone(), env.svc.changes.clone());
+        // beta 的岗位仍然有效，仅移除 dept-a 的组织绑定以及相应的岗位。
+        write_memberships_file(&env.memberships_path, &[("beta", "proj-b", "bob", "qa", 1, None)]);
+        let text = std::fs::read_to_string(&env.memberships_path).unwrap().replace("[\"dept-a\"]", "[]");
+        std::fs::write(&env.memberships_path, text).unwrap();
+        let external = FactoryRequest::RequirementExternalUpdate {
+            organization: "alpha".into(), space_id: "proj-a".into(), set_id: set.into(), rev: 2,
+            source_id: "pm-ext".into(), source_anchor: "p2#1".into(),
+            source_text: "1. 支持离线推理\n2. 审计日志留存 365 天\n3. 密钥文件权限 0600".into(),
+            items: v2_plans(), max_depth: 0,
+        };
+        for request in [external, clean_import(set, 2, "src-1", true), clean_import("req-new", 1, "src-1", false)] {
+            let response = env.svc.handle_uds(bob, request);
+            assert!(matches!(response, FactoryResponse::Err { code: abi::EPERM, .. }), "{response:?}");
+            assert!(env.svc.audits.last().is_some_and(|a| a.actor == "bob" && !a.allowed && a.action == Action::WorkflowCreate));
+            assert_eq!(env.svc.memberships.organization_of(&env.svc.spaces, "proj-a").unwrap(), None);
+        }
+        assert_eq!((&env.svc.requirements, &env.svc.changes), (&before.0, &before.1));
+        let restored = restart_governed(&env);
+        assert_eq!((restored.requirements, restored.changes), before);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn requirement_impact_reassigned_space_cannot_read_or_replay_history() {
+        let mut env = governed_env("impact-remap");
+        let alice = scoped_caller(1001);
+        let bob = scoped_caller(1002);
+        let analyze = FactoryRequest::RequirementChangeAnalyze {
+            organization: "alpha".into(), set_id: "set-a".into(), rev: 2, max_depth: 8,
+        };
+        let mut next = req_import("set-a", 2, "alpha", "proj-a");
+        if let FactoryRequest::RequirementImport { source_text, .. } = &mut next {
+            *source_text = source_text.replace("支持离线推理", "离线批量推理");
+        }
+        let r = env.svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        build_controlled_interface(&mut env.svc, alice, "cand-a", "set-a-0001");
+        let r = env.svc.handle_uds(alice, next);
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        let r = env.svc.handle_uds(alice, analyze.clone());
+        let FactoryResponse::RequirementChange(record) = r else { panic!("{r:?}") };
+        assert_eq!(record.impact.by_group["design"], ["cand-a"]);
+        impact_reassign_project(&env);
+        let list = FactoryRequest::RequirementChangeList { set_id: Some("set-a".into()) };
+        let source = FactoryRequest::RequirementSourceQuery { source_id: "src-1".into() };
+        let r = env.svc.handle_uds(bob, req_import("set-a", 1, "beta", "proj-a"));
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        let rows = env.svc.handle_uds(bob, source.clone());
+        let changes = env.svc.handle_uds(bob, list.clone());
+        let replay = env.svc.handle_uds(bob, analyze.clone());
+        let FactoryResponse::RequirementSource(rows) = rows else { panic!("{rows:?}") };
+        assert_eq!(rows.iter().map(|r| r.organization.as_str()).collect::<Vec<_>>(), ["beta"],
+            "change list = {changes:?}, replay = {replay:?}");
+        assert!(matches!(changes, FactoryResponse::RequirementChanges(v) if v.is_empty()));
+        assert!(matches!(replay, FactoryResponse::Err { code: abi::EPERM, .. }));
+        assert!(!env.svc.audits.last().unwrap().allowed);
+        let mut svc = restart_governed(&env);
+        assert!(matches!(svc.handle_uds(bob, list), FactoryResponse::RequirementChanges(v) if v.is_empty()));
+        assert!(matches!(svc.handle_uds(bob, source), FactoryResponse::RequirementSource(v) if v.len() == 1 && v[0].organization == "beta"));
+        assert!(matches!(svc.handle_uds(bob, analyze), FactoryResponse::Err { code: abi::EPERM, .. }));
+        assert_eq!(svc.changes.get("alpha", "set-a", 2), Some(&record));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn requirement_impact_reassigned_workflow_cannot_bind_to_new_organization() {
+        let mut env = governed_env("impact-owner");
+        let _ = scoped_create(&mut env.svc, 0, "wf-a", "proj-a", &env.ws);
+        assert!(env.svc.knowledge.contexts.iter().any(|c| c.workflow_id.as_deref() == Some("wf-a")
+            && c.owner.as_ref().is_some_and(|o| o.organization == "alpha")));
+        impact_reassign_project(&env);
+        let request = FactoryRequest::BuildContextRegister {
+            organization: "beta".into(), space_id: "proj-a".into(), context_id: "ctx-beta".into(),
+            work: WorkRef::WorkItem { id: "wf-a".into() }, source_commit: "base".into(),
+            commit_digest: "dg-base".into(), source: ContextSource::Ide,
+        };
+        let bob = scoped_caller(1002);
+        let r = env.svc.handle_uds(bob, request.clone());
+        assert!(matches!(r, FactoryResponse::Err { code: abi::EINVAL, .. }), "{r:?}");
+        assert!(!env.svc.audits.last().unwrap().allowed);
+        let mut svc = restart_governed(&env);
+        assert!(!svc.builds.contexts.contains_key("ctx-beta"));
+        assert!(matches!(svc.handle_uds(bob, request), FactoryResponse::Err { code: abi::EINVAL, .. }));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn requirement_impact_unknown_commit_does_not_hide_same_named_case() {
+        let mut env = governed_env("impact-same-name");
+        let alice = scoped_caller(1001);
+        let svc = &mut env.svc;
+        let r = svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        build_controlled_interface(svc, alice, "cand-a", "set-a-0001");
+        build_open_chain(svc, alice, scoped_caller(1003));
+        let r = svc.handle_uds(alice, FactoryRequest::BuildCaseRegister {
+            organization: "alpha".into(), space_id: "proj-a".into(), case_id: "p0".into(),
+            project_id: Some("proj-1".into()), candidate_id: Some("cand-a".into()),
+            requirement_item_id: "set-a-0001".into(), acceptance: None,
+            expected: "冷启成功".into(), steps: "启动后离线推理".into(),
+            interfaces: vec![ifref("cand-a", "ifc-a", "v1")],
+        });
+        assert!(matches!(r, FactoryResponse::BuildCase(_)), "{r:?}");
+        let r = svc.handle_uds(alice, release_build_req("sha256:impact"));
+        assert!(matches!(r, FactoryResponse::BuildIsolated(_)), "{r:?}");
+        let r = svc.handle_uds(alice, FactoryRequest::BuildExecute { organization: "alpha".into(), build_id: "bld-rel".into() });
+        assert!(matches!(r, FactoryResponse::BuildIsolated(_)), "{r:?}");
+        build_four_runs(svc, alice, "bld-rel", "rel", vec![CaseResult { case_id: "p0".into(), passed: true, reason: String::new() }]);
+        let mut next = req_import("set-a", 2, "alpha", "proj-a");
+        if let FactoryRequest::RequirementImport { source_text, .. } = &mut next {
+            *source_text = source_text.replace("支持离线推理", "离线批量推理");
+        }
+        let r = svc.handle_uds(alice, next);
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        let r = svc.handle_uds(alice, FactoryRequest::RequirementChangeAnalyze {
+            organization: "alpha".into(), set_id: "set-a".into(), rev: 2, max_depth: 1,
+        });
+        let FactoryResponse::RequirementChange(record) = r else { panic!("{r:?}") };
+        assert!(record.impact.truncated);
+        assert_eq!(record.impact.unknown, ["p0"]);
+        assert!(record.impact.by_group["commit"].is_empty());
+        assert_eq!(record.impact.by_group["test"], ["p0"], "{:?}", record.impact);
+        assert!(record.impact.omissions.is_empty());
+        assert_eq!(restart_governed(&env).changes.get("alpha", "set-a", 2), Some(&record));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn requirement_impact_follows_work_item_not_a_matching_ticket_name() {
+        let mut env = governed_env("req-impact-work");
+        let alice = scoped_caller(1001);
+        let svc = &mut env.svc;
+        let _ = scoped_create(svc, 0, "wf-a", "proj-a", &env.ws);
+        let r = svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        let r = svc.handle_uds(alice, FactoryRequest::BuildContextRegister {
+            organization: "alpha".into(), space_id: "proj-a".into(), context_id: "ctx-a".into(),
+            work: WorkRef::WorkItem { id: "wf-a".into() }, source_commit: "base".into(),
+            commit_digest: "dg-base".into(), source: ContextSource::Ide,
+        });
+        assert!(matches!(r, FactoryResponse::BuildContext(_)), "{r:?}");
+        let r = svc.handle_uds(alice, FactoryRequest::BuildChangeRegister {
+            organization: "alpha".into(), space_id: "proj-a".into(), change_id: "ch-1".into(),
+            context_id: "ctx-a".into(), context_version: 1, requirement_items: vec!["set-a-0001".into()],
+            candidate_id: None, baseline_commit: "base".into(), proposed_commit: "next".into(),
+            commit_digest: "dg-new".into(), patch_digest: "dg-patch".into(), patch: "diff".into(),
+        });
+        assert!(matches!(r, FactoryResponse::BuildChange(_)), "{r:?}");
+        let mut next = req_import("set-a", 2, "alpha", "proj-a");
+        if let FactoryRequest::RequirementImport { source_text, .. } = &mut next {
+            *source_text = source_text.replace("支持离线推理", "离线批量推理");
+        }
+        let r = svc.handle_uds(alice, next);
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        let r = svc.handle_uds(alice, FactoryRequest::RequirementChangeAnalyze {
+            organization: "alpha".into(), set_id: "set-a".into(), rev: 2, max_depth: 8,
+        });
+        let FactoryResponse::RequirementChange(record) = r else { panic!("{r:?}") };
+        assert_eq!(record.impact.by_group["ticket"], ["wf-a"]);
+        assert_eq!(record.impact.by_group["work_item"], ["wf-a"]);
+        let mut snap = svc.snapshot();
+        snap.changes.changes.clear();
+        let context = snap.knowledge.contexts.iter_mut().find(|c| c.workflow_id.as_deref() == Some("wf-a")).unwrap();
+        context.owner.as_mut().unwrap().organization = "beta".into();
+        snap.apply(&FactoryWalOp::RequirementChangeAnalyze {
+            organization: "alpha".into(), set_id: "set-a".into(), next_rev: 2,
+            max_depth: 8, by: "alice".into(), at_ms: 10,
+        }).unwrap();
+        let rebuilt = &snap.changes.get("alpha", "set-a", 2).unwrap().impact;
+        assert!(rebuilt.by_group["ticket"].is_empty() && !rebuilt.by_group.contains_key("work_item"));
+        assert!(record.impact.by_group["commit"].is_empty(), "提议提交不是实交");
+        assert_eq!(record.impact.omissions.len(), 1);
+        assert_eq!(restart_governed(&env).changes.get("alpha", "set-a", 2), Some(&record));
+        // 已冻结新版下的确认直接返回 Revised，和 Confirmed 一样只能返回可见工单。
+        let svc = &mut env.svc;
+        submit_reports_rev(svc, alice, "set-a", 2);
+        confirm_project_items(svc, "set-a", 2);
+        let r = svc.handle_uds(alice, FactoryRequest::RequirementFreeze {
+            organization: "alpha".into(), set_id: "set-a".into(), rev: 2,
+        });
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        let ctx = svc.knowledge.contexts.iter_mut().find(|c| c.workflow_id.as_deref() == Some("wf-a")).unwrap();
+        ctx.owner.as_mut().unwrap().organization = "beta".into();
+        let r = svc.handle_uds(scoped_caller(1003), FactoryRequest::RequirementChangeConfirm {
+            organization: "alpha".into(), set_id: "set-a".into(), rev: 2,
+        });
+        let FactoryResponse::RequirementChange(revised) = r else { panic!("{r:?}") };
+        assert!(matches!(revised.state, ChangeState::Revised { .. }));
+        assert!(revised.impact.by_group["ticket"].is_empty());
+        assert!(revised.impact.by_group["work_item"].is_empty());
+        assert_eq!(svc.changes.get("alpha", "set-a", 2).unwrap().impact, record.impact);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn requirement_impact_filters_wrong_domain_and_version_and_audits_refusal() {
+        let mut env = governed_env("req-impact-scope");
+        let alice = scoped_caller(1001);
+        let svc = &mut env.svc;
+        let r = svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        build_controlled_interface(svc, alice, "cand-a", "set-a-0001");
+        build_open_chain(svc, alice, scoped_caller(1003));
+        release_covered_build(svc, alice, "sha256:impact");
+        let request = |rev, max_depth| FactoryRequest::RequirementChangeAnalyze {
+            organization: "alpha".into(), set_id: "set-a".into(), rev, max_depth,
+        };
+        for rev in 2..=3 {
+            let mut next = req_import("set-a", rev, "alpha", "proj-a");
+            if let FactoryRequest::RequirementImport { source_text, .. } = &mut next {
+                *source_text = source_text.replace("支持离线推理", &format!("离线批量推理 {rev}"));
+            }
+            let r = svc.handle_uds(alice, next);
+            assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        }
+        let r = svc.handle_uds(alice, request(2, 65));
+        assert!(matches!(r, FactoryResponse::Err { code: abi::EINVAL, .. }));
+        assert!(svc.audits.iter().any(|a| !a.allowed && a.target == "req-change:alpha@set-a:2"));
+        assert!(svc.changes.get("alpha", "set-a", 2).is_none());
+        // Direct snapshot corruption tests only. No cross-domain copy may satisfy an omission.
+        for (org, space, set, rev) in [("beta", "proj-a", "set-a", 1), ("alpha", "proj-b", "set-a", 1),
+                                       ("alpha", "proj-a", "set-b", 1), ("alpha", "proj-a", "set-a", 3)] {
+            let mut snap = svc.snapshot();
+            let case = snap.builds.cases.get_mut("case-rel").unwrap();
+            case.organization = org.into();
+            case.space_id = space.into();
+            case.set_id = set.into();
+            case.rev = rev;
+            snap.apply(&FactoryWalOp::RequirementChangeAnalyze {
+                organization: "alpha".into(), set_id: "set-a".into(), next_rev: 2,
+                max_depth: 8, by: "alice".into(), at_ms: 10,
+            }).unwrap();
+            let report = &snap.changes.get("alpha", "set-a", 2).unwrap().impact;
+            assert_eq!(report.by_group["design"], ["cand-a"]);
+            assert!(report.by_group["test"].is_empty());
+            assert_eq!(report.omissions.len(), 1);
+        }
+        // 旧快照缺少登记时版本。不可把同名条目猜成当前版，也不能静默漏报。
+        let mut old = serde_json::to_value(svc.snapshot()).unwrap();
+        for store in ["designs", "builds"] {
+            old[store].as_object_mut().unwrap().remove("requirement_pins");
+        }
+        let mut snap: FactoryStateSnapshot = serde_json::from_value(old).unwrap();
+        snap.apply(&FactoryWalOp::RequirementChangeAnalyze {
+            organization: "alpha".into(), set_id: "set-a".into(), next_rev: 2,
+            max_depth: 8, by: "alice".into(), at_ms: 10,
+        }).unwrap();
+        let impact = &snap.changes.get("alpha", "set-a", 2).unwrap().impact;
+        assert_eq!(impact.unknown, ["cand-a", "p0"]);
+        assert!(!impact.truncated);
+        assert_eq!(impact.by_group["test"], ["case-rel"]);
+        assert!(impact.by_group["design"].is_empty() && impact.by_group["commit"].is_empty());
+        assert!(!impact.by_group.contains_key("build"));
+        let r = svc.handle_uds(alice, request(3, 8));
+        let FactoryResponse::RequirementChange(record) = r else { panic!("{r:?}") };
+        assert!(record.impact.by_group.values().all(Vec::is_empty), "{:?}", record.impact);
+        assert_eq!(record.impact.omissions.len(), 1);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn requirement_impact_manual_respects_revision_and_depth() {
+        let mut env = governed_env("req-impact-depth");
+        let alice = scoped_caller(1001);
+        let svc = &mut env.svc;
+        let r = svc.handle_uds(alice, req_import("set-a", 1, "alpha", "proj-a"));
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        build_controlled_interface(svc, alice, "cand-a", "set-a-0001");
+        build_open_chain(svc, alice, scoped_caller(1003));
+        release_covered_build(svc, alice, "sha256:impact");
+        let mut next = req_import("set-a", 2, "alpha", "proj-a");
+        if let FactoryRequest::RequirementImport { source_text, .. } = &mut next {
+            *source_text = source_text.replace("支持离线推理", "离线批量推理");
+        }
+        let r = svc.handle_uds(alice, next);
+        assert!(matches!(r, FactoryResponse::Requirement(_)), "{r:?}");
+        // 分析前候选已改引另一条；旧版条目仍应能定位历史设计。
+        let r = svc.handle_uds(alice, FactoryRequest::DesignCandidateRevise {
+            organization: "alpha".into(), candidate_id: "cand-a".into(),
+            requirement_items: vec!["set-a-0002".into()], summary: "新版本方案".into(),
+            tradeoffs: vec![Tradeoff { option: "本地".into(), cost: "容量".into(), rationale: "可离线".into() }],
+        });
+        assert!(matches!(r, FactoryResponse::DesignCandidate(_)), "{r:?}");
+        let r = svc.handle_uds(alice, design_candidate_req("alpha", "proj-a", "later", "set-a-0001"));
+        assert!(matches!(r, FactoryResponse::DesignCandidate(_)), "{r:?}");
+        let r = svc.handle_uds(alice, FactoryRequest::RequirementChangeAnalyze {
+            organization: "alpha".into(), set_id: "set-a".into(), rev: 2, max_depth: 1,
+        });
+        let FactoryResponse::RequirementChange(record) = r else { panic!("{r:?}") };
+        assert!(record.impact.truncated, "{:?}", record.impact);
+        assert_eq!(record.impact.unknown, ["p0"]);
+        assert_eq!(record.impact.by_group["design"], ["cand-a"]);
+        assert!(record.impact.by_group["commit"].is_empty());
+        assert_eq!(record.impact.by_group["test"], ["case-rel"]);
+        assert_eq!(restart_governed(&env).changes.get("alpha", "set-a", 2), Some(&record));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
     fn requirement_change_closure_invalidation_revision_and_restart_end_to_end() {
         let mut env = governed_env("req-change-e2e");
         let alice = scoped_caller(1001);
@@ -33427,6 +34759,7 @@ role = "end_user"
         // v1 导入 → 三报告 → 冻结 → 排期 → 草案生成并签发 → 版本计划（全部已批准下游）
         assert!(matches!(env.svc.handle_uds(alice, clean_import(set, 1, "src-1", false)), FactoryResponse::Requirement(_)));
         submit_reports_rev(&mut env.svc, alice, set, 1);
+        confirm_project_items(&mut env.svc, set, 1);
         assert!(matches!(
             env.svc.handle_uds(alice, FactoryRequest::RequirementFreeze { organization: "alpha".into(), set_id: set.into(), rev: 1 }),
             FactoryResponse::Requirement(_)
@@ -33476,8 +34809,9 @@ role = "end_user"
             vec!["ms-1".to_string(), "req-v-b0001".to_string(), "vp-1".to_string()],
             "发布组含发布基线、里程碑与版本计划"
         );
+        assert!(analyzed.impact.by_group["ticket"].is_empty());
         assert_eq!(
-            analyzed.impact.by_group["ticket"],
+            analyzed.impact.by_group["dispatch"],
             vec!["vp-1.0001".to_string(), "vp-1.0002".to_string(), "vp-1.0003".to_string()]
         );
         assert!(analyzed.impact.by_group["test"].is_empty());
@@ -33567,6 +34901,7 @@ role = "end_user"
 
         // 重新评审（复用 06.2 闸门）：新版三报告 → 冻结 → 闭环 revised（归档标签 revised）
         submit_reports_rev(&mut env.svc, alice, set, 2);
+        confirm_project_items(&mut env.svc, set, 2);
         assert!(matches!(
             env.svc.handle_uds(alice, FactoryRequest::RequirementFreeze { organization: "alpha".into(), set_id: set.into(), rev: 2 }),
             FactoryResponse::Requirement(_)
@@ -33855,6 +35190,7 @@ role = "end_user"
             FactoryResponse::Requirement(_)
         ));
         submit_reports_rev(&mut env.svc, alice, set, 1);
+        confirm_project_items(&mut env.svc, set, 1);
         assert!(matches!(
             env.svc.handle_uds(alice, FactoryRequest::RequirementFreeze {
                 organization: "alpha".into(), set_id: set.into(), rev: 1,
@@ -34067,6 +35403,7 @@ role = "end_user"
         };
         assert!(matches!(env.svc.handle_uds(alice, import), FactoryResponse::Requirement(_)));
         submit_reports_rev(&mut env.svc, alice, set, 1);
+        confirm_project_items(&mut env.svc, set, 1);
         assert!(matches!(
             env.svc.handle_uds(alice, FactoryRequest::RequirementFreeze {
                 organization: "alpha".into(), set_id: set.into(), rev: 1,
@@ -35306,6 +36643,51 @@ role = "end_user"
         let (head, rest) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
         let status = head.lines().next().unwrap_or("").to_string();
         (status, head.to_string(), rest.to_string())
+    }
+
+    #[test]
+    fn requirement_portal_reviews_and_confirms_one_project_item_with_live_auth() {
+        let mut env = governed_env("requirement-portal");
+        let mut members = standard_members();
+        members.push(("alpha", "proj-a", "gina", "user", 1, None));
+        write_memberships_file(&env.memberships_path, &members);
+        for (uid, set, org, space) in [(1001, "req-a", "alpha", "proj-a"), (1002, "req-b", "beta", "proj-b")] {
+            assert!(matches!(env.svc.handle_uds(scoped_caller(uid), req_import(set, 1, org, space)),
+                FactoryResponse::Requirement(_)));
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(env.svc));
+        crate::http::spawn_portal_server(format!("127.0.0.1:{port}"), shared).unwrap();
+        let list = "/api/v1/requirements";
+        let post = "/api/v1/requirements/confirm";
+        let gina = Some("Bearer gina-token");
+        let body = r#"{"organization":"alpha","set_id":"req-a","rev":1,"item_id":"req-a-0003"}"#;
+        assert!(http_exchange(port, "GET", list, None, "").0.contains("401"));
+        assert!(http_exchange(port, "POST", post, None, "{}").0.contains("401"));
+        let (status, headers, data) = http_exchange(port, "GET", list, gina, "");
+        assert!(status.contains("200") && headers.contains("no-store"), "{status} {headers}");
+        let data: serde_json::Value = serde_json::from_str(&data).unwrap();
+        let rows = data["Requirements"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["source_anchor"], "p3#7");
+        assert!(rows[0]["source_text"].as_str().unwrap().contains("审计日志留存 180 天"));
+        assert_eq!(rows[0]["items"][2]["acceptance"][0], "审计留存 180 天");
+        assert!(http_exchange(port, "POST", post, Some("Bearer bob-token"), body).0.contains("403"));
+        let forged = body.replace("{", r#"{"by":"alice","#);
+        assert!(http_exchange(port, "POST", post, gina, &forged).0.contains("400"));
+        let (status, headers, result) = http_exchange(port, "POST", post, gina, body);
+        assert!(status.contains("200") && headers.contains("no-store"), "{status} {result}");
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let items = &result["Requirement"]["items"];
+        assert_eq!(items[2]["confirmed"]["by"], "gina");
+        assert!(items[0]["confirmed"].is_null());
+        assert!(http_exchange(port, "POST", post, gina, body).0.contains("400"));
+        let pending = body.replace("0003", "0001");
+        write_memberships_file(&env.memberships_path, &standard_members());
+        assert!(http_exchange(port, "POST", post, gina, &pending).0.contains("403"));
+        let (_, _, view) = http_exchange(port, "GET", list, gina, "");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&view).unwrap()["Requirements"], serde_json::json!([]));
+        let _ = std::fs::remove_dir_all(&env.dir);
     }
 
     /// 修复轮 I-1（6.12/6.13）：HTTP 合规端点必须走证据化闸门——
@@ -37226,6 +38608,7 @@ role = "end_user"
         svc: &mut FactoryService<MockRuntimeClient, MockExec>,
         caller: UdsCaller,
         space_id: &str,
+        build: &str,
         id: &str,
         digest: &str,
         process_exit_code: i32,
@@ -37239,7 +38622,7 @@ role = "end_user"
                 space_id: space_id.into(),
                 artifact_digest: digest.into(),
                 tool_identity: "cargo-test".into(),
-                build_id: "build-1".into(),
+                build_id: build.into(),
                 process_exit_code,
                 cases: cases
                     .iter()
@@ -37259,12 +38642,13 @@ role = "end_user"
     fn quality_test_result(
         svc: &mut FactoryService<MockRuntimeClient, MockExec>,
         caller: UdsCaller,
+        build: &str,
         id: &str,
         digest: &str,
         process_exit_code: i32,
         cases: &[(&str, bool)],
     ) {
-        quality_test_result_in(svc, caller, "proj-a", id, digest, process_exit_code, cases);
+        quality_test_result_in(svc, caller, "proj-a", build, id, digest, process_exit_code, cases);
     }
 
     fn quality_gate_in(
@@ -37406,7 +38790,9 @@ role = "end_user"
         quality_stage(&mut env.svc, erin, digest);
         quality_mark(&mut env.svc, alice, digest, ClassificationLevel::Internal);
         quality_assessment(&mut env.svc, alice, "as-1", digest, AssessmentConclusion::Passed, future);
-        quality_test_result(&mut env.svc, alice, "tr-1", digest, 0, &[("t-1", true), ("t-2", true)]);
+        // 08.3 报告闸门前置：补齐当前有效通过构建（四类通过报告 + 需求覆盖无缺口）
+        promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "proj-a", digest, "qa1");
+        quality_test_result(&mut env.svc, alice, "bld-qa1", "tr-1", digest, 0, &[("t-1", true), ("t-2", true)]);
         let gate = quality_gate(&mut env.svc, alice, "ev-1", digest);
         assert!(gate.met, "测试项全通过 → 达标：{gate:?}");
 
@@ -37443,8 +38829,6 @@ role = "end_user"
             Some(LibraryStage::Dev)
         );
 
-        // 08.3 报告闸门前置：补齐当前有效通过构建（四类通过报告 + 需求覆盖无缺口）
-        promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "proj-a", digest, "qa1");
 
         // dev → controlled：逐级晋升成功，晋升时刻重核五项 + 测评结论全通过
         let first = env.svc.handle_uds(alice, promotion("p-1", digest, LibraryStage::Controlled));
@@ -37467,6 +38851,7 @@ role = "end_user"
         release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-q1", digest);
 
         // controlled → product：产品库发布前须有达标评价（ev-1 达标）
+        sign_product(&mut env.svc, "proj-a", digest);
         let second = env.svc.handle_uds(alice, promotion("p-2", digest, LibraryStage::Product));
         let report2 = match &second {
             FactoryResponse::Promotion { record, report } => {
@@ -37711,7 +39096,7 @@ role = "end_user"
         );
 
         // ⑤ 1.06：进程退出码 0 但测试项有失败 → 不得达标；结果回写评价（未达标）
-        quality_test_result(&mut env.svc, alice, "tr-bad", digest, 0, &[("t-1", true), ("t-2", false)]);
+        quality_test_result(&mut env.svc, alice, "bld-rc", "tr-bad", digest, 0, &[("t-1", true), ("t-2", false)]);
         let gate_bad = quality_gate(&mut env.svc, alice, "ev-bad", digest);
         assert!(!gate_bad.met, "退出码 0 但有失败项不得达标：{gate_bad:?}");
         assert_eq!(gate_bad.process_exit_code, Some(0), "退出码仅入档");
@@ -37753,7 +39138,7 @@ role = "end_user"
         assert!(no_result.reason.contains("无测试结果记录"), "{}", no_result.reason);
 
         // 反向同样成立：退出码 1 但测试项全过 → 达标
-        quality_test_result(&mut env.svc, alice, "tr-good", digest, 1, &[("t-1", true), ("t-2", true)]);
+        quality_test_result(&mut env.svc, alice, "bld-rc", "tr-good", digest, 1, &[("t-1", true), ("t-2", true)]);
         let gate_good = quality_gate(&mut env.svc, alice, "ev-good", digest);
         assert!(gate_good.met, "退出码 1 但测试项全过 → 达标（退出码不作判据）：{gate_good:?}");
         assert_eq!(gate_good.process_exit_code, Some(1));
@@ -37764,6 +39149,7 @@ role = "end_user"
         release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-rc", digest);
 
         // 最新评价达标 → 产品库晋升成功；评价记录追加保留（未达标与达标都在）
+        sign_product(&mut env.svc, "proj-a", digest);
         let prod = env.svc.handle_uds(alice, promotion("p-prod", digest, LibraryStage::Product));
         assert!(
             matches!(&prod, FactoryResponse::Promotion { record, report }
@@ -38633,7 +40019,7 @@ role = "end_user"
         quality_stage(&mut env.svc, erin, digest);
         quality_mark(&mut env.svc, alice, digest, ClassificationLevel::Internal);
         quality_assessment(&mut env.svc, alice, "as-st", digest, AssessmentConclusion::Passed, future);
-        quality_test_result(&mut env.svc, alice, "tr-1-pass", digest, 0, &[("t-1", true), ("t-2", true)]);
+        quality_test_result(&mut env.svc, alice, "bld-st1", "tr-1-pass", digest, 0, &[("t-1", true), ("t-2", true)]);
         let gate = quality_gate(&mut env.svc, alice, "ev-1-pass", digest);
         assert!(gate.met, "首次测试全过 → 评价达标：{gate:?}");
         // 08.3 报告闸门前置：补齐当前有效通过构建（四类通过报告 + 需求覆盖无缺口）
@@ -38642,7 +40028,7 @@ role = "end_user"
         assert!(matches!(&first, FactoryResponse::Promotion { .. }), "{first:?}");
 
         // 复测回归：更新的失败结果（进程退出码 0），未重跑门禁 → 晋升产品库被拒
-        quality_test_result(&mut env.svc, alice, "tr-2-regress", digest, 0, &[("t-1", true), ("t-2", false)]);
+        quality_test_result(&mut env.svc, alice, "bld-st1", "tr-2-regress", digest, 0, &[("t-1", true), ("t-2", false)]);
         let blocked = env.svc.handle_uds(alice, promotion("p-p1", digest, LibraryStage::Product));
         assert!(
             matches!(&blocked, FactoryResponse::Err { code, message }
@@ -38676,11 +40062,12 @@ role = "end_user"
         );
 
         // 新的全过结果 + 重跑门禁（证据引用对齐最新结果）→ 放行
-        quality_test_result(&mut env.svc, alice, "tr-3-pass", digest, 0, &[("t-1", true), ("t-2", true)]);
+        quality_test_result(&mut env.svc, alice, "bld-st1", "tr-3-pass", digest, 0, &[("t-1", true), ("t-2", true)]);
         let gate_pass = quality_gate(&mut env.svc, alice, "ev-3-pass", digest);
         assert!(gate_pass.met, "{gate_pass:?}");
         // 08.3：送产品库另须同对象类型的独立 QA 签署
         release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-st1", digest);
+        sign_product(&mut env.svc, "proj-a", digest);
         let released = env.svc.handle_uds(alice, promotion("p-p3", digest, LibraryStage::Product));
         assert!(
             matches!(&released, FactoryResponse::Promotion { record, report }
@@ -38693,14 +40080,14 @@ role = "end_user"
         quality_stage(&mut env.svc, erin, digest2);
         quality_mark(&mut env.svc, alice, digest2, ClassificationLevel::Internal);
         quality_assessment(&mut env.svc, alice, "as-st2", digest2, AssessmentConclusion::Passed, future);
-        quality_test_result(&mut env.svc, alice, "tr-a1-pass", digest2, 0, &[("t-1", true)]);
+        quality_test_result(&mut env.svc, alice, "bld-st2", "tr-a1-pass", digest2, 0, &[("t-1", true)]);
         let gate_a1 = quality_gate(&mut env.svc, alice, "ev-a1-pass", digest2);
         assert!(gate_a1.met, "{gate_a1:?}");
         // 08.3 报告闸门前置：第二个制品同样须有当前有效通过构建
         promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "proj-a", digest2, "st2");
         let a_ctrl = env.svc.handle_uds(alice, promotion("p-a-c", digest2, LibraryStage::Controlled));
         assert!(matches!(&a_ctrl, FactoryResponse::Promotion { .. }), "{a_ctrl:?}");
-        quality_test_result(&mut env.svc, alice, "tr-a2-pass", digest2, 0, &[("t-1", true)]);
+        quality_test_result(&mut env.svc, alice, "bld-st2", "tr-a2-pass", digest2, 0, &[("t-1", true)]);
         let stale = env.svc.handle_uds(alice, promotion("p-a-p", digest2, LibraryStage::Product));
         assert!(
             matches!(&stale, FactoryResponse::Err { code, message }
@@ -38891,11 +40278,11 @@ role = "end_user"
         quality_signoff(&mut env.svc, alice, "c-xr", demote, future);
         quality_mark_in(&mut env.svc, alice, "rel-a", demote, ClassificationLevel::Internal);
         quality_assessment_in(&mut env.svc, alice, "rel-a", "as-rl", demote, AssessmentConclusion::Passed, future);
-        quality_test_result_in(&mut env.svc, alice, "rel-a", "tr-rl1", demote, 0, &[("t-1", true)]);
-        let gate_rl = quality_gate_in(&mut env.svc, alice, "rel-a", "ev-rl1", demote);
-        assert!(gate_rl.met, "{gate_rl:?}");
         // 08.3 报告闸门前置：rel-a 内为 demote 补当前有效通过构建
         promotion_gate_build_in(&mut env.svc, alice, scoped_caller(1003), "rel-a", demote, "rl");
+        quality_test_result_in(&mut env.svc, alice, "rel-a", "bld-rl", "tr-rl1", demote, 0, &[("t-1", true)]);
+        let gate_rl = quality_gate_in(&mut env.svc, alice, "rel-a", "ev-rl1", demote);
+        assert!(gate_rl.met, "{gate_rl:?}");
         let rl_c = env.svc.handle_uds(alice, promotion_in("p-rl-c", "rel-a", None, demote, LibraryStage::Controlled));
         assert!(
             matches!(&rl_c, FactoryResponse::Promotion { record, .. } if record.to_stage == LibraryStage::Controlled),
@@ -38903,6 +40290,7 @@ role = "end_user"
         );
         // 08.3：送产品库另须 rel-a 内同对象类型的独立 QA 签署
         release_qa_approve_in(&mut env.svc, alice, "rel-a", "ap-rl", demote);
+        sign_product(&mut env.svc, "rel-a", demote);
         let rl_p = env.svc.handle_uds(alice, promotion_in("p-rl-p", "rel-a", None, demote, LibraryStage::Product));
         assert!(
             matches!(&rl_p, FactoryResponse::Promotion { record, .. } if record.to_stage == LibraryStage::Product),
@@ -38948,7 +40336,7 @@ role = "end_user"
         // 场景 B（目标库越级）：源空间 proj-a 逐级到受控库且评价达标，目标库 rel-a 在开发库
         quality_mark(&mut env.svc, alice, skip, ClassificationLevel::Internal);
         quality_assessment(&mut env.svc, alice, "as-sk", skip, AssessmentConclusion::Passed, future);
-        quality_test_result(&mut env.svc, alice, "tr-sk1", skip, 0, &[("t-1", true)]);
+        quality_test_result(&mut env.svc, alice, "bld-sk", "tr-sk1", skip, 0, &[("t-1", true)]);
         let gate_sk = quality_gate(&mut env.svc, alice, "ev-sk1", skip);
         assert!(gate_sk.met, "{gate_sk:?}");
         // 08.3 报告闸门前置：为 skip 补当前有效通过构建
@@ -43488,7 +44876,7 @@ role = "end_user"
         assert_eq!((gated.build_id.as_str(), gated.to_stage), ("bld-lg", LibraryStage::Controlled));
 
         // 送产品库前置：1.06 测试结果记录 + 达标评价（证据引用对齐最新结果）
-        quality_test_result(&mut env.svc, alice, "tr-lg", digest, 0, &[("t-1", true)]);
+        quality_test_result(&mut env.svc, alice, "bld-lg", "tr-lg", digest, 0, &[("t-1", true)]);
         let gate = quality_gate(&mut env.svc, alice, "ev-lg", digest);
         assert!(gate.met, "{gate:?}");
 
@@ -43531,6 +44919,7 @@ role = "end_user"
 
         // 同对象类型的独立 QA 签署（alice 为在岗 QA 且非作者 erin）→ 遗留入口送产品库通过
         release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-lg-software", digest);
+        sign_product(&mut env.svc, "proj-a", digest);
         let prod = env.svc.handle_uds(alice, promotion("p-lg-p", digest, LibraryStage::Product));
         match &prod {
             FactoryResponse::Promotion { record, report } => {
@@ -43677,7 +45066,7 @@ role = "end_user"
         );
 
         // ⑥ 送产品库：缺独立 QA 签署 → 拒绝（approval-rejected），阶段停在受控库
-        quality_test_result(&mut env.svc, alice, "tr-rel", digest, 0, &[("t-1", true)]);
+        quality_test_result(&mut env.svc, alice, "bld-rel", "tr-rel", digest, 0, &[("t-1", true)]);
         let gate = quality_gate(&mut env.svc, alice, "ev-rel", digest);
         assert!(gate.met, "{gate:?}");
         let r = env.svc.handle_uds(alice, gated_promotion("pr-p", digest, LibraryStage::Product));
@@ -43710,6 +45099,7 @@ role = "end_user"
                     && report.outcome == RecheckOutcome::Passed),
             "{approve:?}"
         );
+        sign_product(&mut env.svc, "proj-a", digest);
         let r = env.svc.handle_uds(alice, gated_promotion("pr-p", digest, LibraryStage::Product));
         let FactoryResponse::PromotionReportGated { record, gate_record, .. } = r else { panic!("{r:?}") };
         assert_eq!(record.to_stage, LibraryStage::Product);
@@ -44094,7 +45484,7 @@ role = "end_user"
         );
 
         // 复活尝试之后：闸门与送产品库晋升仍按缺报告/旧报告重投拒绝，阶段停在受控库
-        quality_test_result(&mut env.svc, alice, "tr-rb", digest, 0, &[("t-1", true)]);
+        quality_test_result(&mut env.svc, alice, "bld-rel", "tr-rb", digest, 0, &[("t-1", true)]);
         let gate = quality_gate(&mut env.svc, alice, "ev-rb", digest);
         assert!(gate.met, "{gate:?}");
         release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-rb", digest);
@@ -44179,6 +45569,10 @@ role = "end_user"
                     && message.contains("rel-rep-1") && message.contains("bld-rel")),
             "{r:?}"
         );
+        sign_product(&mut env.svc, "proj-a", digest);
+        quality_test_result(&mut env.svc, alice, "bld-rel2", "tr-rb2", digest, 0, &[("t-1", true)]);
+        assert!(quality_gate(&mut env.svc, alice, "ev-rb2", digest).met);
+        release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-rb2", digest);
         let r = env.svc.handle_uds(alice, gated_promotion("pr-rb-p", digest, LibraryStage::Product));
         let FactoryResponse::PromotionReportGated { record, gate, gate_record, .. } = r else { panic!("{r:?}") };
         assert_eq!(record.to_stage, LibraryStage::Product);
@@ -44230,10 +45624,11 @@ role = "end_user"
         release_quality_digest(&mut env.svc, alice, erin, digest, "as-aud");
         let r = env.svc.handle_uds(alice, gated_promotion("pr-aud-c", digest, LibraryStage::Controlled));
         assert!(matches!(r, FactoryResponse::PromotionReportGated { .. }), "{r:?}");
-        quality_test_result(&mut env.svc, alice, "tr-aud", digest, 0, &[("t-1", true)]);
+        quality_test_result(&mut env.svc, alice, "bld-rel", "tr-aud", digest, 0, &[("t-1", true)]);
         let gate = quality_gate(&mut env.svc, alice, "ev-aud", digest);
         assert!(gate.met, "{gate:?}");
         release_qa_approve_in(&mut env.svc, alice, "proj-a", "ap-aud", digest);
+        sign_product(&mut env.svc, "proj-a", digest);
         let r = env.svc.handle_uds(alice, gated_promotion("pr-aud-p", digest, LibraryStage::Product));
         assert!(matches!(r, FactoryResponse::PromotionReportGated { .. }), "{r:?}");
         // 查询类放行审计（requirement-coverage、report-gate）
@@ -44483,6 +45878,13 @@ role = "end_user"
 
     fn market_quality(build: &str, reports: &[String]) -> QualityRef {
         QualityRef { build_id: build.into(), report_ids: reports.to_vec() }
+    }
+
+    fn original_fixture(env: &GovEnv, id: &str) -> String {
+        let dir = env.dir.join("shared/components").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hook.sh"), "#!/bin/sh\n").unwrap();
+        factory_core::assembler::component_digest(&dir).unwrap()
     }
 
     fn market_register_req(
@@ -44856,7 +46258,8 @@ role = "end_user"
             ),
             FactoryResponse::MarketPromotion(_)
         ));
-        let until = now_ms() + 400;
+        // 覆盖授权期内与到期后的行为，给并行运行时的 WAL 同步留出时间。
+        let until = now_ms() + 2_000;
         let grant = env.svc.handle_uds(
             alice,
             market_grant_req("g-exp", "alpha", "proj-a", &["proj-a2"], Some(("comp-x", "1.0.0")), None, until),
@@ -44870,7 +46273,7 @@ role = "end_user"
         );
         assert!(matches!(used, FactoryResponse::MarketUsage(_)), "{used:?}");
 
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        std::thread::sleep(std::time::Duration::from_millis(until.saturating_sub(now_ms()) + 1));
 
         // 过期后：阻止新消费，点名授权 ID 与过期时刻；落否认审计
         let blocked = env.svc.handle_uds(
@@ -45500,7 +46903,7 @@ role = "end_user"
         let alice = scoped_caller(1001);
         let carol = scoped_caller(1003);
         let root = UdsCaller::root(None);
-        let digest = "art-asm-1";
+        let digest = &*original_fixture(&env, "comp-x");
         promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "a1");
         let reports = market_reports("a1");
 
@@ -45832,7 +47235,7 @@ role = "end_user"
         let carol = scoped_caller(1003);
         let dave = scoped_caller(1004);
         let root = UdsCaller::root(None);
-        let digest = "art-lg-1";
+        let digest = &*original_fixture(&env, "comp-lg");
         promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "lg1");
         let reports = market_reports("lg1");
 
@@ -45864,7 +47267,8 @@ role = "end_user"
         ));
 
         // m-3：补录属主空间 proj-a 签发覆盖补录摘要的授权给 proj-a2
-        let until = now_ms() + 400;
+        // 覆盖授权期内与到期后的行为，给并行运行时的 WAL 同步留出时间。
+        let until = now_ms() + 2_000;
         let grant = env.svc.handle_uds(
             alice,
             market_grant_req("g-lg", "alpha", "proj-a", &["proj-a2"], None, Some(digest), until),
@@ -45905,7 +47309,7 @@ role = "end_user"
         assert!(matches!(&foreign_query, FactoryResponse::MarketUsages(v) if v.is_empty()), "{foreign_query:?}");
 
         // 授权过期后：新组装被 grant-expired 拒，点名授权 ID 与过期时刻
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        std::thread::sleep(std::time::Duration::from_millis(until.saturating_sub(now_ms()) + 1));
         let blocked = env.svc.handle_uds(root, FactoryRequest::AssemblyExecute { plan });
         assert!(
             matches!(&blocked, FactoryResponse::Err { code, message }
@@ -45930,7 +47334,7 @@ role = "end_user"
         let bob = scoped_caller(1002);
         let carol = scoped_caller(1003);
         let root = UdsCaller::root(None);
-        let digest = "art-ao-1";
+        let digest = &*original_fixture(&env, "comp-d");
         promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "ao1");
         let reports = market_reports("ao1");
         let record = |id: &str, space: &str, rel_path: &str| AssetRecord {
@@ -46048,7 +47452,7 @@ role = "end_user"
         let alice = scoped_caller(1001);
         let bob = scoped_caller(1002);
         let carol = scoped_caller(1003);
-        let digest = "art-ar-1";
+        let digest = &*original_fixture(&env, "comp-ar");
         promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "ar1");
         let record = |id: &str, space: &str, rel_path: &str| AssetRecord {
             id: id.into(),
@@ -46140,7 +47544,7 @@ role = "end_user"
         let bob = scoped_caller(1002);
         let carol = scoped_caller(1003);
         let root = UdsCaller::root(None);
-        let digest = "art-al-1";
+        let digest = &*original_fixture(&env, "comp-v");
         promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "al1");
         let reports = market_reports("al1");
         let record = |id: &str, space: &str, rel_path: &str| AssetRecord {
@@ -46230,7 +47634,7 @@ role = "end_user"
         let alice = scoped_caller(1001);
         let carol = scoped_caller(1003);
         let root = UdsCaller::root(None);
-        let digest = "art-f1-1";
+        let digest = &*original_fixture(&env, "comp-f1");
         promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "f1");
         let reports = market_reports("f1");
 
@@ -46425,6 +47829,18 @@ role = "end_user"
         provides: &[&str],
         requires: &[&str],
     ) {
+        // 原夹具的 art-* 只作区分目录内容的标记，市场与质量证据均绑定真实原件。
+        let original;
+        let digest = if digest.starts_with("art-") {
+            let dir = svc.shared_root.join("components").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("hook.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::write(dir.join("fixture-id"), digest).unwrap();
+            original = factory_core::assembler::component_digest(&dir).unwrap();
+            original.as_str()
+        } else {
+            digest
+        };
         promotion_gate_build_in(svc, author, reviewer, space, digest, tag);
         let reports = market_reports(tag);
         let asset = svc.handle_uds(author, FactoryRequest::AssetRegister(bp_asset(id, version, space)));
@@ -47184,6 +48600,291 @@ role = "end_user"
             .collect()
     }
 
+    #[test]
+    fn component_original_rejects_new_opaque_binding_in_either_order() {
+        let mut env = governed_env("opaque-bind");
+        let alice = scoped_caller(1001);
+        for id in ["v-first", "a-first"] {
+            preview_component_dir(&env, id);
+            let asset = FactoryRequest::AssetRegister(bp_asset(id, "1.0.0", "proj-a"));
+            let version = bp_register_req("alpha", "proj-a", id, "1.0.0", "art-opaque", &[BP_BUS], &[]);
+            let denied = if id == "v-first" {
+                assert!(matches!(env.svc.handle_uds(alice, version), FactoryResponse::MarketVersion(_)));
+                env.svc.handle_uds(alice, asset)
+            } else {
+                assert!(matches!(env.svc.handle_uds(alice, asset), FactoryResponse::Asset(_)));
+                env.svc.handle_uds(alice, version)
+            };
+            assert!(matches!(&denied, FactoryResponse::Err { message, .. } if message.contains("摘要")), "{denied:?}");
+            assert!(!env.svc.audits.last().unwrap().allowed);
+        }
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn component_original_history_migrates_by_audited_reissue_without_rewriting_opaque_version() {
+        let mut env = governed_env("history-reissue");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        // 历史 WAL：先有受控市场元数据，再绑定旧目录。新登记不会放行该组合。
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", "art-old", "old1");
+        let old = bp_register_req("alpha", "proj-a", "core", "1.0.0", "art-old", &[BP_BUS], &[]);
+        assert!(matches!(env.svc.handle_uds(alice, old), FactoryResponse::MarketVersion(_)));
+        let sup = market_supplement_req("core", "1.0.0", "bld-old1", &market_reports("old1"));
+        assert!(matches!(env.svc.handle_uds(alice, sup), FactoryResponse::MarketVersion(_)));
+        let promote = |version: &str| FactoryRequest::MarketVersionPromote {
+            component_id: "core".into(), version: version.into(),
+        };
+        assert!(matches!(env.svc.handle_uds(alice, promote("1.0.0")), FactoryResponse::MarketPromotion(_)));
+        let mut snap = env.svc.snapshot();
+        snap.apply(&FactoryWalOp::AssetRegister(bp_asset("core", "1.0.0", "proj-a"))).unwrap();
+        env.svc.wal.compact(&snap).unwrap();
+        env.svc = restart_governed(&env);
+        let original = original_fixture(&env, "core");
+        let execute = |id: &str| FactoryRequest::AssemblyExecute { plan: factory_core::lines::AssemblyPlan {
+            app_id: "app-migrated".into(), space_id: "proj-a".into(), line: LineKind::Component,
+            component_asset_ids: vec![id.into()], target: DeployTarget::EdgeArm64,
+        }};
+        assert!(matches!(env.svc.handle_uds(root, execute("core")), FactoryResponse::Err { message, .. } if message.contains("摘要")));
+        assert!(!env.svc.audits.last().unwrap().allowed);
+        let direct = market_consume_req("old-consume", "alpha", "proj-a", "app-migrated", "", "",
+            "core", "1.0.0", "art-old", None, true);
+        let result = env.svc.handle_uds(alice, direct);
+        assert!(matches!(&result, FactoryResponse::Err { message, .. } if message.contains("摘要")), "{result:?}");
+        assert!(!env.svc.audits.last().unwrap().allowed);
+        assert_eq!(original_fixture(&env, "core-new"), original);
+        let mut next = bp_asset("core", "1.0.1", "proj-a");
+        next.rel_path = "components/core-new".into();
+        assert!(matches!(env.svc.handle_uds(alice, FactoryRequest::AssetRegister(next)), FactoryResponse::Asset(_)));
+        let new = bp_register_req("alpha", "proj-a", "core", "1.0.1", &original, &[BP_BUS], &[]);
+        assert!(matches!(env.svc.handle_uds(alice, new), FactoryResponse::MarketVersion(_)));
+        assert!(matches!(env.svc.handle_uds(root, execute("core@1.0.1")), FactoryResponse::Err { .. }));
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", &original, "new1");
+        let sup = market_supplement_req("core", "1.0.1", "bld-new1", &market_reports("new1"));
+        assert!(matches!(env.svc.handle_uds(alice, sup), FactoryResponse::MarketVersion(_)));
+        assert!(matches!(env.svc.handle_uds(alice, promote("1.0.1")), FactoryResponse::MarketPromotion(_)));
+        assert!(env.svc.audits.iter().any(|a| a.allowed && a.target == "market-promotion:core@1.0.1"));
+        let mut recovered = restart_governed(&env);
+        assert_eq!(recovered.market.version("core", "1.0.0").unwrap().artifact_digest, "art-old");
+        assert!(matches!(recovered.handle_uds(root, execute("core")), FactoryResponse::Err { .. }));
+        assert!(matches!(recovered.handle_uds(root, execute("core@1.0.1")), FactoryResponse::Assembled(_)));
+        std::fs::remove_dir_all(env.dir.join("shared/components/core-new")).unwrap();
+        assert!(matches!(recovered.handle_uds(root, execute("core@1.0.1")), FactoryResponse::Err { .. }));
+        assert_eq!(recovered.market.usages_of("core", "1.0.1").len(), 1);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn component_original_executes_market_entry_and_refuses_missing_or_conflicting_dsl() {
+        let mut env = governed_env("market-entry");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        for id in ["explicit", "missing", "conflict"] {
+            let dir = env.dir.join("shared/components").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            if id != "missing" {
+                std::fs::write(dir.join("start.sh"), b"exit 37").unwrap();
+            }
+            if id != "explicit" {
+                std::fs::write(dir.join("hook.sh"), b"exit 0").unwrap();
+            }
+            if id == "conflict" {
+                std::fs::write(dir.join("component-dsl.toml"), r#"[metadata]
+id = "conflict"
+name = "component"
+version = "1.0.0"
+[behaviors]
+entrypoint = "hook.sh"
+"#).unwrap();
+            }
+            let digest = factory_core::assembler::component_digest(&dir).unwrap();
+            let register = FactoryRequest::AssetRegister(bp_asset(id, "1.0.0", "proj-a"));
+            assert!(matches!(env.svc.handle_uds(alice, register), FactoryResponse::Asset(_)));
+            let mut register = bp_register_req("alpha", "proj-a", id, "1.0.0", &digest, &[BP_BUS], &[]);
+            if let FactoryRequest::MarketVersionRegister { entrypoint, .. } = &mut register {
+                *entrypoint = Some("start.sh".into());
+            }
+            let result = env.svc.handle_uds(alice, register);
+            if id != "explicit" {
+                assert!(matches!(result, FactoryResponse::Err { message, .. } if message.contains("入口")));
+                assert!(!env.svc.audits.last().unwrap().allowed);
+                continue;
+            }
+            assert!(matches!(result, FactoryResponse::MarketVersion(_)), "{result:?}");
+            promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", &digest, "ep1");
+            let sup = market_supplement_req(id, "1.0.0", "bld-ep1", &market_reports("ep1"));
+            assert!(matches!(env.svc.handle_uds(alice, sup), FactoryResponse::MarketVersion(_)));
+            let promote = FactoryRequest::MarketVersionPromote { component_id: id.into(), version: "1.0.0".into() };
+            assert!(matches!(env.svc.handle_uds(alice, promote), FactoryResponse::MarketPromotion(_)));
+            let plan = factory_core::lines::AssemblyPlan {
+                app_id: "app-entry".into(), space_id: "proj-a".into(), line: LineKind::Component,
+                component_asset_ids: vec![id.into()], target: DeployTarget::EdgeArm64,
+            };
+            let built = env.svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssemblyExecute { plan });
+            let FactoryResponse::Assembled(built) = built else { panic!("{built:?}") };
+            let output = Path::new(&built.output_dir).join("components/explicit");
+            assert_eq!(factory_core::assembler::component_digest(&output).unwrap(), digest);
+            let script = std::fs::read_to_string(Path::new(&built.output_dir).join("run.sh")).unwrap();
+            assert!(script.contains(r#"sh "$DIR/components/explicit/start.sh" "$MODE""#), "{script}");
+            assert!(!script.contains("component_loaded="));
+        }
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn component_original_is_rechecked_after_asset_first_registration() {
+        let mut env = governed_env("component-original");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let digest = "sha256:ecc73897f01204170081381cf419b4de940a6a89b25d4d170ac16c9aff6c304a";
+        let shared = env.dir.join("shared/components");
+        std::fs::create_dir_all(shared.join("core-v2")).unwrap();
+        let hook = shared.join("core-v2/hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\n# v2\n").unwrap();
+        let mut second = bp_asset("core", "2.0.0", "proj-a");
+        second.rel_path = "components/core-v2".into();
+        for asset in [bp_asset("core", "1.0.0", "proj-a"), second] {
+            let response = env.svc.handle_uds(alice, FactoryRequest::AssetRegister(asset.clone()));
+            assert!(matches!(response, FactoryResponse::Asset(stored) if stored == asset));
+        }
+        let register = bp_register_req("alpha", "proj-a", "core", "2.0.0", digest, &[BP_BUS], &[]);
+        assert!(matches!(env.svc.handle_uds(alice, register), FactoryResponse::MarketVersion(_)));
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", digest, "mv3");
+        let sup = market_supplement_req("core", "2.0.0", "bld-mv3", &market_reports("mv3"));
+        assert!(matches!(env.svc.handle_uds(alice, sup), FactoryResponse::MarketVersion(_)));
+        std::fs::write(&hook, "#!/bin/sh\n# v1\n").unwrap();
+        let promote = FactoryRequest::MarketVersionPromote { component_id: "core".into(), version: "2.0.0".into() };
+        let result = env.svc.handle_uds(alice, promote);
+        assert!(matches!(&result, FactoryResponse::Err { message, .. } if message.contains("摘要")), "{result:?}");
+        assert!(!env.svc.audits.last().unwrap().allowed);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn locked_component_versions_rebuild_preview_and_recover_independently() {
+        let mut env = governed_env("locked-versions");
+        add_second_alpha_project(&mut env);
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        let root = UdsCaller::root(None);
+        let shared = env.dir.join("shared/components");
+        let v1 = "sha256:0c0ac26f2736f0180f6aa3feadf0683bbb3cf8e59fbdefbf4b9e48531788f7bc";
+        let v2 = "sha256:ecc73897f01204170081381cf419b4de940a6a89b25d4d170ac16c9aff6c304a";
+        for (dir, bytes) in [("core", "#!/bin/sh\n# v1\n"), ("core-v2", "#!/bin/sh\n# v2\n")] {
+            std::fs::create_dir_all(shared.join(dir)).unwrap();
+            std::fs::write(shared.join(dir).join("hook.sh"), bytes).unwrap();
+        }
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", v1, "mv1", &[BP_BUS], &[]);
+        preview_blueprint(&mut env.svc, alice, "bp-old", "app-mv", &["core"], &[]);
+        let register = bp_register_req("alpha", "proj-a", "core", "2.0.0", v2, &[BP_BUS], &[]);
+        assert!(matches!(env.svc.handle_uds(alice, register), FactoryResponse::MarketVersion(_)));
+        let mut second = bp_asset("core", "2.0.0", "proj-a");
+        second.rel_path = "components/core-v2".into();
+        let mut wrong = second.clone();
+        wrong.rel_path = "components/wrong".into();
+        std::fs::create_dir_all(shared.join("wrong")).unwrap();
+        std::fs::write(shared.join("wrong/hook.sh"), "#!/bin/sh\n# v1\n").unwrap();
+        let denied = env.svc.handle_uds(alice, FactoryRequest::AssetRegister(wrong));
+        assert!(matches!(&denied, FactoryResponse::Err { message, .. } if message.contains("摘要")), "{denied:?}");
+        assert!(!env.svc.audits.last().unwrap().allowed);
+        let reg = env.svc.handle_uds(alice, FactoryRequest::AssetRegister(second.clone()));
+        let FactoryResponse::Asset(stored) = reg else { panic!("{reg:?}") };
+        assert_eq!(stored, second);
+        let draft = factory_core::lines::AssemblyPlan {
+            app_id: "app-mv".into(), space_id: "proj-a".into(), line: LineKind::Component,
+            component_asset_ids: vec!["core@2.0.0".into()], target: DeployTarget::EdgeArm64,
+        };
+        let execute = |plan| FactoryRequest::AssemblyExecute { plan };
+        assert!(matches!(env.svc.handle_uds(root, execute(draft)), FactoryResponse::Err { message, .. }
+            if message.contains("unverified-version")));
+        promotion_gate_build_in(&mut env.svc, alice, carol, "proj-a", v2, "mv2");
+        let sup = market_supplement_req("core", "2.0.0", "bld-mv2", &market_reports("mv2"));
+        assert!(matches!(env.svc.handle_uds(alice, sup), FactoryResponse::MarketVersion(_)));
+        let promote = FactoryRequest::MarketVersionPromote { component_id: "core".into(), version: "2.0.0".into() };
+        assert!(matches!(env.svc.handle_uds(alice, promote), FactoryResponse::MarketPromotion(_)));
+        let create = bp_create_req("alpha", "proj-a", "bp-new", "app-mv", BlueprintSource::Cli);
+        assert!(matches!(env.svc.handle_uds(alice, create), FactoryResponse::Blueprint(_)));
+        let add = FactoryRequest::BlueprintNodeAdd {
+            blueprint_id: "bp-new".into(), node_id: "core".into(), component_id: "core".into(),
+            version: "2.0.0".into(), layout: String::new(), source: BlueprintSource::Cli,
+        };
+        assert!(matches!(env.svc.handle_uds(alice, add), FactoryResponse::Blueprint(_)));
+        let lock = FactoryRequest::BlueprintLock { blueprint_id: "bp-new".into(), node_id: "core".into() };
+        assert!(matches!(env.svc.handle_uds(alice, lock), FactoryResponse::Blueprint(_)));
+        let validate = FactoryRequest::BlueprintValidate { blueprint_id: "bp-new".into() };
+        assert!(matches!(env.svc.handle_uds(alice, validate), FactoryResponse::BlueprintValidation(r) if r.ok));
+        let materialize = |id: &str| FactoryRequest::BlueprintMaterialize { blueprint_id: id.into() };
+        let mut plans = Vec::new();
+        for (bp, version, digest, bytes) in [
+            ("bp-old", "1.0.0", v1, "#!/bin/sh\n# v1\n"),
+            ("bp-new", "2.0.0", v2, "#!/bin/sh\n# v2\n"),
+        ] {
+            let result = env.svc.handle_uds(alice, materialize(bp));
+            let FactoryResponse::BlueprintMaterialization { record, .. } = result else { panic!("{result:?}") };
+            assert_eq!(record.nodes[0].artifact_digest, digest);
+            let result = env.svc.handle_uds(root, execute(record.plan.clone()));
+            let FactoryResponse::Assembled(built) = result else { panic!("{result:?}") };
+            assert_eq!(built.manifest.components[0].version, version);
+            assert_eq!(std::fs::read_to_string(Path::new(&built.output_dir).join("components/core/hook.sh")).unwrap(), bytes);
+            let output = Path::new(&built.output_dir).join("components/core");
+            assert_eq!(factory_core::assembler::component_digest(&output).unwrap(), digest);
+            plans.push(record.plan);
+        }
+        let mut cross = plans[1].clone();
+        cross.space_id = "proj-a2".into();
+        for (grant, version) in [("g-old", "1.0.0"), ("g-new", "2.0.0")] {
+            let req = market_grant_req(grant, "alpha", "proj-a", &["proj-a2"], Some(("core", version)), None, now_ms() + 60_000);
+            assert!(matches!(env.svc.handle_uds(alice, req), FactoryResponse::MarketGrantStatus(_)));
+            let result = env.svc.handle_uds(root, execute(cross.clone()));
+            if grant == "g-old" {
+                assert!(matches!(result, FactoryResponse::Err { message, .. } if message.contains("market-grant")));
+            } else {
+                assert!(matches!(result, FactoryResponse::Assembled(_)), "{result:?}");
+            }
+        }
+        env.svc = restart_governed(&env);
+        let log = "node_start=core version=2.0.0\napp_healthy=app-mv target=EdgeArm64 ab_rollback=true\n";
+        preview_seed(&env.svc, log, 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-new", "pv-new"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        assert!(record.healthy);
+        assert_eq!(record.nodes[0].artifact_digest, v2);
+        let path = env.svc.ensure_space_dir("proj-a").unwrap().join("preview/pv-new/app-mv/components/core/hook.sh");
+        assert_eq!(factory_core::assembler::component_digest(path.parent().unwrap()).unwrap(), v2);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "#!/bin/sh\n# v2\n");
+        let history = env.svc.market.usages_of("core", "2.0.0").into_iter().cloned().collect::<Vec<_>>();
+        assert!(history.iter().any(|u| u.grant_id.as_deref() == Some("g-new")));
+        assert!(history.iter().any(|u| u.blueprint_id == "bp-new" && u.artifact_digest == v2));
+        let hook = shared.join("core-v2/hook.sh");
+        std::fs::write(&hook, "#!/bin/sh\n# v1\n").unwrap();
+        let manifest = FactoryRequest::AssemblyBuildDeployment { plan: plans[1].clone(), require_verified: true };
+        let release = preview_release_req("proj-a", "pv-new", "rel-bad");
+        for request in [materialize("bp-new"), execute(plans[1].clone()), preview_run_req("proj-a", "bp-new", "pv-bad"), manifest, release] {
+            let denied = env.svc.handle_uds(root, request);
+            assert!(matches!(&denied, FactoryResponse::Err { message, .. } if message.contains("摘要")), "{denied:?}");
+            assert!(!env.svc.audits.last().unwrap().allowed);
+        }
+        assert!(env.svc.previews.releases.is_empty());
+        std::fs::write(&hook, "#!/bin/sh\n# v2\n").unwrap();
+        let released = env.svc.handle_uds(root, preview_release_req("proj-a", "pv-new", "rel-good"));
+        assert!(matches!(released, FactoryResponse::PreviewReleases(_)), "{released:?}");
+        let revoke = FactoryRequest::MarketVersionRevoke {
+            component_id: "core".into(), version: "2.0.0".into(), reason: "撤回新版".into(),
+        };
+        assert!(matches!(env.svc.handle_uds(alice, revoke), FactoryResponse::MarketVersion(_)));
+        let mut recovered = restart_governed(&env);
+        assert_eq!(recovered.previews.previews["pv-new"], record);
+        assert_eq!(recovered.previews.releases["rel-good"].components[0].artifact_digest, v2);
+        assert_eq!(recovered.market.usages_of("core", "2.0.0"), history.iter().collect::<Vec<_>>());
+        assert_eq!(recovered.blueprints.blueprints["bp-new"].materializations[0].nodes[0].artifact_digest, v2);
+        for request in [materialize("bp-new"), execute(plans[1].clone()), preview_run_req("proj-a", "bp-new", "pv-rev")] {
+            assert!(matches!(recovered.handle_uds(root, request), FactoryResponse::Err { message, .. } if message.contains("撤回")));
+        }
+        assert!(matches!(recovered.handle_uds(root, execute(plans[0].clone())), FactoryResponse::Assembled(_)));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
     /// 10.3 夹具：按物化顺序产出 `node_start` 标记 + 应用健康标记的日志。健康行与
     /// `preview_run` 从物化记录算出的期望行逐字一致（EdgeArm64 → `ab_rollback=true`）
     fn preview_log(order: &[String], app_id: &str) -> String {
@@ -47425,9 +49126,216 @@ role = "end_user"
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 
+    #[test]
+    fn preview_respects_market_entry_and_rejects_missing_input() {
+        let mut env = governed_env("preview-entry-market");
+        let alice = scoped_caller(1001);
+        bp_controlled(&mut env.svc, alice, scoped_caller(1003), "proj-a", "core", "1.0.0", "art-pc-core", "pc1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        preview_blueprint(&mut env.svc, alice, "bp-pc", "app-pc", &["core"], &[]);
+        let record=env.svc.blueprints.materialize("bp-pc",&env.svc.assets,&env.svc.market,"alice",now_ms()).unwrap();
+        // Exercise the preview compiler against a materialized fixture, separately
+        // from source digest verification performed by the assembler.
+        let app = env.dir.canonicalize().unwrap().join("app-pc");
+        let comp=app.join("components/core");
+        std::fs::create_dir_all(&comp).unwrap();
+        std::fs::write(comp.join("start.sh"),"exit 37").unwrap();
+        env.svc.market.versions.values_mut().find(|v| v.component_id=="core").unwrap().entrypoint=Some("start.sh".into());
+        let script=factory_core::preview_script::generate(&app, &record,&env.svc.market).unwrap();
+        assert!(script.contains("components/core/start.sh"),"{script}");
+        assert!(!script.contains("component_loaded="));
+        assert!(script.contains("--healthcheck >&2"));
+        let dsl = comp.join("component-dsl.toml");
+        std::fs::write(&dsl,r#"[metadata]
+id = "core"
+name = "core"
+version = "1.0.0"
+source_line = "component"
+tags = ["sensor"]
+[interfaces]
+provides = ["sensor.read@1"]
+requires = []
+[properties]
+config_schema = "schema/config.json"
+[behaviors]
+entrypoint = "hook.sh"
+healthcheck_arg = "--healthcheck"
+[dependencies]
+assets = []
+"#).unwrap();
+        let conflict=factory_core::preview_script::generate(&app,&record,&env.svc.market).unwrap_err();
+        assert!(conflict.contains("DSL entry conflict"),"{conflict}");
+        std::fs::remove_file(dsl).unwrap();
+        std::fs::rename(comp.join("start.sh"),comp.join("hook.sh")).unwrap();
+        assert!(factory_core::preview_script::generate(&app,&record,&env.svc.market).is_err());
+        assert!(env.svc.runtime.spawned.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn preview_distinguishes_signal_from_explicit_exit_143() {
+        let mut env = governed_env("preview-terminal");
+        let alice = scoped_caller(1001);
+        bp_controlled(&mut env.svc, alice, scoped_caller(1003), "proj-a", "core", "1.0.0", "art-pc-core", "pc1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        preview_blueprint(&mut env.svc, alice, "bp-pc", "app-pc", &["core"], &[]);
+        for (id, terminal, code, signal, rule) in [
+            ("pv-term", "preview_signal=15", None, Some(15), "signaled"),
+            ("pv-exit", "preview_exit=143", Some(143), None, "exit-nonzero"),
+            ("pv-mismatch", "preview_signal=9", None, None, "exit-unknown"),
+        ] {
+            let log = format!("node_start=core version=1.0.0\nbusiness_output truncated=false \"preview_signal=9\"\n{terminal}\n");
+            preview_seed(&env.svc, &log, 143);
+            let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-pc", id));
+            let FactoryResponse::Preview(row) = ran else {panic!("{ran:?}")};
+            assert_eq!((row.exit_code, row.signal), (code, signal), "{id}");
+            assert_eq!(row.isolation.receipts.last().map(String::as_str), Some(terminal));
+            let fault = row.fault.unwrap();
+            assert_eq!(fault.rule.as_label(), rule);
+            assert_eq!(fault.component_id, "core");
+            assert!(!row.healthy);
+        }
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn preview_input_rejection_audits_cleanup_failure() {
+        let mut env = governed_env("preview-cleanup");
+        let path = env.dir.join("not-a-directory");
+        std::fs::write(&path, "foreign file").unwrap();
+        let target = "blueprint-preview:pv-cleanup".to_string();
+        let rejected = env.svc.reject_preview_input(
+            "alice", ActorRole::Architect, target.clone(), &path, "预览入口校验失败: missing script".into(),
+        );
+        let FactoryResponse::Err { message, .. } = rejected else {panic!("{rejected:?}")};
+        assert!(message.contains("missing script") && message.contains("清理本次预览目录失败"));
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.target == target && a.reason == message));
+        assert!(path.is_file());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn preview_preparation_failure_allows_retry_without_losing_audit() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut env = governed_env("preview-retry");
+        let alice = scoped_caller(1001);
+        bp_controlled(&mut env.svc, alice, scoped_caller(1003), "proj-a", "core", "1.0.0", "art-pc-core", "pc1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        let order=preview_blueprint(&mut env.svc, alice, "bp-pc", "app-pc", &["core"], &[]);
+        let root=&env.svc.shared_root.clone();
+        std::fs::set_permissions(root,std::fs::Permissions::from_mode(0o775)).unwrap();
+        let req=||preview_run_req("proj-a","bp-pc","pv-retry");
+        let failed=env.svc.handle_uds(alice,req());
+        assert!(matches!(failed,FactoryResponse::Err{..}),"{failed:?}");
+        assert!(env.svc.runtime.spawned.lock().unwrap().is_empty());
+        assert!(env.svc.audits.iter().any(|a|!a.allowed && a.target=="blueprint-preview:pv-retry"));
+        assert!(!env.svc.spaces_root.join("proj-a/preview/pv-retry").exists());
+        std::fs::set_permissions(root,std::fs::Permissions::from_mode(0o755)).unwrap();
+        preview_seed(&env.svc,&preview_log(&order,"app-pc"),0);
+        let ran=env.svc.handle_uds(alice,req());
+        assert!(matches!(&ran,FactoryResponse::Preview(r) if r.healthy),"{ran:?}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn preview_pins_its_own_entry_even_with_a_worker_override() {
+        let mut env = governed_env("preview-bundle");
+        let alice = scoped_caller(1001);
+        bp_controlled(&mut env.svc, alice, scoped_caller(1003), "proj-a", "core", "1.0.0", "art-pc-core", "pc1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        let order = preview_blueprint(&mut env.svc, alice, "bp-pc", "app-pc", &["core"], &[]);
+        env.svc.worker_bundle_override = Some("/agents/unrelated".into());
+        let aid = preview_seed(&env.svc, &preview_log(&order, "app-pc"), 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-pc", "pv-cred"));
+        let FactoryResponse::Preview(record) = ran else { panic!("{ran:?}") };
+        let spec = env.svc.runtime.spawned.lock().unwrap()[aid as usize - 1].clone();
+        assert_eq!(spec.bundle_path, "/agents/preview");
+        assert_eq!(spec.args, ["/mnt/rongos/preview/app-pc/run.sh", "--healthcheck"]);
+        assert_eq!(spec.labels["rongos.entry"], record.run_script_digest);
+        assert_eq!(spec.labels["rongos.input"], "preview-ro-v2");
+        assert!(record.healthy);
+        // Historical WAL rows remain readable, but a pre-fix success is not
+        // evidence for a new release. Never silently upgrade old proof.
+        env.svc.previews.previews.get_mut("pv-cred").unwrap().isolation.labels.clear();
+        let stale = env.svc.handle_uds(UdsCaller::root(None), preview_release_req("proj-a", "pv-cred", "rel-old"));
+        assert!(matches!(stale, FactoryResponse::Err { .. }), "{stale:?}");
+        assert!(env.svc.audits.iter().any(|a| !a.allowed && a.target == "blueprint-preview:pv-cred"));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn preview_rejects_aliased_space_before_authorizing_input() {
+        let mut env = governed_env("preview-alias");
+        let alice = scoped_caller(1001);
+        bp_controlled(&mut env.svc, alice, scoped_caller(1003), "proj-a", "core", "1.0.0", "art-pc-core", "pc1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        let _ = preview_blueprint(&mut env.svc, alice, "bp-pc", "app-pc", &["core"], &[]);
+        let space = env.svc.spaces_root.join("proj-a");
+        std::fs::rename(&space, space.with_extension("original")).unwrap();
+        std::os::unix::fs::symlink("proj-b", &space).unwrap();
+        preview_seed(&env.svc, "", 0);
+        let ran = env.svc.handle_uds(alice, preview_run_req("proj-a", "bp-pc", "pv-alias"));
+        assert!(matches!(ran, FactoryResponse::Err { .. }), "{ran:?}");
+        assert!(env.svc.runtime.spawned.lock().unwrap().is_empty());
+        assert!(!env.svc.spaces_root.join("proj-b/preview").exists());
+        let audit = std::fs::read_to_string(env.dir.join("audit.jsonl")).unwrap();
+        assert!(audit.lines().any(|l| l.contains("pv-alias") && l.contains("\"allowed\":false")));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
     /// 10.3 非生产凭据与资源限制：交给 `spawn` 的 `AgentSpec` 不继承、无只读挂载、配额逐字段
     /// 非零且不超过硬顶、labels 齐全、args 只有 run.sh 与 `--healthcheck`（无 `--tool-proxy` /
     /// `--allow-exec`）；Tool Proxy 里没有这个 aid 的授权。
+    #[test]
+    fn f02_fix2_preview_bind_failure_is_audited_before_return() {
+        let mut env = governed_env("f02-io-pv");
+        let alice = scoped_caller(1001);
+        bp_controlled(&mut env.svc, alice, scoped_caller(1003), "proj-a", "core", "1.0.0", "art-pc-core", "pc1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        preview_blueprint(&mut env.svc, alice, "bp-pc", "app-pc", &["core"], &[]);
+        let _gateway = local_usage(&mut env.svc, &env.dir, &["dept-a","proj-a"], &[]);
+        env.svc.budgets.set("dept-a", 100_000);
+        let rt = env.svc.runtime.clone();
+        let aid = rt.spawned.lock().unwrap().len() as Aid + 1;
+        rt.set_state(aid, abi::AgentState::Running);
+        let next = env.dir.join("factory.state.usage-v1/next");
+        let worker = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while rt.spawned.lock().unwrap().len() < aid as usize {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::yield_now();
+            }
+            std::fs::create_dir(&next).unwrap();
+            rt.exit(aid, 0);
+        });
+        let response = env.svc.handle_uds(alice, preview_run_req("proj-a","bp-pc","pv-fault"));
+        worker.join().unwrap();
+        assert!(matches!(response, FactoryResponse::Err {code:abi::EAGAIN,..}),"{response:?}");
+        assert_eq!(env.svc.runtime.spawned.lock().unwrap()[aid as usize - 1].labels.get(abi::REQUIRE_METERED_REGISTRATION).map(String::as_str), Some("1"));
+        let audit = env.svc.audits.last().unwrap();
+        assert!(!audit.allowed && audit.reason.contains("预算") && !audit.reason.contains("dept-a"), "{audit:?}");
+        assert!(env.svc.budget_status("proj-a").is_err());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn f02_review_preview_denial_hides_department_and_audits() {
+        let mut env = governed_env("f02-preview");
+        let alice = scoped_caller(1001);
+        let carol = scoped_caller(1003);
+        bp_controlled(&mut env.svc, alice, carol, "proj-a", "core", "1.0.0", "art-pc-core", "pc1", &[BP_BUS], &[]);
+        preview_component_dir(&env, "core");
+        preview_blueprint(&mut env.svc, alice, "bp-pc", "app-pc", &["core"], &[]);
+        let _gateway = local_usage(&mut env.svc,&env.dir,&["dept-a","proj-a"],&[("dept-a",777)]);
+        env.svc.budgets.set("dept-a",778);
+        let response = env.svc.handle_uds(alice,preview_run_req("proj-a","bp-pc","pv-review"));
+        let FactoryResponse::Err { code:abi::EPERM,message } = response else {panic!("{response:?}")};
+        assert!(!message.contains("777") && !message.contains("778") && !message.contains("dept-a"),"{message}");
+        let audit = env.svc.audits.last().unwrap();
+        assert!(!audit.allowed && !audit.reason.contains("777"));
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
     #[test]
     fn preview_agent_gets_no_production_credentials_and_a_capped_quota() {
         let mut env = governed_env("preview-cred");
@@ -48888,7 +50796,7 @@ role = "end_user"
     /// （形如 `<kind>:<org>:<空间>`：空间须真实存在且属于该组织，fail-closed）。
     #[test]
     fn audit_target_space_pins_firmware_gate_arms() {
-        let mut env = governed_env("firmware-gate-audit-space");
+        let env = governed_env("firmware-gate-audit-space");
         let audit = |target: &str| GovernanceAudit {
             actor: "alice".into(),
             actor_role: Some(ActorRole::Architect),

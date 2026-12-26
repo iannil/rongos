@@ -9,6 +9,7 @@ pub mod models;
 pub mod route;
 pub mod telemetry;
 pub mod upstream;
+pub mod usage;
 
 use abi::{read_msg, write_msg, GatewayRequest};
 use route::{CallMeta, Route, Upstream};
@@ -235,6 +236,7 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         // fix-now I-2:探针=无凭据是不变式,须强制剥离
         std::process::exit(upstream::probe(&Config { api_key: None, ..cfg }));
     }
+    let (ledger, usage_server) = usage::start(ledger_path, sock_path).map_err(std::io::Error::other)?;
     // 线 2:先装 SIGHUP 与重载线程、写 pid 文件,再 bind
     let slot = Arc::new(ConfigSlot::new(cfg));
     // 熔断器先于重载线程建好:重载线程换完配置要把它复位
@@ -262,7 +264,6 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
     );
     eprintln!("{}", route_line(&c));
 
-    let ledger = Arc::new(Mutex::new(ledger::load(ledger_path)));
     let streams = Arc::new(ledger::StreamRegistry::default());
     let metrics = Arc::new(telemetry::GatewayMetrics::default());
     let audit = Arc::new(telemetry::AuditLogger::from_env());
@@ -287,6 +288,8 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
         let proc_dir = proc_dir.clone();
         let ledger_path = ledger_path.clone();
         let slot = slot.clone();
+        let metered = usage_server.is_some();
+        let registrar = usage_server.as_ref().is_none_or(|server| server.trusted_registrar(&s));
 
         std::thread::spawn(move || {
             let _permit = permit;
@@ -294,11 +297,46 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
             let cfg = slot.load();
             let peer_cred = cred::peer_cred(&s);
             let peer_pid = peer_cred.map(|(pid, _)| pid);
-            let Ok(req) = read_msg::<GatewayRequest>(&mut s) else { return };
-            eprintln!("gateway: {req:?}");
+            #[derive(serde::Deserialize)]
+            #[serde(untagged)]
+            enum Frame {
+                Lifecycle(abi::GatewayLifecycle),
+                General(GatewayRequest),
+            }
+            // Legacy gateways ignore the optional registration field and have
+            // no handler for replay. Never downgrade a replay to AgentExited.
+            let frame = if metered { read_msg(&mut s) } else { read_msg(&mut s).map(Frame::General) };
+            let Ok(frame) = frame else { return };
             use std::sync::atomic::Ordering::Relaxed;
+            let account = matches!(frame, Frame::Lifecycle(_) | Frame::General(
+                GatewayRequest::Register { .. } | GatewayRequest::Unregister { .. } | GatewayRequest::AgentExited { .. }
+            ));
+            if account && (!registrar || (matches!(frame, Frame::Lifecycle(_))
+                && peer_pid.is_some_and(|pid| cred::aid_for_pid(&proc_dir, pid).is_some()))) {
+                metrics.auth_denied.fetch_add(1, Relaxed);
+                eprintln!("gateway: unauthorized account notification");
+                let _ = write_msg(&mut s, &abi::GatewayResponse::Err {
+                    code: abi::EPERM,
+                    message: "untrusted registrar".into(),
+                });
+                return;
+            }
+            let req = match frame {
+                Frame::General(req) => req,
+                Frame::Lifecycle(msg) => {
+                    let resp = usage::meter::lifecycle(&mut ledger.lock().unwrap(), msg);
+                    let _ = write_msg(&mut s, &resp);
+                    return;
+                }
+            };
+            eprintln!("gateway: {:?}", std::mem::discriminant(&req));
             match req {
                 GatewayRequest::Cancel { aid, request_id } => {
+                    if peer_pid.and_then(|pid| cred::registration_for_pid(&proc_dir, pid)).is_some_and(|(_, registered)| !registered) {
+                        metrics.auth_denied.fetch_add(1, Relaxed);
+                        let _ = write_msg(&mut s, &abi::GatewayResponse::Err { code: abi::EPERM, message: "unregistered process".into() });
+                        return;
+                    }
                     let resp = ledger::handle_cancel(&streams, &proc_dir, peer_cred, daemon_uid, aid, request_id);
                     if matches!(resp, abi::GatewayResponse::Err { code, .. } if code == abi::EPERM) {
                         metrics.auth_denied.fetch_add(1, Relaxed);
@@ -307,10 +345,10 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                 }
                 GatewayRequest::LlmStream { aid, request_id, system, prompt, max_tokens, messages, tools, model } => {
                     let up = |c: &Config, sys: &str, pr: &str, ms: &[abi::LlmMessage], ts: &[serde_json::Value], mo: Option<&str>, mt: u32, cancel: &std::sync::atomic::AtomicBool, cb: &mut dyn FnMut(upstream::StreamChunk) -> bool| {
-                        upstream::call_primary_stream(c, sys, pr, ms, ts, mo, mt, cancel, |ch| cb(ch))
+                        upstream::call_primary_stream_policy(metered, c, sys, pr, ms, ts, mo, mt, cancel, |ch| cb(ch))
                     };
                     let loc = |c: &Config, sys: &str, pr: &str, ms: &[abi::LlmMessage], ts: &[serde_json::Value], mo: Option<&str>, mt: u32, cancel: &std::sync::atomic::AtomicBool, cb: &mut dyn FnMut(upstream::StreamChunk) -> bool| {
-                        upstream::call_openai_stream(c, sys, pr, ms, ts, mo, mt, cancel, |ch| cb(ch))
+                        upstream::call_openai_stream_policy(metered, c, sys, pr, ms, ts, mo, mt, cancel, |ch| cb(ch))
                     };
                     let mut meta = CallMeta::default();
                     let resp = ledger::handle_stream(
@@ -447,7 +485,8 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                     let req_aid = match &other {
                         GatewayRequest::LlmCall { aid, .. }
                         | GatewayRequest::Register { aid, .. }
-                        | GatewayRequest::Unregister { aid } => *aid,
+                        | GatewayRequest::Unregister { aid }
+                        | GatewayRequest::AgentExited { aid } => *aid,
                         _ => 0,
                     };
                     let is_llm = matches!(other, GatewayRequest::LlmCall { .. });
@@ -459,8 +498,8 @@ pub fn run(sock_path: &Path, proc_dir: &Path, ledger_path: &Path, cfg: Config) -
                         &ledger_path,
                         &cfg,
                         &breaker,
-                        &upstream::call_primary_ext,
-                        &upstream::call_openai_ext,
+                        &|c, sys, pr, ms, ts, mo, mt| upstream::call_primary_ext_policy(metered, c, sys, pr, ms, ts, mo, mt),
+                        &|c, sys, pr, ms, ts, mo, mt| upstream::call_openai_ext_policy(metered, c, sys, pr, ms, ts, mo, mt),
                         other,
                         1,
                         &mut meta,

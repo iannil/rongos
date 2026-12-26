@@ -656,6 +656,9 @@ pub struct SbomProvenanceLink {
 pub struct ProvenanceStore {
     /// 制品来源绑定（按绑定 ID 保存）
     pub bindings: BTreeMap<String, ProvenanceBinding>,
+    /// 同摘要换源重建时，旧验签只留档，不自动授权新来源。
+    #[serde(default)]
+    pub rebind_floors: BTreeMap<String, usize>,
     /// 已登记的工具身份（按 `vendor/tool_id@version` 键保存）
     pub tools: BTreeMap<String, ToolIdentity>,
     /// 签名策略（按 `策略 ID@版本` 键保存）
@@ -772,6 +775,16 @@ impl ProvenanceStore {
         &mut self,
         binding: ProvenanceBinding,
     ) -> Result<Vec<ProvenanceChangeRecord>, String> {
+        self.register_binding_inner(binding,None)
+    }
+
+    pub fn register_build_binding(&mut self,binding:ProvenanceBinding,builds:&crate::build::BuildStore,
+        designs:&crate::design::DesignStore)->Result<Vec<ProvenanceChangeRecord>,String> {
+        self.register_binding_inner(binding,Some((builds,designs)))
+    }
+
+    fn register_binding_inner(&mut self,binding:ProvenanceBinding,
+        context:Option<(&crate::build::BuildStore,&crate::design::DesignStore)>)->Result<Vec<ProvenanceChangeRecord>,String> {
         binding.validate()?;
         if self.bindings.contains_key(&binding.binding_id) {
             return Err(format!("来源绑定已存在，拒绝重复登记: {}", binding.binding_id));
@@ -783,15 +796,34 @@ impl ProvenanceStore {
                 binding.binding_id
             ));
         }
-        if let Some(existing) = self.bindings.values().find(|b| {
-            b.organization == binding.organization
-                && b.space_id == binding.space_id
+        if let Some(existing) = self.bindings.values().filter(|b| {
+            b.organization == binding.organization && b.space_id == binding.space_id
                 && b.artifact_digest == binding.artifact_digest
-        }) {
-            return Err(format!(
-                "制品摘要 {} 在空间 {} 已有来源绑定 {}，拒绝重复绑定",
-                binding.artifact_digest, binding.space_id, existing.binding_id
-            ));
+        }).max_by_key(|b| (b.at_ms,b.binding_id.as_str())) {
+            // 只为同一制品、同一签发者、现行通过的换源重建开放补证。普通重复登记仍拒绝。
+            let rebuilt = context.is_some_and(|(builds,designs)| {
+                builds.builds.values().filter(|b| b.organization == binding.organization
+                    && b.space_id == binding.space_id && b.artifact_digest == binding.artifact_digest
+                    && builds.build_is_current(designs,b).is_ok())
+                    .max_by_key(|b| (b.at_ms,b.build_id.as_str())).is_some_and(|b| {
+                        b.commit_id == binding.source_commit && b.at_ms <= binding.at_ms
+                        // rebuilt_from 是同变更最近的失效构建，可能是另一制品。
+                        // 只接受同项目、同变更、同摘要且与旧绑定提交吻合的真实失效前身。
+                        && b.rebuilt_from.is_some() && builds.builds.values().any(|old| {
+                            old.organization == b.organization && old.space_id == b.space_id
+                            && old.project_id == b.project_id && old.change_id == b.change_id
+                            && old.change_version < b.change_version
+                            && old.artifact_digest == b.artifact_digest && old.commit_id == existing.source_commit
+                            && old.status == crate::build::BuildStatus::Invalidated
+                        })
+                    })
+            });
+            if !rebuilt || binding.artifact_id != existing.artifact_id || binding.signer != existing.signer
+                || binding.source_commit == existing.source_commit || binding.at_ms <= existing.at_ms {
+                return Err(format!("制品摘要 {} 在空间 {} 已有来源绑定 {}，拒绝重复绑定",
+                    binding.artifact_digest, binding.space_id, existing.binding_id));
+            }
+            self.rebind_floors.insert(binding.binding_id.clone(), self.verifications.len());
         }
         // 变更检测（4.03）：与同制品上一条绑定逐面比对，由输入确定性推导（重放同源）
         let previous = self
@@ -1034,6 +1066,11 @@ impl ProvenanceStore {
         Ok(())
     }
 
+    fn verification_floor(&self,org:&str,space:&str,digest:&str)->usize {
+        self.bindings.values().filter(|b|b.organization == org && b.space_id == space && b.artifact_digest == digest)
+            .filter_map(|b|self.rebind_floors.get(&b.binding_id)).copied().max().unwrap_or_default()
+    }
+
     /// 当前有效的验签记录：该（组织/空间/摘要）最近一条、策略仍受控、签发者未撤销
     /// 且其签发之后没有发生过撤销（撤销后其历史签名不再有效；恢复不复活旧记录，
     /// 须重新审签）。
@@ -1043,7 +1080,7 @@ impl ProvenanceStore {
         space_id: &str,
         artifact_digest: &str,
     ) -> Option<&SignatureVerification> {
-        self.verifications.iter().rev().find(|v| {
+        self.verifications.iter().skip(self.verification_floor(organization,space_id,artifact_digest)).rev().find(|v| {
             v.organization == organization
                 && v.space_id == space_id
                 && v.artifact_digest == artifact_digest
@@ -1059,7 +1096,7 @@ impl ProvenanceStore {
         artifact_digest: &str,
         signer: &str,
     ) -> Option<&SignatureVerification> {
-        self.verifications.iter().rev().find(|v| {
+        self.verifications.iter().skip(self.verification_floor(organization,space_id,artifact_digest)).rev().find(|v| {
             v.organization == organization
                 && v.space_id == space_id
                 && v.artifact_digest == artifact_digest
@@ -1355,7 +1392,7 @@ impl ProvenanceStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::assets::{AssetKind, AssetRecord};
     use crate::ontology::build_sbom;
@@ -1436,8 +1473,19 @@ mod tests {
 
     /// 完整就绪的存储：工具已登记、策略受控、绑定已登记、验签通过、规则库未过期。
     fn ready_store() -> (ProvenanceStore, String) {
-        let (public_a, pair_a) = keypair(&SEED_A);
         let digest = "sha256:artifact-a";
+        (signed_product(digest, "commit-aaa"), digest.into())
+    }
+
+    pub(crate) fn reverify_product(store:&mut ProvenanceStore,digest:&str,at:u64) {
+        let (_, pair)=keypair(&SEED_A);
+        let submission=SignatureSubmission {algorithm:"ed25519".into(),trust_root:"root-a".into(),
+            signer:"signer-1".into(),signature:sign(&pair,digest)};
+        store.verify_signature("ver-2","alpha","proj-a",digest,"sig-pol","1",&submission,"erin",at).unwrap();
+    }
+
+    pub(crate) fn signed_product(digest: &str, commit: &str) -> ProvenanceStore {
+        let (public_a, pair_a) = keypair(&SEED_A);
         let mut store = ProvenanceStore::default();
         store.register_tool(tool("acme", "builder", "2.0")).unwrap();
         store
@@ -1445,7 +1493,7 @@ mod tests {
             .unwrap();
         store.control_policy("sig-pol", "1", "carol", 1_100).unwrap();
         store
-            .register_binding(binding("bind-1", digest, "commit-aaa", tool("acme", "builder", "2.0"), "signer-1"))
+            .register_binding(binding("bind-1", digest, commit, tool("acme", "builder", "2.0"), "signer-1"))
             .unwrap();
         let submission = SignatureSubmission {
             algorithm: "ed25519".into(),
@@ -1465,7 +1513,7 @@ mod tests {
                 at_ms: 1_300,
             })
             .unwrap();
-        (store, digest.to_string())
+        store
     }
 
     /// 6.15：七项齐全 + 未撤销 + 验签通过才准出；缺绑定时七项逐项列为缺项并阻断。

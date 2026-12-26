@@ -1,0 +1,9 @@
+name = "preview"
+entry = "agent"
+pid_isolated = true
+net_isolated = true
+mnt_isolated = true
+seccomp = true
+no_new_privs = true
+run_uid = 65534
+run_gid = 65534

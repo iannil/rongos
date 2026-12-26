@@ -587,3 +587,55 @@ fn backtest_http_ranges_only_include_fresh_pairs() {
     assert_eq!(layer["estimated_range"], serde_json::json!([2, u64::MAX.to_string()]));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn ticket_http_accepts_only_the_authenticated_submitter_and_cli_shares_history() {
+    let dir = temp_root();
+    let mut s = new_service(&dir, &dir.join("registry.json"));
+    let path = dir.join("memberships.toml");
+    std::fs::write(&path, r#"[[organization]]
+id="org"
+departments=["dept"]
+[[membership]]
+organization="org"
+space="proj"
+principal="alice"
+post="user"
+not_before=0
+policy_version=1
+[[membership]]
+organization="org"
+space="proj"
+principal="bob"
+post="user"
+not_before=0
+policy_version=1
+"#).unwrap();
+    for who in ["alice", "bob"] {
+        s.tokens.insert(who, who.into(), ActorRole::EndUser).unwrap();
+    }
+    let (port, shared) = spawn_service(s.with_memberships(&path).unwrap());
+    let socket = PathBuf::from(format!("/tmp/tk-{}-{}.sock", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+    start_uds(shared.clone(), socket.clone());
+    let cli = |args: &[&str]| run_factoryctl(&socket,args);
+    cli(&["space","create","department","dept","D","-","0"]);
+    cli(&["space","create","project","proj","P","dept","0"]);
+    let post = |who, action, body| http_body(port, "POST", &format!("/api/v1/tickets/{action}"), who, body);
+    let id = r#"{"id":"a"}"#;
+    assert_eq!(post(None,"close",id).0,401);
+    assert_eq!(post(Some("alice"),"open",r#"{"id":"a","space_id":"proj","reporter":"bob","reporter_party":"end_user","title":"t","detail":"d"}"#).0,200);
+    cli(&["ticket","resolve","a","fixed"]);
+    assert_eq!(post(Some("bob"),"close",id).0,403);
+    assert!(!shared.lock().unwrap().audits.last().unwrap().allowed);
+    assert_eq!(post(Some("alice"),"reject",r#"{"id":"a","reason":"again"}"#).0,200);
+    cli(&["ticket","resolve","a","fixed again"]);
+    assert_eq!(post(Some("alice"),"close",id).0,200);
+    let result = cli(&["ticket","history","a"]);
+    assert_eq!(result["TicketHistory"]["ticket"]["status"],"closed");
+    let view: serde_json::Value = serde_json::from_str(&post(Some("alice"),"history",id).2).unwrap();
+    assert_eq!(result,view);
+    std::fs::remove_file(socket).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[path = "common/workbench.rs"]
+mod workbench;

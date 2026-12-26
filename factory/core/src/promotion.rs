@@ -1072,8 +1072,19 @@ pub struct PromotionStore {
     pub cross_domain: BTreeMap<String, CrossDomainApproval>,
     /// 主管方测评结论（按记录 ID 保存）
     pub assessments: BTreeMap<String, AssessmentRecord>,
+    #[serde(default)]
+    pub last_assessment_ids: BTreeMap<String, String>,
+    /// 审批时可见的现行构建，空串代表当时没有可签构建。
+    #[serde(default)]
+    pub approval_builds: BTreeMap<String, String>,
+    /// 测试登记时同一构建的全部运行水位，含覆盖采用但非本类末条的运行。
+    #[serde(default)]
+    pub tested_run_counts: BTreeMap<String, usize>,
     /// 测试结果记录（按记录 ID 保存）
     pub test_results: BTreeMap<String, TestResultRecord>,
+    /// 每个组织/空间/摘要最后登记的结果。记录 ID 由调用方提供，不能决定同毫秒先后。
+    #[serde(default)]
+    pub last_test_ids: BTreeMap<String, String>,
     /// 评价记录（追加保留）
     pub evaluations: Vec<EvaluationRecord>,
     /// 分保适用制度与范围确认（按确认 ID 保存）
@@ -1090,6 +1101,8 @@ pub struct PromotionStore {
     pub replays: Vec<PolicyReplayRecord>,
 }
 
+mod product;
+
 impl PromotionStore {
     /// 复合键：`组织/空间/摘要`（组织与空间是安全标识，不含 `/`，编码无歧义）。
     pub fn stage_key(organization: &str, space_id: &str, artifact_digest: &str) -> String {
@@ -1104,6 +1117,13 @@ impl PromotionStore {
     /// 制品入库登记（开发库）：键已存在拒绝。**作者基准取入库登记人（认证调用方）**，
     /// 不接受自报作者——否则 QA 把自己写成别人再自签，独立签署形同自签。
     pub fn register_stage(&mut self, entry: StageEntry) -> Result<(), String> {
+        self.register_stage_inner(entry, None)
+    }
+
+    pub(crate) fn register_stage_inner(&mut self, entry: StageEntry, history: Option<crate::wal::LegacyReplay>) -> Result<(), String> {
+        if history.is_none() && entry.stage != LibraryStage::Dev {
+            return Err("首次登记必须是开发库，受控库和产品库须逐级晋升".into());
+        }
         entry.validate()?;
         if entry.author != entry.registered_by {
             return Err(format!(
@@ -1224,6 +1244,8 @@ impl PromotionStore {
         if self.assessments.contains_key(&record.assessment_id) {
             return Err(format!("测评结论已存在，拒绝重复登记: {}", record.assessment_id));
         }
+        let key = Self::stage_key(&record.organization, &record.space_id, &record.artifact_digest);
+        self.last_assessment_ids.insert(key, record.assessment_id.clone());
         self.assessments.insert(record.assessment_id.clone(), record);
         Ok(())
     }
@@ -1234,17 +1256,24 @@ impl PromotionStore {
         if self.test_results.contains_key(&record.result_id) {
             return Err(format!("测试结果已存在，拒绝重复登记: {}", record.result_id));
         }
+        let key = Self::stage_key(&record.organization, &record.space_id, &record.artifact_digest);
+        self.last_test_ids.insert(key, record.result_id.clone());
         self.test_results.insert(record.result_id.clone(), record);
         Ok(())
     }
 
-    /// 该制品最近一条测试结果记录（按（时刻, 记录 ID）取最大）。
+    /// 该制品最后登记的结果。旧快照缺顺序时保留原查询口径，准出另拒绝歧义。
     pub fn latest_test_result(
         &self,
         organization: &str,
         space_id: &str,
         artifact_digest: &str,
     ) -> Option<&TestResultRecord> {
+        let key = Self::stage_key(organization, space_id, artifact_digest);
+        if let Some(id) = self.last_test_ids.get(&key) {
+            return self.test_results.get(id).filter(|r| r.organization == organization
+                && r.space_id == space_id && r.artifact_digest == artifact_digest);
+        }
         self.test_results
             .values()
             .filter(|r| {
@@ -1263,13 +1292,12 @@ impl PromotionStore {
         artifact_digest: &str,
     ) -> Option<&EvaluationRecord> {
         self.evaluations
-            .iter()
-            .filter(|e| {
+            .iter().rev()
+            .find(|e| {
                 e.organization == organization
                     && e.space_id == space_id
                     && e.artifact_digest == artifact_digest
             })
-            .max_by_key(|e| (e.at_ms, e.evaluation_id.as_str()))
     }
 
     /// 发布前质量门禁（1.06）：达标只从测试结果记录推导（进程退出码不作判据）；
@@ -2104,15 +2132,15 @@ impl PromotionStore {
         });
 
         // 测评结论维度：缺失/过期 → 未评定；结论不通过 → 未通过
-        let assessment = self
-            .assessments
-            .values()
-            .filter(|a| {
-                a.organization == ctx.organization
-                    && a.space_id == ctx.space_id
-                    && a.artifact_digest == ctx.artifact_digest
-            })
-            .max_by_key(|a| (a.at_ms, a.assessment_id.as_str()));
+        let key = Self::stage_key(&ctx.organization, &ctx.space_id, &ctx.artifact_digest);
+        let assessment = if let Some(id) = self.last_assessment_ids.get(&key) {
+            self.assessments.get(id).filter(|a| a.organization == ctx.organization
+                && a.space_id == ctx.space_id && a.artifact_digest == ctx.artifact_digest)
+        } else {
+            self.assessments.values().filter(|a| a.organization == ctx.organization
+                && a.space_id == ctx.space_id && a.artifact_digest == ctx.artifact_digest)
+                .max_by_key(|a| (a.at_ms, a.assessment_id.as_str()))
+        };
         entries.push(match assessment {
             None => entry(
                 RecheckItem::Assessment,
@@ -2229,6 +2257,30 @@ impl PromotionStore {
         standards: &StandardsStore,
         provenance: &ProvenanceStore,
     ) -> Result<(PromotionRecord, RecheckReport), String> {
+        self.promote_bound(req, standards, provenance, None, None)
+            .map(|(record, report, _)| (record, report))
+    }
+
+    /// 直接晋升同样消费现行构建和报告，但不登记报告闸门台账，不能据此发布。
+    pub fn promote_for_build(&mut self, req: &PromotionRequest, standards: &StandardsStore,
+        provenance: &ProvenanceStore, builds: &crate::build::BuildStore,
+        designs: &crate::design::DesignStore, requirements: &crate::requirements::RequirementStore,
+    ) -> Result<(PromotionRecord, RecheckReport), String> {
+        let inputs = (req.to_stage == LibraryStage::Product).then_some(crate::release::ReportInputs {
+            gated: false, builds, designs, requirements,
+        });
+        self.promote_bound(req, standards, provenance, inputs, None)
+            .map(|(record, report, _)| (record, report))
+    }
+
+    pub(crate) fn promote_bound(
+        &mut self,
+        req: &PromotionRequest,
+        standards: &StandardsStore,
+        provenance: &ProvenanceStore,
+        reports: Option<crate::release::ReportInputs<'_>>,
+        history: Option<crate::wal::LegacyReplay>,
+    ) -> Result<(PromotionRecord, RecheckReport, Option<crate::release::ReportGateReport>), String> {
         req.validate()?;
         let who = format!("晋升 {}", req.promotion_id);
         if self.promotions.iter().any(|p| p.promotion_id == req.promotion_id) {
@@ -2240,7 +2292,17 @@ impl PromotionStore {
                 req.artifact_digest, req.space_id
             ));
         };
-        let from_stage = entry.stage;
+        // 旧跨域 Product 不授予本地发布权。只允许报告入口按受控基线重新鉴定一次，
+        // 不改写旧记录，所有同空间证据缺一不可；普通 Product 仍拒绝重复晋升。
+        let requalify = history.is_none() && reports.as_ref().is_some_and(|i| i.gated)
+            && entry.stage == LibraryStage::Product && req.to_stage == LibraryStage::Product
+            && req.space_id == req.target_space_id && req.at_ms > entry.at_ms
+            && self.promotions.iter().rev().find(|p| p.organization == req.organization
+                && p.target_space_id == req.space_id && p.artifact_digest == req.artifact_digest
+                && p.to_stage == LibraryStage::Product).is_some_and(|p| p.cross_domain
+                    && p.space_id != req.space_id && p.from_stage == LibraryStage::Controlled
+                    && p.at_ms == entry.at_ms && p.author == entry.author);
+        let from_stage = if requalify { LibraryStage::Controlled } else { entry.stage };
         if req.to_stage.rank() > from_stage.rank() + 1 {
             return Err(format!(
                 "{who} 越级发布被拒：制品当前在 {} 库，请求直接晋升到 {} 库——同一摘要须逐级晋升（dev→controlled→product）",
@@ -2260,6 +2322,8 @@ impl PromotionStore {
                 && p.space_id == req.space_id
                 && p.artifact_digest == req.artifact_digest
                 && p.from_stage == from_stage
+                // 仅旧跨域库存本地复核时，先前出向另一空间的历史不算本地复核。
+                && (!requalify || !p.cross_domain || p.target_space_id == req.target_space_id)
         }) {
             return Err(format!(
                 "{who} 被拒：该制品已从该阶段晋升过（{} 库）——同一摘要逐级晋升，不重复",
@@ -2269,7 +2333,7 @@ impl PromotionStore {
         // 目标库阶段冲突前置检查（1.14）：跨空间晋升不得覆盖目标库已有的阶段条目——
         // 目标库已在更高的阶段是回退（不得静默降级），目标库差一级以上是目标库越级。
         let target_key = Self::stage_key(&req.organization, &req.target_space_id, &req.artifact_digest);
-        if let Some(existing) = self.stage_entries.get(&target_key) {
+        if let Some(existing) = self.stage_entries.get(&target_key).filter(|_| !requalify) {
             if req.to_stage.rank() <= existing.stage.rank() {
                 return Err(format!(
                     "{who} 被拒：目标库阶段冲突——制品 {} 在目标空间 {} 已在 {} 库，请求写入 {} 库，不得回退或重复",
@@ -2289,42 +2353,8 @@ impl PromotionStore {
                 ));
             }
         }
-        // 1.06：产品库发布前须在**决策时刻**从最新测试结果重新推导达标（不采信陈旧评价）：
-        // 最新测试结果须达标，且最近一条评价的证据引用必须是该最新结果。
         if req.to_stage == LibraryStage::Product {
-            let Some(result) = self.latest_test_result(&req.organization, &req.space_id, &req.artifact_digest) else {
-                return Err(format!(
-                    "{AUDIT_LABEL_TEST_GATE_BLOCKED}: {who} 被拒：没有测试结果记录——发布前须有测试结果记录（无记录视为未达标）"
-                ));
-            };
-            if !result.met() {
-                return Err(format!(
-                    "{AUDIT_LABEL_TEST_GATE_BLOCKED}: {who} 被拒：最新测试结果 {} 未达标（{} 项中失败 {} 项）——测试未达标不得发布（决策时刻从测试结果重新推导，不采信陈旧评价）",
-                    result.result_id,
-                    result.total(),
-                    result.failed()
-                ));
-            }
-            match self.latest_evaluation(&req.organization, &req.space_id, &req.artifact_digest) {
-                Some(evaluation) if evaluation.met && evaluation.evidence_ref == result.result_id => {}
-                Some(evaluation) if !evaluation.met => {
-                    return Err(format!(
-                        "{AUDIT_LABEL_TEST_GATE_BLOCKED}: {who} 被拒：最新评价 {} 未达标（{}）——测试未达标不得发布",
-                        evaluation.evaluation_id, evaluation.detail
-                    ))
-                }
-                Some(evaluation) => {
-                    return Err(format!(
-                        "{AUDIT_LABEL_TEST_GATE_BLOCKED}: {who} 被拒：最新评价 {} 的证据引用 {} 不是最新测试结果 {}——评价已陈旧，须对最新测试结果重跑质量门禁并回写评价",
-                        evaluation.evaluation_id, evaluation.evidence_ref, result.result_id
-                    ))
-                }
-                None => {
-                    return Err(format!(
-                        "{AUDIT_LABEL_TEST_GATE_BLOCKED}: {who} 被拒：没有评价记录——发布前须先做质量门禁核查并回写评价"
-                    ))
-                }
-            }
+            self.require_quality(&req.organization, &req.space_id, &req.artifact_digest, &who, req.at_ms, history.is_some())?;
         }
         let ctx = RecheckContext {
             organization: req.organization.clone(),
@@ -2346,6 +2376,42 @@ impl PromotionStore {
                 report.failed_items().join("、"),
                 report.failed_details().join("；")
             ));
+        }
+        if req.to_stage == LibraryStage::Product && history.is_none() {
+            if req.space_id != req.target_space_id {
+                return Err(format!("{AUDIT_LABEL_PROMOTION_REJECTED}: 产品库须在同空间晋升，请先跨域转受控库"));
+            }
+            if reports.is_none() {
+                return Err(format!("{AUDIT_LABEL_PROMOTION_REJECTED}: 直晋产品须提供现行构建与报告依据"));
+            }
+        }
+        // 保持 09.3 → 报告 → 独立 QA → 来源的拒绝顺序，全部通过才改台账。
+        use crate::release::ReportDecision;
+        let decision = match &history {
+            Some(replay) => ReportDecision::Legacy(replay),
+            None if req.to_stage == LibraryStage::Product => ReportDecision::Product,
+            None => ReportDecision::Current,
+        };
+        let gate = reports.as_ref().map(|inputs| crate::release::report_gate_for_decision(
+            inputs.builds, inputs.designs, inputs.requirements,
+            &req.organization, &req.space_id, &req.artifact_digest, decision,
+        )).transpose()?;
+        let build = reports.as_ref().zip(gate.as_ref()).map(|(inputs, gate)| &inputs.builds.builds[&gate.build_id]);
+        if req.to_stage == LibraryStage::Product {
+            if let (Some(inputs), Some(gate), None) = (&reports, &gate, &history) {
+                gate.check_product_reports(inputs.builds, self)?;
+            }
+            if build.is_some() || history.is_none() {
+                let approval = crate::release::qa_signoff_gate(self, standards, provenance, &req.organization,
+                    &req.space_id, &req.target_space_id, &req.object_type, &req.artifact_digest, &req.qa, req.at_ms)?;
+                if let (None, Some(build)) = (&history, build) {
+                    self.check_product_approval(&approval, build, req.at_ms)?;
+                }
+            }
+            if history.is_none() {
+                self.require_product_source(provenance, &req.organization, &req.space_id,
+                    &req.artifact_digest, build, req.at_ms)?;
+            }
         }
         let record = PromotionRecord {
             promotion_id: req.promotion_id.clone(),
@@ -2374,7 +2440,7 @@ impl PromotionStore {
                 at_ms: req.at_ms,
             },
         );
-        Ok((record, report))
+        Ok((record, report, gate))
     }
 
     /// 决策路径（晋升/审批）的拒绝标签：过期 → 未评定（整体结论为未评定时）→ 各自的拒绝
@@ -2441,6 +2507,8 @@ impl PromotionStore {
             recheck_summary: report.summary(),
             at_ms: req.at_ms,
         };
+        // 普通对象审批不声明构建，不能替代产品所需的构建审批。
+        self.approval_builds.insert(record.approval_id.clone(), String::new());
         self.approvals.push(record.clone());
         Ok((record, report))
     }
@@ -2581,6 +2649,21 @@ mod tests {
         (store, standards, ProvenanceStore::default())
     }
 
+    fn approval_req(id: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            approval_id: id.into(),
+            organization: "alpha".into(),
+            space_id: "proj-a".into(),
+            target_space_id: "proj-a".into(),
+            object_type: "release".into(),
+            artifact_digest: D.into(),
+            subject: "设计门禁审批".into(),
+            signer: "carol".into(),
+            qa: vec![("carol".into(), "proj-a".into())],
+            at_ms: NOW,
+        }
+    }
+
     fn promotion(id: &str, to_stage: LibraryStage) -> PromotionRequest {
         PromotionRequest {
             promotion_id: id.into(),
@@ -2669,8 +2752,11 @@ mod tests {
             .release_quality_gate("ev-1", "alpha", "proj-a", D, "release", "carol", 2_100)
             .unwrap();
         assert!(gate.met, "{gate:?}");
+        let provenance = crate::provenance::tests::signed_product(D, "p1");
+        let (builds, designs, requirements) = crate::release::tests::direct_product_build();
+        store.approve_for_build(&approval_req("ap-product"), &standards, &provenance, &builds, &designs).unwrap();
         let (record, _) = store
-            .promote(&promotion("pr-2", LibraryStage::Product), &standards, &provenance)
+            .promote_for_build(&promotion("pr-2", LibraryStage::Product), &standards, &provenance, &builds, &designs, &requirements)
             .unwrap();
         assert_eq!((record.from_stage, record.to_stage), (LibraryStage::Controlled, LibraryStage::Product));
         assert_eq!(store.stage_of("alpha", "proj-a", D).unwrap().stage, LibraryStage::Product);
@@ -3296,8 +3382,11 @@ mod tests {
             .release_quality_gate("ev-3", "alpha", "proj-a", D, "release", "carol", 4_100)
             .unwrap();
         assert!(gate.met);
+        let provenance = crate::provenance::tests::signed_product(D, "p1");
+        let (builds, designs, requirements) = crate::release::tests::direct_product_build();
+        store.approve_for_build(&approval_req("ap-product"), &standards, &provenance, &builds, &designs).unwrap();
         let (record, _) = store
-            .promote(&promotion("pr-2", LibraryStage::Product), &standards, &provenance)
+            .promote_for_build(&promotion("pr-2", LibraryStage::Product), &standards, &provenance, &builds, &designs, &requirements)
             .unwrap();
         assert_eq!(record.to_stage, LibraryStage::Product);
 
@@ -3483,19 +3572,6 @@ mod tests {
     /// 07 模板审批节点在绑定存在时强制重核（无绑定保持既有语义）。
     #[test]
     fn approval_rechecks_at_decision_time_and_rejects_when_items_fail() {
-        let approval_req = |id: &str| ApprovalRequest {
-            approval_id: id.into(),
-            organization: "alpha".into(),
-            space_id: "proj-a".into(),
-            target_space_id: "proj-a".into(),
-            object_type: "release".into(),
-            artifact_digest: D.into(),
-            subject: "设计门禁审批".into(),
-            signer: "carol".into(),
-            qa: vec![("carol".into(), "proj-a".into())],
-            at_ms: NOW,
-        };
-
         // 基线通过：审批记录落账（重核结论与时刻随记录留存）
         let (mut store, standards, provenance) = ready();
         let (record, report) = store.approve(&approval_req("ap-1"), &standards, &provenance).unwrap();

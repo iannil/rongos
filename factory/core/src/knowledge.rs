@@ -245,6 +245,15 @@ impl Ledger {
 }
 impl FactoryStateSnapshot {
     pub fn apply_knowledge(&mut self, e: &Event) -> Result<bool, String> {
+        if e.binding.ticket.as_ref().is_some_and(|id| self.tickets.retired(id)) {
+            return Err("来源工单不可用".into());
+        }
+        self.replay_knowledge(e)
+    }
+
+    // 升级前的归档后同名空间可能已登记版本；允许历史日志按原顺序恢复，
+    // 但不能把恢复出的旧来源再用于登记、列举或派发。
+    pub(crate) fn replay_knowledge(&mut self, e: &Event) -> Result<bool, String> {
         let Event {
             input: c,
             owner,
@@ -271,7 +280,12 @@ impl FactoryStateSnapshot {
                     .get(id)
                     .filter(|t| t.space_id == c.space_id)
                     .ok_or("来源工单不可用")?;
-                Some(Outcome::from_status(&t.status).ok_or("来源工单未解决")?)
+                // 停用只撤销既有版本，后面仍须校验版本、归属和完整绑定。
+                if c.op == Operation::Disable {
+                    None
+                } else {
+                    Some(Outcome::from_status(&t.status).ok_or("来源工单未解决")?)
+                }
             }
             (None, Kind::Rule) => None,
             _ => return Err("来源工单不可用".into()),

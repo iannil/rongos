@@ -132,7 +132,8 @@ mod tests {
         let mut reader = DeadlineReader::new(&mut a, Duration::from_millis(300));
         let err = loop {
             match reader.read(&mut buf) {
-                Ok(_) => continue,
+                Ok(0) => panic!("peer closed before the deadline"),
+                Ok(n) => assert!(buf[..n].iter().all(|&byte| byte == b'x')),
                 Err(e) => break e,
             }
         };

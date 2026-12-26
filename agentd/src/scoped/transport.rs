@@ -14,6 +14,7 @@ use std::{
     time::Instant,
 };
 
+pub mod client;
 mod listener;
 pub(super) mod process;
 #[cfg(test)]
@@ -200,7 +201,7 @@ pub fn recv_packet(fd: BorrowedFd<'_>, deadline: Instant) -> io::Result<(Vec<u8>
         }
         let left = deadline.saturating_duration_since(Instant::now());
         let timeout = libc::timespec {
-            tv_sec: left.as_secs().try_into().unwrap_or(libc::time_t::MAX),
+            tv_sec: left.as_secs().try_into().map_err(|_| io::Error::from(ErrorKind::InvalidInput))?,
             tv_nsec: left.subsec_nanos().into(),
         };
         // SAFETY: a single live pollfd, valid relative timeout and no signal mask.

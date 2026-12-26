@@ -39,6 +39,13 @@ pub fn peer_pid(s: &UnixStream) -> Option<u32> {
 /// pid → aid;找不到返回 None(调用方拒绝)。aid 取目录名,匹配取 pid= 行值。
 /// 忽略 .tmp 临时文件(配合 procexport 原子 rename)。
 pub fn aid_for_pid(proc_dir: &Path, pid: u32) -> Option<Aid> {
+    registration_for_pid(proc_dir, pid).map(|(aid, _)| aid)
+}
+
+// A process that launched offline remains managed for administrative checks,
+// but cannot consume an account with the same number. Read both facts from
+// one atomic proc record; older writers have no offline marker.
+pub(crate) fn registration_for_pid(proc_dir: &Path, pid: u32) -> Option<(Aid, bool)> {
     let pid_s = pid.to_string();
     for e in std::fs::read_dir(proc_dir).ok()?.flatten() {
         let name = e.file_name();
@@ -51,7 +58,7 @@ pub fn aid_for_pid(proc_dir: &Path, pid: u32) -> Option<Aid> {
         for line in text.lines() {
             if let Some(p) = line.strip_prefix("pid=") {
                 if p == pid_s {
-                    return aid;
+                    return aid.map(|aid| (aid, !text.lines().any(|line| line == "gateway=offline")));
                 }
             }
         }
@@ -63,8 +70,8 @@ pub fn aid_for_pid(proc_dir: &Path, pid: u32) -> Option<Aid> {
 /// gateway 的微秒级启动竞态(最多等 50ms;伪造 aid 仍会在超时后被 EPERM 拒绝)。
 pub fn aid_for_pid_retry(proc_dir: &Path, pid: u32, expected_aid: Aid) -> bool {
     for attempt in 0..6 {
-        if aid_for_pid(proc_dir, pid) == Some(expected_aid) {
-            return true;
+        if let Some((aid, registered)) = registration_for_pid(proc_dir, pid) {
+            if aid == expected_aid { return registered; }
         }
         if attempt < 5 {
             std::thread::sleep(std::time::Duration::from_millis(10));

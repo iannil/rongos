@@ -41,10 +41,36 @@ pub struct AssetRecord {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AssetCatalog {
+    /// 裸 ID 永久指向首条登记，旧计划和旧快照不随新版漂移。
     pub assets: BTreeMap<String, AssetRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    versions: BTreeMap<String, AssetRecord>,
 }
 
 impl AssetCatalog {
+    pub fn records(&self) -> impl Iterator<Item = &AssetRecord> {
+        self.assets.values().chain(self.versions.values())
+    }
+
+    /// 只接受已登记的裸 ID 或精确 id@version；不得退回其它版本或把选择器当成路径。
+    pub fn selected(&self, selector: &str) -> Option<&AssetRecord> {
+        let Some((id, version)) = selector.split_once('@') else {
+            return self.assets.get(selector).filter(|a| a.id == selector);
+        };
+        let first = self.assets.get(id).filter(|a| a.id == id)?;
+        if first.version == version {
+            return Some(first);
+        }
+        self.versions.get(selector).filter(|a| {
+            a.id == id && a.version == version && a.kind == AssetKind::Component
+                && first.kind == a.kind && !a.space_id.is_empty() && a.space_id == first.space_id
+        })
+    }
+
+    pub fn has_multiple(&self, id: &str) -> bool {
+        self.versions.values().any(|a| a.id == id)
+    }
+
     pub fn register(&mut self, mut asset: AssetRecord) -> Result<(), String> {
         if !is_safe_id(&asset.id, 64) {
             return Err(format!("非法资产 ID: {:?}", asset.id));
@@ -58,12 +84,23 @@ impl AssetCatalog {
         if !asset.space_id.is_empty() && !is_safe_id(&asset.space_id, 48) {
             return Err(format!("非法空间 ID: {:?}", asset.space_id));
         }
-        if self.assets.contains_key(&asset.id) {
-            return Err(format!("资产已存在: {}", asset.id));
-        }
         // 是否已晋升只能由 `promote` 决定，注册时一律为未晋升
         asset.shared_verified = false;
-        self.assets.insert(asset.id.clone(), asset);
+        if let Some(first) = self.assets.get(&asset.id) {
+            let key = crate::market::version_key(&asset.id, &asset.version);
+            if asset.kind != AssetKind::Component || first.kind != asset.kind
+                || asset.space_id.is_empty() || first.space_id != asset.space_id
+                || first.version == asset.version || self.versions.contains_key(&key)
+            {
+                return Err(format!("资产已存在或构件归属不一致: {key}"));
+            }
+            if self.records().any(|a| a.id == asset.id && a.rel_path == asset.rel_path) {
+                return Err(format!("不同版本不得共用目录: {key}"));
+            }
+            self.versions.insert(key, asset);
+        } else {
+            self.assets.insert(asset.id.clone(), asset);
+        }
         Ok(())
     }
 
@@ -84,8 +121,7 @@ impl AssetCatalog {
         verified_only: bool,
     ) -> Vec<&AssetRecord> {
         let kw = keyword.map(|s| s.to_lowercase());
-        self.assets
-            .values()
+        self.records()
             .filter(|a| kind.map(|k| a.kind == k).unwrap_or(true))
             .filter(|a| !verified_only || a.shared_verified)
             .filter(|a| match &kw {

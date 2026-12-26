@@ -21,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+pub(super) mod publication;
+
 const SWEEP: Duration = Duration::from_millis(50);
 
 struct Service {

@@ -1,6 +1,7 @@
 //! 运行侧三方协同工单闭环（A3）：
 //! 用户 (EndUser) → 运维保障中心 (OpsCenter) → 研制单位 (DevUnit, 联动五态流水线) → 解决与用户验收闭环
 
+use crate::membership::MembershipRecord;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -36,8 +37,57 @@ pub struct Ticket {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TicketRecord {
+    // 只保存认证上报人当时的成员凭据。旧数据和代录工单不从 reporter 补权。
+    pub submitter: Option<MembershipRecord>,
+    pub delegate: Option<MembershipRecord>,
+    pub events: Vec<TicketEvent>,
+    pub retired: bool,
+    // 旧 ScopedTicket 无时刻和认证人，只有日志顺序能证明它在重建后开单。
+    #[serde(default)]
+    pub opened_after_archive: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TicketEvent {
+    pub at_ms: u64,
+    pub actor: String,
+    pub step: TicketStep,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketStep {
+    Opened,
+    Triaged { ops_owner: String },
+    Escalated { workflow_id: String },
+    Resolved { resolution: String },
+    Delegated { principal: Option<String> },
+    Rejected { reason: String },
+    Closed,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TicketSla {
+    pub triage_ms: Option<u64>,
+    pub resolution_ms: Option<u64>,
+    pub closure_ms: Option<u64>,
+    // 没有正式时限策略，不推断达标或逾期。
+    pub target_ms: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TicketHistory {
+    pub ticket: Ticket,
+    pub events: Vec<TicketEvent>,
+    pub sla: TicketSla,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TicketStore {
     pub tickets: BTreeMap<String, Ticket>,
+    #[serde(default)]
+    pub records: BTreeMap<String, TicketRecord>,
 }
 
 impl TicketStore {
@@ -49,6 +99,160 @@ impl TicketStore {
             return Err(format!("运行工单已存在: {}", ticket.id));
         }
         self.tickets.insert(ticket.id.clone(), ticket);
+        Ok(())
+    }
+
+    pub(crate) fn open_recorded(
+        &mut self,
+        ticket: Ticket,
+        submitter: Option<MembershipRecord>,
+        actor: &str,
+        at_ms: u64,
+    ) -> Result<(), String> {
+        let id = ticket.id.clone();
+        self.open(ticket)?;
+        self.records.insert(
+            id,
+            TicketRecord {
+                submitter,
+                events: vec![TicketEvent {
+                    actor: actor.into(),
+                    at_ms,
+                    step: TicketStep::Opened,
+                }],
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    fn retire(record: &mut TicketRecord) {
+        record.submitter = None;
+        record.delegate = None;
+        record.retired = true;
+        record.opened_after_archive = false;
+    }
+
+    pub fn retire_space(&mut self, space_id: &str) {
+        for (id, t) in &self.tickets {
+            if t.space_id == space_id {
+                Self::retire(self.records.entry(id.clone()).or_default());
+            }
+        }
+    }
+
+    // 老快照可能压缩掉了 SpaceArchive 的顺序。仅接受新版开单事件或旧 WAL 重放时
+    // 已核实的本代开单；后来追加的解决、分诊事件不能证明开单代次。
+    pub(crate) fn restore_archives(&mut self, budgets: &crate::budget::BudgetStore) {
+        for (id, t) in &self.tickets {
+            if budgets.archived_department(&t.space_id).is_some() {
+                let record = self.records.entry(id.clone()).or_default();
+                if !record.opened_after_archive
+                    && !matches!(
+                        record.events.first().map(|e| &e.step),
+                        Some(TicketStep::Opened)
+                    )
+                {
+                    Self::retire(record);
+                }
+            }
+        }
+    }
+
+    pub fn retired(&self, id: &str) -> bool {
+        self.records.get(id).is_some_and(|r| r.retired)
+    }
+
+    pub fn history(&self, id: &str) -> Option<TicketHistory> {
+        let ticket = self.get(id)?.clone();
+        let events = self
+            .records
+            .get(id)
+            .map(|r| r.events.clone())
+            .unwrap_or_default();
+        let mut sla = TicketSla::default();
+        // 历史快照的首事件可能是解决或关闭。没有真实开单时间则时长未知。
+        if let Some(TicketEvent {
+            at_ms: start,
+            step: TicketStep::Opened,
+            ..
+        }) = events.first()
+        {
+            let elapsed = |e: &TicketEvent| e.at_ms.checked_sub(*start);
+            sla.triage_ms = events
+                .iter()
+                .find(|e| matches!(e.step, TicketStep::Triaged { .. }))
+                .and_then(elapsed);
+            sla.resolution_ms = events
+                .iter()
+                .rev()
+                .find(|e| matches!(e.step, TicketStep::Resolved { .. }))
+                .and_then(elapsed);
+            sla.closure_ms = events
+                .iter()
+                .find(|e| matches!(e.step, TicketStep::Closed))
+                .and_then(elapsed);
+        }
+        Some(TicketHistory {
+            ticket,
+            events,
+            sla,
+        })
+    }
+
+    pub fn update(
+        &mut self,
+        id: &str,
+        event: &TicketEvent,
+        delegate: Option<&MembershipRecord>,
+    ) -> Result<(), String> {
+        use TicketStep::*;
+        let t = self
+            .get(id)
+            .ok_or_else(|| format!("运行工单不存在: {id}"))?;
+        match &event.step {
+            Opened => return Err("不能重复开单".into()),
+            Triaged { ops_owner } => {
+                self.triage(id, ops_owner.clone())?;
+            }
+            Escalated { workflow_id } => {
+                self.escalate(id, workflow_id.clone())?;
+            }
+            Resolved { resolution } => {
+                self.resolve(id, resolution.clone())?;
+            }
+            Closed => {
+                self.close(id)?;
+            }
+            Rejected { reason } => {
+                if !matches!(t.status, TicketStatus::Resolved { .. }) || reason.trim().is_empty() {
+                    return Err("仅已解决工单可拒收，须说明原因".into());
+                }
+                self.tickets.get_mut(id).unwrap().status = TicketStatus::Open;
+            }
+            Delegated { principal } => {
+                if matches!(t.status, TicketStatus::Closed)
+                    || delegate.map(|m| &m.principal) != principal.as_ref()
+                {
+                    return Err("工单已关闭或受托人无效".into());
+                }
+                let r = self
+                    .records
+                    .get_mut(id)
+                    .filter(|r| {
+                        r.submitter
+                            .as_ref()
+                            .is_some_and(|m| m.principal == event.actor)
+                    })
+                    .ok_or("无有效上报人")?;
+                r.delegate = delegate.cloned();
+            }
+        }
+        self.records
+            .entry(id.into())
+            .or_default()
+            .events
+            .push(event.clone());
         Ok(())
     }
 
@@ -151,7 +355,9 @@ mod tests {
             .unwrap();
         store.triage("ops-001", "ops-alice".into()).unwrap();
         store.escalate("ops-001", "wf-fix-001".into()).unwrap();
-        store.resolve("ops-001", "v0.4.1 已修复并发布".into()).unwrap();
+        store
+            .resolve("ops-001", "v0.4.1 已修复并发布".into())
+            .unwrap();
         let closed = store.close("ops-001").unwrap();
         assert_eq!(closed.status, TicketStatus::Closed);
     }

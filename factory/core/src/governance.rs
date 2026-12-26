@@ -33,6 +33,8 @@ pub enum Action {
     TokenManage,
     WorkflowCreate,
     WorkflowAdvance,
+    /// 06.1 对照原文确认本项目单条需求，成员关系由服务端复核。
+    RequirementItemConfirm,
     ApproveDesignGate,
     ApproveOpsGate,
     RejectGate,
@@ -41,6 +43,7 @@ pub enum Action {
     TicketTriage,
     TicketEscalate,
     TicketResolve,
+    TicketAccept,
     MetricsRead,
     /// 成员关系与身份源治理（撤权、注销；仅 Admin）
     MembershipManage,
@@ -70,6 +73,7 @@ pub fn authorize(role: ActorRole, action: Action) -> Result<(), String> {
                 | Action::KnowledgeApprove
                 | Action::WorkflowCreate
                 | Action::WorkflowAdvance
+                | Action::RequirementItemConfirm
                 | Action::ApproveDesignGate
                 | Action::RejectGate
                 | Action::AssetPromote
@@ -81,6 +85,7 @@ pub fn authorize(role: ActorRole, action: Action) -> Result<(), String> {
                 | Action::KnowledgeEdit
                 | Action::WorkflowCreate
                 | Action::WorkflowAdvance
+                | Action::RequirementItemConfirm
                 | Action::TicketResolve
                 | Action::MetricsRead
         ),
@@ -99,7 +104,7 @@ pub fn authorize(role: ActorRole, action: Action) -> Result<(), String> {
         // 统一经 MetricsRead，并在派发层按成员可见域过滤（无成员关系即空集），写动作各自受
         // RBAC 约束；收紧动作级可达性会连带剥夺工单提交方的只读目录能力，故保留并在过滤层收口。
         ActorRole::EndUser => {
-            matches!(action, Action::TicketOpen | Action::MetricsRead | Action::IncidentReview)
+            matches!(action, Action::TicketOpen | Action::TicketAccept | Action::MetricsRead | Action::IncidentReview | Action::RequirementItemConfirm)
         }
     };
     if ok {

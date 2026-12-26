@@ -154,17 +154,18 @@ fn self_verified_registration_cannot_assemble_until_promoted_and_host_runs_nothi
 
     // 10.1 夹具：旧资产晋升须先补录质量/许可证/来源，且质量证据引用真实构建与四类通过报告
     // （报告闸门）——只补前置数据，不改下面的晋升与组装断言
+    let digest = factory_core::assembler::component_digest(&comp).unwrap();
     let (build_id, reports) = {
         let mut chain = |role: common::Role, req: FactoryRequest| match role {
             common::Role::Author => call(&mut svc, ARCH, req),
             common::Role::Reviewer => call(&mut svc, 0, req),
         };
-        common::seed_build_chain(&mut chain, "dept-a", common::FIXTURE_DIGEST, "fx")
+        common::seed_build_chain(&mut chain, "dept-a", &digest, "fx")
     };
     let supplement = common::legacy_supplement_request(
         "dept-a",
         "biz-sensor",
-        common::FIXTURE_DIGEST,
+        &digest,
         &build_id,
         &reports,
     );

@@ -1,10 +1,9 @@
 //! 部门 token 预算池（H5）：
 //! - 每个部门空间一个累计 token 池；派发前按「已用 + 在途占用 + 本次请求」校验
-//! - 已用取自 gateway 账本快照的 `space_tokens`，在途占用取自底座在跑 Agent 的剩余配额
+//! - 在线已用来自 gateway 受信投影，在途占用来自已与注册证明核对的剩余配额
 //! - 归档空间的历史消耗不退池
 //!
-//! 账本读取是严格的：文件缺失或解析失败都返回 `Err`，调用方据此拒绝派发，
-//! 不像度量那样降级为空表。
+//! 旧快照只供历史导入；在线校验和预留由 factoryd::usage 串行执行。
 
 use crate::space::{SpaceKind, SpaceStore};
 use abi::{AgentInfo, AgentState, Aid};
@@ -17,11 +16,18 @@ use std::path::Path;
 pub struct BudgetStore {
     /// 部门空间 ID → token 池；0 与缺省都表示没有池
     pools: BTreeMap<String, u64>,
+    /// 与工具授权同笔 WAL 提交。只记录请求指纹和已绑定的 AID，不恢复已撤销的权限。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) dispatch_grants: BTreeSet<(Aid, String)>,
     /// 已归档空间 ID → 归档时所属的部门空间
     archived: BTreeMap<String, String>,
 }
 
 impl BudgetStore {
+    pub fn grant_committed(&self, aid: Aid, fingerprint: &str) -> bool {
+        self.dispatch_grants.contains(&(aid, fingerprint.to_owned()))
+    }
+
     /// 部门的 token 池；没有池或池为 0 时返回 `None`
     pub fn pool(&self, department: &str) -> Option<u64> {
         self.pools.get(department).copied().filter(|p| *p != 0)
@@ -48,7 +54,8 @@ impl BudgetStore {
 }
 
 /// 预算判断要用的两张账本表
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct BudgetView {
     /// 空间 ID → 累计消耗
     pub space_tokens: BTreeMap<String, u64>,
@@ -70,8 +77,7 @@ struct AccountUsed {
     used_tokens: u64,
 }
 
-/// 严格读取 gateway 账本快照：读不到或解析不了都返回 `Err`。
-/// 不重放 `ledger.jsonl`：生产网关每笔变更都写快照（`compact_every = 1`）。
+/// 仅用于历史导入。旧快照允许缺表，没有来源、时效或实例证明，不能用于在线准入或展示。
 pub fn read_budget_view(ledger_path: &Path) -> Result<BudgetView, String> {
     let text = std::fs::read_to_string(ledger_path)
         .map_err(|e| format!("读取 gateway 账本 {} 失败: {e}", ledger_path.display()))?;
@@ -83,9 +89,30 @@ pub fn read_budget_view(ledger_path: &Path) -> Result<BudgetView, String> {
     })
 }
 
+/// 缺省用于旧响应及离线计算；不能用本地读取时刻给缓存续期。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageStatus {
+    Fresh,
+    Stale,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsageStamp {
+    pub status: UsageStatus,
+    pub epoch: Option<u64>,
+    pub seq: Option<u64>,
+    pub sampled_ms: Option<u64>,
+    pub expires_ms: Option<u64>,
+}
+
 /// 一个部门的预算水位
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BudgetStatus {
+    #[serde(default)]
+    pub usage: UsageStamp,
     pub department: String,
     /// 池；`None` 表示未设池（不限）
     pub pool: Option<u64>,
@@ -127,6 +154,18 @@ pub fn status(
     live: &[AgentInfo],
     department: &str,
 ) -> BudgetStatus {
+    status_with_pending(budgets, spaces, view, live, department, &BTreeMap::new())
+}
+
+/// 末笔可透支。预扣未入账，因此既不得双计，也不能因超过剩余额度而漏计。
+pub fn status_with_pending(
+    budgets: &BudgetStore,
+    spaces: &SpaceStore,
+    view: &BudgetView,
+    live: &[AgentInfo],
+    department: &str,
+    pending: &BTreeMap<Aid,u64>,
+) -> BudgetStatus {
     let members = department_members(spaces, budgets, department);
     let used = members
         .iter()
@@ -148,12 +187,13 @@ pub fn status(
             continue;
         }
         let spent = view.used_by_aid.get(&agent.aid).copied().unwrap_or(0);
-        reserved = reserved.saturating_add(agent.quota.tokens.saturating_sub(spent));
+        let held = pending.get(&agent.aid).copied().unwrap_or_default();
+        reserved = reserved.saturating_add(agent.quota.tokens.saturating_sub(spent).max(held));
     }
     unbounded.sort_unstable();
     let pool = budgets.pool(department);
     let available = pool.map(|p| p.saturating_sub(used.saturating_add(reserved)));
-    BudgetStatus { department: department.to_string(), pool, used, reserved, available, unbounded }
+    BudgetStatus { usage: UsageStamp::default(), department: department.to_string(), pool, used, reserved, available, unbounded }
 }
 
 /// 还没有预算池的部门空间，按 ID 升序
@@ -274,6 +314,19 @@ mod tests {
         assert_eq!(view.space_tokens.get("dept-a"), Some(&15_000));
         assert_eq!(view.used_by_aid.get(&1), Some(&15_000));
         assert_eq!(view.used_by_aid.get(&2), Some(&7));
+    }
+
+    #[test]
+    fn f02_pending_is_covered_even_beyond_the_remaining_limit() {
+        let s = store();
+        let mut budgets = BudgetStore::default();
+        budgets.set("dept-a",100);
+        let live = [agent(8,"proj-a",50,AgentState::Running)];
+        for (spent, pending, reserved) in [(20,10,30),(20,35,35),(51,5,5),(51,0,0)] {
+            let view = BudgetView { space_tokens:[("proj-a".to_owned(),spent)].into(), used_by_aid:[(8,spent)].into() };
+            let st = status_with_pending(&budgets,&s,&view,&live,"dept-a",&[(8,pending)].into());
+            assert_eq!((st.reserved,st.available),(reserved,Some(100-spent-reserved)));
+        }
     }
 
     #[test]

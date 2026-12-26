@@ -47,8 +47,21 @@ def portal_parity():
         if path.endswith('+ kind'):
             for action in re.findall(r"wfAct\('([^']+)'", html):
                 routes.add((method, '/api/v1/workflows/'+action))
+        elif path.startswith("'/api/v1/tickets/'+"):
+            for op in re.findall(r"ticketAction\('([^']+)'", html):
+                routes.add((method, '/api/v1/tickets/'+('delegate' if op == 'revoke' else op)))
         else:
             routes.add((method, path.strip("'\"")))
+    # Include direct fetch calls, including POST queries behind conditional expressions.
+    for path, options in re.findall(r"\bfetch\(([^,\n]+),\s*\{\s*method:([^,\n]+)", html):
+        if "'POST'" not in options:
+            continue
+        if path == "'/api/v1/knowledge/'+path":
+            for op in re.findall(r"queryKnowledge\('([^']+)'", html):
+                routes.add(('POST', '/api/v1/knowledge/'+op))
+        else:
+            routes.add(('POST', re.search(r"'(/api/v1/[^']+)'", path).group(1)))
+    scope = dict(organization='alpha', space_id='dept')
     commands = {
         'spaces': ('space', 'create', 'department', 'dept', 'Department', '-', '500'),
         'workflows/approve': ('workflow', 'approve', 'absent'),
@@ -58,12 +71,35 @@ def portal_parity():
         'models/route': ('model', 'route', 'local-only'),
         'models/use': ('model', 'use', 'none'),
         'models/upstream': ('model', 'upstream', 'openai', 'http://127.0.0.1:1/v1', 'fixture'),
+        'operations/query': ('operations', 'report', '--json', '{}'),
+        'workbench': ('workbench', '--json', '"MarketListing"'),
+        'requirements/confirm': ('requirements', 'confirm', 'alpha', 'absent', '1', 'absent-0001'),
+        'knowledge/change': ('knowledge', 'change', '--json', json.dumps(dict(scope, kind='skill', id='missing', version=1, op='test'))),
+        'knowledge/list': ('knowledge', 'list', '--json', json.dumps(scope)),
+        'knowledge/history': ('knowledge', 'history', '--json', json.dumps(dict(scope, workflow_id='missing'))),
+        'tickets/open': ('ticket', 'open', 'one', 'dept', 'test', 'details'),
+        'tickets/triage': ('ticket', 'triage', 'one', 'ops'),
+        'tickets/delegate': ('ticket', 'delegate', 'one', 'unassigned'),
+        'tickets/resolve': ('ticket', 'resolve', 'one', 'done'),
+        'tickets/reject': ('ticket', 'reject', 'one', 'needs-rework'),
+        'tickets/close': ('ticket', 'close', 'one'),
+        'tickets/history': ('ticket', 'history', 'one'),
     }
     expected = {('POST', '/api/v1/'+p) for p in commands}
     assert routes == expected, routes ^ expected
     for path, argv in commands.items():
         if path.startswith('workflows/'):
             assert ctl(*argv, code=1)['Err']['code'] == 3
+        elif path == 'requirements/confirm':
+            assert ctl(*argv, code=1)['Err']['code'] == 3  # missing requirement set
+        elif path in ('tickets/delegate', 'knowledge/change', 'knowledge/list', 'knowledge/history'):
+            # Well-formed commands reach the service, but this fixture has no organization.
+            assert ctl(*argv, code=1)['Err']['code'] == 1
+        elif path == 'tickets/close':
+            assert 'Ticket' in ctl('ticket', 'resolve', 'one', 'fixed')
+            assert 'Ticket' in ctl(*argv)
+        elif path == 'tickets/history':
+            assert 'TicketHistory' in ctl(*argv)
         elif path.startswith('models/'):
             assert ctl(*argv)['ok']
         elif path.startswith('compliance/'):
@@ -77,7 +113,7 @@ def portal_parity():
     assert ctl('audit', 'ls')['Audits']
     assert ctl('model', 'status')['available']
     assert 'local-only' in (root/'gateway.env').read_text()
-    for cmd in ['app reload', 'ticket ls', 'efficiency', 'sbom', 'req-specialists']:
+    for cmd in ['app reload', 'ticket ls', 'efficiency', 'sbom', 'req-specialists', 'requirements list']:
         ctl(*cmd.split())
     ctl('invalid', code=2)
     print(f'PASS {len(routes)} Portal write routes, JSONL, read commands and error exits')

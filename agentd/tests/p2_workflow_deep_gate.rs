@@ -369,11 +369,16 @@ fn p2_real_five_stage_workflow_with_deep_suspend_resume_gate() {
 
     // 校验 gateway 账本精准归集全部 5 态真实 Token（5 次成功完成 * 20 tokens = 100）
     let snap = svc.lock().unwrap().efficiency_snapshot();
+    // This legacy, single-identity gateway has no managed live projection.
+    // Verify the actual durable charges independently, never feed them to admission.
+    assert_eq!(snap.usage.status, factory_core::budget::UsageStatus::Unavailable);
+    assert!(snap.tokens_by_space.is_empty());
+    let charges = gateway::ledger::load(&ledger_path).space_tokens;
     assert_eq!(snap.completed_workflows, 1);
     assert!(
-        snap.tokens_by_space.get("dept-wf").copied().unwrap_or(0) >= 100,
+        charges.get("dept-wf").copied().unwrap_or(0) >= 100,
         "dept-wf 应归集全部 5 态真实 Token: {:?}",
-        snap.tokens_by_space
+        charges
     );
 
     std::env::remove_var("RONGOS_SOCK");

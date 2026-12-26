@@ -294,6 +294,9 @@ pub struct BuildContext {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ChangeSnapshot {
     pub version: u64,
+    /// 补丁的上下文绑定。旧快照缺失时为 0，不能匹配从 1 起的现行上下文。
+    #[serde(default)]
+    pub context_version: u64,
     pub baseline_commit: String,
     pub proposed_commit: String,
     pub commit_digest: String,
@@ -945,6 +948,9 @@ pub struct AcceptanceReport {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct BuildStore {
     pub contexts: BTreeMap<String, BuildContext>,
+    /// 需求条目 ID 跨版稳定。登记时单独钉住需求集与版本，旧快照缺失时不得猜测。
+    #[serde(default)]
+    pub(crate) requirement_pins: crate::change::impact::RequirementPins,
     pub changes: BTreeMap<String, CodeChange>,
     pub diffs: BTreeMap<String, ChangeDiff>,
     pub confirmations: BTreeMap<String, ChangeConfirmation>,
@@ -1067,10 +1073,110 @@ pub fn case_is_current(designs: &DesignStore, case_id: &str) -> Result<(), Strin
 }
 
 impl BuildStore {
-    /// 绑定现行性（不要求通过）：构建未失效、08.1 依赖有效、绑定的变更版本 / 差异 / 确认
-    /// 仍现行。修复校验用这一条——重跑仍红的新构建也要能列明失败用例。08.1 失效不镜像进
-    /// `BuildStatus`（单一事实源在 design.rs）。
+    /// 旧快照可能已回退但沿用回退前的上下文。按最后一次变更动作重建绑定，
+    /// 目标缺少版本证据时置 0，必须显式修订后才能登记或确认差异。
+    pub(crate) fn restore_revision_bindings(&mut self) {
+        for change in self.changes.values_mut() {
+            if let Some(target) = change.history.last().and_then(|s| s.restored_from) {
+                change.context_version = change.history.iter().find(|s| s.version == target)
+                    .map_or(0, |s| s.context_version);
+            }
+            // 只在上下文本身从未推进时，才用登记基线修复旧修订留下的空值。
+            if !self.contexts.get(&change.context_id).is_some_and(|ctx| ctx.version == 1) {
+                continue;
+            }
+            let Some(first) = change.history.first().filter(|s| s.version == 1 && !s.baseline_commit.is_empty()) else {
+                continue;
+            };
+            let baseline = first.baseline_commit.clone();
+            if change.baseline_commit.is_empty() {
+                change.baseline_commit.clone_from(&baseline);
+            }
+            for old in change.history.iter_mut().filter(|s| s.baseline_commit.is_empty()) {
+                old.baseline_commit.clone_from(&baseline);
+            }
+        }
+    }
+
+    /// 旧 WAL 可能把未修订的补丁按新上下文登记为 Current。新操作从补丁本身核对绑定。
+    pub fn check_patch_context(&self, change_id: &str) -> Result<&CodeChange, String> {
+        let change = self.changes.get(change_id).ok_or_else(|| format!("变更不存在: {change_id}"))?;
+        let context = self.contexts.get(&change.context_id)
+            .ok_or_else(|| format!("变更 {change_id} 引用的上下文 {} 不存在", change.context_id))?;
+        if change.change_id != change_id || change.context_id != context.context_id
+            || change.organization != context.organization || change.space_id != context.space_id
+            || change.context_version == 0
+        {
+            return Err(format!("变更 {change_id} 的补丁缺少有效上下文绑定，请先修订补丁"));
+        }
+        check_context_version(context, change.context_version)?;
+        Ok(change)
+    }
+
+    /// 签署和使用已签决定须满足同一独立性约束。旧版允许差异生成人签自己生成的差异。
+    pub fn check_diff_review(&self, change_id: &str, diff_id: &str, by: &str) -> Result<&ChangeDiff, String> {
+        let change = self.check_patch_context(change_id)?;
+        let diff = self.diffs.get(diff_id).ok_or_else(|| format!("差异不存在: {diff_id}"))?;
+        if diff.diff_id != diff_id || diff.change_id != change_id || diff.change_version != change.version
+            || diff.organization != change.organization || diff.space_id != change.space_id
+            || diff.context_id != change.context_id || diff.context_version != change.context_version
+            || diff.status != DiffStatus::Current
+        {
+            return Err(format!("差异 {diff_id} 已非变更 {change_id} 及其上下文的现行差异"));
+        }
+        if by.is_empty() || change.author.is_empty() || diff.generated_by.is_empty()
+            || by == change.author || by == diff.generated_by
+        {
+            return Err(format!("确认人 {by} 须独立于补丁作者和差异 {diff_id} 的生成人"));
+        }
+        Ok(diff)
+    }
+
+    /// 创建构建和消费构建共用。Valid/Accepted 是历史结论，须重新核对签署的具体差异。
+    pub fn check_confirmed_diff(
+        &self, change_id: &str, diff_id: &str, confirmation_id: &str, context_version: u64,
+    ) -> Result<&ChangeDiff, String> {
+        let confirmation = self.confirmations.get(confirmation_id)
+            .ok_or_else(|| format!("确认不存在: {confirmation_id}"))?;
+        let diff = self.check_diff_review(change_id, diff_id, &confirmation.by)?;
+        if confirmation.confirmation_id != confirmation_id || confirmation.status != ConfirmationStatus::Valid
+            || confirmation.decision != ConfirmationDecision::Accepted
+            || confirmation.organization != diff.organization || confirmation.space_id != diff.space_id
+            || confirmation.change_id != change_id || confirmation.change_version != diff.change_version
+            || confirmation.diff_id != diff_id || confirmation.diff_digest != diff.digest
+            || confirmation.context_id != diff.context_id || confirmation.context_version != diff.context_version
+            || context_version != diff.context_version
+        {
+            return Err(format!("确认 {confirmation_id} 未有效接受差异 {diff_id} 及其上下文版本，须重新确认"));
+        }
+        Ok(diff)
+    }
+
+    pub fn check_build_review(&self, build: &IsolatedBuild) -> Result<(), String> {
+        let diff = self.check_confirmed_diff(
+            &build.change_id, &build.diff_id, &build.confirmation_id, build.context_version,
+        )?;
+        Self::check_build_diff(build, diff)
+    }
+
+    fn check_build_diff(build: &IsolatedBuild, diff: &ChangeDiff) -> Result<(), String> {
+        if build.organization != diff.organization || build.space_id != diff.space_id
+            || build.context_id != diff.context_id || build.context_version != diff.context_version
+            || build.change_version != diff.change_version || build.change_id != diff.change_id
+            || build.diff_digest != diff.digest || diff.status != DiffStatus::Current
+        {
+            return Err(format!("构建 {} 的差异 {} 已非现行，须重新构建", build.build_id, build.diff_id));
+        }
+        Ok(())
+    }
+
+    /// 绑定现行性（不要求通过）：修复校验也须验证独立确认，重跑仍红的构建可列明失败用例。
     pub fn build_binding_current(&self, designs: &DesignStore, build: &IsolatedBuild) -> Result<(), String> {
+        Self::check_build_dependency(designs, build)?;
+        self.check_build_review(build)
+    }
+
+    fn check_build_dependency(designs: &DesignStore, build: &IsolatedBuild) -> Result<(), String> {
         if build.status == BuildStatus::Invalidated {
             return Err(format!(
                 "构建 {} 已失效（{}），须重新构建",
@@ -1095,6 +1201,12 @@ impl BuildStore {
                 interface_list(&build.interfaces)
             ));
         }
+        Ok(())
+    }
+
+    // 通过、合入与预览的落账函数还用于重放旧 WAL。保留当时的判定，避免丢失历史。
+    // 新写入由 daemon 在落账前另核补丁绑定与独立确认，读取现行结果走 build_binding_current。
+    fn recorded_review(&self, build: &IsolatedBuild) -> Result<(), String> {
         let change = self
             .changes
             .get(&build.change_id)
@@ -1109,9 +1221,7 @@ impl BuildStore {
             .diffs
             .get(&build.diff_id)
             .ok_or_else(|| format!("构建 {} 引用的差异 {} 不存在", build.build_id, build.diff_id))?;
-        if diff.status != DiffStatus::Current || diff.digest != build.diff_digest {
-            return Err(format!("构建 {} 的差异 {} 已非现行，须重新构建", build.build_id, build.diff_id));
-        }
+        Self::check_build_diff(build, diff)?;
         let confirmation = self
             .confirmations
             .get(&build.confirmation_id)
@@ -1127,9 +1237,32 @@ impl BuildStore {
         Ok(())
     }
 
-    /// 消费「已通过构建」的闸门统一口径（合入 / 预览 / 覆盖率 / 验收聚合）：构建状态须为
-    /// 通过，且绑定现行（`build_binding_current`）。
+    /// 消费已通过构建时须同时满足记录的通过条件与现行补丁、差异、确认绑定。
     pub fn build_is_current(&self, designs: &DesignStore, build: &IsolatedBuild) -> Result<(), String> {
+        Self::check_passed(build)?;
+        self.build_binding_current(designs, build)
+    }
+
+    /// 只有 WAL 解码旧产品行时才能提供 LegacyReplay。不能用快照年代或记录状态推断豁免。
+    pub(crate) fn build_for_decision(
+        &self,
+        designs: &DesignStore,
+        build: &IsolatedBuild,
+        history: Option<&crate::wal::LegacyReplay>,
+    ) -> Result<(), String> {
+        match history {
+            Some(_) => self.recorded_passed(designs, build),
+            None => self.build_is_current(designs, build),
+        }
+    }
+
+    fn recorded_passed(&self, designs: &DesignStore, build: &IsolatedBuild) -> Result<(), String> {
+        Self::check_passed(build)?;
+        Self::check_build_dependency(designs, build)?;
+        self.recorded_review(build)
+    }
+
+    fn check_passed(build: &IsolatedBuild) -> Result<(), String> {
         if build.status != BuildStatus::Passed {
             return Err(format!(
                 "构建 {} 状态为 {}，不是现行通过构建（消费方只接受已通过且未失效的构建）",
@@ -1137,7 +1270,12 @@ impl BuildStore {
                 build.status.as_label()
             ));
         }
-        self.build_binding_current(designs, build)
+        Ok(())
+    }
+
+    /// 同一构建的运行只追加，失效仍保留。因此任一新报告都会推进该水位。
+    pub(crate) fn run_watermark(&self, build_id: &str) -> usize {
+        self.runs.values().filter(|run| run.build_id == build_id).count()
     }
 
     /// 某构建当前有效的一类运行（最新一条；无则 None）。
@@ -1521,6 +1659,9 @@ impl BuildStore {
         }
         check_context_version(context, record.context_version)?;
         check_active(&format!("上下文 {}", record.context_id), context.status)?;
+        self.requirement_pins.insert(record.change_id.clone(), crate::change::impact::pin_items(
+            requirements, &record.organization, &record.space_id, &record.requirement_items,
+        ));
         self.changes.insert(record.change_id.clone(), record);
         Ok(())
     }
@@ -1545,7 +1686,7 @@ impl BuildStore {
         check_text("变更提交摘要", commit_digest, MAX_BUILD_DIGEST_BYTES)?;
         check_text("变更补丁摘要", patch_digest, MAX_BUILD_DIGEST_BYTES)?;
         check_text("变更补丁内容", patch, MAX_BUILD_TEXT_BYTES)?;
-        let (context_id, old_version, unchanged) = {
+        let (new_baseline, old_version, unchanged) = {
             let change = self
                 .changes
                 .get(change_id)
@@ -1564,7 +1705,7 @@ impl BuildStore {
             check_context_version(context, context_version)?;
             check_active(&format!("上下文 {}", change.context_id), context.status)?;
             (
-                change.context_id.clone(),
+                (change.context_version != context_version).then(|| context.source_commit.clone()),
                 change.version,
                 change.proposed_commit == proposed_commit
                     && change.commit_digest == commit_digest
@@ -1582,7 +1723,8 @@ impl BuildStore {
             let change = self.changes.get_mut(change_id).expect("变更已存在");
             change.history.push(ChangeSnapshot {
                 version: old_version,
-                baseline_commit: std::mem::take(&mut change.baseline_commit),
+                context_version: change.context_version,
+                baseline_commit: change.baseline_commit.clone(),
                 proposed_commit: std::mem::take(&mut change.proposed_commit),
                 commit_digest: std::mem::take(&mut change.commit_digest),
                 patch_digest: std::mem::take(&mut change.patch_digest),
@@ -1591,6 +1733,10 @@ impl BuildStore {
                 at_ms: change.at_ms,
                 restored_from: None,
             });
+            // 同一上下文保留登记基线，切换版本时采用新上下文的源提交。
+            if let Some(baseline) = new_baseline {
+                change.baseline_commit = baseline;
+            }
             change.proposed_commit = proposed_commit.to_string();
             change.commit_digest = commit_digest.to_string();
             change.patch_digest = patch_digest.to_string();
@@ -1601,7 +1747,6 @@ impl BuildStore {
             change.at_ms = at_ms;
         }
         self.invalidate_for_change_version(change_id, &reason, by, at_ms);
-        let _ = context_id;
         Ok(self.changes[change_id].clone())
     }
 
@@ -1678,6 +1823,7 @@ impl BuildStore {
                     .clone();
                 change.history.push(ChangeSnapshot {
                     version: change.version,
+                    context_version: change.context_version,
                     baseline_commit: std::mem::take(&mut change.baseline_commit),
                     proposed_commit: std::mem::take(&mut change.proposed_commit),
                     commit_digest: std::mem::take(&mut change.commit_digest),
@@ -1687,6 +1833,7 @@ impl BuildStore {
                     at_ms: change.at_ms,
                     restored_from: Some(*target_version),
                 });
+                change.context_version = target.context_version;
                 change.baseline_commit = target.baseline_commit;
                 change.proposed_commit = target.proposed_commit;
                 change.commit_digest = target.commit_digest;
@@ -2004,7 +2151,8 @@ impl BuildStore {
         let mut validating: Option<IsolatedBuild> = None;
         let mut first_error = String::new();
         for candidate in &candidates {
-            match self.build_is_current(designs, candidate) {
+            // 旧合入须按当时的候选顺序重放。新合入在追加 WAL 前另核确认与补丁。
+            match self.recorded_passed(designs, candidate) {
                 Ok(()) => {
                     validating = Some(candidate.clone());
                     break;
@@ -2299,39 +2447,7 @@ impl BuildStore {
                 status.as_label()
             ));
         }
-        // 变更版本、差异与确认仍然现行（失效传播已把它们标为失效，这里是防御性复核）
-        {
-            let build = &self.builds[build_id];
-            let change = self
-                .changes
-                .get(&build.change_id)
-                .ok_or_else(|| format!("构建 {build_id} 引用的变更 {} 不存在", build.change_id))?;
-            if change.version != build.change_version {
-                return Err(format!(
-                    "构建 {build_id} 绑定变更版本 {}，当前变更版本 {}，须重新构建",
-                    build.change_version, change.version
-                ));
-            }
-            let diff = self
-                .diffs
-                .get(&build.diff_id)
-                .ok_or_else(|| format!("构建 {build_id} 引用的差异 {} 不存在", build.diff_id))?;
-            if diff.status != DiffStatus::Current || diff.digest != build.diff_digest {
-                return Err(format!("构建 {build_id} 的差异 {} 已非现行，须重新构建", build.diff_id));
-            }
-            let confirmation = self
-                .confirmations
-                .get(&build.confirmation_id)
-                .ok_or_else(|| format!("构建 {build_id} 引用的确认 {} 不存在", build.confirmation_id))?;
-            if confirmation.status != ConfirmationStatus::Valid
-                || confirmation.decision != ConfirmationDecision::Accepted
-            {
-                return Err(format!(
-                    "构建 {build_id} 的确认 {} 已失效或非接受结论，须重新确认并重建",
-                    build.confirmation_id
-                ));
-            }
-        }
+        self.recorded_review(&self.builds[build_id])?;
         // 四类报告齐备（同一构建；缺报告不能由进程成功退出补足）
         if let Some(stale) = self.runs.values().find(|run| run.build_id == build_id && run.stale.is_some()) {
             return Err(format!(
@@ -2474,7 +2590,8 @@ impl BuildStore {
                 record.build_id, record.project_id, build.project_id
             ));
         }
-        if let Err(msg) = self.build_is_current(designs, build) {
+        // 与合入相同，旧预览可重放，新预览另须通过 check_build_review。
+        if let Err(msg) = self.recorded_passed(designs, build) {
             return Err(format!("预览 {} 引用的构建不可用: {msg}", record.preview_id));
         }
         if build.artifact_digest != record.artifact_digest {
@@ -2976,6 +3093,20 @@ impl BuildStore {
         build_id: &str,
         required_items: &[String],
     ) -> Result<CoverageReport, String> {
+        self.coverage_for_runs(designs, requirements, organization, build_id, required_items, None, |_, _| true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn coverage_for_runs(
+        &self,
+        designs: &DesignStore,
+        requirements: &RequirementStore,
+        organization: &str,
+        build_id: &str,
+        required_items: &[String],
+        history: Option<&crate::wal::LegacyReplay>,
+        include: impl Fn(&TestRun, &CaseResult) -> bool,
+    ) -> Result<CoverageReport, String> {
         let build = self
             .builds
             .get(build_id)
@@ -2986,7 +3117,7 @@ impl BuildStore {
                 build.organization
             ));
         }
-        if let Err(msg) = self.build_is_current(designs, build) {
+        if let Err(msg) = self.build_for_decision(designs, build, history) {
             return Err(format!("覆盖率不得消费非现行通过构建: {msg}"));
         }
         if required_items.is_empty() {
@@ -2997,6 +3128,9 @@ impl BuildStore {
         let mut invalidated: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for run in self.runs.values().filter(|run| run.build_id == build_id && run.stale.is_none()) {
             for result in &run.case_results {
+                if !include(run, result) {
+                    continue;
+                }
                 let Some(case) = self.cases.get(&result.case_id) else {
                     continue;
                 };

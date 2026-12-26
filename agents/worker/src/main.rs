@@ -585,7 +585,19 @@ fn try_deep_suspend(state: &WorkerState) {
     }
 }
 
+mod inspect;
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--inspect-snapshot-v1") {
+        let mut args = std::env::args().skip(2);
+        if let (Some(input), None) = (args.next(), args.next()) {
+            if let Some(summary) = inspect::summarize(&input) {
+                println!("{summary}");
+                return;
+            }
+        }
+        std::process::exit(2);
+    }
     librongos::install_suspend_handler();
     let mut state = if let Some(ckpt_path) = librongos::checkpoint_path() {
         match std::fs::read(&ckpt_path).and_then(|b| {

@@ -950,6 +950,9 @@ pub struct TraceReport {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesignStore {
+    /// 需求条目 ID 跨版稳定。登记时单独钉住需求集与版本，旧快照缺失时不得猜测。
+    #[serde(default)]
+    pub(crate) requirement_pins: crate::change::impact::RequirementPins,
     pub candidates: BTreeMap<String, DesignCandidate>,
     pub elements: BTreeMap<String, ViewElement>,
     pub links: BTreeMap<String, ElementLink>,
@@ -1001,6 +1004,9 @@ impl DesignStore {
         if self.candidates.contains_key(&record.candidate_id) {
             return Err(format!("候选 ID 已存在，拒绝重复登记: {}", record.candidate_id));
         }
+        self.requirement_pins.insert(format!("{}@{}", record.candidate_id, record.version), crate::change::impact::pin_items(
+            requirements, &record.organization, &record.space_id, &record.requirement_items,
+        ));
         self.candidates.insert(record.candidate_id.clone(), record);
         Ok(())
     }
@@ -1055,6 +1061,9 @@ impl DesignStore {
             ));
         }
         let old_version = candidate.version;
+        self.requirement_pins.insert(format!("{candidate_id}@{}", old_version + 1), crate::change::impact::pin_items(
+            requirements, organization, &space_id, &content.requirement_items,
+        ));
         {
             let candidate = self.candidates.get_mut(candidate_id).expect("候选已存在");
             candidate.history.push(CandidateVersion {

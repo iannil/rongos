@@ -57,8 +57,7 @@ fn m10_logs_auth_and_sandbox() {
     assert_eq!(mode, 0o600, "日志文件权限必须收紧为 0600");
     assert_eq!(librongos::logs(999, 10), Err(librongos::AbiError::NoSuchAgent));
 
-    #[cfg(not(target_os = "linux"))]
-    {
+    if !cfg!(target_os = "linux") {
         eprintln!("skip Linux-only SO_PEERCRED PID/PPid authorization checks on non-Linux host");
         std::env::remove_var("RONGOS_SOCK");
         std::env::remove_var("RONGOS_RUNTIME_STATE");

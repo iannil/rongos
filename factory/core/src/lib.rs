@@ -42,6 +42,8 @@ pub mod metrics;
 pub mod ontology;
 pub mod planning;
 pub mod preview;
+pub mod preview_input;
+pub mod preview_script;
 pub mod promotion;
 pub mod provenance;
 pub mod ratio;

@@ -20,8 +20,9 @@ case "$ARCH" in
 esac
 REL="$ROOT/target/${ARCH}-unknown-linux-musl/release"
 mkdir -p "$REL" "$ROOT/build"
+printf "fixture" > "$ROOT/build/preview-busybox-$ARCH"
 for binary in agentd gateway agsh factoryd factoryctl rongos-toolsvc rongos-model rongos-app \
-  echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker; do
+  echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker preview; do
   printf '#!/bin/sh\nexit 0\n' > "$REL/$binary"
   chmod 0755 "$REL/$binary"
 done
@@ -38,6 +39,10 @@ bash -n "$ROOT/packaging/make-tarballs.sh" "$ROOT/packaging/build-packages.sh"
 bash -n "$ROOT/deploy/install-factory.sh" "$ROOT/deploy/install-app.sh" "$ROOT/deploy/uninstall-app.sh"
 
 bash "$ROOT/packaging/make-tarballs.sh" 1.0.0 "$ARCH" "$WORK/out" >/dev/null
+base_tar="$WORK/out/rongos-1.0.0-linux-$ARCH.tar.gz"
+for asset in agent manifest.toml busybox; do
+  tar -tzf "$base_tar" | grep "/agents/preview/$asset$" >/dev/null || { printf 'missing preview %s\n' "$asset"; exit 1; }
+done
 factory_tar="$WORK/out/rongos-factory-1.0.0-linux-$ARCH.tar.gz"
 test -f "$factory_tar"
 entries="$(tar -tzf "$factory_tar")"
@@ -78,6 +83,10 @@ export CAPTURE=$WORK/staged
 PATH="$WORK/bin:$PATH" bash "$ROOT/packaging/build-packages.sh" 2.3.4 "$ARCH" "$WORK/out" >/dev/null
 for prefix in "$CAPTURE/deb/" "$CAPTURE/rpm/SOURCES/rootfs-"; do
   test -x "${prefix}rongos/usr/bin/rongos-app"
+  grep -Fxq 'Environment=RONGOS_ISOLATED_ROOT=/var/lib/rongos/apps/org.rongos.factory/shared' "${prefix}rongos/usr/lib/systemd/system/rongos-agentd.service"
+  test -x "${prefix}rongos/opt/rongos/agents/preview/agent"
+  test -x "${prefix}rongos/opt/rongos/agents/preview/busybox"
+  grep -q '^entry_sha256 =' "${prefix}rongos/opt/rongos/agents/preview/manifest.toml"
   app=${prefix}rongos-factory/usr/share/rongos
   for asset in bin/rongos-app bin/factoryd bin/factoryctl bin/rongos-toolsvc packaging/build-rongos-app.sh deploy/{install-app,uninstall-app,install-factory}.sh; do
     test -x "$app/$asset"
@@ -92,6 +101,38 @@ for prefix in "$CAPTURE/deb/" "$CAPTURE/rpm/SOURCES/rootfs-"; do
   test -s "$app/deploy/publish-units.py"
   test -s "$app/deploy/install-rapp.py"
 done
+# Exercise only the staged directory operations under a temporary root. A later
+# chmod cannot undo a transient 0755 during an upgrade with a live gateway.
+python3 -I - "$CAPTURE" "$WORK" <<'PY'
+import shlex, stat, subprocess, sys, unittest
+from pathlib import Path
+stage, work = map(Path, sys.argv[1:])
+postinst = (stage / 'deb/rongos/DEBIAN/postinst').read_text()
+post = (stage / 'rpm/SPECS/rongos.spec').read_text().split('\n%post\n', 1)[1].split('\n%', 1)[0]
+gateway = '/var/lib/rongos/gateway'
+
+class GatewayDirectory(unittest.TestCase):
+    def test_install_and_upgrade(self):
+        for package, script in [('deb', postinst), ('rpm', post)]:
+            with self.subTest(package=package):
+                commands = [shlex.split(line) for line in script.replace('\\\n', ' ').splitlines()
+                            if line.lstrip().startswith('install ')]
+                actions = [cmd for cmd in commands if gateway in cmd]
+                self.assertEqual(len(actions), 1)
+                cmd, = actions
+                self.assertIn('-d', cmd)
+                self.assertEqual([arg for arg in cmd if arg.startswith('/')], [gateway])
+                for flag in ('-o', '-g'):
+                    self.assertEqual(cmd[cmd.index(flag) + 1], 'root')
+                path = work / package / 'gateway'
+                for initial in (None, 0o700, 0o755):
+                    if initial is not None:
+                        path.chmod(initial)
+                    subprocess.run(['install', '-d', '-m', cmd[cmd.index('-m') + 1], path], check=True)
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+
+unittest.main(argv=['gateway-directory'])
+PY
 grep -Fxq /usr/bin/rongos-app "$CAPTURE/rpm/SPECS/rongos.spec"
 grep -q python3 "$CAPTURE/deb/rongos-factory/DEBIAN/control"
 grep -q python3 "$CAPTURE/rpm/SPECS/rongos-factory.spec"

@@ -17,6 +17,55 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// 只接蓝图编辑和只读查询，编辑来源由入口决定。CLI 另可审阅修订差异。
+pub fn parse_workbench(body: &str, canvas: bool) -> Result<FactoryRequest, String> {
+    use factory_core::blueprint::BlueprintSource;
+    use FactoryRequest::*;
+    let invalid = || "工作台请求无效或操作未开放".to_owned();
+    let wire: FactoryRequest = serde_json::from_str(body).map_err(|_| invalid())?;
+    let raw: serde_json::Value = serde_json::from_str(body).map_err(|_| invalid())?;
+    let (mut request, fields, expected) = match wire {
+        BlueprintEdit { expected_seq, edit } => {
+            let envelope = raw["BlueprintEdit"].as_object().ok_or_else(invalid)?;
+            if envelope.len() != 2 { return Err(invalid()); }
+            let inner = serde_json::from_value::<FactoryRequest>(edit).map_err(|_| invalid())?;
+            if inner.blueprint_edit_id().is_none() { return Err(invalid()); }
+            (inner, &envelope["edit"], Some(expected_seq))
+        }
+        other if other.blueprint_edit_id().is_none() => (other, &raw, None),
+        _ => return Err("蓝图编辑须提供 BlueprintEdit.expected_seq，请重新读取草稿".into()),
+    };
+    match &mut request {
+        BlueprintCreate { source, .. }
+        | BlueprintNodeAdd { source, .. }
+        | BlueprintNodeMove { source, .. }
+        | BlueprintNodeRemove { source, .. }
+        | BlueprintEdgeConnect { source, .. }
+        | BlueprintEdgeRemove { source, .. } => {
+            *source = if canvas { BlueprintSource::Canvas } else { BlueprintSource::Cli };
+        }
+        MarketListing | BlueprintList { .. } | BlueprintGet { .. } | BlueprintLock { .. }
+        | BlueprintSave { .. } | BlueprintUndo { .. } | BlueprintReopen { .. }
+        | BlueprintValidate { .. } | RolloutPlans { .. }
+        | RolloutPlanView { .. } => {}
+        BlueprintDiff { .. } if !canvas => {}
+        _ => return Err(invalid()),
+    }
+    // 本入口拒绝 serde 默认忽略的未知字段，不改变既有 UDS、快照或 WAL 协议。
+    let canonical = serde_json::to_value(&request).map_err(|_| invalid())?;
+    if let Some((tag, fields)) = fields.as_object().and_then(|obj| obj.iter().next()) {
+        if fields.as_object().ok_or_else(invalid)?.keys().any(|key| {
+            key == "source" || canonical[tag].get(key).is_none()
+        }) {
+            return Err(invalid());
+        }
+    }
+    Ok(match expected {
+        Some(expected_seq) => BlueprintEdit { expected_seq, edit: canonical },
+        None => request,
+    })
+}
+
 const VALID_MODEL_ROUTES: &[&str] = &["remote-first", "remote-only", "local-first", "local-only"];
 const VALID_TASK_MODELS: &[&str] = &["8b", "30b", "test", "none"];
 
@@ -234,6 +283,26 @@ fn status_for_resp(resp: &FactoryResponse) -> &'static str {
     }
 }
 
+// 仅映射工单路由白名单。请求体不能选择其它 FactoryRequest 或认证主体。
+fn parse_ticket_request(path: &str, body: &str) -> Result<FactoryRequest, String> {
+    let variant = match path {
+        "/api/v1/tickets/open" => "TicketOpen",
+        "/api/v1/tickets/triage" => "TicketTriage",
+        "/api/v1/tickets/resolve" => "TicketResolve",
+        "/api/v1/tickets/close" => "TicketClose",
+        "/api/v1/tickets/reject" => "TicketReject",
+        "/api/v1/tickets/delegate" => "TicketDelegate",
+        "/api/v1/tickets/history" => "TicketHistory",
+        _ => return Err("不支持的工单操作".into()),
+    };
+    let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(body)
+        .map_err(|_| "工单请求须为 JSON 对象")?;
+    if variant == "TicketDelegate" && !fields.contains_key("principal") {
+        return Err("请指定受托人或显式传 null 撤销委托".into());
+    }
+    serde_json::from_value(serde_json::json!({(variant): fields})).map_err(|_| "工单请求参数不完整或无效".into())
+}
+
 /// 两个预算路由的请求体解析（纯函数）。`set = false` 是查询，`set = true` 是设池：
 /// `token_budget` 缺失或不是非负整数时报错，不默认成 0（0 是"取消池"）。
 fn parse_budget_request(body: &str, set: bool) -> Result<FactoryRequest, String> {
@@ -244,6 +313,34 @@ fn parse_budget_request(body: &str, set: bool) -> Result<FactoryRequest, String>
     }
     let token_budget = v["token_budget"].as_u64().ok_or("token_budget 必须是非负整数")?;
     Ok(FactoryRequest::SpaceSetBudget { space_id, token_budget })
+}
+
+// 只接收条目标识。主体取自 Bearer，原文、验收条件与空间从不可变版本回查。
+fn parse_requirement_confirm(body: &str) -> Result<FactoryRequest, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Confirmation {
+        organization: String,
+        set_id: String,
+        rev: serde_json::Value,
+        item_id: String,
+    }
+    let Confirmation { organization, set_id, rev, item_id } =
+        serde_json::from_str(body).map_err(|_| "只接受组织、需求集、版本和单条需求编号")?;
+    // 浏览器将超过安全整数范围的版本原样回传为十进制字符串。
+    let rev = rev.as_u64().or_else(|| rev.as_str()?.parse::<u64>().ok())
+        .filter(|rev| *rev > 0).ok_or("需求版本无效")?;
+    Ok(FactoryRequest::RequirementItemConfirm { organization, set_id, rev, item_id })
+}
+
+/// 复核页只返回对照所需数据，避免携带专家报告、裁决记录等内部详情。
+fn requirement_review(record: &factory_core::requirements::RequirementSetRecord) -> serde_json::Value {
+    serde_json::json!({
+        "organization": record.organization, "space_id": record.space_id,
+        "set_id": record.set_id, "rev": record.rev, "source_id": record.source_id,
+        "source_anchor": record.source_anchor, "source_text": record.source_text,
+        "items": record.items, "frozen": record.is_frozen(),
+    })
 }
 
 /// 09.1（6.12 P0）：`POST /api/v1/compliance/gjb5000b` 只接受登记证据定位符
@@ -798,6 +895,9 @@ where
                 }
 
                 let req: Result<FactoryRequest, String> = match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/v1/workbench") => parse_workbench(&body, true),
+                    ("GET", "/api/v1/requirements") => Ok(FactoryRequest::RequirementReviewList),
+                    ("POST", "/api/v1/requirements/confirm") => parse_requirement_confirm(&body),
                     ("POST", "/api/v1/knowledge/list") => serde_json::from_str(&body)
                         .map(FactoryRequest::KnowledgeList).map_err(|_| "知识范围无效".into()),
                     ("POST", "/api/v1/knowledge/history") => serde_json::from_str(&body)
@@ -842,6 +942,7 @@ where
                         verified_only: false,
                     }),
                     ("GET", "/api/v1/tickets") => Ok(FactoryRequest::TicketList),
+                    ("POST", p) if p.starts_with("/api/v1/tickets/") => parse_ticket_request(p, &body),
                     ("POST", "/api/v1/price") => {
                         serde_json::from_str::<PricingRequest>(&body)
                             .map(FactoryRequest::PriceEstimate)
@@ -863,6 +964,7 @@ where
                     }
                 };
 
+                let private = path.starts_with("/api/v1/tickets") || path.starts_with("/api/v1/knowledge/") || path == "/api/v1/workbench";
                 let mut actions = None;
                 let result = match req {
                     Ok(r @ FactoryRequest::KnowledgeList(_)) => {
@@ -877,7 +979,14 @@ where
                         })
                     }
                     Ok(r) => crate::handle_http_unlocked(&svc, authorization.as_deref(), r),
-                    Err(message) if path == "/api/v1/operations/query" || path.starts_with("/api/v1/knowledge/") => {
+                    Err(message) if path == "/api/v1/requirements/confirm" => {
+                        let mut g = svc.lock().unwrap();
+                        g.authenticate_http(authorization.as_deref()).map(|(actor, role)| {
+                            g.reject_with_audit(&actor, role, factory_core::governance::Action::RequirementItemConfirm,
+                                "requirement:confirm".into(), message)
+                        })
+                    }
+                    Err(message) if path == "/api/v1/operations/query" || private => {
                         // 解析失败也只认证一次，释放服务锁后再处理审计失败或写响应。
                         let auth = svc.lock().unwrap().authenticate_http(authorization.as_deref());
                         auth.map(|_| FactoryResponse::Err { code: abi::EINVAL, message })
@@ -896,15 +1005,22 @@ where
                     }
                 };
                 let st = status_for_resp(&resp);
-                let out = if matches!(&resp, FactoryResponse::Operations(_)) || path.starts_with("/api/v1/knowledge/") {
-                    let mut value = serde_json::to_value(&resp).expect("可序列化的响应");
+                let review = matches!(path.as_str(), "/api/v1/requirements" | "/api/v1/requirements/confirm");
+                let out = if review || matches!(&resp, FactoryResponse::Operations(_)) || private {
+                    let mut value = match &resp {
+                        FactoryResponse::Requirements(rows) => serde_json::json!({
+                            "Requirements": rows.iter().map(requirement_review).collect::<Vec<_>>()
+                        }),
+                        FactoryResponse::Requirement(row) => serde_json::json!({"Requirement": requirement_review(row)}),
+                        _ => serde_json::to_value(&resp).expect("可序列化的响应"),
+                    };
                     if let Some(actions) = actions { value["KnowledgeActions"] = actions; }
                     exact_integers(&mut value);
                     value.to_string()
                 } else {
                     serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into())
                 };
-                if path.starts_with("/api/v1/knowledge/") {
+                if review || private {
                     write_http_with_headers(&mut s, st, "application/json", &[("Cache-Control", "no-store")], &out);
                 } else {
                     write_http(&mut s, st, "application/json", &out);

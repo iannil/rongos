@@ -139,6 +139,17 @@ pub struct AgentSpec {
     pub ro_mounts: Vec<MountSpec>,
 }
 
+/// Presence can only tighten admission. No value permits bypassing registration.
+pub const REQUIRE_METERED_REGISTRATION: &str = "rongos.meter.required";
+
+impl AgentSpec {
+    /// Require an acknowledged managed registration before launch. This is a
+    /// normal bounded label, not an authorization or a gateway credential.
+    pub fn require_metered_registration(&mut self) {
+        self.labels.insert(REQUIRE_METERED_REGISTRATION.into(), "1".into());
+    }
+}
+
 /// agent 的生命周期状态
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentState {
@@ -250,6 +261,8 @@ pub enum GatewayRequest {
     },
     /// 直杀/树杀/wall 超时后注销(fire-and-forget;残户无害,aid 单调不复用)
     Unregister { aid: Aid },
+    /// 普通进程已由 agentd 回收，或启动已明确失败。仅受管计量使用，旧账本保留历史余额。
+    AgentExited { aid: Aid },
     /// LLM 调用:余额≤0 拒绝(EAGAIN);响应后按 usage 扣账。
     /// M10:messages 非空时走多轮消息列表,否则退回单轮 prompt;tools/model 均可选。
     LlmCall {
@@ -298,8 +311,39 @@ pub enum GatewayRequest {
     RouteStatus,
 }
 
+/// Returned only to the trusted registrar. A fresh nonce distinguishes even
+/// separately provisioned ledgers with identical grant and sequence numbers.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExitReceipt {
+    pub aid: Aid,
+    pub gateway_uid: u32,
+    pub generation: u64,
+    pub epoch: u64,
+    pub period: String,
+    pub instance: u64,
+    pub nonce: [u8; 16],
+}
+
+/// The extra Register field is ignored by old gateways. Existing Register
+/// callers omit it and always receive the original Ok/Err contract.
+#[derive(Serialize, Deserialize)]
+pub enum GatewayLifecycle {
+    Register {
+        aid: Aid,
+        parent: Aid,
+        declared: u64,
+        labels: BTreeMap<String, String>,
+        exit_receipt: bool,
+    },
+    /// Existing account must still be open and bound to this exact instance.
+    VerifyRegistration(ExitReceipt),
+    AgentExitedBound(ExitReceipt),
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum GatewayResponse {
+    Registered(ExitReceipt),
     /// 成功结果(M10 新增可选 tool_calls 列表,向后兼容旧消费方)
     LlmResult {
         ok: bool,

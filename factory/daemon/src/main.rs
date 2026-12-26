@@ -66,7 +66,14 @@ fn secure_socket(path: &std::path::Path) {
     }
 }
 
+mod scoped_check;
+
 fn main() {
+    // A diagnostic invocation must never reach state recovery or the legacy client.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg.as_encoded_bytes().starts_with(b"--check-scoped-runtime")) {
+        scoped_check::run(&args);
+    }
     let sock = factory_sock_path();
     let sock_path = PathBuf::from(&sock);
 

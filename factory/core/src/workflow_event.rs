@@ -300,6 +300,12 @@ pub struct WorkflowEventLog {
     /// 订阅者 → 已确认游标（`confirm` 推进；驱动保留水位）
     #[serde(default)]
     subscribers: BTreeMap<String, u64>,
+    /// 旧游标没有负责人和交付证明，只能由管理员维护。
+    #[serde(default)]
+    managed: BTreeMap<String, EventSubscription>,
+    /// 独立保存确认状态校验值，不能仅凭页尾等于游标推断已确认。旧库无受管订阅。
+    #[serde(default)]
+    retention_checkpoint: String,
     /// 事件 ID → 序号（唯一性与审计反查索引；含已裁剪条目）
     by_id: BTreeMap<String, u64>,
     /// 幂等键 → 已提交回执（`apply_once` 的 saved；永不裁剪——判重索引）
@@ -307,6 +313,53 @@ pub struct WorkflowEventLog {
     /// 工单 → 最近事件 ID（因果链在裁剪后仍可续接的保留索引）
     #[serde(default)]
     last_by_workflow: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EventSubscription {
+    pub owner: String,
+    pub organization: String,
+    nonce: String,
+    initial_cursor: u64,
+    pub generation: String,
+    /// 仅最新一页有效。确认后保留，允许回包丢失时重试。
+    pub page: Option<DeliveredPage>,
+}
+
+fn binding_digest(value: impl Serialize) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+impl EventSubscription {
+    pub fn new(name: &str, owner: String, organization: String, initial_cursor: u64, nonce: String) -> Result<Self, String> {
+        let generation = binding_digest((name, &owner, &organization, initial_cursor, &nonce))?;
+        Ok(Self { owner, organization, initial_cursor, nonce, generation, page: None })
+    }
+
+    fn validate(&self, name: &str) -> Result<(), String> {
+        if !is_safe_id(name, 64) || !is_safe_id(&self.organization, 48)
+            || self.owner.trim().is_empty() || self.owner.len() > 64 || self.nonce.is_empty()
+            || self.generation != binding_digest((name, &self.owner, &self.organization, self.initial_cursor, &self.nonce))?
+        {
+            return Err("非法订阅标识、负责人、组织或登记代次".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DeliveredPage {
+    after: u64,
+    receipt: PageReceipt,
+    digest: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PageReceipt {
+    pub cursor: u64,
+    pub sha256: String,
 }
 
 /// 订阅面拉取到的一条日志项（对外形态，不含 WAL 物理信息）。
@@ -454,11 +507,147 @@ impl WorkflowEventLog {
         self.last_by_workflow.get(workflow_id).cloned()
     }
 
+    pub fn subscription(&self, name: &str) -> Option<(&EventSubscription, u64)> {
+        Some((self.managed.get(name)?, self.subscriber_cursor(name)?))
+    }
+
+    pub(crate) fn has_managed(&self) -> bool {
+        !self.managed.is_empty()
+    }
+
+    /// 对全部确认点（含管理游标）、登记代次和在途页建立一致性检查点。
+    /// WAL 只记录前态摘要，不复制订阅表。无受管订阅时保留历史空值。
+    fn checkpoint(&self) -> Result<String, String> {
+        if !self.has_managed() {
+            return Ok(String::new());
+        }
+        binding_digest((self.watermark, &self.subscribers, &self.managed))
+    }
+
+    pub fn retention_checkpoint(&self) -> &str {
+        &self.retention_checkpoint
+    }
+
+    pub(crate) fn validate_subscriptions(&self) -> Result<(), String> {
+        if self.retention_checkpoint != self.checkpoint()? {
+            return Err("快照订阅确认状态不匹配".into());
+        }
+        for (name, sub) in &self.managed {
+            sub.validate(name)?;
+            let cursor = self.subscriber_cursor(name).ok_or("订阅游标缺失")?;
+            if sub.initial_cursor > self.watermark || cursor < self.watermark || cursor > self.committed() {
+                return Err("订阅游标越界".into());
+            }
+            match &sub.page {
+                Some(page) if self.ack_start(name, &page.receipt).is_some() => (),
+                None if cursor == sub.initial_cursor => (),
+                _ => return Err("订阅页与快照不匹配".into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn register(&mut self, name: &str, sub: &EventSubscription) -> Result<(), String> {
+        sub.validate(name)?;
+        if self.subscribers.contains_key(name) || sub.initial_cursor != self.watermark || sub.page.is_some() {
+            return Err("订阅已存在或初始状态错误".into());
+        }
+        self.subscribers.insert(name.into(), self.watermark);
+        self.managed.insert(name.into(), sub.clone());
+        self.retention_checkpoint = self.checkpoint()?;
+        Ok(())
+    }
+
+    /// 历史游标没有登记代次，使用与摘要不相交的显式标识，仅允许管理员注销。
+    pub fn generation(&self, name: &str) -> &str {
+        self.managed.get(name).map_or("legacy", |s| s.generation.as_str())
+    }
+
+    /// 注销只解除阻塞，不隐式裁剪。下一次确认才重算水位。
+    pub(crate) fn unregister(&mut self, name: &str, generation: &str) -> Result<(), String> {
+        if self.generation(name) != generation {
+            return Err("注销代次不匹配".into());
+        }
+        self.subscribers.remove(name).ok_or("订阅不存在")?;
+        self.managed.remove(name);
+        self.retention_checkpoint = self.checkpoint()?;
+        Ok(())
+    }
+
+    /// 对服务端保留的有序原文取摘要，不使用响应中按权限隐去的前驱字段。
+    pub fn bind_page(&self, name: &str, receipt: PageReceipt) -> Result<DeliveredPage, String> {
+        let (sub, after) = self.subscription(name).ok_or("未登记订阅")?;
+        if after < self.watermark || receipt.cursor <= after || receipt.cursor > self.committed()
+            || receipt.cursor - after > MAX_EVENT_PULL_LIMIT as u64
+            || receipt.sha256.len() != 64 || !receipt.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("非法订阅交付范围或回执".into());
+        }
+        let events = &self.entries[(after - self.watermark) as usize..(receipt.cursor - self.watermark) as usize];
+        if events.iter().any(|e| e.organization != sub.organization) {
+            return Err("订阅页跨组织".into());
+        }
+        let digest = binding_digest((&sub.generation, after, &receipt, events))?;
+        Ok(DeliveredPage { after, receipt, digest })
+    }
+
+    pub(crate) fn deliver_page(&mut self, name: &str, page: &DeliveredPage) -> Result<(), String> {
+        if self.bind_page(name, page.receipt.clone())? != *page {
+            return Err("订阅页原文或归属不匹配".into());
+        }
+        self.managed.get_mut(name).unwrap().page = Some(page.clone());
+        self.retention_checkpoint = self.checkpoint()?;
+        Ok(())
+    }
+
+    fn ack_start(&self, name: &str, page: &PageReceipt) -> Option<u64> {
+        let (sub, start) = self.subscription(name)?;
+        let delivered = sub.page.as_ref()?;
+        if start < self.watermark || page.cursor < start || &delivered.receipt != page {
+            return None;
+        }
+        if page.cursor > start && self.bind_page(name, page.clone()).ok()? != *delivered {
+            return None;
+        }
+        Some(start)
+    }
+
+    /// 新页一定要核验。注销慢订阅后还可能连带裁剪旧前缀，只额外核验本次
+    /// 真正回收的部分；未回收的旧页不要求仍有权限。原样重试不触发回收。
+    pub fn ack_sequences(&self, name: &str, page: &PageReceipt) -> Option<impl Iterator<Item = u64>> {
+        let start = self.ack_start(name, page)?;
+        let prune = if page.cursor == start {
+            self.watermark
+        } else {
+            self.subscribers.iter().map(|(id, &n)| if id == name { page.cursor } else { n }).min()?
+        };
+        Some((self.watermark..prune.min(start)).chain(start..page.cursor).map(|i| i + 1))
+    }
+
+    pub(crate) fn ack_page(&mut self, name: &str, generation: &str, page: &PageReceipt) -> Result<(), String> {
+        if self.generation(name) != generation {
+            return Err("确认代次不匹配".into());
+        }
+        let after = self.ack_start(name, page).ok_or("订阅回执不匹配")?;
+        if page.cursor != after {
+            self.advance(name, page.cursor)?;
+        }
+        Ok(())
+    }
+
+    /// 旧 WAL 与管理员维护专用，不能覆盖受管订阅的确认。
+    pub fn confirm(&mut self, subscriber: &str, cursor: u64) -> Result<u64, String> {
+        if self.managed.contains_key(subscriber) {
+            return Err("受管订阅必须凭交付回执确认".into());
+        }
+        self.advance(subscriber, cursor)
+    }
+
     /// 07.3 订阅者游标确认与保留水位：推进该订阅者的已确认游标（只增不减），
     /// 保留水位推进到全部订阅者已确认游标的最小值，并把 seq ≤ 水位的已确认事件
     /// 从 `entries` 裁剪（快照瘦身）。回执索引、事件 ID 索引与工单因果链索引保留
     /// （见结构体文档）。返回推进后的保留水位。
-    pub fn confirm(&mut self, subscriber: &str, cursor: u64) -> Result<u64, String> {
+    fn advance(&mut self, subscriber: &str, cursor: u64) -> Result<u64, String> {
         if !is_safe_id(subscriber, 64) {
             return Err(format!("非法订阅者标识: {subscriber:?}"));
         }
@@ -482,6 +671,7 @@ impl WorkflowEventLog {
             self.entries.drain(0..(min - self.watermark) as usize);
             self.watermark = min;
         }
+        self.retention_checkpoint = self.checkpoint()?;
         Ok(self.watermark)
     }
 

@@ -4,7 +4,7 @@
 //! 领域：
 //! - **沙箱预览**：预览只经 `RuntimeClient`（agentd 沙箱）执行——本模块与 daemon 都不在宿主上
 //!   直接跑构件脚本；交给 `spawn` 的 `AgentSpec` 用 `preview_quota` 封顶（每个字段都非零且
-//!   ≤ 硬顶，预览永不「不限」），不带 Tool Proxy 槽位（非生产凭据）、不带只读挂载、不继承父配额。
+//!   ≤ 硬顶，预览永不「不限」），不带 Tool Proxy 槽位（非生产凭据）、只投影本次预览的只读根、不继承父配额。
 //! - **故障定位**：run.sh 逐节点打 `node_start=<构件 ID> version=<版本>` 标记，`localize` 按固定
 //!   顺序把失败归到具体节点与规则（退出码 / 信号 / OOM / 配额 / 超时 / 标记乱序 / 节点未运行 /
 //!   缺健康标记 / 资源未回收），节点取「按蓝图顺序最后一个已开始节点」，无则应用级；标记必须
@@ -16,13 +16,12 @@
 //! - **撤回通知**：撤回版本时为每条使用记录派生一条 `RevocationNotice`（与撤回同一条 WAL 事务
 //!   落账），消费方空间可查；不投递 07 事件 outbox（语义不匹配，见交付说明）。
 //!
-//! **资源回收的边界**：`reclaimed` 只验证 **Agent 级**回收（`info` 报无此 agent，或状态为
-//! Zombie / Dead）；cgroup 的销毁是 agentd 的职责，factoryd 看不到 cgroup，无法在此验证。
+//! **资源回收的边界**：本机绑定执行要求 wait 回执、agentd 删除 cgroup 和临时根清理均成功。
+//! 离线运行时没有真实挂载和 cgroup，只能验证 Agent 级回收。
 //!
-//! **构件输出同信道会误伤**：构件自身 stdout 若打印 `node_start=` 开头的行，会被当作控制行，
-//! 导致整次预览 `marker-order` 不健康。方向 fail-closed（只会把健康判成不健康，不会放行）；
-//! 严格化只提高了伪造成本，不能根除「构件按序伪造全套标记 + 逐字健康行」，根治需运行时控制
-//! 信道分离（标记由 agentd 侧从进程树观测，不由构件 stdout 承载），属受限运行时范围。
+//! **回执与日志分流**：预览入口只允许受信节点调度器向 stdout 写控制行。构件的 stdout/stderr
+//! 进入单独管道，最多保留一行有界、转义、标注截断的业务输出。回执最多 64 节点和一条健康行，
+//! 低于 agentd 读取窗口；独立回执另存 WAL，勿从兼容展示的 log_tail 反推节点状态。
 //!
 //! 边界：不做异步预览（预览运行期间服务锁被占用）、不做预览目录垃圾回收、不改 10.1 / 10.2 语义。
 
@@ -143,6 +142,10 @@ pub struct PreviewFault {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreviewIsolation {
     pub inherit: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<String>,
+    #[serde(default)]
+    pub business_truncated: bool,
     pub ro_mounts: usize,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
@@ -239,6 +242,9 @@ pub struct RevocationNotice {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreviewExecution {
     pub aid: Aid,
+    /// Only an explicit no-start reply releases the durable spawn reservation.
+    #[serde(default)]
+    pub spawn_rejected: bool,
     pub spawn_error: Option<String>,
     pub exit: Option<ExitStatus>,
     /// 拉起后等待阶段的终局异常文本（`info` 非暂时性错误 / `kill_tree` 失败 / `wait` 失败）
@@ -689,15 +695,48 @@ pub fn run_preview_agent(
     spec: &AgentSpec,
     deadline_ms: u64,
 ) -> PreviewExecution {
+    if matches!(spec.bundle_path.as_str(), crate::preview_input::BUNDLE | crate::preview_input::HOST_BUNDLE) {
+        return PreviewExecution {spawn_rejected:true, spawn_error:Some("preview requires bound input".into()),..Default::default()};
+    }
+    execute(runtime, spec, None, deadline_ms)
+}
+
+pub fn run_bound_preview_agent(
+    runtime: &dyn RuntimeClient, spec: &AgentSpec, input:&crate::preview_input::Input, deadline_ms:u64,
+)->PreviewExecution {
+    let mut exec = execute(runtime,spec,Some(input),deadline_ms);
+    if let Err(e)=input.cleanup(){exec.reclaimed=false;exec.wait_error=Some(format!("preview cleanup: {e}"));}
+    exec
+}
+
+fn execute(runtime:&dyn RuntimeClient,spec:&AgentSpec,input:Option<&crate::preview_input::Input>,deadline_ms:u64)->PreviewExecution {
     let mut exec = PreviewExecution::default();
-    let aid = match runtime.spawn(spec) {
+    use crate::runtime::SpawnFailure;
+    let aid = match runtime.spawn_checked(spec) {
         Ok(aid) => aid,
-        Err(msg) => {
+        Err(SpawnFailure::Rejected(msg)) => {
+            exec.spawn_rejected = true;
+            exec.spawn_error = Some(msg);
+            return exec;
+        }
+        Err(SpawnFailure::Unknown(msg)) => {
             exec.spawn_error = Some(msg);
             return exec;
         }
     };
     exec.aid = aid;
+    let bound = input.filter(|_| !spec.ro_mounts.is_empty());
+    if let Some(input) = bound {
+        let approval = runtime.info(aid).and_then(|info| {
+            if info.aid != aid {return Err("wrong agent id".into());}
+            input.authorize(&info,spec)
+        });
+        if let Err(msg)=approval {
+            exec.spawn_error=Some(format!("preview authorization denied: {msg}"));
+            exec.killed=true;
+            exec.wait_error=runtime.kill_tree(aid).err();
+        }
+    }
 
     let poll = Duration::from_millis(PREVIEW_POLL_INTERVAL_MS);
     let started = Instant::now();
@@ -723,11 +762,11 @@ pub fn run_preview_agent(
     }
 
     // 阶段二：超时则杀树，并在宽限内继续等它退出
-    if !exited && exec.wait_error.is_none() {
-        exec.timed_out = true;
+    if !exited {
+        exec.timed_out = exec.wait_error.is_none();
         exec.killed = true;
         if let Err(msg) = runtime.kill_tree(aid) {
-            exec.wait_error = Some(format!("超时后 kill_tree 失败: {msg}"));
+            exec.wait_error = Some(format!("预览清理 kill_tree 失败: {msg}"));
         }
         let grace_started = Instant::now();
         loop {
@@ -760,12 +799,52 @@ pub fn run_preview_agent(
         }
     }
 
-    // 阶段四：Agent 级回收判定（cgroup 的销毁是 agentd 的职责，factoryd 看不到）
-    exec.reclaimed = match runtime.info(aid) {
+    // 阶段四：先验证 Agent 级回收；本机只核实 cgroup 销毁，不代替 agentd 清理。
+    exec.reclaimed = exec.exit.is_some() && exec.wait_error.is_none() && match runtime.info(aid) {
         Err(msg) => !wait_error_is_transient(&msg),
         Ok(info) => matches!(info.state, AgentState::Zombie | AgentState::Dead),
     };
+    if bound.is_some() {
+        exec.reclaimed &= matches!(std::fs::symlink_metadata(crate::preview_input::cgroup(aid)), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+    }
+    if input.is_some() {
+        reconcile_terminal(&mut exec, bound.is_some());
+    }
     exec
+}
+
+/// The namespace supervisor exits normally with 128 + signal for a signalled
+/// script. Never infer a signal from that code alone, or replace an outer kill.
+fn reconcile_terminal(exec: &mut PreviewExecution, required: bool) {
+    let Some(outer) = exec.exit else { return };
+    if outer.signal.is_some() || outer.reason != ExitReason::Normal || exec.spawn_error.is_some() {
+        return;
+    }
+    let mut terminals = exec.log.lines().filter(|line| is_terminal(line));
+    let terminal = terminals.next();
+    // In-memory runtimes have no supervisor. A refused entry has no child.
+    if terminal.is_none() && (!required || outer.code == Some(126)) {
+        return;
+    }
+    let valid = terminal.is_some() && terminals.next().is_none() && terminal == exec.log.lines().last();
+    if valid {
+        let line = terminal.unwrap();
+        if let Some(code) = outer.code {
+            if line == format!("preview_exit={code}") { return; }
+            if let Some(sig) = line.strip_prefix("preview_signal=").and_then(|s| s.parse::<i32>().ok()) {
+                if (1..=64).contains(&sig) && line == format!("preview_signal={sig}") && code == 128 + sig {
+                    exec.exit = Some(ExitStatus { code: None, signal: Some(sig), reason: outer.reason });
+                    return;
+                }
+            }
+        }
+    }
+    exec.exit = None;
+    exec.wait_error = Some(format!("预览终态回执缺失或与监督器退出状态不一致: {outer:?}"));
+}
+
+pub fn is_terminal(line: &str) -> bool {
+    line.starts_with("preview_exit=") || line.starts_with("preview_signal=")
 }
 
 /// 故障归属节点：按蓝图顺序最后一个已开始节点；没有则应用级（节点 ID 为空）。
@@ -1433,8 +1512,12 @@ mod tests {
 
     #[test]
     fn run_preview_agent_reports_spawn_failure_without_touching_anything() {
-        struct FailingSpawn;
+        struct FailingSpawn(bool);
         impl RuntimeClient for FailingSpawn {
+            fn spawn_checked(&self,_spec:&AgentSpec)->Result<Aid,crate::runtime::SpawnFailure>{
+                use crate::runtime::SpawnFailure;
+                if self.0 {Err(SpawnFailure::Rejected("明确拒绝".into()))} else {Err(SpawnFailure::Unknown("沙箱不可用".into()))}
+            }
             fn spawn(&self, _spec: &AgentSpec) -> Result<Aid, String> {
                 Err("沙箱不可用".into())
             }
@@ -1460,7 +1543,10 @@ mod tests {
                 unreachable!()
             }
         }
-        let exec = run_preview_agent(&FailingSpawn, &spec(), 1_000);
+        let rejected=run_preview_agent(&FailingSpawn(true),&spec(),1_000);
+        assert!(rejected.spawn_rejected && rejected.aid==0);
+        let exec = run_preview_agent(&FailingSpawn(false), &spec(), 1_000);
+        assert!(!exec.spawn_rejected);
         assert_eq!(exec.spawn_error.as_deref(), Some("沙箱不可用"));
         assert_eq!(exec.aid, 0);
         assert!(exec.exit.is_none() && exec.log.is_empty() && !exec.reclaimed && !exec.timed_out);

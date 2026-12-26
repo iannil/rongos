@@ -22,10 +22,12 @@ use std::time::Duration;
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 调度测试不真的拉起 Agent。
-struct FakeRuntime;
+#[derive(Default)]
+struct FakeRuntime(AtomicU64);
 impl RuntimeClient for FakeRuntime {
-    fn spawn(&self, _spec: &abi::AgentSpec) -> Result<abi::Aid, String> {
-        Ok(1)
+    fn spawn(&self, spec: &abi::AgentSpec) -> Result<abi::Aid, String> {
+        assert_eq!(spec.labels.get(abi::REQUIRE_METERED_REGISTRATION).map(String::as_str), Some("1"));
+        Ok(self.0.fetch_add(1, Ordering::Relaxed) as u32 + 1)
     }
     fn suspend(&self, _aid: abi::Aid, _deep: bool) -> Result<(), String> {
         Ok(())
@@ -66,17 +68,16 @@ fn tmp_dir(tag: &str) -> PathBuf {
 
 fn build(dir: &Path, heartbeat_timeout_ms: u64, lease_ttl_ms: u64) -> Svc {
     let svc = FactoryService::new(
-        FakeRuntime,
+        FakeRuntime::default(),
         dir.join("factory.state.json"),
         dir.join("tools.d"),
         dir.join("shared"),
         dir.join("workspaces"),
     )
     .expect("测试目录状态可加载");
-    let mut svc = svc
+    let svc = svc
         .with_memory_root(&dir.join("memory"))
         .expect("测试记忆目录可打开");
-    svc.gateway_ledger_path = dir.join("ledger.json");
     svc.with_scheduler_timeouts(heartbeat_timeout_ms, lease_ttl_ms)
 }
 
@@ -106,6 +107,7 @@ fn call(sock: &Path, req: Request) -> Response {
 }
 
 struct Rig {
+    gateway: gateway::usage::LocalGateway,
     dir: PathBuf,
     root: PathBuf,
     arch: PathBuf,
@@ -118,6 +120,8 @@ impl Rig {
     fn new(tag: &str, heartbeat_timeout_ms: u64, lease_ttl_ms: u64) -> Rig {
         let dir = tmp_dir(tag);
         let mut svc = build(&dir, heartbeat_timeout_ms, lease_ttl_ms);
+        let gateway = gateway::usage::LocalGateway::start(&dir, ["dept".into(),"sp".into()].into()).unwrap();
+        svc.use_local_gateway(&gateway);
         svc.actors = ActorDirectory::from_entries(vec![
             (1001, "arch".into(), ActorRole::Architect),
             (1002, "dev".into(), ActorRole::Developer),
@@ -133,7 +137,7 @@ impl Rig {
         serve(&arch, svc.clone(), UdsCaller { uid: 1001, gid: 1001, pid: None });
         serve(&dev, svc.clone(), UdsCaller { uid: 1002, gid: 1002, pid: None });
         serve(&ops, svc.clone(), UdsCaller { uid: 1003, gid: 1003, pid: None });
-        Rig { dir, root, arch, dev, ops, svc }
+        Rig { dir, root, arch, dev, ops, svc, gateway }
     }
 
     fn snapshot(&self) -> FactoryStateSnapshot {
@@ -142,7 +146,9 @@ impl Rig {
 
     /// 重启用同一状态目录重建服务（h1 风格），返回新服务与新的 root 套接字。
     fn rebuild(&self, heartbeat_timeout_ms: u64, lease_ttl_ms: u64) -> (Arc<Mutex<Svc>>, PathBuf) {
-        let svc = Arc::new(Mutex::new(build(&self.dir, heartbeat_timeout_ms, lease_ttl_ms)));
+        let mut svc = build(&self.dir, heartbeat_timeout_ms, lease_ttl_ms);
+        svc.use_local_gateway(&self.gateway);
+        let svc = Arc::new(Mutex::new(svc));
         let sock = self.dir.join(format!("r{}.sock", SEQ.fetch_add(1, Ordering::Relaxed)));
         serve(&sock, svc.clone(), UdsCaller::root(None));
         (svc, sock)
@@ -179,7 +185,6 @@ fn seed_spaces(sock: &Path) {
 }
 
 fn seed_space_budget(rig: &Rig) {
-    std::fs::write(rig.dir.join("ledger.json"), "{}").unwrap();
     seed_spaces(&rig.root);
     assert!(
         matches!(
@@ -517,6 +522,74 @@ fn revoke_expires_held_leases_and_blocks_claim_and_heartbeat() {
     let c2 = claimed(claim(&rig.root, "n2", &n2));
     assert_eq!(c2.task.task_id, "t1");
     assert_eq!(c2.attempt, 2);
+}
+
+#[test]
+fn f02_fix2_factory_usage_paths_survive_service_masks_without_general_gateway_access() {
+    use rongos_app::{manifest::AppManifest, paths::AppPaths, service::ServiceUnit};
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let app = AppManifest::from_plist(&repo.join("apps/factory/Contents/Info.plist")).unwrap();
+    let paths = AppPaths::for_id(Path::new("/"), &app.id).unwrap();
+    let unit = ServiceUnit::render(&app, &app.services[0], &paths).unwrap();
+    assert!(unit.contains("User=rongos-factory\n"));
+    assert!(unit.contains("ProtectSystem=strict\n"));
+    assert!(!unit.contains("/run/rongos/gateway.sock"));
+    assert!(!unit.contains("/run/rongos/agentd.sock"));
+    let writer = std::fs::read_to_string(repo.join("deploy/systemd/rongos-gateway.service")).unwrap();
+    assert!(writer.contains("ProtectSystem=strict\n"));
+    assert!(writer.contains("StateDirectoryMode=0700\n"));
+    assert!(writer.lines().filter_map(|l| l.strip_prefix("ReadWritePaths="))
+        .flat_map(str::split_whitespace).any(|p| p == "-/run/rongos-factory-usage"));
+    let installer = std::fs::read_to_string(repo.join("deploy/install-host.sh")).unwrap();
+    assert!(installer.contains("install -dm700 /var/lib/rongos/gateway\n"));
+    for path in ["/etc/rongos-factory-usage/client.json", "/run/rongos-factory-usage/usage.sock"] {
+        assert!(!unit.lines().filter_map(|l| l.strip_prefix("TemporaryFileSystem="))
+            .any(|root| Path::new(path).starts_with(root.split(':').next().unwrap())));
+        assert!(std::fs::read_to_string(repo.join("deploy/README.md")).unwrap().contains(path));
+    }
+    assert!(std::fs::read_to_string(repo.join("deploy/migrate-factory.py")).unwrap()
+        .contains("'RONGOS_FACTORY_USAGE_CONFIG': '/etc/rongos-factory-usage/client.json'"));
+}
+
+#[test]
+fn usage_cli_shares_the_live_projection_and_retains_unconfirmed_occupancy() {
+    let rig = Rig::new("budget-cli", 60_000, 60_000);
+    seed_space_budget(&rig);
+    rig.gateway.register(8, "sp", 40).unwrap();
+    rig.gateway.debit(8, 40).unwrap();
+    rig.gateway.unregister(8).unwrap();
+    let cli = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_factoryctl"))
+            .env("RONGOS_FACTORY_SOCK", &rig.root).arg("--jsonl").args(args).output().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let b = cli(&["budget", "sp"]);
+    let e = cli(&["efficiency"]);
+    let p = cli(&["price", "simple", "main"]);
+    assert_eq!(b["Budget"]["used"],40);
+    assert_eq!(b["Budget"]["usage"]["status"],"fresh");
+    assert_eq!(e["Efficiency"]["tokens_by_space"]["sp"],40);
+    assert_eq!(b["Budget"]["usage"]["seq"],e["Efficiency"]["usage"]["seq"]);
+    assert_eq!(b["Budget"]["usage"]["seq"],p["Pricing"]["usage"]["seq"]);
+    let ws = rig.dir.join("workspaces/f02");
+    std::fs::create_dir_all(&ws).unwrap();
+    let args = ["dispatch-once", "r1", "sp", "ai_req", ws.to_str().unwrap(), "task", "20"];
+    assert_eq!(cli(&args)["Dispatched"]["effective_quota"]["tokens"], 20);
+    // 仅有 runtime.spawn 的响应，没有网关实例或终态，不得重派、不得读出虚假余额。
+    assert_eq!(cli(&args)["Err"]["code"],abi::EAGAIN);
+    assert_eq!(cli(&["budget", "sp"])["Err"]["code"],abi::EAGAIN);
+}
+
+#[test]
+fn claim_preserves_eagain_on_usage_disconnect() {
+    let rig = Rig::new("budget-down", 60_000, 60_000);
+    seed_space_budget(&rig);
+    set_team(&rig.root, "team-a");
+    let n1 = register(&rig, "n1", 2, &["team-a"], true);
+    assert!(matches!(submit(&rig.root, task("t1", "team-a", 5, true)), Response::Ok));
+    std::fs::remove_file(rig.gateway.client().socket).unwrap();
+    assert_eq!(err(claim(&rig.root,"n1",&n1)).0,abi::EAGAIN);
+    assert_eq!(rig.snapshot().tasks["t1"].state,TaskState::Queued);
 }
 
 #[test]
@@ -1116,7 +1189,7 @@ fn artifact_read_is_bounded_and_rejects_symlinked_files() {
 fn constructor_does_not_open_default_memory_root_and_bad_store_fails_closed() {
     let dir = tmp_dir("mem-root");
     let svc = FactoryService::new(
-        FakeRuntime,
+        FakeRuntime::default(),
         dir.join("factory.state.json"),
         dir.join("tools.d"),
         dir.join("shared"),
@@ -1297,3 +1370,6 @@ fn memory_is_isolated_per_principal_exportable_deletable_and_persistent() {
     }
     assert!(restarted.lock().unwrap().memory_root == rig.dir.join("memory"));
 }
+
+#[path = "common/node_work.rs"]
+mod node_work;

@@ -10,6 +10,7 @@ Type=simple
 # (CLONE_NEWNET/UTS/IPC/NS)、挂载私有 tmpfs 并以 rongos-agent 降权 execveat 启动子进程,
 # 同时对 UDS 调用方做 SO_PEERCRED 校验。因此不能启用 RestrictNamespaces=yes /
 # ProtectControlGroups=yes / ProtectSystem=strict;其余服务(llama/gateway/factoryd/toolsvc)均已加固。
+Environment=RONGOS_ISOLATED_ROOT=/var/lib/rongos/apps/org.rongos.factory/shared
 EnvironmentFile=-/etc/rongos/agentd.env
 ExecStart=/usr/local/bin/rongos-agentd
 Restart=always

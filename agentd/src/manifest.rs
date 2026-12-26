@@ -22,6 +22,9 @@ pub struct Manifest {
     /// M7/M10:沙箱覆盖项(缺省继承 RONGOS_SANDBOX 全局策略)
     pub net_isolated: Option<bool>,
     pub mnt_isolated: Option<bool>,
+    /// PID 1 with a single read-only input as root; no host filesystem fallback.
+    #[serde(default)]
+    pub pid_isolated: bool,
     pub seccomp: Option<bool>,
     pub no_new_privs: Option<bool>,
     pub run_uid: Option<u32>,
@@ -33,6 +36,10 @@ pub fn resolve_sandbox(m: &Manifest) -> crate::sandbox::SandboxPolicy {
     let mut p = crate::sandbox::SandboxPolicy::from_env();
     if let Some(v) = m.net_isolated { p.isolate_net = v; }
     if let Some(v) = m.mnt_isolated { p.isolate_mnt = v; }
+    if m.pid_isolated {
+        p.isolate_pid = true;
+        p.isolate_uts_ipc = true;
+    }
     if let Some(v) = m.seccomp { p.seccomp = v; }
     if let Some(v) = m.no_new_privs { p.no_new_privs = v; }
     if let Some(v) = m.run_uid { p.uid = Some(v); }
@@ -261,7 +268,7 @@ fn load_with_roots(
     }
     // 有受限根时，Linux spawn 只重新打开已核验的 fd，canonical 仅用于 argv[0]。
     #[cfg(target_os = "linux")]
-    let pinned = (pin_default || template_dir.is_some() || !recovered.is_empty()).then(|| (fd_path(&file), file));
+    let pinned = (m.pid_isolated || pin_default || template_dir.is_some() || !recovered.is_empty()).then(|| (fd_path(&file), file));
     Ok((
         m,
         CheckedEntry {
@@ -336,6 +343,26 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 mod tests {
     use super::*;
     use abi::Quota;
+
+    #[test]
+    fn pid_isolation_is_explicit_and_rejected_on_unsupported_hosts() {
+        let input = "name='test'\nentry='agent'\npid_isolated=true\n";
+        let policy = resolve_sandbox(&toml::from_str(input).unwrap());
+        assert!(policy.is_active());
+        #[cfg(not(target_os = "linux"))]
+        assert!(policy.has_linux_only_features());
+    }
+
+    #[test]
+    fn preview_sandbox_manifest_requires_a_nonprivileged_isolated_root() {
+        let m: Manifest = toml::from_str(include_str!("../../agents/preview/manifest.toml")).unwrap();
+        let policy = resolve_sandbox(&m);
+        assert!(!m.privileged && m.name == "preview" && m.entry == "agent");
+        assert!(policy.isolate_pid && policy.isolate_net && policy.isolate_mnt && policy.isolate_uts_ipc);
+        assert!(policy.no_new_privs && policy.seccomp);
+        assert_eq!((policy.uid, policy.gid), (Some(65534), Some(65534)));
+        assert!(!resolve_sandbox(&manifest()).isolate_pid);
+    }
 
     fn manifest() -> Manifest {
         toml::from_str(

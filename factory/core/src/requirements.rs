@@ -25,7 +25,7 @@
 //!   保留乙方/合并/双方作废重立），裁决记录内嵌双方原文片段与锚点（原文差异不因
 //!   裁决丢失）；裁决后该对从未决计数中扣除，`detect_findings` 输出与裁决台账可
 //!   对账（同一对不重复裁决，非发现对不予裁决）。
-//! - 基线冻结（06.2）：三份同版报告 + 未裁决冲突清零（`baseline::freezable` 纯谓词
+//! - 基线冻结（06.2）：全部条目确认 + 三份同版报告 + 未裁决冲突清零（`baseline::freezable` 纯谓词
 //!   接线，不重复实现）才允许冻结；冻结产生需求基线（基线版本号、冻结人、三份
 //!   报告快照引用），此后该 rev 的条目与报告只读（确认/提交/驳回/裁决一律拒绝，
 //!   变更走新版本——06.3 数据入口）。
@@ -36,7 +36,7 @@ use crate::event_receipt::apply_once;
 use crate::ids::is_safe_id;
 use abi::{Aid, Quota};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 06.1 归档标签：专家报告驳回重做（3.06）的检索类别，逐字写在 `GovernanceAudit.reason`
 /// 开头。`replayed` / `digest-conflict` 沿用 07.2 的归档标签（同一审计口径）。
@@ -255,6 +255,9 @@ pub struct FrozenBaseline {
     pub at_ms: u64,
     /// 三份报告快照（固定顺序 Governance/Doc/Planner）
     pub reports: [ReportSnapshot; 3],
+    /// 冻结时实际批准的条目（沿原文顺序）。旧版全量签发未记录此集合，只作历史追溯。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_item_ids: Option<Vec<String>>,
     /// 06.3 变更确认后的批准失效留痕：Some = 该基线的批准已显式失效（撤批准标记，
     /// 不删除、可追溯；失效后的排期/草案/签发/版本计划一律拒绝，重新评审走新版本）。
     /// 旧快照没有这个字段。
@@ -843,8 +846,8 @@ impl RequirementSetRecord {
                     }
                 }
             }
-            // 冻结态必须仍满足 freezable 闸门：未裁决冲突清零 + 三份同版报告
-            if !self.freezable() {
+            // 旧快照保留冻结历史，不补签。新冻结和签发另验逐条确认。
+            if !self.reports_ready() {
                 return Err(format!("{who} 的冻结态与三报告闸门不自洽: {}", self.freeze_blockers()));
             }
             // 06.3 批准失效留痕的形状校验（重放面防篡改）
@@ -888,8 +891,7 @@ impl RequirementSetRecord {
         out
     }
 
-    /// 冻结闸门（06.2）：纯谓词 `baseline::freezable` 的接线，不重复实现判定。
-    pub fn freezable(&self) -> bool {
+    fn reports_ready(&self) -> bool {
         baseline::freezable(
             self.rev,
             &self.source_anchor,
@@ -898,7 +900,57 @@ impl RequirementSetRecord {
         )
     }
 
-    /// 冻结阻断项的人读描述（06.2）：未裁决冲突数 + 报告缺份/异版标识。
+    /// 确认绑定本次导入的不可变版本，不能从同名的上一版继承。
+    fn unconfirmed_count(&self) -> usize {
+        self.items.iter().filter(|item| {
+            item.confirmed.as_ref().is_none_or(|c| c.by.trim().is_empty())
+        }).count()
+    }
+
+    pub(crate) fn all_confirmed(&self) -> bool {
+        !self.items.is_empty() && self.unconfirmed_count() == 0
+    }
+
+    /// 原条目全部保留并逐一确认。裁决只改变本版可批准的集合，合并与作废需另立新版。
+    fn retained_items(&self) -> Result<Vec<&RequirementItem>, String> {
+        let mut removed = BTreeSet::new();
+        for decision in &self.adjudications {
+            removed.insert(match decision.outcome {
+                AdjudicationOutcome::KeepLeft => decision.right.as_str(),
+                AdjudicationOutcome::KeepRight => decision.left.as_str(),
+                AdjudicationOutcome::Merge | AdjudicationOutcome::VoidBoth => {
+                    return Err("合并或作废重立须在新版本落实".into());
+                }
+            });
+        }
+        let retained: Vec<_> = self.items.iter()
+            .filter(|item| !removed.contains(item.item_id.as_str())).collect();
+        if retained.is_empty() {
+            return Err("裁决后没有可批准条目，请在新版本重新评审".into());
+        }
+        Ok(retained)
+    }
+
+    pub(crate) fn approved_items(&self) -> Result<Vec<&RequirementItem>, String> {
+        if !self.all_confirmed() {
+            return Err("基线有未确认条目，仅保留历史，请在新版本逐条确认并重新冻结".into());
+        }
+        let retained = self.retained_items()?;
+        if let Some(frozen) = &self.frozen {
+            let ids = frozen.approved_item_ids.as_ref()
+                .ok_or("历史基线缺少批准条目快照，仅保留历史，请在新版本重新冻结")?;
+            if !retained.iter().map(|i| &i.item_id).eq(ids) {
+                return Err("基线批准条目与裁决结果不一致，拒绝重新使用".into());
+            }
+        }
+        Ok(retained)
+    }
+
+    pub fn freezable(&self) -> bool {
+        self.approved_items().is_ok() && self.reports_ready()
+    }
+
+    /// 冻结阻断项的人读描述（06.2）：条目、裁决及专家报告分别列出。
     pub fn freeze_blockers(&self) -> String {
         let open = self.open_findings().len();
         let missing: Vec<String> = self
@@ -916,7 +968,9 @@ impl RequirementSetRecord {
             })
             .collect();
         format!(
-            "未裁决冲突 {open} 对；报告缺份/异版: {}",
+            "未确认 {} 条；未裁决冲突 {open} 对；裁决后条目: {}；报告缺份/异版: {}",
+            self.unconfirmed_count(),
+            self.retained_items().err().unwrap_or_else(|| "可用".into()),
             if missing.is_empty() { "无".to_string() } else { missing.join("、") }
         )
     }
@@ -1028,6 +1082,10 @@ impl RequirementStore {
 
     /// 全新导入（导入与 WAL 重放共用同一校验；键已存在拒绝——daemon 不写重放记录）。
     pub fn import(&mut self, record: RequirementSetRecord) -> Result<(), String> {
+        // 历史快照直接加载。新增导入和 WAL 导入都不能自带确认或冻结回执。
+        if record.is_frozen() || record.items.iter().any(|item| item.confirmed.is_some()) {
+            return Err("需求集导入必须从待确认条目开始".into());
+        }
         record.validate()?;
         self.check_lineage_space(&record.organization, &record.set_id, record.rev, &record.space_id)?;
         let key = Self::key(&record.organization, &record.set_id, record.rev);
@@ -1036,6 +1094,14 @@ impl RequirementStore {
         }
         self.sets.insert(key, record);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirm_fixture_items(&mut self, set_id: &str, rev: u64, at_ms: u64) {
+        let items = self.get("alpha", set_id, rev).unwrap().items.clone();
+        for item in items {
+            self.confirm_item("alpha", set_id, rev, &item.item_id, "gina", at_ms).unwrap();
+        }
     }
 
     /// 条目确认（draft → confirmed，记录确认人；已确认拒绝重复确认）。
@@ -1314,7 +1380,7 @@ impl RequirementStore {
     }
 
     /// 基线冻结（06.2）：`baseline::freezable` 纯谓词接线——当前 rev、来源锚点、
-    /// 未裁决冲突数与三份报告版本位为真才允许冻结；冻结产生需求基线（基线版本号、
+    /// 未裁决冲突数与三份报告版本位通过且逐条确认后才允许冻结；冻结产生需求基线（基线版本号、
     /// 冻结人、三份报告快照引用）。同一版本只能冻结一次；阻断时错误含未决数与
     /// 缺失项标识（daemon 侧落 `open-conflict` 审计）。
     #[allow(clippy::too_many_arguments)]
@@ -1325,6 +1391,18 @@ impl RequirementStore {
         rev: u64,
         frozen_by: &str,
         at_ms: u64,
+    ) -> Result<FrozenBaseline, String> {
+        self.record_freeze(organization, set_id, rev, frozen_by, at_ms, None)
+    }
+
+    pub(crate) fn record_freeze(
+        &mut self,
+        organization: &str,
+        set_id: &str,
+        rev: u64,
+        frozen_by: &str,
+        at_ms: u64,
+        history: Option<crate::wal::LegacyRequirement>,
     ) -> Result<FrozenBaseline, String> {
         if frozen_by.trim().is_empty() {
             return Err(format!("需求集 {set_id}@{rev} 的冻结人不能为空"));
@@ -1340,9 +1418,9 @@ impl RequirementStore {
                 b.baseline_id, b.frozen_by
             ));
         }
-        if !record.freezable() {
+        if !record.reports_ready() || (history.is_none() && record.approved_items().is_err()) {
             return Err(format!(
-                "{AUDIT_LABEL_REQ_OPEN_CONFLICT}: 未裁决冲突禁止冻结（{key}）: {}",
+                "{AUDIT_LABEL_REQ_OPEN_CONFLICT}: 条件未满足，禁止冻结（{key}）: {}",
                 record.freeze_blockers()
             ));
         }
@@ -1364,7 +1442,13 @@ impl RequirementStore {
             .collect::<Vec<_>>()
             .try_into()
             .expect("三槽定长");
+        let approved_item_ids = if history.is_some() {
+            None
+        } else {
+            Some(record.approved_items()?.into_iter().map(|item| item.item_id.clone()).collect())
+        };
         let baseline = FrozenBaseline {
+            approved_item_ids,
             baseline_id: format!("{}-b{:04}", record.set_id, record.rev),
             frozen_by: frozen_by.to_string(),
             at_ms,
@@ -1923,6 +2007,115 @@ mod tests {
             .is_err());
     }
 
+    #[test]
+    fn trace_old_full_issue_retains_both_edges_after_compaction() {
+        use crate::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp};
+        use std::io::Write;
+        let mut state = FactoryStateSnapshot::default();
+        let store = &mut state.requirements;
+        store.import(conflicted_set()).unwrap();
+        record_reports(store, "alpha", "set-c", 1);
+        store.adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-0002", AdjudicationOutcome::KeepLeft, "carol", "保留第一项", 3).unwrap();
+        // 老版即使确认齐全也签发全部原条目，不能拿今天的裁决算法反推历史。
+        store.confirm_fixture_items("set-c", 1, 4);
+        let dir = std::env::temp_dir().join(format!("trace-old-issue-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let wal = FactoryWal::new(path.clone(), 100);
+        wal.compact(&state).unwrap();
+        let append = |op| {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path.with_extension("wal.jsonl")).unwrap();
+            writeln!(file, "{}", serde_json::to_string(&op).unwrap()).unwrap();
+        };
+        append(FactoryWalOp::RequirementFreeze {
+            organization: "alpha".into(), set_id: "set-c".into(), rev: 1, frozen_by: "carol".into(), at_ms: 5,
+        });
+        append(FactoryWalOp::RequirementDraftGenerate { organization: "alpha".into(), set_id: "set-c".into(), rev: 1, at_ms: 6 });
+        let generated = wal.load().unwrap();
+        let sections = generated.plans.drafts.values().next().unwrap().sections.clone();
+        assert_eq!(sections.len(), 2);
+        append(FactoryWalOp::RequirementDraftIssue {
+            organization: "alpha".into(), set_id: "set-c".into(), rev: 1, sections, by: "carol".into(), at_ms: 7,
+        });
+        let issued = wal.load().unwrap();
+        wal.compact(&issued).unwrap();
+        for state in [issued, wal.load().unwrap()] {
+            assert!(state.plans.drafts.values().next().unwrap().issued.is_some());
+            assert!(state.requirements.get("alpha", "set-c", 1).unwrap().approved_items().is_err(),
+                "历史批准范围仅可读，不能重新产生签署权");
+            let graph = crate::change::build_set_graph(&state.requirements, &state.plans, "alpha", "set-c", 1, None).unwrap();
+            for id in ["set-c-0001", "set-c-0002"] {
+                assert_eq!(graph.impact_closure(id, 8), ["set-c-draft-0001", "set-c-b0001"]);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trace_approved_and_documented_edges_follow_the_actual_frozen_selection() {
+        use crate::change::{build_set_graph, ChangeStore};
+        use crate::planning::PlanStore;
+        let mut store = RequirementStore::default();
+        store.import(conflicted_set()).unwrap();
+        record_reports(&mut store, "alpha", "set-c", 1);
+        store.adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-0002", AdjudicationOutcome::KeepLeft, "carol", "保留第一项", 3).unwrap();
+        store.confirm_fixture_items("set-c", 1, 4);
+        store.freeze_baseline("alpha", "set-c", 1, "carol", 5).unwrap();
+        let mut plans = PlanStore::default();
+        let draft = plans.generate_draft(&store, "alpha", "set-c", 1, 6).unwrap();
+        plans.issue_draft(&store, "alpha", "set-c", 1, &draft.sections, "carol", 8).unwrap();
+        let record = store.get("alpha", "set-c", 1).unwrap();
+        let items: Vec<_> = record.items.iter().map(|item| ItemPlan {
+            acceptance: item.acceptance.clone(), owner: item.owner.clone(), iteration: item.iteration.clone(), capacity: item.capacity,
+        }).collect();
+        let next = build_requirement_set("alpha", "proj-a", "set-c", 2, "src-1", "p4#1",
+            "1. 网关审计策略甲\n2. 网关审计策略丙", &items, "alice", 9).unwrap();
+        store.import(next).unwrap();
+        let change = ChangeStore::default().compute_analysis(&store, &plans, "alpha", "set-c", 2, None, 8, "alice", 10).unwrap();
+        assert_eq!(change.changes.len(), 1);
+        assert_eq!(change.changes[0].item_id, "set-c-0002");
+        assert!(change.impact.by_group["document"].is_empty(), "{:?}", change.impact);
+        assert!(change.impact.by_group["release"].is_empty());
+        let graph = build_set_graph(&store, &plans, "alpha", "set-c", 1, None).unwrap();
+        assert_eq!(graph.impact_closure("set-c-0001", 8).len(), 2);
+        assert!(graph.impact_closure("set-c-0002", 8).is_empty());
+    }
+
+    #[test]
+    fn adjudicated_documents_use_only_retained_items_and_require_revisions_for_merges() {
+        use crate::planning::PlanStore;
+        for (outcome, keep) in [(AdjudicationOutcome::KeepLeft, Some(0)), (AdjudicationOutcome::KeepRight, Some(1)),
+            (AdjudicationOutcome::Merge, None), (AdjudicationOutcome::VoidBoth, None)] {
+            let mut store = RequirementStore::default();
+            store.import(conflicted_set()).unwrap();
+            record_reports(&mut store, "alpha", "set-c", 1);
+            store.adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-0002", outcome, "carol", "裁决", 3).unwrap();
+            store.confirm_fixture_items("set-c", 1, 4);
+            let freeze = store.freeze_baseline("alpha", "set-c", 1, "carol", 5);
+            let Some(index) = keep else {
+                assert!(freeze.unwrap_err().contains("新版本"));
+                continue;
+            };
+            freeze.unwrap();
+            let record = store.get("alpha", "set-c", 1).unwrap();
+            assert_eq!(record.items.len(), 2);
+            let mut plans = PlanStore::default();
+            let draft = plans.generate_draft(&store, "alpha", "set-c", 1, 6).unwrap();
+            assert_eq!(draft.sections.len(), 1);
+            assert_eq!(draft.sections[0].item_id, record.items[index].item_id);
+            assert!(!draft.body.contains(&record.items[1-index].text));
+            let mut extra = draft.sections.clone();
+            let mut rejected = extra[0].clone();
+            rejected.item_id = record.items[1-index].item_id.clone();
+            rejected.text = record.items[1-index].text.clone();
+            rejected.acceptance = record.items[1-index].acceptance.clone();
+            extra.push(rejected);
+            assert!(plans.issue_draft(&store, "alpha", "set-c", 1, &extra, "carol", 7).is_err());
+            plans.issue_draft(&store, "alpha", "set-c", 1, &draft.sections, "carol", 8).unwrap();
+            let (ms, _) = plans.schedule_milestone(&store, "alpha", "set-c", 1, "ms", "i", "r", 10, "erin", 9).unwrap();
+            assert_eq!(ms.item_ids, vec![record.items[index].item_id.clone()]);
+        }
+    }
+
     /// 06.2 冻结闸门三态：真冻结（freezable 接线）→ 产生基线与三报告快照；
     /// 未裁决 / 报告缺份 → 拒绝且错误含未决数与缺失项标识；冻结后只读。
     #[test]
@@ -1941,6 +2134,13 @@ mod tests {
         store
             .adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-0002", AdjudicationOutcome::KeepLeft, "carol", "保留第一条", 5_100)
             .unwrap();
+        // 三份报告和裁决不能代替逐条确认。零确认和部分确认均不得冻结。
+        for (index, id) in ["set-c-0001", "set-c-0002"].iter().enumerate() {
+            let err = store.freeze_baseline("alpha", "set-c", 1, "carol", 5_110).unwrap_err();
+            assert!(err.contains(&format!("未确认 {} 条", 2 - index)), "{err}");
+            assert!(!store.get("alpha", "set-c", 1).unwrap().is_frozen());
+            store.confirm_item("alpha", "set-c", 1, id, "gina", 5_120).unwrap();
+        }
         let baseline = store.freeze_baseline("alpha", "set-c", 1, "carol", 5_200).unwrap();
         assert_eq!(baseline.baseline_id, "set-c-b0001");
         assert_eq!(baseline.frozen_by, "carol");
@@ -1953,6 +2153,7 @@ mod tests {
         let frozen = store.get("alpha", "set-c", 1).unwrap();
         assert_eq!(frozen.frozen.as_ref().unwrap(), &baseline);
         frozen.validate().unwrap();
+        let before_rejections = frozen.clone();
 
         // 重复冻结：拒绝
         assert!(store.freeze_baseline("alpha", "set-c", 1, "carol", 5_300).is_err());
@@ -1974,7 +2175,13 @@ mod tests {
         assert!(store
             .adjudicate("alpha", "set-c", 1, "set-c-0001", "set-c-0002", AdjudicationOutcome::Merge, "carol", "冻结后裁决", 5_600)
             .is_err());
-        // 状态未被只读拒绝路径改动
+        // 新基线的只读拒绝不得改动任何字段，包括合法确认人和时刻。
+        assert_eq!(store.get("alpha", "set-c", 1).unwrap(), &before_rejections);
+        // 已冻结但全未确认的历史快照也必须只读，不能事后补签。
+        for item in &mut store.sets.get_mut("alpha@set-c:1").unwrap().items {
+            item.confirmed = None;
+        }
+        assert!(store.confirm_item("alpha", "set-c", 1, "set-c-0001", "alice", 5_700).is_err());
         assert!(store.get("alpha", "set-c", 1).unwrap().items.iter().all(|i| i.confirmed.is_none()));
     }
 
@@ -2033,6 +2240,7 @@ mod tests {
                 findings: Vec::new(),
             })
             .unwrap();
+        store.confirm_fixture_items("set-c", 1, 3);
         let baseline = store.freeze_baseline("alpha", "set-c", 1, "carol", 4).unwrap();
         assert_eq!(baseline.reports[2].attempt, 2, "快照引用冻结时在档的尝试号");
         assert_eq!(baseline.reports[2].aid, 14);

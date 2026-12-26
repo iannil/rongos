@@ -1,6 +1,8 @@
 //! ABI shim:函数签名与未来系统调用一致,内部经 UDS 调 agentd。
 //! 换真内核 API 时,调用方代码零改动。
 
+mod control;
+pub use control::{control_deadline, with_control_deadline};
 pub use abi::{ENV_AID, SOCK_PATH};
 
 use abi::{read_msg, write_msg, sock_path, Aid, AgentInfo, AgentSpec, ExitStatus, GatewayRequest, GatewayResponse, Request, Response};
@@ -55,9 +57,13 @@ pub fn clear_suspend_requested() {
 
 pub fn call(req: Request) -> Result<Response, AbiError> {
     install_suspend_handler();
-    let mut s = UnixStream::connect(sock_path()).map_err(|e| AbiError::Io(e.to_string()))?;
-    write_msg(&mut s, &req).map_err(|e| AbiError::Io(e.to_string()))?;
-    let resp: Response = read_msg(&mut s).map_err(|e| AbiError::Io(e.to_string()))?;
+    let resp: Response = if let Some(until) = control_deadline().filter(|_| !matches!(req, Request::Wait { .. })) {
+        control::exchange(&req, until).map_err(|e| AbiError::Io(e.to_string()))?
+    } else {
+        let mut s = UnixStream::connect(sock_path()).map_err(|e| AbiError::Io(e.to_string()))?;
+        write_msg(&mut s, &req).map_err(|e| AbiError::Io(e.to_string()))?;
+        read_msg(&mut s).map_err(|e| AbiError::Io(e.to_string()))?
+    };
     match resp {
         Response::Err { code, message } => Err(err_from(code, message)),
         ok => Ok(ok),

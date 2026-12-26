@@ -3,7 +3,7 @@
 //! UDS 真实连接；临时目录按 pid + 序号 + 纳秒唯一。
 //!
 //! 状态机口径：回执只在批次为 `Active` 时驱动批次迁移（Expand→Completed /
-//! Freeze→Frozen / Pause→Paused）；`Frozen` 批次补回执只记录不迁移，需
+//! 缺报时继续收集，其余 Freeze→Frozen / Pause→Paused）；`Frozen` 批次补回执只记录不迁移，需
 //! `Frozen→Active`（attempt + 1）重投后按新尝试号重判。
 
 use factory_core::governance::ActorRole;
@@ -344,6 +344,11 @@ fn receipt_record(
     }
 }
 
+fn fresh_receipt(mut receipt: RolloutReceipt) -> RolloutReceipt {
+    receipt.at_ms = now_ms();
+    receipt
+}
+
 fn expect_err(resp: Response) -> String {
     match resp {
         Response::Err { message, .. } => message,
@@ -449,6 +454,19 @@ fn record_receipt_on_rig(
     receipt: RolloutReceipt,
 ) -> (BatchVerdict, BatchRecord, RolloutReceipt) {
     record_receipt_on(&rig.root, receipt)
+}
+
+/// 缺报时扩批被冻结，当前尝试仍可继续收集。测试冻结补录时由运维明确停止本轮。
+fn freeze_partial(sock: &Path, batch: BatchRecord, verdict: &BatchVerdict) -> BatchRecord {
+    assert_eq!(batch.state, BatchState::Active);
+    let BatchVerdict::Freeze(reason) = verdict else { panic!("缺报应冻结扩批: {verdict:?}") };
+    assert!(reason.starts_with("missing: "));
+    match call(sock, Request::RolloutBatchState {
+        batch_id: batch.batch_id, state: BatchState::Frozen, reason: Some(reason.clone()),
+    }) {
+        Response::RolloutBatch(b) => b,
+        other => panic!("冻结本轮失败: {other:?}"),
+    }
 }
 
 // —— 1. 计划视图与发布窗口 ——
@@ -628,11 +646,16 @@ fn approval_invariants_and_execution_separation() {
         other => panic!("{other:?}"),
     }
 
-    // Admin（与批准者 Ops 不同）创建批次 → Ok
+    // 提交者也不能执行，换用 Architect 提交、Ops 批准的计划验证 Admin 正例。
+    assert!(denied_unchanged(&rig, &rig.root, Request::RolloutBatchCreate {
+        batch: batch_record("b-self", "plan-self", "env1", &["d1"], 1),
+    }).contains("separation"));
+    submit_and_approve_plan(&rig, "plan-separated", "env1", "rp1", &["d1"]);
+    // Admin（与提交者和批准者均不同）创建批次 → Ok
     let batch = match call(
         &rig.root,
         Request::RolloutBatchCreate {
-            batch: batch_record("b-self", "plan-self", "env1", &["d1"], 1),
+            batch: batch_record("b-self", "plan-separated", "env1", &["d1"], 1),
         },
     ) {
         Response::RolloutBatch(batch) => batch,
@@ -675,7 +698,7 @@ fn receipt_verdicts_drive_batch_state() {
     seed_spaces(&rig.root);
     seed_env_rp(&rig, "env1", "rp1");
 
-    // (a) 2 目标批次：一 healthy → Frozen(missing)；Frozen 期间补/预置 attempt=2 回执不迁移；
+    // (a) 2 目标批次：一 healthy → Freeze(missing) 后显式冻结；Frozen 期间补/预置 attempt=2 回执不迁移；
     //     Frozen→Active（attempt+1）后 attempt=2 双 healthy → Expand → Completed。
     let plan_a = submit_and_approve_plan(&rig, "plan-a", "env1", "rp1", &["d1", "d2"]);
     let digest_a = plan_a.plan_digest.clone();
@@ -688,6 +711,7 @@ fn receipt_verdicts_drive_batch_state() {
         }
         other => panic!("期望 Freeze(missing): {other:?}"),
     }
+    let batch = freeze_partial(&rig.root, batch, &verdict);
     assert_eq!(batch.state, BatchState::Frozen);
     let reason = batch.reason.clone().unwrap_or_default();
     assert!(reason.contains("missing") && reason.contains("d2"), "冻结原因: {reason}");
@@ -715,9 +739,13 @@ fn receipt_verdicts_drive_batch_state() {
     };
     assert_eq!(active.state, BatchState::Active);
     assert_eq!(active.attempt, 2);
-    // 重复 attempt=2 healthy 回执触发裁定：双 healthy → Expand → Completed
+    // 必须在正式激活后分别收到两台的证据；预置回执不计数。
+    let (partial, current, _) = record_receipt_on_rig(&rig,
+        fresh_receipt(receipt_record("d1", "b-a", &digest_a, 2, true, false, "v2")));
+    assert_eq!(partial, BatchVerdict::Freeze("missing: d2".into()));
+    assert_eq!(current.state, BatchState::Active);
     let (verdict, batch, _) =
-        record_receipt_on_rig(&rig, receipt_record("d2", "b-a", &digest_a, 2, true, false, "v2"));
+        record_receipt_on_rig(&rig, fresh_receipt(receipt_record("d2", "b-a", &digest_a, 2, true, false, "v2")));
     assert_eq!(verdict, BatchVerdict::Expand);
     assert_eq!(batch.state, BatchState::Completed);
     assert_eq!(batch.attempt, 2);
@@ -844,7 +872,7 @@ fn frozen_batch_retries_same_batch_with_next_attempt() {
     let digest = plan.plan_digest.clone();
     let _batch = create_active_batch(&rig, "b-r", &plan, &["d1", "d2"], 1);
 
-    // 首个 attempt=1 回执缺 d2 → Frozen(missing)
+    // 首个 attempt=1 回执缺 d2 → Freeze(missing) 后显式冻结
     let (verdict, batch, _) =
         record_receipt_on_rig(&rig, receipt_record("d1", "b-r", &digest, 1, true, false, "v2"));
     match &verdict {
@@ -853,6 +881,7 @@ fn frozen_batch_retries_same_batch_with_next_attempt() {
         }
         other => panic!("{other:?}"),
     }
+    let batch = freeze_partial(&rig.root, batch, &verdict);
     assert_eq!(batch.state, BatchState::Frozen);
     let frozen_reason = batch.reason.clone().unwrap_or_default();
     assert!(frozen_reason.contains("missing") && frozen_reason.contains("d2"));
@@ -891,9 +920,14 @@ fn frozen_batch_retries_same_batch_with_next_attempt() {
     assert_eq!(active.state, BatchState::Active);
     assert_eq!(active.attempt, 2);
 
+    // 反序补齐确认不依赖预置次序。
+    let (partial, current, _) = record_receipt_on_rig(&rig,
+        fresh_receipt(receipt_record("d2", "b-r", &digest, 2, true, false, "v2")));
+    assert_eq!(partial, BatchVerdict::Freeze("missing: d1".into()));
+    assert_eq!(current.state, BatchState::Active);
     // attempt=2 双 healthy → Expand → Completed
     let (verdict, batch, _) =
-        record_receipt_on_rig(&rig, receipt_record("d1", "b-r", &digest, 2, true, false, "v2"));
+        record_receipt_on_rig(&rig, fresh_receipt(receipt_record("d1", "b-r", &digest, 2, true, false, "v2")));
     assert_eq!(verdict, BatchVerdict::Expand);
     assert_eq!(batch.state, BatchState::Completed);
     assert_eq!(batch.attempt, 2);
@@ -1046,8 +1080,9 @@ fn restart_restores_rollout_state() {
     let plan = submit_and_approve_plan(&rig, "plan-rs", "env1", "rp1", &["d1", "d2"]);
     let digest = plan.plan_digest.clone();
     let _batch = create_active_batch(&rig, "b-rs", &plan, &["d1", "d2"], 1);
-    let (_, batch, _) =
+    let (verdict, batch, _) =
         record_receipt_on_rig(&rig, receipt_record("d1", "b-rs", &digest, 1, true, false, "v2"));
+    let batch = freeze_partial(&rig.root, batch, &verdict);
     assert_eq!(batch.state, BatchState::Frozen);
 
     // 以同数据目录重建服务
@@ -1099,7 +1134,7 @@ fn restart_restores_rollout_state() {
     assert_eq!(active.attempt, 2);
     let (verdict, batch, _) = record_receipt_on(
         &sock,
-        receipt_record("d1", "b-rs", &digest, 2, true, false, "v2"),
+        fresh_receipt(receipt_record("d1", "b-rs", &digest, 2, true, false, "v2")),
     );
     match &verdict {
         BatchVerdict::Freeze(reason) => {
@@ -1110,6 +1145,7 @@ fn restart_restores_rollout_state() {
         }
         other => panic!("{other:?}"),
     }
+    let batch = freeze_partial(&sock, batch, &verdict);
     assert_eq!(batch.state, BatchState::Frozen);
     assert_eq!(batch.attempt, 2);
 }
@@ -1423,7 +1459,7 @@ fn execution_rechecks_env_ownership_after_relocation() {
         Response::Ok
     ));
 
-    let plan = submit_and_approve_plan(&rig, "plan-reloc", "env1", "rp1", &["d1"]);
+    let plan = submit_and_approve_plan(&rig, "plan-reloc", "env1", "rp1", &["d1", "d2"]);
     let _batch = create_active_batch(&rig, "b-reloc", &plan, &["d1"], 1);
 
     // (e) 计划批准后把同 env_id 换到另一空间 → batch_create 与 rollback 均拒绝且不落盘
@@ -1498,10 +1534,16 @@ fn execution_rechecks_env_ownership_after_relocation() {
         Response::RolloutEnvironment(env) => assert_eq!(env.space_id, "proj"),
         other => panic!("环境恢复归属失败: {other:?}"),
     }
+    denied_unchanged(&rig, &rig.root, Request::RolloutBatchCreate {
+        batch: batch_record("b-reloc3", "plan-reloc", "env1", &["d1"], 1),
+    });
+    let (verdict, _, _) = record_receipt_on_rig(&rig,
+        receipt_record("d1", "b-reloc", &plan.plan_digest, 1, true, false, "v2"));
+    assert_eq!(verdict, BatchVerdict::Expand);
     match call(
         &rig.root,
         Request::RolloutBatchCreate {
-            batch: batch_record("b-reloc3", "plan-reloc", "env1", &["d1"], 1),
+            batch: batch_record("b-reloc3", "plan-reloc", "env1", &["d2"], 1),
         },
     ) {
         Response::RolloutBatch(batch) => assert_eq!(batch.state, BatchState::Active),
@@ -1517,4 +1559,639 @@ fn execution_rechecks_env_ownership_after_relocation() {
         }
         other => panic!("恢复归属后回退应成功: {other:?}"),
     }
+}
+
+
+fn rollout_fixture(tag: &str) -> (Rig, PlanRecord) {
+    let rig = Rig::new(tag);
+    seed_spaces(&rig.root);
+    seed_env_rp(&rig, "env1", "rp1");
+    let plan = submit_and_approve_plan(&rig, "p", "env1", "rp1", &["d1", "d2"]);
+    create_active_batch(&rig, "b", &plan, &["d1"], 1);
+    (rig, plan)
+}
+
+fn denied_unchanged(rig: &Rig, sock: &Path, req: Request) -> String {
+    let before = rig.svc.lock().unwrap().rollouts.clone();
+    let msg = expect_err(call(sock, req));
+    let svc = rig.svc.lock().unwrap();
+    assert_eq!(svc.rollouts, before);
+    assert!(svc
+        .audits
+        .last()
+        .is_some_and(|a| !a.allowed && a.target.starts_with("rollout-")));
+    msg
+}
+
+fn create_request(id: &str, device: &str, attempt: u32) -> Request {
+    Request::RolloutBatchCreate {
+        batch: batch_record(id, "p", "env1", &[device], attempt),
+    }
+}
+
+fn state_request(state: BatchState) -> Request {
+    Request::RolloutBatchState {
+        batch_id: "b".into(),
+        state,
+        reason: None,
+    }
+}
+
+#[test]
+fn rollout_requires_bound_receipts_before_expansion() {
+    let (rig, plan) = rollout_fixture("proof");
+    let good = receipt_record("d1", "b", &plan.plan_digest, 1, true, false, "v2");
+    let mut wrong = good.clone();
+    wrong.artifact_digest = "art-other".into();
+    let (verdict, batch, _) = record_receipt_on_rig(&rig, wrong);
+    assert!(matches!(verdict, BatchVerdict::Freeze(_)));
+    assert_eq!(batch.state, BatchState::Frozen);
+    denied_unchanged(&rig, &rig.root, create_request("next", "d2", 1));
+    let mut wrong_device = good.clone();
+    wrong_device.device_id = "d2".into();
+    let mut wrong_digest = good;
+    wrong_digest.plan_digest = "other".into();
+    for receipt in [wrong_device, wrong_digest] {
+        denied_unchanged(&rig, &rig.root, Request::RolloutReceiptRecord { receipt });
+    }
+}
+
+#[test]
+fn rollout_no_parallel_or_implicit_retry() {
+    let (rig, plan) = rollout_fixture("serial");
+    denied_unchanged(&rig, &rig.root, create_request("next", "d2", 1));
+    let (_, frozen, _) = record_receipt_on_rig(
+        &rig,
+        receipt_record("d1", "b", &plan.plan_digest, 1, false, true, "v2"),
+    );
+    assert_eq!(frozen.state, BatchState::Frozen);
+    denied_unchanged(&rig, &rig.root, create_request("next", "d2", 1));
+    assert!(matches!(call(&rig.root, create_request("b", "d1", 1)),
+        Response::RolloutBatch(b) if b == frozen));
+    let (svc, sock) = rig.rebuild();
+    expect_err(call(&sock, create_request("next", "d2", 1)));
+    assert_eq!(
+        svc.lock().unwrap().rollouts,
+        rig.svc.lock().unwrap().rollouts
+    );
+}
+
+#[test]
+fn rollout_creation_keys_are_immutable() {
+    let (rig, _) = rollout_fixture("keys");
+    denied_unchanged(&rig, &rig.root, create_request("b", "d2", 1));
+    denied_unchanged(&rig, &rig.root, create_request("b", "d1", 2));
+    for field in ["env", "group"] {
+        let mut batch = batch_record("b", "p", "env1", &["d1"], 1);
+        if field == "env" {
+            batch.env_id = "other".into();
+        } else {
+            batch.device_group = "other".into();
+        }
+        denied_unchanged(&rig, &rig.root, Request::RolloutBatchCreate { batch });
+    }
+    let mut plan = plan_record("p", "env1", "rp1", &["d1", "d2"]);
+    plan.artifact_digest = "other".into();
+    denied_unchanged(&rig, &rig.arch, Request::RolloutPlanSubmit { plan });
+    submit_and_approve_plan(&rig, "first", "env1", "rp1", &["d1"]);
+    denied_unchanged(
+        &rig,
+        &rig.root,
+        Request::RolloutBatchCreate {
+            batch: batch_record("first", "first", "env1", &["d1"], 2),
+        },
+    );
+}
+
+#[test]
+fn rollout_manual_terminal_states_are_denied_and_audited() {
+    let (rig, _) = rollout_fixture("manual");
+    denied_unchanged(&rig, &rig.ops, state_request(BatchState::Completed));
+    assert!(matches!(
+        call(&rig.root, state_request(BatchState::Paused)),
+        Response::RolloutBatch(_)
+    ));
+    denied_unchanged(&rig, &rig.ops, state_request(BatchState::RolledBack));
+    denied_unchanged(&rig, &rig.root, create_request("next", "d2", 1));
+    assert!(matches!(call(&rig.root, create_request("b", "d1", 1)),
+        Response::RolloutBatch(b) if b.state == BatchState::Paused && b.attempt == 1));
+    let (svc, _) = rig.rebuild();
+    assert_eq!(
+        svc.lock().unwrap().rollouts,
+        rig.svc.lock().unwrap().rollouts
+    );
+}
+
+#[test]
+fn rollout_activation_rechecks_execution_gate() {
+    let (rig, _) = rollout_fixture("resume");
+    for state in [BatchState::Paused, BatchState::Frozen] {
+        assert!(matches!(
+            call(&rig.root, state_request(state)),
+            Response::RolloutBatch(_)
+        ));
+        let activate = || state_request(BatchState::Active);
+        assert!(denied_unchanged(&rig, &rig.ops, activate()).contains("separation"));
+        let original = rig.svc.lock().unwrap().rollouts.clone();
+        for field in ["expiry", "point", "env", "digest"] {
+            {
+                let mut svc = rig.svc.lock().unwrap();
+                let store = &mut svc.rollouts;
+                match field {
+                    "expiry" => store.plans.get_mut("p").unwrap().approval_valid_until_ms = 1,
+                    "point" => store.rollback_points.get_mut("rp1").unwrap().verified = false,
+                    "env" => store.environments.get_mut("env1").unwrap().space_id = "moved".into(),
+                    _ => store.plans.get_mut("p").unwrap().version_label = "changed".into(),
+                }
+            }
+            denied_unchanged(&rig, &rig.root, activate());
+            rig.svc.lock().unwrap().rollouts = original.clone();
+        }
+        let attempt = if state == BatchState::Paused { 1 } else { 2 };
+        assert!(
+            matches!(call(&rig.root, activate()), Response::RolloutBatch(b) if b.attempt == attempt)
+        );
+        assert!(
+            matches!(call(&rig.root, activate()), Response::RolloutBatch(b) if b.attempt == attempt)
+        );
+    }
+    let (svc, _) = rig.rebuild();
+    assert_eq!(
+        svc.lock().unwrap().rollouts,
+        rig.svc.lock().unwrap().rollouts
+    );
+}
+
+#[test]
+fn rollout_only_covered_plan_completes_and_rollback_stops_all_batches() {
+    let (rig, plan) = rollout_fixture("covered");
+    for (id, device, expected) in [
+        ("b", "d1", PlanState::Executing),
+        ("next", "d2", PlanState::Completed),
+    ] {
+        if id == "next" {
+            denied_unchanged(&rig, &rig.root, create_request("overlap", "d1", 1));
+            create_active_batch(&rig, id, &plan, &[device], 1);
+        }
+        let good = receipt_record(device, id, &plan.plan_digest, 1, true, false, "v2");
+        for _ in 0..2 {
+            let (verdict, batch, _) = record_receipt_on_rig(&rig, good.clone());
+            assert_eq!(verdict, BatchVerdict::Expand);
+            assert_eq!(batch.state, BatchState::Completed);
+            assert_eq!(rig.svc.lock().unwrap().rollouts.plans["p"].state, expected);
+            assert!(
+                matches!(call(&rig.root, create_request(id, device, 1)), Response::RolloutBatch(b) if b == batch)
+            );
+        }
+    }
+    denied_unchanged(&rig, &rig.ops, state_request(BatchState::RolledBack));
+    assert!(matches!(
+        call(
+            &rig.ops,
+            Request::RolloutRollback {
+                plan_id: "p".into(),
+                batch_id: "next".into()
+            }
+        ),
+        Response::RolloutRollback(_)
+    ));
+    let (svc, _) = rig.rebuild();
+    let restored = svc.lock().unwrap().rollouts.clone();
+    assert_eq!(restored, rig.svc.lock().unwrap().rollouts);
+    assert_eq!(restored.plans["p"].state, PlanState::RolledBack);
+    assert!(restored
+        .batches
+        .values()
+        .all(|b| b.state == BatchState::RolledBack));
+}
+
+#[test]
+fn rollout_legacy_snapshot_without_proof_cannot_expand() {
+    let (rig, _) = rollout_fixture("legacy");
+    let mut snapshot = rig.svc.lock().unwrap().snapshot();
+    snapshot.rollouts.batches.get_mut("b").unwrap().state = BatchState::Completed;
+    let dir = tmp_dir("old-state");
+    std::fs::write(
+        dir.join("factory.state.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+    let service = Arc::new(Mutex::new(build_svc(&dir, None)));
+    let sock = dir.join("legacy.sock");
+    serve(&sock, service.clone(), UdsCaller::root(None));
+    expect_err(call(&sock, create_request("next", "d2", 1)));
+    let svc = service.lock().unwrap();
+    assert_eq!(svc.rollouts.batches["b"].state, BatchState::Frozen);
+    assert_eq!(svc.rollouts.batches.len(), 1);
+}
+
+#[test]
+fn rollout_legacy_partial_rollback_requires_authorized_repair() {
+    let (rig, _) = rollout_fixture("repair");
+    rig.svc
+        .lock()
+        .unwrap()
+        .rollouts
+        .batches
+        .get_mut("b")
+        .unwrap()
+        .state = BatchState::RolledBack;
+    denied_unchanged(&rig, &rig.root, create_request("next", "d2", 1));
+    let req = || Request::RolloutRollback {
+        plan_id: "p".into(),
+        batch_id: "b".into(),
+    };
+    expect_eperm(call(&rig.dev, req()));
+    assert_eq!(
+        rig.svc.lock().unwrap().rollouts.plans["p"].state,
+        PlanState::Executing
+    );
+    assert!(matches!(call(&rig.ops, req()), Response::RolloutRollback(r)
+        if r.plan.state == PlanState::RolledBack && r.batch.state == BatchState::RolledBack));
+    let (svc, _) = rig.rebuild();
+    assert_eq!(
+        svc.lock().unwrap().rollouts,
+        rig.svc.lock().unwrap().rollouts
+    );
+}
+
+#[test]
+fn rollout_failed_retry_cannot_be_replaced_by_replayed_creation() {
+    let (rig, plan) = rollout_fixture("replay");
+    let first = receipt_record("d1", "b", &plan.plan_digest, 1, false, true, "v2");
+    record_receipt_on_rig(&rig, first);
+    assert!(matches!(call(&rig.root, state_request(BatchState::Active)),
+        Response::RolloutBatch(b) if b.attempt == 2));
+    let (_, second, _) = record_receipt_on_rig(
+        &rig,
+        receipt_record("d1", "b", &plan.plan_digest, 2, false, false, "v2"),
+    );
+    assert_eq!(second.state, BatchState::Frozen);
+    assert!(matches!(call(&rig.root, create_request("b", "d1", 1)),
+        Response::RolloutBatch(b) if b == second));
+    denied_unchanged(&rig, &rig.root, create_request("b", "d1", 2));
+    let (svc, sock) = rig.rebuild();
+    assert_eq!(svc.lock().unwrap().rollouts.batches["b"], second);
+    assert!(matches!(call(&sock, state_request(BatchState::Active)),
+        Response::RolloutBatch(b) if b.attempt == 3));
+    let (verdict, batch, _) = record_receipt_on(
+        &sock,
+        fresh_receipt(receipt_record("d1", "b", &plan.plan_digest, 3, true, false, "v2")),
+    );
+    assert_eq!(verdict, BatchVerdict::Expand);
+    assert_eq!(batch.state, BatchState::Completed);
+    assert!(matches!(call(&sock, create_request("next", "d2", 1)),
+        Response::RolloutBatch(b) if b.state == BatchState::Active));
+}
+
+#[test]
+fn rollout_replaying_wrong_artifact_after_success_is_not_expand() {
+    let (rig, plan) = rollout_fixture("stale");
+    let mut bad = receipt_record("d1", "b", &plan.plan_digest, 1, true, false, "v2");
+    bad.artifact_digest = "art-other".into();
+    let (verdict, _, _) = record_receipt_on_rig(&rig, bad.clone());
+    assert!(matches!(verdict, BatchVerdict::Freeze(_)));
+    assert!(matches!(call(&rig.root, state_request(BatchState::Active)),
+        Response::RolloutBatch(b) if b.attempt == 2));
+    let good = fresh_receipt(receipt_record("d1", "b", &plan.plan_digest, 2, true, false, "v2"));
+    let (verdict, _, _) = record_receipt_on_rig(&rig, good);
+    assert_eq!(verdict, BatchVerdict::Expand);
+    denied_unchanged(
+        &rig,
+        &rig.root,
+        Request::RolloutReceiptRecord { receipt: bad },
+    );
+}
+
+
+#[test]
+fn rollout_reauthorization_requires_each_device_after_activation() {
+    let rig = Rig::new("fresh");
+    seed_spaces(&rig.root);
+    seed_env_rp(&rig, "env1", "rp1");
+    let plan = submit_and_approve_plan(&rig, "p", "env1", "rp1", &["d1", "d2", "d3"]);
+    create_active_batch(&rig, "b", &plan, &["d1", "d2"], 1);
+    let report = |device| receipt_record(device, "b", &plan.plan_digest, 2, true, false, "v2");
+    record_receipt_on_rig(
+        &rig,
+        receipt_record("d1", "b", &plan.plan_digest, 1, false, true, "v2"),
+    );
+    for d in ["d1", "d2"] {
+        assert_eq!(
+            record_receipt_on_rig(&rig, report(d)).1.state,
+            BatchState::Frozen
+        );
+    }
+    assert!(
+        matches!(call(&rig.root, state_request(BatchState::Active)), Response::RolloutBatch(b) if b.attempt == 2)
+    );
+    let (svc, sock) = rig.rebuild();
+    let before = svc.lock().unwrap().rollouts.clone();
+    for device in ["d1", "d2"] {
+        expect_err(call(
+            &sock,
+            Request::RolloutReceiptRecord {
+                receipt: report(device),
+            },
+        ));
+    }
+    assert_eq!(svc.lock().unwrap().rollouts, before);
+    assert_eq!(before.pending_receipts.len(), 2);
+    let fresh = |device| RolloutReceipt {
+        at_ms: now_ms(),
+        ..report(device)
+    };
+    let d1 = fresh("d1");
+    let (verdict, batch, _) = record_receipt_on(&sock, d1.clone());
+    assert_eq!(record_receipt_on(&sock, d1).1, batch);
+    assert_eq!(verdict, BatchVerdict::Freeze("missing: d2".into()));
+    assert_eq!(batch.state, BatchState::Active);
+    assert_eq!(batch.attempt, 2);
+    expect_err(call(&sock, create_request("next", "d3", 1)));
+    assert_eq!(svc.lock().unwrap().rollouts.batches.len(), 1);
+    let (verdict, batch, _) = record_receipt_on(&sock, fresh("d2"));
+    assert_eq!(verdict, BatchVerdict::Expand);
+    assert_eq!(batch.state, BatchState::Completed);
+    assert_eq!(batch.attempt, 2);
+    assert!(matches!(
+        call(&sock, create_request("next", "d3", 1)),
+        Response::RolloutBatch(_)
+    ));
+}
+
+#[test]
+fn rollout_late_counterevidence_blocks_expansion_after_restart() {
+    let (rig, plan) = rollout_fixture("late");
+    let good = receipt_record("d1", "b", &plan.plan_digest, 1, true, false, "v2");
+    assert_eq!(
+        record_receipt_on_rig(&rig, good.clone()).1.state,
+        BatchState::Completed
+    );
+    let bad = RolloutReceipt {
+        healthy: false,
+        ..good
+    };
+    let (verdict, batch, _) = record_receipt_on_rig(&rig, bad.clone());
+    assert!(matches!(verdict, BatchVerdict::Pause(_)));
+    assert_eq!(batch.state, BatchState::Paused);
+    denied_unchanged(&rig, &rig.root, create_request("next", "d2", 1));
+    let (svc, sock) = rig.rebuild();
+    expect_err(call(&sock, create_request("next", "d2", 1)));
+    assert_eq!(
+        svc.lock().unwrap().rollouts,
+        rig.svc.lock().unwrap().rollouts
+    );
+    assert!(svc.lock().unwrap().rollouts.receipts.contains(&bad));
+}
+
+#[test]
+fn rollout_approved_rollback_point_cannot_be_retargeted() {
+    let (rig, _) = rollout_fixture("pin");
+    seed_env_rp(&rig, "env2", "rp2");
+    for field in ["env", "version", "artifact"] {
+        let mut point = rp_record("rp1", "env1", true);
+        match field {
+            "env" => point.env_id = "env2".into(),
+            "version" => point.version_label = "other".into(),
+            _ => point.artifact_digest = "other".into(),
+        }
+        denied_unchanged(&rig, &rig.ops, Request::RolloutRollbackPointSet { point });
+    }
+    for verified in [false, true] {
+        let point = rp_record("rp1", "env1", verified);
+        assert!(
+            matches!(call(&rig.ops, Request::RolloutRollbackPointSet { point }),
+            Response::RolloutRollbackPoint(p) if p.verified == verified)
+        );
+    }
+}
+
+#[test]
+fn rollout_approver_cannot_supply_own_positive_evidence() {
+    let (rig, plan) = rollout_fixture("own-proof");
+    let report = receipt_record("d1", "b", &plan.plan_digest, 1, true, false, "v2");
+    let error = denied_unchanged(
+        &rig,
+        &rig.ops,
+        Request::RolloutReceiptRecord {
+            receipt: report.clone(),
+        },
+    );
+    assert!(error.contains("separation"));
+    // 不阻碍负面告警上报。
+    let bad = RolloutReceipt {
+        healthy: false,
+        ..report
+    };
+    let (_, batch, _) = record_receipt_on(&rig.ops, bad);
+    assert_eq!(batch.state, BatchState::Frozen);
+}
+
+#[test]
+fn rollout_late_counterevidence_keeps_inflight_observations() {
+    for offline in [true, false] {
+        let (rig, plan) = rollout_fixture("inflight");
+        let good = receipt_record("d1", "b", &plan.plan_digest, 1, true, false, "v2");
+        record_receipt_on_rig(&rig, good.clone());
+        create_active_batch(&rig, "next", &plan, &["d2"], 1);
+        let late = RolloutReceipt {
+            healthy: false,
+            ..good.clone()
+        };
+        let (_, paused, _) = record_receipt_on_rig(&rig, late.clone());
+        assert_eq!(paused.state, BatchState::Paused);
+        let report = receipt_record("d2", "next", &plan.plan_digest, 1, !offline, offline, "v2");
+        let (verdict, batch, _) = record_receipt_on_rig(&rig, report.clone());
+        assert_ne!(verdict, BatchVerdict::Expand);
+        assert!(matches!(
+            batch.state,
+            BatchState::Paused | BatchState::Frozen
+        ));
+        let (svc, sock) = rig.rebuild();
+        let restored = svc.lock().unwrap().rollouts.clone();
+        assert_eq!(restored, rig.svc.lock().unwrap().rollouts);
+        assert_eq!(restored.receipts, vec![good, late, report]);
+        assert_eq!(restored.plans["p"].state, PlanState::Executing);
+        expect_err(call(
+            &sock,
+            Request::RolloutBatchState {
+                batch_id: "next".into(),
+                state: BatchState::Active,
+                reason: None,
+            },
+        ));
+        assert!(
+            matches!(call(&sock, Request::RolloutRollback { plan_id: "p".into(), batch_id: "next".into() }),
+            Response::RolloutRollback(out) if out.plan.state == PlanState::RolledBack)
+        );
+        assert_eq!(svc.lock().unwrap().rollouts.receipts, restored.receipts);
+    }
+}
+
+
+fn scoped_delivery(tag: &str) -> (Rig, PlanRecord) {
+    let rig = Rig::with_memberships(tag);
+    seed_org_spaces(&rig.root);
+    assert!(matches!(call(&rig.root, Request::RolloutEnvironmentSet {
+        environment: env_record("env1", "proj-a"),
+    }), Response::RolloutEnvironment(_)));
+    assert!(matches!(call(&rig.root, Request::RolloutRollbackPointSet {
+        point: rp_record("rp1", "env1", true),
+    }), Response::RolloutRollbackPoint(_)));
+    assert!(matches!(call(&rig.dev, Request::RolloutPlanSubmit {
+        plan: plan_record_in("p", "proj-a", "env1", "rp1", &["d1", "d2"]),
+    }), Response::RolloutPlan(p) if p.submitted_by == "dev"));
+    let plan = match call(&rig.root, Request::RolloutPlanApprove {
+        plan_id: "p".into(), valid_until_ms: now_ms() + 3_600_000,
+    }) {
+        Response::RolloutPlan(p) => p,
+        other => panic!("审批失败: {other:?}"),
+    };
+    assert_eq!(plan.approved_by, "root");
+    (rig, plan)
+}
+
+fn bind_ops(rig: &Rig, org: &str, version: u64) {
+    let path = rig.memberships_path.as_ref().unwrap();
+    let contents = format!(r#"[[organization]]
+id = "{org}"
+departments = ["dept-a"]
+[[membership]]
+organization = "{org}"
+space = "proj-a"
+principal = "ops"
+post = "ops"
+not_before = 0
+policy_version = {version}
+"#);
+    std::fs::write(path, contents).unwrap();
+}
+
+#[test]
+fn rollout_detached_organization_does_not_restore_role_only_creation() {
+    let (rig, _) = scoped_delivery("detach");
+    expect_eperm(call(&rig.ops, create_request("b", "d1", 1)));
+    std::fs::write(rig.memberships_path.as_ref().unwrap(), "membership = []\n").unwrap();
+    let before = rig.svc.lock().unwrap().rollouts.clone();
+    expect_eperm(call(&rig.ops, create_request("b", "d1", 1)));
+    assert_eq!(rig.svc.lock().unwrap().rollouts, before);
+    denied_unchanged(&rig, &rig.root, Request::RolloutPlanView { plan_id: "p".into() });
+    denied_unchanged(&rig, &rig.root, Request::RolloutRollbackPointSet { point: rp_record("rp1", "env1", false) });
+    denied_unchanged(&rig, &rig.root, Request::RolloutEnvironmentSet { environment: env_record("env1", "proj-a") });
+    let (svc, sock) = rig.rebuild();
+    expect_eperm(call(&sock, Request::RolloutBatchList { plan_id: "p".into() }));
+    assert_eq!(svc.lock().unwrap().rollouts, before);
+    // 旧快照中持久化的配置标记也不能因启动时没有传入成员路径而丢失。
+    let no_path = Arc::new(Mutex::new(build_svc(&rig.dir, None)));
+    let ops = rig.dir.join("no-path.sock");
+    serve(&ops, no_path.clone(), UdsCaller { uid: 1003, gid: 1003, pid: None });
+    expect_eperm(call(&ops, create_request("b", "d1", 1)));
+    assert_eq!(no_path.lock().unwrap().rollouts, before);
+}
+
+#[test]
+fn rollout_detached_or_reassigned_plan_blocks_receipts_and_rollback() {
+    let (rig, plan) = scoped_delivery("reassign");
+    bind_ops(&rig, "alpha", 2);
+    assert!(matches!(call(&rig.ops, create_request("b", "d1", 1)), Response::RolloutBatch(_)));
+    let report = || Request::RolloutReceiptRecord {
+        receipt: receipt_record("d1", "b", &plan.plan_digest, 1, true, false, "v2"),
+    };
+    let rollback = || Request::RolloutRollback { plan_id: "p".into(), batch_id: "b".into() };
+    for org in ["", "beta"] {
+        if org.is_empty() {
+            std::fs::write(rig.memberships_path.as_ref().unwrap(), "membership = []\n").unwrap();
+        } else {
+            bind_ops(&rig, org, 3);
+        }
+        for req in [report(), rollback(), state_request(BatchState::Frozen),
+            Request::RolloutDriftCheck { plan_id: "p".into(), batch_id: "b".into(), actual: target_state("env1") },
+            Request::RolloutPlanView { plan_id: "p".into() },
+            Request::RolloutBatchList { plan_id: "p".into() }] {
+            denied_unchanged(&rig, &rig.ops, req);
+        }
+        denied_unchanged(&rig, &rig.root, rollback());
+    }
+    bind_ops(&rig, "alpha", 4);
+    assert!(matches!(call(&rig.ops, report()), Response::RolloutReceipt { verdict: BatchVerdict::Expand, .. }));
+    assert!(matches!(call(&rig.ops, rollback()), Response::RolloutRollback(out) if out.plan.state == PlanState::RolledBack));
+    let (svc, _) = rig.rebuild();
+    assert_eq!(svc.lock().unwrap().rollouts, rig.svc.lock().unwrap().rollouts);
+}
+
+#[test]
+fn rollout_duplicate_freeze_after_legacy_active_survives_compaction() {
+    use factory_core::wal::{FactoryWal, FactoryWalOp};
+    let (rig, plan) = rollout_fixture("mixed");
+    let mut initial = rig.svc.lock().unwrap().snapshot();
+    initial.rollouts.set_batch_state("b", BatchState::Frozen, Some("hold".into())).unwrap();
+    let mut results = Vec::new();
+    for compact in [false, true] {
+        let dir = tmp_dir("mixed-log");
+        let path = dir.join("factory.state.json");
+        let wal = FactoryWal::new(path.clone(), 100);
+        std::fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+        let legacy = FactoryWalOp::RolloutBatchState { batch_id: "b".into(), state: BatchState::Active, reason: None };
+        std::fs::write(wal.wal_path(), format!("{}\n", serde_json::to_string(&legacy).unwrap())).unwrap();
+        let svc = Arc::new(Mutex::new(build_svc(&dir, None)));
+        let sock = dir.join("mixed.sock");
+        serve(&sock, svc.clone(), UdsCaller::root(None));
+        let before = svc.lock().unwrap().snapshot();
+        assert_eq!(before.rollouts.legacy_attempt_ceiling["b"], 2);
+        assert_eq!(before.rollouts.batches["b"], initial.rollouts.batches["b"]);
+        assert!(matches!(call(&sock, state_request(BatchState::Frozen)), Response::RolloutBatch(b) if b == before.rollouts.batches["b"]));
+        let after = svc.lock().unwrap().snapshot();
+        assert_eq!(after.rollouts, before.rollouts);
+        if compact { wal.compact(&after).unwrap(); }
+        let offline = receipt_record("d1", "b", &plan.plan_digest, 1, false, true, "v2");
+        let (_, frozen, _) = record_receipt_on(&sock, offline.clone());
+        assert_eq!(frozen.attempt, 1);
+        let restored = wal.load().unwrap();
+        assert_eq!(restored.rollouts, svc.lock().unwrap().rollouts);
+        assert_eq!(restored.rollouts.receipts, vec![offline]);
+        let mut live = build_svc(&dir, None);
+        live.rollouts.activate_batch("b", "root", now_ms()).unwrap();
+        assert_eq!(live.rollouts.batches["b"].attempt, 3);
+        results.push(restored.rollouts);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+
+#[test]
+fn rollout_detached_rollback_is_denied_without_prior_receipt() {
+    let (rig, _) = scoped_delivery("detach-rb");
+    bind_ops(&rig, "alpha", 2);
+    assert!(matches!(call(&rig.ops, create_request("b", "d1", 1)), Response::RolloutBatch(_)));
+    std::fs::write(rig.memberships_path.as_ref().unwrap(), "membership = []\n").unwrap();
+    denied_unchanged(&rig, &rig.ops, Request::RolloutRollback { plan_id: "p".into(), batch_id: "b".into() });
+    let (svc, _) = rig.rebuild();
+    assert_eq!(svc.lock().unwrap().rollouts, rig.svc.lock().unwrap().rollouts);
+}
+
+#[test]
+fn rollout_configured_empty_directory_is_not_a_legacy_installation() {
+    let path = tmp_dir("empty-directory").join("memberships.toml");
+    std::fs::write(&path, "membership = []\n").unwrap();
+    let rig = Rig::build_rig("empty-org", Some(path));
+    seed_spaces(&rig.root);
+    denied_unchanged(&rig, &rig.root, Request::RolloutEnvironmentSet { environment: env_record("env1", "proj") });
+    let legacy = Rig::new("no-directory");
+    seed_spaces(&legacy.root);
+    seed_env_rp(&legacy, "env1", "rp1");
+    let plan = submit_and_approve_plan(&legacy, "p", "env1", "rp1", &["d1"]);
+    create_active_batch(&legacy, "b", &plan, &["d1"], 1);
+    let (_, sock) = legacy.rebuild();
+    let good = receipt_record("d1", "b", &plan.plan_digest, 1, true, false, "v2");
+    assert_eq!(record_receipt_on(&sock, good).1.state, BatchState::Completed);
+}
+
+#[test]
+fn rollout_reassigned_environment_cannot_overwrite_original_organization() {
+    let (rig, _) = scoped_delivery("env-owner");
+    bind_ops(&rig, "beta", 2);
+    let mut environment = env_record("env1", "proj-a");
+    environment.organization = "beta".into();
+    denied_unchanged(&rig, &rig.root, Request::RolloutEnvironmentSet { environment });
+    denied_unchanged(&rig, &rig.ops, Request::RolloutRollbackPointSet { point: rp_record("rp1", "env1", false) });
 }

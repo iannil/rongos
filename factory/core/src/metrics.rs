@@ -5,6 +5,7 @@
 pub mod operations;
 
 use crate::assets::AssetCatalog;
+use crate::budget::{UsageStamp, UsageStatus};
 use crate::space::SpaceStore;
 use crate::tickets::{TicketStatus, TicketStore};
 use crate::workflow::{WorkItemStatus, WorkflowStore};
@@ -40,6 +41,8 @@ fn default_unit_price_cny() -> f64 {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PricingEstimate {
+    #[serde(default)]
+    pub usage: UsageStamp,
     pub estimated_tokens: u64,
     pub estimated_wall_ms: u64,
     pub estimated_person_days: f64,
@@ -87,6 +90,7 @@ pub fn estimate_pricing(req: &PricingRequest) -> PricingEstimate {
     };
 
     PricingEstimate {
+        usage: UsageStamp::default(),
         estimated_tokens: est_tokens,
         estimated_wall_ms: est_wall_ms,
         estimated_person_days: est_days,
@@ -110,10 +114,10 @@ pub fn estimate_pricing_calibrated(
         .values()
         .filter(|w| w.status == WorkItemStatus::Completed)
         .collect();
-    let total_hist_tokens: u64 = tokens_by_space.values().copied().sum();
+    let total_hist_tokens: u128 = tokens_by_space.values().map(|&n| u128::from(n)).sum();
     if !completed.is_empty() && total_hist_tokens > 0 {
-        let hist_avg = total_hist_tokens / (completed.len() as u64);
-        let blended = (est.estimated_tokens + hist_avg) / 2;
+        let hist_avg = total_hist_tokens / completed.len() as u128;
+        let Ok(blended) = u64::try_from((u128::from(est.estimated_tokens) + hist_avg) / 2) else { return est };
         est.estimated_tokens = blended.max(1_000);
         est.estimated_llm_cost_cny =
             (((est.estimated_tokens as f64) / 1000.0) * req.unit_price_per_1k_tokens_cny * 10_000.0)
@@ -128,6 +132,8 @@ pub fn estimate_pricing_calibrated(
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct EfficiencySnapshot {
+    #[serde(default)]
+    pub usage: UsageStamp,
     pub total_spaces: usize,
     pub total_workflows: usize,
     pub running_workflows: usize,
@@ -144,7 +150,7 @@ pub struct EfficiencySnapshot {
     pub tokens_by_space: BTreeMap<String, u64>,
 }
 
-/// 只读解析 gateway 账本快照中的 `space_tokens`（零耦合，账本缺失时降级为空表）
+/// 仅供离线历史导入，空表不表示本期零用量。
 pub fn read_gateway_space_tokens(ledger_path: &Path) -> BTreeMap<String, u64> {
     #[derive(Deserialize)]
     struct PartialLedger {
@@ -206,6 +212,7 @@ pub fn compute_efficiency(
     }
 
     EfficiencySnapshot {
+        usage: UsageStamp::default(),
         total_spaces: spaces.spaces.len(),
         total_workflows: total_wf,
         running_workflows: running,
@@ -247,6 +254,14 @@ impl EfficiencySnapshot {
         out.push_str(&format!("rongos_factory_tickets_open {}\n", self.open_tickets));
         out.push_str(&format!("rongos_factory_tickets_resolved {}\n", self.resolved_tickets));
         out.push_str(&format!("rongos_factory_avg_lead_time_ms {}\n", self.avg_lead_time_ms));
+        let available = self.usage.status == UsageStatus::Fresh;
+        out.push_str(&format!("rongos_factory_usage_available {}\n", u8::from(available)));
+        if !available {
+            return out;
+        }
+        if let Some(seq) = self.usage.seq {
+            out.push_str(&format!("rongos_factory_usage_seq {seq}\n"));
+        }
         for (space, tokens) in &self.tokens_by_space {
             out.push_str(&format!(
                 "rongos_factory_space_tokens_total{{space=\"{space}\"}} {tokens}\n"

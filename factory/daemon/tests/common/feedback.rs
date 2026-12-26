@@ -33,6 +33,10 @@ fn evidence(s: &mut Service) {
 }
 
 fn seed_credit(s: &mut Service, source: &str, consumer: &str, ids: &[&str]) {
+    seed_credit_for_digest(s, source, consumer, ids, "digest");
+}
+
+fn seed_credit_for_digest(s: &mut Service, source: &str, consumer: &str, ids: &[&str], digest: &str) {
     s.tickets
         .open(
             serde_json::from_value(json!({"id":"t","space_id":source,"reporter":"customer",
@@ -54,7 +58,7 @@ fn seed_credit(s: &mut Service, source: &str, consumer: &str, ids: &[&str]) {
     s.incidents
         .register_fix(
             serde_json::from_value(json!({"fix_id":"fix","incident_id":"inc",
-        "version_label":"v2","artifact_digest":"digest","submitted_by":"dev","reviewed":false,
+        "version_label":"v2","artifact_digest":digest,"submitted_by":"dev","reviewed":false,
         "reviewed_by":"","review_accepted":false,"reviewed_at_ms":0}))
             .unwrap(),
         )
@@ -77,16 +81,16 @@ fn seed_credit(s: &mut Service, source: &str, consumer: &str, ids: &[&str]) {
             common::Role::Reviewer => s.handle_uds(caller(1003), req),
         },
         source,
-        "digest",
+        digest,
         "fx",
     );
     s.actors = actors;
     s.market.versions.insert(
         "rule@v2".into(),
         serde_json::from_value(json!({"component_id":"rule",
-        "version":"v2","organization":"alpha","space_id":source,"category":"rule","name":"Rule",
+        "version":"v2","organization":"alpha","space_id":source,"category":"rule","name":"Rule","entrypoint":"hook.sh",
         "license":{"license_id":"apache-2.0","text_ref":"licenses/apache-2.0.txt"},
-        "artifact_digest":"digest","quality":{"build_id":build,"report_ids":reports},
+        "artifact_digest":digest,"quality":{"build_id":build,"report_ids":reports},
         "status":"controlled","registered_by":"arch","at_ms":6}))
         .unwrap(),
     );
@@ -104,7 +108,7 @@ fn seed_credit(s: &mut Service, source: &str, consumer: &str, ids: &[&str]) {
                 &s.spaces,
                 serde_json::from_value(
                     json!({"usage_id":id,"organization":"alpha","consumer_space_id":consumer,
-            "consumer_project_id":"proj-a","component_id":"rule","version":"v2","artifact_digest":"digest",
+            "consumer_project_id":"proj-a","component_id":"rule","version":"v2","artifact_digest":digest,
             "grant_id":"g","executable":true,"by":"dev","at_ms":8}),
                 )
                 .unwrap(),
@@ -642,10 +646,14 @@ fn assembly_fixture(dir: &TestDir, preview: bool) -> Service {
     seed_operations(&mut s);
     release(&mut s, "r", "proj-b");
     release(&mut s, "z", "proj-a");
-    seed_credit(&mut s, "proj-r", "proj-z", &[]);
+    let comp = dir.0.join("shared/components/rule");
+    std::fs::create_dir_all(&comp).unwrap();
+    std::fs::write(comp.join("hook.sh"), "#!/bin/sh\n").unwrap();
+    let digest = factory_core::assembler::component_digest(&comp).unwrap();
+    seed_credit_for_digest(&mut s, "proj-r", "proj-z", &[], &digest);
     let req = request(
         json!({"MarketConsume":{"usage_id":"direct","organization":"alpha","consumer_space_id":"proj-z",
-        "consumer_project_id":"proj-a","component_id":"rule","version":"v2","artifact_digest":"digest","grant_id":"g","executable":true}}),
+        "consumer_project_id":"proj-a","component_id":"rule","version":"v2","artifact_digest":digest,"grant_id":"g","executable":true}}),
     );
     let result = root(&mut s, req);
     assert!(matches!(result, Resp::MarketUsage(_)), "{result:?}");
@@ -655,9 +663,6 @@ fn assembly_fixture(dir: &TestDir, preview: bool) -> Service {
     );
     let result = root(&mut s, asset);
     assert!(matches!(result, Resp::Asset(_)), "{result:?}");
-    let comp = dir.0.join("shared/components/rule");
-    std::fs::create_dir_all(&comp).unwrap();
-    std::fs::write(comp.join("hook.sh"), "#!/bin/sh\n").unwrap();
     let plan = AssemblyPlan {
         app_id: "app-asm".into(),
         space_id: "proj-z".into(),

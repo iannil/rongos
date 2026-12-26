@@ -180,7 +180,8 @@ fn valid_header(version: u8, request_id: &str) -> bool {
 }
 
 impl TaskRef {
-    fn valid(&self) -> bool {
+    /// Wire syntax only. The server must still verify the instance and grant.
+    pub fn valid(&self) -> bool {
         self.aid != 0 && valid_id(&self.instance_id)
     }
 }

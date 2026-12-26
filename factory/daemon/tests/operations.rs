@@ -311,6 +311,207 @@ fn restricted_sources_hide_global_sequences_and_cross_project_predecessors() {
 }
 
 #[test]
+fn membership_outage_denies_reads_and_writes_without_revoking() {
+    let dir = TestDir::new();
+    let mut s = dir.open();
+    let [row, _] = seed_operations(&mut s);
+    let file = dir.0.join("members.toml");
+    let original = std::fs::read(&file).unwrap();
+    let pull = || Req::WorkflowEventPull { after: 0, limit: 20 };
+    let check = |s: &mut Service| {
+        let Resp::EventLog { entries, .. } = s.handle_uds(caller(1001), pull()) else { panic!("event log") };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event.event_id, "a");
+    };
+    check(&mut s);
+    let before = s.memberships.clone();
+    std::fs::remove_file(&file).unwrap();
+    use factory_core::governance::Action;
+    for (req, action, target) in [
+        (pull(), Action::MetricsRead, "events:read"),
+        (record(&row), Action::ApproveOpsGate, "operations:record"),
+        (Req::SpaceList, Action::MetricsRead, "space:read"),
+    ] {
+        let prior = s.audits.len();
+        denied(s.handle_uds(caller(1001), req));
+        assert_eq!(s.audits.len(), prior + 1);
+        let audit = &s.audits[prior];
+        assert_eq!((&audit.action, audit.target.as_str()), (&action, target));
+        assert!(!audit.allowed && audit.actor == "ops" && audit.reason.contains("成员关系目录不可用"));
+    }
+    assert_eq!(s.memberships, before);
+    assert!(s.revocations.entries().is_empty());
+    std::fs::write(&file, &original).unwrap();
+    check(&mut s);
+    ok(s.handle_uds(caller(1001), record(&row)));
+    drop(s);
+    let mut s = dir.open();
+    check(&mut s);
+    std::fs::remove_file(&file).unwrap();
+    drop(s);
+    let mut s = dir.open();
+    denied(root(&mut s, Req::SpaceList));
+    std::fs::write(file, original).unwrap();
+    check(&mut s);
+}
+
+#[test]
+fn membership_outage_after_first_live_empty_file_survives_compaction() {
+    let dir = TestDir::new();
+    let file = dir.0.join("members.toml");
+    std::fs::remove_file(&file).unwrap();
+    let mut s = dir.open();
+    assert!(matches!(root(&mut s, Req::SpaceList), Resp::Spaces(_)));
+    std::fs::write(&file, "membership = []").unwrap();
+    assert!(matches!(root(&mut s, Req::SpaceList), Resp::Spaces(_)));
+    s.wal.compact(&s.snapshot()).unwrap();
+    drop(s);
+    std::fs::remove_file(file).unwrap();
+    denied(root(&mut dir.open(), Req::SpaceList));
+}
+
+#[test]
+fn membership_outage_then_explicit_empty_list_still_revokes() {
+    let dir = TestDir::new();
+    let mut s = dir.open();
+    let file = dir.0.join("members.toml");
+    let original = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    denied(root(&mut s, Req::SpaceList));
+    std::fs::remove_dir(&file).unwrap();
+    denied(root(&mut s, Req::SpaceList));
+    assert!(s.revocations.entries().is_empty());
+    std::fs::write(&file, "membership = []").unwrap();
+    assert!(matches!(root(&mut s, Req::SpaceList), Resp::Spaces(_)));
+    assert_eq!(s.revocations.entries().len(), 3);
+    drop(s);
+    std::fs::write(file, original).unwrap();
+    let s = dir.open();
+    assert!(s.memberships.records().is_empty());
+    assert!(s.audits.iter().any(|a| !a.allowed && a.actor == "ops" && a.reason.contains("revoked")));
+}
+
+#[test]
+fn membership_outage_restart_then_clear_revokes_the_last_verified_posts() {
+    for compact in [false, true] {
+        let dir = TestDir::new();
+        let file = dir.0.join("members.toml");
+        let mut s = dir.open();
+        let latest = std::fs::read_to_string(&file).unwrap().replace("policy_version = 1", "policy_version = 2");
+        std::fs::write(&file, &latest).unwrap();
+        assert!(matches!(root(&mut s, Req::SpaceList), Resp::Spaces(_)));
+        if compact { s.wal.compact(&s.snapshot()).unwrap(); }
+        drop(s);
+        std::fs::remove_file(&file).unwrap();
+        let mut s = dir.open();
+        assert!(s.memberships.records().is_empty());
+        denied(root(&mut s, Req::SpaceList));
+        assert!(s.revocations.entries().is_empty());
+        std::fs::write(&file, "membership=[]").unwrap();
+        assert!(matches!(root(&mut s, Req::SpaceList), Resp::Spaces(_)));
+        assert_eq!(s.revocations.entries().len(), 3);
+        assert!(s.audits.iter().any(|a| !a.allowed && a.actor == "ops" && a.target == "membership:alpha:proj-a:ops"
+            && a.reason.contains("revoked") && a.reason.contains("岗位变化")));
+        std::fs::write(&file, latest).unwrap();
+        assert!(matches!(root(&mut s, Req::SpaceList), Resp::Spaces(_)));
+        assert!(s.memberships.records().is_empty());
+        drop(s);
+        assert!(dir.open().memberships.records().is_empty());
+    }
+}
+
+#[test]
+fn membership_outage_truncated_or_misspelled_directory_is_not_a_clear() {
+    let dir = TestDir::new();
+    let mut s = dir.open();
+    let file = dir.0.join("members.toml");
+    let original = std::fs::read(&file).unwrap();
+    let before = s.memberships.clone();
+    for bad in ["", "# incomplete", "memberships=[]", "organization=[]", "[[organization]]\nid='alpha'",
+        "[[organization]]\nid='alpha'\ndepartments=['dept']\nmemberships=[]", "[[membership]\n"] {
+        std::fs::write(&file, bad).unwrap();
+        let prior = s.audits.len();
+        denied(s.handle_uds(caller(1001), Req::SpaceList));
+        assert_eq!(s.audits.len(), prior + 1);
+        assert!(!s.audits[prior].allowed && s.audits[prior].reason.contains("成员关系目录不可用"));
+        assert!(s.revocations.entries().is_empty());
+        assert_eq!(s.memberships, before);
+        std::fs::write(&file, &original).unwrap();
+        assert!(matches!(root(&mut s, Req::SpaceList), Resp::Spaces(_)));
+        assert_eq!(s.memberships, before);
+    }
+}
+
+#[test]
+fn membership_outage_legacy_snapshot_and_wal_keep_revocations() {
+    let dir = TestDir::new();
+    let path = dir.0.join("state.json");
+    let file = dir.0.join("members.toml");
+    let original = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let mut old = serde_json::to_value(dir.open().snapshot()).unwrap();
+    old.as_object_mut().unwrap().remove("memberships_configured");
+    old.as_object_mut().unwrap().remove("membership_baseline");
+    std::fs::write(&path, old.to_string()).unwrap();
+    assert!(matches!(root(&mut dir.open(), Req::SpaceList), Resp::Spaces(_)));
+    let op = json!({"RevocationAdvance":{"organization":"alpha","space":"proj-a","principal":"ops","post":"ops","revoked_through":1}});
+    std::fs::write(dir.0.join("state.wal.jsonl"), format!("{op}\n")).unwrap();
+    let mut s = dir.open();
+    denied(root(&mut s, Req::SpaceList));
+    std::fs::write(file, original).unwrap();
+    assert!(matches!(root(&mut s, Req::SpaceList), Resp::Spaces(_)));
+    assert_eq!(s.memberships.records().len(), 2);
+    assert!(s.memberships.records().iter().all(|m| m.principal != "ops"));
+}
+
+#[test]
+fn membership_outage_first_live_wal_failure_does_not_publish() {
+    let dir = TestDir::new();
+    let file = dir.0.join("members.toml");
+    let original = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let mut s = dir.open();
+    std::fs::create_dir(s.wal.wal_path()).unwrap();
+    std::fs::write(file, original).unwrap();
+    assert!(matches!(root(&mut s, Req::SpaceList), Resp::Err { code: abi::EIO, .. }));
+    assert!(s.is_halted() && s.memberships.records().is_empty());
+}
+
+#[test]
+fn membership_outage_limits_diagnostics_and_keeps_the_last_good_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new();
+    let mut s = dir.open();
+    let file = dir.0.join("members.toml");
+    let original = std::fs::read(&file).unwrap();
+    let before = s.memberships.clone();
+    std::fs::write(&file, "[[membership]]\norganization='foreign-org'\nspace='b'\nprincipal='x'\npost='qa'\nnot_before=0\npolicy_version=1").unwrap();
+    let resp = s.handle_uds(caller(1001), Req::SpaceList);
+    assert!(matches!(&resp, Resp::Err { code: abi::EPERM, message } if !message.contains("foreign-org")), "{resp:?}");
+    assert!(!s.audits.last().unwrap().reason.contains("foreign-org"));
+    std::fs::write(&file, "membership = []").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
+    denied(root(&mut s, Req::SpaceList));
+    assert_eq!(s.memberships, before);
+    assert!(s.revocations.entries().is_empty());
+    std::fs::write(&file, original).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(root(&mut s, Req::SpaceList), Resp::Spaces(_)));
+}
+
+#[test]
+fn membership_outage_halts_on_failed_denial_audit() {
+    let dir = TestDir::new();
+    let mut s = dir.open();
+    std::fs::remove_file(dir.0.join("members.toml")).unwrap();
+    std::fs::create_dir(s.audit_log_path()).unwrap();
+    assert!(matches!(root(&mut s, Req::SpaceList), Resp::Err { code: abi::EIO, .. }));
+    assert!(s.is_halted());
+    assert!(s.revocations.entries().is_empty());
+}
+
+#[test]
 fn operations_membership_errors_and_own_audits_are_redacted() {
     let dir = TestDir::new();
     let mut s = dir.open();

@@ -76,6 +76,7 @@ pub struct AssemblyPlan {
     pub app_id: String,
     pub space_id: String,
     pub line: LineKind,
+    /// 裸 ID 固定首版，id@version 精确指定已登记版本。
     pub component_asset_ids: Vec<String>,
     pub target: DeployTarget,
 }
@@ -114,10 +115,9 @@ impl AssemblyPlan {
         let mut seen = BTreeSet::new();
         for id in component_asset_ids {
             let rec = catalog
-                .assets
-                .get(id)
+                .selected(id)
                 .ok_or_else(|| AssemblyError::NotFound(format!("构件资产不存在: {id}")))?;
-            if !seen.insert(id.as_str()) {
+            if !seen.insert(rec.id.as_str()) {
                 return Err(AssemblyError::Invalid(format!("构件资产重复引用: {id}")));
             }
             if rec.kind != AssetKind::Component {

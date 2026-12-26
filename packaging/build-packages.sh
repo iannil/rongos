@@ -13,7 +13,7 @@ case "$ARCH" in
   *) echo "error: arch 只能是 x86_64 或 aarch64" >&2; exit 2 ;;
 esac
 REL="$ROOT/target/${ARCH}-unknown-linux-musl/release"
-AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker"
+AGENTS="echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker preview"
 for b in agentd gateway agsh factoryd factoryctl rongos-toolsvc rongos-model rongos-app; do
   [ -f "$REL/$b" ] || { echo "error: 缺少 $REL/$b,请先 cargo build --release --target ${ARCH}-unknown-linux-musl" >&2; exit 1; }
 done
@@ -38,6 +38,8 @@ stage_base() {
     install -m755 "$REL/$a" "$r/opt/rongos/agents/$a/agent"
     install -m644 "$ROOT/agents/$a/manifest.toml" "$r/opt/rongos/agents/$a/manifest.toml"
   done
+  install -m755 "$ROOT/build/preview-busybox-$ARCH" "$r/opt/rongos/agents/preview/busybox"
+  python3 -I "$ROOT/packaging/preview-digest.py" "$r/opt/rongos/agents/preview"
   install -m640 "$ROOT/deploy/config/agentd.env.example" "$r/etc/rongos/agentd.env"
   install -m640 "$ROOT/deploy/config/gateway.env.example" "$r/etc/rongos/gateway.env"
   unit_subst "$ROOT/deploy/systemd/rongos-agentd.service" > "$r/usr/lib/systemd/system/rongos-agentd.service"

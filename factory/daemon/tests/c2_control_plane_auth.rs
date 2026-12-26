@@ -369,7 +369,7 @@ fn http_requires_a_valid_token_and_enforces_its_role() {
 /// 目录损坏/权限不对时拒绝放行（403），Admin 也不得绕过。
 #[test]
 fn metrics_reloads_memberships_and_fails_closed_when_the_directory_is_broken() {
-    let dir = std::env::temp_dir().join(format!("rongos-c2-metrics-{}", std::process::id()));
+    let dir = std::path::PathBuf::from("/tmp").join(format!("rongos-c2-metrics-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -384,8 +384,10 @@ fn metrics_reloads_memberships_and_fails_closed_when_the_directory_is_broken() {
     let bob_record = "[[membership]]\norganization = \"alpha\"\nspace = \"proj-a\"\nprincipal = \"bob\"\npost = \"qa\"\nnot_before = 0\npolicy_version = 1\n";
     std::fs::write(&memberships_path, format!("{org_binding}{bob_record}")).unwrap();
 
-    let ledger = dir.join("ledger.json");
-    std::fs::write(&ledger, r#"{"accounts":{},"space_tokens":{"proj-a":123}}"#).unwrap();
+    let gateway = gateway::usage::LocalGateway::start(&dir, ["proj-a".to_owned()].into()).unwrap();
+    gateway.register(8, "proj-a", 123).unwrap();
+    gateway.debit(8, 123).unwrap();
+    gateway.unregister(8).unwrap();
 
     let mut svc = FactoryService::new(
         FakeRuntime,
@@ -399,7 +401,7 @@ fn metrics_reloads_memberships_and_fails_closed_when_the_directory_is_broken() {
     .unwrap()
     .with_memberships(&memberships_path)
     .unwrap();
-    svc.gateway_ledger_path = ledger;
+    svc.use_local_gateway(&gateway);
     // 组织 alpha 绑定部门 dept-a；bob 的成员关系挂在子空间 proj-a
     let mut proj = space("proj-a");
     proj.kind = SpaceKind::Project;

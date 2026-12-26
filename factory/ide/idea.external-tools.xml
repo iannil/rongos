@@ -1,0 +1,44 @@
+<toolSet name="RongOS">
+  <tool name="RongOS · 查看工单与补丁" description="组织|变更[|历史差异]" showInMainMenu="true" showInEditor="true" showInProject="true" showInSearchPopup="true" disabled="false" useConsole="true" showConsoleOnStdOut="true" showConsoleOnStdErr="true" synchronizeAfterRun="false">
+    <exec>
+      <option name="COMMAND" value="/usr/local/bin/factoryctl" />
+      <option name="PARAMETERS" value="ide status --fields &quot;$Prompt$&quot;" />
+      <option name="WORKING_DIRECTORY" value="$ProjectFileDir$" />
+    </exec>
+  </tool>
+  <tool name="RongOS · 派发上下文" description="组织|上下文" showInMainMenu="true" showInEditor="true" showInProject="true" showInSearchPopup="true" disabled="false" useConsole="true" showConsoleOnStdOut="true" showConsoleOnStdErr="true" synchronizeAfterRun="false">
+    <exec>
+      <option name="COMMAND" value="/usr/local/bin/factoryctl" />
+      <option name="PARAMETERS" value="ide dispatch --fields &quot;$Prompt$&quot;" />
+      <option name="WORKING_DIRECTORY" value="$ProjectFileDir$" />
+    </exec>
+  </tool>
+  <tool name="RongOS · 修订补丁" description="组织|变更|上下文版本|变更版本|现行差异或@|提议提交|提交摘要|补丁" showInMainMenu="true" showInEditor="true" showInProject="true" showInSearchPopup="true" disabled="false" useConsole="true" showConsoleOnStdOut="true" showConsoleOnStdErr="true" synchronizeAfterRun="false">
+    <exec>
+      <option name="COMMAND" value="/usr/local/bin/factoryctl" />
+      <option name="PARAMETERS" value="ide revise --fields &quot;$Prompt$&quot;" />
+      <option name="WORKING_DIRECTORY" value="$ProjectFileDir$" />
+    </exec>
+  </tool>
+  <tool name="RongOS · 提交差异" description="组织|变更|上下文版本|变更版本|现行差异或@|新差异|说明|文件[|文件...]" showInMainMenu="true" showInEditor="true" showInProject="true" showInSearchPopup="true" disabled="false" useConsole="true" showConsoleOnStdOut="true" showConsoleOnStdErr="true" synchronizeAfterRun="false">
+    <exec>
+      <option name="COMMAND" value="/usr/local/bin/factoryctl" />
+      <option name="PARAMETERS" value="ide submit --fields &quot;$Prompt$&quot;" />
+      <option name="WORKING_DIRECTORY" value="$ProjectFileDir$" />
+    </exec>
+  </tool>
+  <tool name="RongOS · 接受差异" description="组织|变更|上下文版本|差异|新确认ID|理由" showInMainMenu="true" showInEditor="true" showInProject="true" showInSearchPopup="true" disabled="false" useConsole="true" showConsoleOnStdOut="true" showConsoleOnStdErr="true" synchronizeAfterRun="false">
+    <exec>
+      <option name="COMMAND" value="/usr/local/bin/factoryctl" />
+      <option name="PARAMETERS" value="ide accept --fields &quot;$Prompt$&quot;" />
+      <option name="WORKING_DIRECTORY" value="$ProjectFileDir$" />
+    </exec>
+  </tool>
+  <tool name="RongOS · 驳回差异" description="组织|变更|上下文版本|差异|新确认ID|理由" showInMainMenu="true" showInEditor="true" showInProject="true" showInSearchPopup="true" disabled="false" useConsole="true" showConsoleOnStdOut="true" showConsoleOnStdErr="true" synchronizeAfterRun="false">
+    <exec>
+      <option name="COMMAND" value="/usr/local/bin/factoryctl" />
+      <option name="PARAMETERS" value="ide reject --fields &quot;$Prompt$&quot;" />
+      <option name="WORKING_DIRECTORY" value="$ProjectFileDir$" />
+    </exec>
+  </tool>
+</toolSet>

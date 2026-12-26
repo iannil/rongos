@@ -1,5 +1,7 @@
 //! P4 真实 HTTP Web 门户、强制 RBAC REST API 与历史校准定价集成测试
 
+mod common;
+
 use factory_core::roles::Stage;
 use factory_core::runtime::LocalLibrongosClient;
 use factory_core::workflow::{now_ms, WorkItem, WorkItemStatus};
@@ -136,7 +138,7 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
     let (registry_path, version_prefix) = write_portal_fixture(&dir, portal_html);
 
     let fake_ledger = dir.join("ledger.json");
-    std::fs::write(&fake_ledger, r#"{"accounts":{},"space_tokens":{"dept-web":40000}}"#).unwrap();
+    std::fs::write(&fake_ledger, r#"{"accounts":{},"space_tokens":{"dept-web":99999}}"#).unwrap();
 
     let mut svc = FactoryService::new(
         LocalLibrongosClient,
@@ -152,6 +154,14 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
         .expect("加载 Portal fixture Bundle");
     assert_eq!(reload.loaded_apps, vec!["org.example.portal".to_string()]);
     svc.gateway_ledger_path = fake_ledger;
+    std::env::set_var("RONGOS_SOCK", dir.join("agentd.sock"));
+    std::env::set_var("RONGOS_RUNTIME_STATE", dir.join("runtime.json"));
+    common::boot_server(&dir);
+    let meter = gateway::usage::LocalGateway::start(&dir, ["dept-web".to_owned()].into()).unwrap();
+    meter.register(1, "dept-web", 100_000).unwrap();
+    meter.debit(1, 40_000).unwrap();
+    meter.unregister(1).unwrap();
+    svc.use_local_gateway(&meter);
     svc.tokens = factoryd::auth::TokenStore::from_entries(vec![
         (
             factory_toolbus::sha256::sha256_hex(b"admin-token"),
@@ -234,7 +244,13 @@ fn p4_real_http_web_portal_rbac_and_calibrated_pricing() {
 
     // 3. POST /api/v1/price：验证历史账本校准生效（100k 基准与 40k 历史混合 = 70k）
     let price_req = r#"{"complexity":"medium","line":"main","reusable_assets":0,"unit_price_per_1k_tokens_cny":0.002}"#;
-    let (st_pr, pr_body) = http_call(port, "POST", "/api/v1/price", Some("user-token"), Some(price_req));
+    let (st_user, user_body) = http_call(port, "POST", "/api/v1/price", Some("user-token"), Some(price_req));
+    assert_eq!(st_user, 200);
+    let user: serde_json::Value = serde_json::from_str(&user_body).unwrap();
+    assert_eq!(user["Pricing"]["calibrated_from_history"], false);
+    assert_eq!(user["Pricing"]["history_sample_count"], 0);
+    // Only a caller who can see the project may use its metered history.
+    let (st_pr, pr_body) = http_call(port, "POST", "/api/v1/price", Some("admin-token"), Some(price_req));
     assert_eq!(st_pr, 200);
     let pr: serde_json::Value = serde_json::from_str(&pr_body).unwrap();
     assert_eq!(pr["Pricing"]["calibrated_from_history"], serde_json::json!(true));

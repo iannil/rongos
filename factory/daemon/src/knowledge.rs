@@ -107,6 +107,9 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             TicketTriage { id, .. }
             | TicketResolve { id, .. }
             | TicketClose { id }
+            | TicketReject { id, .. }
+            | TicketHistory { id }
+            | TicketDelegate { id, .. }
             | TicketEscalateToWorkflow { ticket_id: id, .. } => {
                 let t = self.tickets.get(id)?;
                 if self.ticket_owner_matches(t) {
@@ -134,6 +137,24 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         self.knowledge_owner(space)
             .filter(|o| o.organization == org)
     }
+    fn current_skill_source(&self, v: &kb::Version, require_resolved: bool) -> bool {
+        if v.kind != Kind::Skill {
+            return true;
+        }
+        v.binding
+            .ticket
+            .as_deref()
+            .and_then(|id| self.tickets.get(id))
+            .is_some_and(|t| {
+                self.current_ticket(t)
+                    && self.knowledge.sources.get(&t.id) == Some(&v.owner)
+                    && (!require_resolved
+                        || matches!(
+                            t.status,
+                            TicketStatus::Resolved { .. } | TicketStatus::Closed
+                        ))
+            })
+    }
     pub(super) fn knowledge_list(
         &mut self,
         q: kb::Scope,
@@ -154,7 +175,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             self.knowledge
                 .versions
                 .iter()
-                .filter(|v| v.owner == owner)
+                .filter(|v| v.owner == owner && self.current_skill_source(v, false))
                 .cloned()
                 .collect(),
         )
@@ -435,6 +456,7 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             .versions
             .iter()
             .filter(|v| v.active && &v.owner == owner && (!rules_only || v.kind == Kind::Rule))
+            .filter(|v| self.current_skill_source(v, true))
             .collect();
         let required: Vec<_> = self
             .knowledge
@@ -483,7 +505,8 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
                 .versions
                 .iter()
                 .any(|v| v.active && v.kind == Kind::Rule && v.owner.space_id == ctx.space_id);
-        if scoped {
+        // 普通有归属任务同样依赖实时目录。先重载，再校验当前归属和派发主体。
+        if scoped || ctx.owner.is_some() {
             let actor = ctx.actor.clone();
             if self
                 .reload_memberships(
@@ -511,10 +534,13 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
         }) {
             return None;
         }
-        if !scoped {
-            if let Some(owner) = &ctx.owner {
+        if let Some(owner) = &ctx.owner {
+            self.scope_check_space(&ctx.actor, &ctx.space_id, now_secs()).ok()?;
+            if !scoped {
                 self.verify_rule_history(owner).ok()?;
             }
+        }
+        if !scoped {
             return Some(vec![]);
         }
         // 存量无作者工单记录的是本次操作者，不能作为受管主体。
@@ -527,13 +553,6 @@ impl<R: RuntimeClient + 'static, E: ToolExecutor + 'static> FactoryService<R, E>
             return None;
         }
         let owner = ctx.owner.as_ref()?;
-        if self
-            .member_owner(&owner.organization, &ctx.space_id, &ctx.actor)
-            .as_ref()
-            != Some(owner)
-        {
-            return None;
-        }
         self.verified_active(owner, true)
             .ok()?
             .into_iter()

@@ -25,7 +25,7 @@ use crate::route::{self, CallMeta, Failure, Route, Sides, Upstream};
 use crate::upstream::{CircuitBreaker, StreamChunk, StreamOutcome};
 use abi::{Aid, GatewayRequest, GatewayResponse};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -158,16 +158,36 @@ pub struct Ledger {
     pub space_tokens: BTreeMap<String, u64>,
     /// 并发在途预扣(仅内存,崩溃后在途请求已终止故不持久化)
     #[serde(skip)]
-    reserved: HashMap<Aid, i64>,
+    pub(crate) reserved: HashMap<Aid, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage: Option<crate::usage::State>,
     /// 自上次快照以来的 journal 追加次数
     #[serde(skip)]
     journal_ops: usize,
     /// 15.2:未知用量的 Embedding 请求待对账记录(预扣保留)
     #[serde(default)]
     pub reconciliations: Vec<Reconciliation>,
+    /// IDs through this watermark are pending or retired; never recycle after resolution.
+    #[serde(default)]
+    reconciliation_high_water: u64,
+    // A legacy ID may have named multiple calls. Only an ordered WAL posting,
+    // not a later ID-only request, can disambiguate an outstanding reuse.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reused_tickets: BTreeSet<u64>,
+    // Preserve conflicting records for offline inspection even after compaction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reconciliation_conflicts: Vec<JournalOp>,
 }
 
 impl Ledger {
+    fn registration_result(&self) -> GatewayResponse {
+        if self.usage.as_ref().is_some_and(|s| s.enabled() && !s.ready()) {
+            GatewayResponse::Err { code: abi::EAGAIN, message: "usage commit unavailable".into() }
+        } else {
+            GatewayResponse::Ok
+        }
+    }
+
     /// Register 开户(spec §3.3):min(父余额, declared);declared 0=不限。
     /// 幂等:已有户头不覆盖——重启恢复语义(DEEP resume 后 agentd adopt 再 Register,
     /// 盘上余额必须原样保留)。
@@ -212,6 +232,9 @@ impl Ledger {
     }
 
     pub fn unregister(&mut self, aid: Aid) -> String {
+        if crate::usage::meter::defer_close(self, aid) {
+            return format!("unregister aid={aid} 等待在途结算");
+        }
         self.reserved.remove(&aid);
         match self.accounts.remove(&aid) {
             Some(_) => format!("unregister aid={aid}"),
@@ -229,7 +252,7 @@ impl Ledger {
         let cur_res = *self.reserved.get(&aid).unwrap_or(&0);
         self.accounts
             .get(&aid)
-            .map(|a| a.remaining.map(|r| r - cur_res))
+            .map(|a| a.remaining.map(|r| r.saturating_sub(cur_res)))
     }
 
     /// 预扣(M6):并发请求发起上游调用前先扣住可用额度。
@@ -238,12 +261,25 @@ impl Ledger {
     /// - 有限账户:可用余额 <= 0 → Err(EAGAIN);否则预扣 min(requested, avail).max(1),
     ///   保留"末笔允许透支"单请求语义的同时阻止第二笔并发请求穿透。
     pub fn reserve(&mut self, aid: Aid, requested: u64) -> Result<u64, u16> {
+        if self.recovery_blocked(aid) { return Err(abi::EAGAIN); }
+        if self.usage.as_ref().is_some_and(|s| s.enabled() && s.closing(aid)) {
+            return Err(abi::EPERM);
+        }
+        let held = self.reserve_balance(aid, requested)?;
+        if !crate::usage::meter::hold(self, aid) {
+            self.release_balance(aid, held);
+            return Err(abi::EAGAIN);
+        }
+        Ok(held)
+    }
+
+    fn reserve_balance(&mut self, aid: Aid, requested: u64) -> Result<u64, u16> {
         match self.accounts.get(&aid).map(|a| a.remaining) {
             None => Err(abi::EPERM),
             Some(None) => Ok(0),
             Some(Some(rem)) => {
                 let cur_res = *self.reserved.get(&aid).unwrap_or(&0);
-                let avail = rem - cur_res;
+                let avail = rem.saturating_sub(cur_res);
                 if avail <= 0 {
                     return Err(abi::EAGAIN);
                 }
@@ -256,6 +292,11 @@ impl Ledger {
 
     /// 释放预扣(上游失败、未实际消费时调用)
     pub fn release(&mut self, aid: Aid, held: u64) {
+        self.release_balance(aid, held);
+        crate::usage::meter::release(self, aid);
+    }
+
+    fn release_balance(&mut self, aid: Aid, held: u64) {
         if held == 0 {
             return;
         }
@@ -274,7 +315,7 @@ impl Ledger {
 
     /// 线 2:带「上游」的结算(规格 §6.4)
     pub fn settle_from(&mut self, aid: Aid, held: u64, actual_tokens: u64, upstream: &str) -> String {
-        self.release(aid, held);
+        self.release_balance(aid, held);
         self.debit_from(aid, actual_tokens, upstream)
     }
 
@@ -294,7 +335,8 @@ impl Ledger {
                     space_to_add = Some(sp.clone());
                 }
                 if let Some(rem) = a.remaining {
-                    let r = rem - tokens as i64;
+                    // A large unsigned debit must not turn into a credit or panic.
+                    let r = (i128::from(rem) - i128::from(tokens)).max(i128::from(i64::MIN)) as i64;
                     a.remaining = Some(r);
                     format!("debit aid={aid} remaining={r}")
                 } else {
@@ -310,6 +352,21 @@ impl Ledger {
         msg
     }
 
+    fn recovery_blocked(&self, aid: Aid) -> bool {
+        self.reconciliation_conflicts.iter().any(|op| match op {
+            JournalOp::EmbeddingUnknown { id, aid: other, .. }
+            | JournalOp::ReconcileResolved { id, aid: other, .. } => {
+                *other == aid || self.reconciliations.iter().any(|r| r.aid == aid && r.id == *id)
+            }
+            _ => false,
+        })
+    }
+
+    fn quarantine(&mut self, op: &JournalOp) {
+        eprintln!("gateway: 旧对账流水冲突，相关账户停用，须人工核账");
+        self.reconciliation_conflicts.push(op.clone());
+    }
+
     fn apply_op(&mut self, op: &JournalOp) {
         match op {
             JournalOp::Register { aid, parent, declared, labels } => {
@@ -322,19 +379,32 @@ impl Ledger {
                 let _ = self.debit_from(*aid, *tokens, upstream);
             }
             JournalOp::EmbeddingUnknown { id, aid, held, upstream, model, reason } => {
-                if !self.reconciliations.iter().any(|r| r.id == *id) {
-                    self.reconciliations.push(Reconciliation {
-                        id: *id,
-                        aid: *aid,
-                        held: *held,
-                        upstream: upstream.clone(),
-                        model: model.clone(),
-                        reason: reason.clone(),
-                    });
+                // The previous writer chose max(pending)+1. Reuse after a
+                // matching close is valid history, even below the high water
+                // mark used for allocating *new* tickets.
+                if self.recovery_blocked(*aid) || self.reconciliations.iter().any(|r| r.id == *id) {
+                    self.quarantine(op);
+                    return;
                 }
+                if *id <= self.reconciliation_high_water {
+                    self.reused_tickets.insert(*id);
+                }
+                self.reconciliation_high_water = self.reconciliation_high_water.max(*id);
+                self.reconciliations.push(Reconciliation {
+                    id: *id, aid: *aid, held: *held, upstream: upstream.clone(),
+                    model: model.clone(), reason: reason.clone(),
+                });
             }
             JournalOp::ReconcileResolved { id, aid, held, tokens, upstream } => {
-                self.reconciliations.retain(|r| r.id != *id);
+                let index = self.reconciliations.iter().position(|r| {
+                    r.id == *id && r.aid == *aid && r.held == *held && r.upstream == *upstream
+                });
+                let Some(index) = index.filter(|_| !self.recovery_blocked(*aid)) else {
+                    self.quarantine(op);
+                    return;
+                };
+                self.reused_tickets.remove(id);
+                self.reconciliations.remove(index);
                 self.release(*aid, *held);
                 let _ = self.debit_from(*aid, *tokens, upstream);
             }
@@ -388,6 +458,9 @@ pub fn load(path: &Path) -> Ledger {
         },
         Err(_) => Ledger::default(),
     };
+    for r in &ledger.reconciliations {
+        ledger.reconciliation_high_water = ledger.reconciliation_high_water.max(r.id);
+    }
     let jp = journal_path(path);
     if let Ok(text) = std::fs::read_to_string(&jp) {
         for (idx, line) in text.lines().enumerate() {
@@ -437,17 +510,33 @@ pub fn store(path: &Path, ledger: &Ledger) -> std::io::Result<()> {
 /// 持久化一条账本变更:先写 WAL(journal),达到 compact_every 时写原子快照并截断 WAL。
 /// compact_every=1 时每次变更均同步更新 ledger.json(兼容外部直接检查 ledger.json 的场景)。
 pub fn persist_op(path: &Path, ledger: &mut Ledger, op: &JournalOp, compact_every: usize) {
+    persist_checked(path, ledger, op, compact_every);
+}
+
+fn persist_checked(path: &Path, ledger: &mut Ledger, op: &JournalOp, compact_every: usize) -> bool {
+    // A configured writer always compacts before acknowledging a new proof.
+    // Off-mode writes cannot preserve an old metering authorization.
+    if ledger.usage.as_ref().is_some_and(crate::usage::State::enabled) {
+        // Never retry via the legacy append path: a later snapshot/sync may
+        // have failed after the journal entry was already durable.
+        return crate::usage::meter::persist(ledger, op);
+    }
+    ledger.usage = None;
+    let mut committed = true;
     if let Err(e) = append_journal(path, op) {
+        committed = false;
         eprintln!("gateway: journal 追加失败: {e}");
     }
     ledger.journal_ops += 1;
     if ledger.journal_ops >= compact_every.max(1) {
         if let Err(e) = store(path, ledger) {
+            committed = false;
             eprintln!("gateway: 账本快照落盘失败: {e}");
         } else {
             ledger.journal_ops = 0;
         }
     }
+    committed
 }
 
 /// 线 2:换边日志(规格 §6.6)
@@ -544,9 +633,9 @@ pub fn handle_concurrent_ext(
                 &JournalOp::Register { aid, parent, declared, labels },
                 compact_every,
             );
-            GatewayResponse::Ok
+            l.registration_result()
         }
-        GatewayRequest::Unregister { aid } => {
+        GatewayRequest::Unregister { aid } | GatewayRequest::AgentExited { aid } => {
             if let Some(pid) = peer_pid {
                 if crate::cred::aid_for_pid(proc_dir, pid).is_some() {
                     return GatewayResponse::Err {
@@ -556,9 +645,24 @@ pub fn handle_concurrent_ext(
                 }
             }
             let mut l = ledger.lock().unwrap();
+            // Old deployments retain the last account balance for post-exit queries.
+            if matches!(req, GatewayRequest::AgentExited { .. })
+                && !l.usage.as_ref().is_some_and(crate::usage::State::enabled)
+            {
+                return GatewayResponse::Ok;
+            }
+            if let Some(state) = l.usage.as_ref().filter(|s|s.enabled()) {
+                if !l.accounts.contains_key(&aid) {
+                    return if state.confirmed_exit(aid) {
+                        GatewayResponse::Ok
+                    } else {
+                        GatewayResponse::Err { code: abi::EAGAIN, message: "unconfirmed account".into() }
+                    };
+                }
+            }
             eprintln!("{}", l.unregister(aid));
             persist_op(ledger_path, &mut l, &JournalOp::Unregister { aid }, compact_every);
-            GatewayResponse::Ok
+            l.registration_result()
         }
         GatewayRequest::LlmCall { aid, system, prompt, max_tokens, messages, tools, model } => {
             // ① 身份:锁外反查 procexport(带 50ms 启动竞态退避重试)
@@ -571,10 +675,10 @@ pub fn handle_concurrent_ext(
                 };
             }
             // ② 预扣:短持锁,防止并发超刷
-            let held = {
+            let (held, metered) = {
                 let mut l = ledger.lock().unwrap();
                 match l.reserve(aid, max_tokens as u64) {
-                    Ok(h) => h,
+                    Ok(h) => (h, l.usage.as_ref().is_some_and(crate::usage::State::enabled)),
                     Err(abi::EPERM) => {
                         return GatewayResponse::Err {
                             code: abi::EPERM,
@@ -623,6 +727,9 @@ pub fn handle_concurrent_ext(
                     meta.upstream = Some(first);
                     Ok(v)
                 }
+                Err(e) if metered && may_have_billed(&e) => {
+                    return pending_llm(&mut ledger.lock().unwrap(), ledger_path, aid, held, first, "推理用量未知", compact_every);
+                }
                 Err(e) => {
                     let failure = route::classify(&e);
                     match route::second_attempt(cfg.route, sides, first, failure, true) {
@@ -633,6 +740,9 @@ pub fn handle_concurrent_ext(
                                 Ok(v) => {
                                     meta.upstream = Some(second);
                                     Ok(v)
+                                }
+                                Err(e2) if metered && may_have_billed(&e2) => {
+                                    return pending_llm(&mut ledger.lock().unwrap(), ledger_path, aid, held, second, "推理用量未知", compact_every);
                                 }
                                 Err(e2) => {
                                     log_no_fallback(aid, second, route::classify(&e2), &e2);
@@ -651,10 +761,14 @@ pub fn handle_concurrent_ext(
             let mut l = ledger.lock().unwrap();
             match final_res {
                 Ok((text, it, ot, tool_calls)) => {
-                    let tokens = it + ot;
+                    let Some(tokens) = it.checked_add(ot) else {
+                        return pending_llm(&mut l, ledger_path, aid, held, meta.upstream.unwrap_or(first), OVERFLOW, compact_every);
+                    };
                     let up = meta.upstream.map(|u| u.as_str()).unwrap_or("remote");
                     let _ = l.settle_from(aid, held, tokens, up);
-                    persist_op(ledger_path, &mut l, &JournalOp::Debit { aid, tokens, upstream: up.to_string() }, compact_every);
+                    if !persist_checked(ledger_path, &mut l, &JournalOp::Debit { aid, tokens, upstream: up.to_string() }, compact_every) && metered {
+                        return unconfirmed();
+                    }
                     if let Some(u) = meta.upstream {
                         log_done(aid, u, cfg.route);
                     }
@@ -748,10 +862,10 @@ where
         };
     }
     // ② 预扣防并发超刷
-    let held = {
+    let (held, metered) = {
         let mut l = ledger.lock().unwrap();
         match l.reserve(aid, max_tokens as u64) {
-            Ok(h) => h,
+            Ok(h) => (h, l.usage.as_ref().is_some_and(crate::usage::State::enabled)),
             Err(abi::EPERM) => {
                 return GatewayResponse::Err {
                     code: abi::EPERM,
@@ -820,6 +934,9 @@ where
             meta.upstream = Some(first);
             Ok(v)
         }
+        Err(e) if metered && may_have_billed(&e) => {
+            return pending_llm(&mut ledger.lock().unwrap(), ledger_path, aid, held, first, "推理用量未知", compact_every);
+        }
         Err(e) => {
             let cancelled = cancel_flag.load(Ordering::Relaxed);
             let failure = route::classify(&e);
@@ -832,6 +949,9 @@ where
                         Ok(v) => {
                             meta.upstream = Some(second);
                             Ok(v)
+                        }
+                        Err(e2) if metered && may_have_billed(&e2) => {
+                            return pending_llm(&mut ledger.lock().unwrap(), ledger_path, aid, held, second, "推理用量未知", compact_every);
                         }
                         Err(e2) => {
                             log_no_fallback(aid, second, route::classify(&e2), &e2);
@@ -856,13 +976,17 @@ where
             if cancel_flag.load(Ordering::Relaxed) {
                 out.cancelled = true;
             }
-            let tokens = out.input_tokens + out.output_tokens;
+            let Some(tokens) = out.input_tokens.checked_add(out.output_tokens) else {
+                return pending_llm(&mut l, ledger_path, aid, held, meta.upstream.unwrap_or(first), OVERFLOW, compact_every);
+            };
             let up = meta.upstream.map(|u| u.as_str()).unwrap_or("remote");
             if out.cancelled && tokens == 0 {
                 l.release(aid, held);
             } else {
                 let _ = l.settle_from(aid, held, tokens, up);
-                persist_op(ledger_path, &mut l, &JournalOp::Debit { aid, tokens, upstream: up.to_string() }, compact_every);
+                if !persist_checked(ledger_path, &mut l, &JournalOp::Debit { aid, tokens, upstream: up.to_string() }, compact_every) && metered {
+                return unconfirmed();
+            }
             }
             GatewayResponse::LlmDone {
                 text: out.text,
@@ -956,40 +1080,46 @@ fn validate_embedding_vectors(
     Ok(len as u32)
 }
 
-/// 15.2:登记未知用量对账(不释放预扣、不扣账,写 `JournalOp::EmbeddingUnknown`)。
-/// 返回 (新编号, 含「已登记对账 #<id>」的消息)。
-fn register_embedding_reconciliation(
-    l: &mut Ledger,
-    ledger_path: &Path,
-    aid: Aid,
-    held: u64,
-    model: &str,
-    reason: String,
-    compact_every: usize,
-) -> (u64, String) {
-    let id = l.reconciliations.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+const UNCONFIRMED: &str = "计量提交失败，结果待核实";
+pub(crate) const OVERFLOW: &str = "用量合计溢出";
+
+fn unconfirmed() -> GatewayResponse {
+    GatewayResponse::Err { code: abi::EAGAIN, message: UNCONFIRMED.into() }
+}
+
+// Reuse the legacy EmbeddingUnknown WAL tag for all unknown calls. The
+// upstream field identifies the source; no new public wire variant is needed.
+#[allow(clippy::too_many_arguments)]
+fn register_reconciliation(
+    l: &mut Ledger, path: &Path, aid: Aid, held: u64, upstream: &str,
+    model: &str, reason: String, compact_every: usize,
+) -> Result<(u64, String), GatewayResponse> {
+    let Some(id) = l.reconciliation_high_water.checked_add(1) else {
+        if let Some(s) = l.usage.as_mut() { s.invalidate(); }
+        return Err(unconfirmed());
+    };
+    l.reconciliation_high_water = id;
     l.reconciliations.push(Reconciliation {
-        id,
-        aid,
-        held,
-        upstream: EMBEDDING_UPSTREAM_STR.to_string(),
-        model: model.to_string(),
-        reason: reason.clone(),
+        id, aid, held, upstream: upstream.into(), model: model.into(), reason: reason.clone(),
     });
-    persist_op(
-        ledger_path,
-        l,
-        &JournalOp::EmbeddingUnknown {
-            id,
-            aid,
-            held,
-            upstream: EMBEDDING_UPSTREAM_STR.to_string(),
-            model: model.to_string(),
-            reason: reason.clone(),
-        },
-        compact_every,
-    );
-    (id, format!("{reason}; 已登记对账 #{id}"))
+    let op = JournalOp::EmbeddingUnknown {
+        id, aid, held, upstream: upstream.into(), model: model.into(), reason: reason.clone(),
+    };
+    if !persist_checked(path, l, &op, compact_every) { return Err(unconfirmed()); }
+    Ok((id, format!("{reason}; 已登记对账 #{id}")))
+}
+
+fn pending_llm(l: &mut Ledger, path: &Path, aid: Aid, held: u64, side: Upstream,
+               reason: &str, compact_every: usize) -> GatewayResponse {
+    match register_reconciliation(l, path, aid, held, side.as_str(), "llm", reason.into(), compact_every) {
+        Ok((_, message)) => GatewayResponse::Err { code: abi::EAGAIN, message },
+        Err(error) => error,
+    }
+}
+
+fn may_have_billed(error: &str) -> bool {
+    error != "circuit open" && !error.strip_prefix("http ")
+        .and_then(|s| s.parse::<u16>().ok()).is_some_and(|code| (400..500).contains(&code))
 }
 
 /// 15.2:Embedding 请求处理本体(SO_PEERCRED → 输入/配置校验 → reserve → 锁外调用一次
@@ -1067,88 +1197,45 @@ pub fn handle_embedding(
     let called = call(cfg, &model, inputs, dimensions);
     // ⑥ 校验响应并按协议结算/释放/登记对账(持锁)
     let mut l = ledger.lock().unwrap();
+    let unknown = |l: &mut Ledger, reason: String| {
+        register_reconciliation(l, ledger_path, aid, held, EMBEDDING_UPSTREAM_STR, &model, reason, compact_every)
+    };
     let resp = match called {
         Ok(crate::upstream::EmbeddingReply { vectors, usage_tokens }) => {
-            match validate_embedding_vectors(&vectors, inputs.len(), dimensions) {
-                Ok(dims) => match usage_tokens {
-                    Some(tokens) => {
-                        let _ = l.settle_from(aid, held, tokens, EMBEDDING_UPSTREAM_STR);
-                        persist_op(
-                            ledger_path,
-                            &mut l,
-                            &JournalOp::Debit { aid, tokens, upstream: EMBEDDING_UPSTREAM_STR.into() },
-                            compact_every,
-                        );
-                        GatewayResponse::EmbeddingResult {
-                            ok: true,
-                            vectors,
-                            dimensions: dims,
-                            input_tokens: tokens,
-                            reconciliation_id: None,
-                        }
+            let validation = validate_embedding_vectors(&vectors, inputs.len(), dimensions);
+            let (input_tokens, reconciliation_id) = match usage_tokens {
+                Some(tokens) => {
+                    // A known charge survives even if output validation fails.
+                    l.settle_from(aid, held, tokens, EMBEDDING_UPSTREAM_STR);
+                    let op = JournalOp::Debit { aid, tokens, upstream: EMBEDDING_UPSTREAM_STR.into() };
+                    if !persist_checked(ledger_path, &mut l, &op, compact_every) { return unconfirmed(); }
+                    (tokens, None)
+                }
+                None => {
+                    let reason = match &validation {
+                        Ok(_) => "响应缺 usage".to_owned(),
+                        Err(e) => format!("{e}; 响应缺 usage"),
+                    };
+                    match unknown(&mut l, reason) {
+                        Ok((id, _)) if validation.is_ok() => (0, Some(id)),
+                        Ok((_, message)) => return GatewayResponse::Err { code: abi::EINVAL, message },
+                        Err(error) => return error,
                     }
-                    None => {
-                        let (id, _) = register_embedding_reconciliation(
-                            &mut l,
-                            ledger_path,
-                            aid,
-                            held,
-                            &model,
-                            "响应缺 usage".into(),
-                            compact_every,
-                        );
-                        GatewayResponse::EmbeddingResult {
-                            ok: true,
-                            vectors,
-                            dimensions: dims,
-                            input_tokens: 0,
-                            reconciliation_id: Some(id),
-                        }
-                    }
-                },
-                Err(dim_msg) => match usage_tokens {
-                    // 上游已计费(响应带 usage):即使维度校验失败也按实际 usage 结算
-                    Some(tokens) => {
-                        let _ = l.settle_from(aid, held, tokens, EMBEDDING_UPSTREAM_STR);
-                        persist_op(
-                            ledger_path,
-                            &mut l,
-                            &JournalOp::Debit { aid, tokens, upstream: EMBEDDING_UPSTREAM_STR.into() },
-                            compact_every,
-                        );
-                        GatewayResponse::Err { code: abi::EINVAL, message: dim_msg }
-                    }
-                    None => {
-                        let (_, message) = register_embedding_reconciliation(
-                            &mut l,
-                            ledger_path,
-                            aid,
-                            held,
-                            &model,
-                            format!("{dim_msg}; 响应缺 usage"),
-                            compact_every,
-                        );
-                        GatewayResponse::Err { code: abi::EINVAL, message }
-                    }
-                },
+                }
+            };
+            match validation {
+                Ok(dimensions) => GatewayResponse::EmbeddingResult { ok: true, vectors, dimensions, input_tokens, reconciliation_id },
+                Err(message) => GatewayResponse::Err { code: abi::EINVAL, message },
             }
         }
         Err(crate::upstream::EmbeddingFailure::Unconsumed(reason)) => {
             l.release(aid, held);
             GatewayResponse::Err { code: abi::EINVAL, message: reason }
         }
-        Err(crate::upstream::EmbeddingFailure::Unknown(reason)) => {
-            let (_, message) = register_embedding_reconciliation(
-                &mut l,
-                ledger_path,
-                aid,
-                held,
-                &model,
-                reason,
-                compact_every,
-            );
-            GatewayResponse::Err { code: abi::EINVAL, message }
-        }
+        Err(crate::upstream::EmbeddingFailure::Unknown(reason)) => match unknown(&mut l, reason) {
+            Ok((_, message)) => GatewayResponse::Err { code: abi::EINVAL, message },
+            Err(error) => error,
+        },
     };
     drop(l);
     resp
@@ -1167,10 +1254,17 @@ pub fn resolve_embedding_reconciliation(
     let Some(idx) = l.reconciliations.iter().position(|r| r.id == id) else {
         return Err(format!("对账记录 #{id} 不存在"));
     };
+    let rec = &l.reconciliations[idx];
+    if l.reused_tickets.contains(&id) || l.recovery_blocked(rec.aid) {
+        return Err("旧对账编号存在歧义，须人工核账".into());
+    }
+    if !l.accounts.contains_key(&rec.aid) || l.usage.as_ref().is_some_and(|s| !s.can_resolve(id, rec.aid)) {
+        return Err(UNCONFIRMED.into());
+    }
     let rec = l.reconciliations.remove(idx);
-    l.release(rec.aid, rec.held);
+    l.release_balance(rec.aid, rec.held);
     let _ = l.debit_from(rec.aid, actual_tokens, &rec.upstream);
-    persist_op(
+    if !persist_checked(
         ledger_path,
         &mut l,
         &JournalOp::ReconcileResolved {
@@ -1181,7 +1275,7 @@ pub fn resolve_embedding_reconciliation(
             upstream: rec.upstream.clone(),
         },
         compact_every,
-    );
+    ) { return Err(UNCONFIRMED.into()); }
     Ok(())
 }
 
@@ -2401,6 +2495,71 @@ mod tests {
         assert!(after.reconciliations.is_empty());
         assert_eq!(after.reserved.get(&1).copied(), None);
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn old_ticket(aid: Aid, held: u64) -> JournalOp {
+        JournalOp::EmbeddingUnknown { id: 1, aid, held, upstream: "embedding".into(), model: "m".into(), reason: "missing".into() }
+    }
+    fn old_settlement(aid: Aid, held: u64, tokens: u64) -> JournalOp {
+        JournalOp::ReconcileResolved { id: 1, aid, held, tokens, upstream: "embedding".into() }
+    }
+    fn legacy_accounts(path: &Path) {
+        let mut l = Ledger::default();
+        l.register(1, 0, 100);
+        l.register(2, 0, 100);
+        let mut snapshot = serde_json::to_value(&l).unwrap();
+        snapshot.as_object_mut().unwrap().remove("reconciliation_high_water");
+        std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    }
+    #[test]
+    fn legacy_reused_ticket_rebuilds_the_second_hold() {
+        let d = tmp_dir("reuse-hold");
+        let path = d.join("ledger.json");
+        legacy_accounts(&path);
+        for op in [old_ticket(1,20),old_settlement(1,20,7),old_ticket(2,30)] {
+            append_journal(&path,&op).unwrap();
+        }
+        let l = load(&path);
+        assert_eq!(l.balance(1), Some(Some(93)));
+        assert_eq!(l.available(2), Some(Some(70)));
+        assert_eq!(l.reconciliations.len(), 1);
+        assert_eq!(l.reconciliations[0].aid,2);
+        store(&path,&l).unwrap();
+        let restored = Arc::new(Mutex::new(load(&path)));
+        assert!(resolve_embedding_reconciliation(&restored,&path,1,7,1).is_err(), "ID alone no longer uniquely identifies the old charge");
+        assert_eq!(restored.lock().unwrap().available(2),Some(Some(70)));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn legacy_reused_ticket_replays_both_charges_once() {
+        let d = tmp_dir("reuse-paid");
+        let path = d.join("ledger.json");
+        legacy_accounts(&path);
+        for op in [old_ticket(1,20),old_settlement(1,20,7),old_ticket(2,30),old_settlement(2,30,11)] {
+            append_journal(&path,&op).unwrap();
+        }
+        let mut l = load(&path);
+        assert_eq!(l.balance(1), Some(Some(93)));
+        assert_eq!(l.balance(2), Some(Some(89)));
+        assert_eq!(l.reconciliation_high_water, 1);
+        assert!(l.reconciliations.is_empty());
+        assert_eq!(l.reserve(2,10),Ok(10));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn legacy_conflicting_live_ticket_blocks_unsafe_recovery() {
+        let d = tmp_dir("reuse-conflict");
+        let path = d.join("ledger.json");
+        legacy_accounts(&path);
+        for op in [old_ticket(1,20),old_ticket(2,30),old_settlement(1,20,7)] {
+            append_journal(&path,&op).unwrap();
+        }
+        let mut l = load(&path);
+        assert_eq!(l.reserve(2,1),Err(abi::EAGAIN));
+        assert_eq!(l.reserve(1,1),Err(abi::EAGAIN));
+        store(&path,&l).unwrap();
+        assert_eq!(load(&path).reserve(2,1),Err(abi::EAGAIN));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

@@ -413,12 +413,25 @@ fn shadow_conflict<'a>(
     assets: &'a AssetCatalog,
     asset_id: &str,
     asset: &AssetRecord,
+    include_nested: bool,
 ) -> Option<&'a AssetRecord> {
     let target_path = normalize_rel_path(&asset.rel_path);
-    assets
-        .assets
-        .values()
-        .find(|a| a.id != asset_id && normalize_rel_path(&a.rel_path) == target_path)
+    assets.records().find(|a| {
+        if a.id == asset_id && a.version == asset.version {
+            return false;
+        }
+        let other = normalize_rel_path(&a.rel_path);
+        // 目录包含也会使一个版本读取到另一个版本的原件。
+        other == target_path || (include_nested && (std::path::Path::new(&other).starts_with(&target_path)
+            || std::path::Path::new(&target_path).starts_with(&other)))
+    })
+}
+
+pub(crate) fn check_original_directory(assets: &AssetCatalog, asset: &AssetRecord) -> Result<(), String> {
+    if let Some(other) = shadow_conflict(assets, &asset.id, asset, true) {
+        return Err(format!("构件 {}@{} 目录与 {}@{} 重叠", asset.id, asset.version, other.id, other.version));
+    }
+    Ok(())
 }
 
 /// 共享目录相对路径的规范化（逐段比较、大小写敏感：去掉空段与 `.` 段）。
@@ -929,7 +942,7 @@ impl MarketStore {
         let Some(asset) = assets.assets.get(&record.asset_id) else {
             return Err(format!("旧资产不存在: {}", record.asset_id));
         };
-        if let Some(other) = shadow_conflict(assets, &record.asset_id, asset) {
+        if let Some(other) = shadow_conflict(assets, &record.asset_id, asset, false) {
             return Err(format!(
                 "{who} 的共享目录 {} 与另一条资产记录 {} 相同——影子资产不得补录（补录摘要须与资产内容绑定，属专项规格）",
                 asset.rel_path, other.id
@@ -999,8 +1012,18 @@ impl MarketStore {
         assets: &AssetCatalog,
         record: &AssetRecord,
     ) -> Result<(), String> {
+        self.check_registration(assets, record, true)
+    }
+
+    // 老 WAL 允许父子目录，按当年的精确别名规则恢复历史。新消费再隔离双方，
+    // 不允许把哪个 ID 先入库变成一种授权。归属和精确别名仍按原规则拒绝。
+    pub(crate) fn replay_asset_registration(&self, assets: &AssetCatalog, record: &AssetRecord) -> Result<(), String> {
+        self.check_registration(assets, record, false)
+    }
+
+    fn check_registration(&self, assets: &AssetCatalog, record: &AssetRecord, include_nested: bool) -> Result<(), String> {
         let who = format!("资产记录 {}", record.id);
-        if let Some(other) = shadow_conflict(assets, &record.id, record) {
+        if let Some(other) = shadow_conflict(assets, &record.id, record, include_nested) {
             return Err(format!(
                 "{who} 的共享目录 {} 与另一条资产记录 {} 相同——目录别名不得登记（否则被指向的资产会被挡在补录 / 晋升 / 组装之外）",
                 record.rel_path, other.id
@@ -1388,9 +1411,10 @@ impl MarketStore {
         require_verified: bool,
         now_ms: u64,
     ) -> Result<ResolvedComponent, String> {
-        let Some(asset) = assets.assets.get(asset_id) else {
-            return Err(format!("构件资产不存在: {asset_id}"));
+        let Some(asset) = assets.selected(asset_id) else {
+            return Err(format!("{AUDIT_LABEL_MARKET_VERSION}: 构件资产不存在: {asset_id}"));
         };
+        let asset_id = asset.id.as_str();
         let versions = self.versions_of(asset_id);
         if !versions.is_empty() {
             // I-1′ 纵深防御（覆盖登记闸门上线前写入的不一致数据）：版本分支不得绕过补录与
@@ -1421,13 +1445,18 @@ impl MarketStore {
                     ));
                 }
             }
-            let Some(version) = versions.iter().find(|v| v.version == asset.version) else {
+            let Some(version) = self.version(asset_id, &asset.version).filter(|v| {
+                v.component_id == asset_id && v.version == asset.version
+            }) else {
                 let registered: Vec<&str> = versions.iter().map(|v| v.version.as_str()).collect();
                 return Err(format!(
                     "{AUDIT_LABEL_MARKET_VERSION}: 构件 {asset_id} 的资产版本串 {} 在市场里没有对应版本记录（市场已登记版本 {registered:?}）——组装须锁定市场版本，不得静默跳过市场闸门",
                     asset.version
                 ));
             };
+            if versions.iter().any(|v| v.organization != version.organization || v.space_id != version.space_id) {
+                return Err(format!("构件 {asset_id} 的市场版本属主不一致"));
+            }
             if !version.category.executable() {
                 return Err(format!(
                     "{AUDIT_LABEL_MARKET_NON_EXECUTABLE}: 构件 {asset_id}@{} 类别为{}，不得作为可执行构件进入组装（仅可作为数据依赖被引用）",
@@ -1447,6 +1476,7 @@ impl MarketStore {
                     version.version
                 ));
             }
+            check_original_directory(assets, asset)?;
             let mut grant_id = None;
             if consumer_space_id != version.space_id {
                 let subject = GrantSubject {
@@ -1471,6 +1501,9 @@ impl MarketStore {
             });
         }
 
+        if assets.assets[asset_id].version != asset.version {
+            return Err(format!("{AUDIT_LABEL_MARKET_VERSION}: 新增构件版本必须独立登记市场版本"));
+        }
         // F-1：遗留分支的「已验证」判定——放在补录 / 影子 / 归属判定之前，与 05 既有路径
         // （`precheck_components` 的 `require_verified`）的拒绝顺序与文案保持一致；判定本身不变
         // （放行集合不变，只是未晋升资产的拒绝文案不被补录缺失等后续判定抢先）。
@@ -1485,7 +1518,7 @@ impl MarketStore {
             ));
         };
         // m-2：影子资产守卫扩到判定面（补录时点检查之外，事后登记的同目录资产记录同样拦住）。
-        if let Some(other) = shadow_conflict(assets, asset_id, asset) {
+        if let Some(other) = shadow_conflict(assets, asset_id, asset, true) {
             return Err(format!(
                 "旧资产 {asset_id} 的共享目录 {} 与另一条资产记录 {} 相同——影子资产不得进入组装（补录摘要须与资产内容绑定，属专项规格）",
                 asset.rel_path, other.id
@@ -1929,7 +1962,7 @@ impl MarketStore {
             ));
         };
         // m-2：影子资产守卫扩到判定面——补录之后才登记的同目录资产记录同样拦住晋升。
-        if let Some(other) = shadow_conflict(assets, asset_id, &asset) {
+        if let Some(other) = shadow_conflict(assets, asset_id, &asset, false) {
             return Err(format!(
                 "旧资产 {asset_id} 的共享目录 {} 与另一条资产记录 {} 相同——影子资产不得晋升（补录摘要须与资产内容绑定，属专项规格）",
                 asset.rel_path, other.id
@@ -3466,6 +3499,66 @@ assets = ["integ-mqtt"]
             component_asset_ids: ids.iter().map(|s| s.to_string()).collect(),
             target: DeployTarget::EdgeArm64,
         }
+    }
+
+    #[test]
+    fn nested_historical_assets_are_quarantined_and_version_grants_expire_independently() {
+        let fx = fixture();
+        let mut market = MarketStore::default();
+        let mut catalog = AssetCatalog::default();
+        for (id, version, path) in [
+            ("parent", "1.0.0", "components/a"),
+            ("child", "1.0.0", "components/a/sub"),
+            ("parent", "2.0.0", "components/b"),
+        ] {
+            let mut rec = legacy_asset(id, version);
+            rec.space_id = SPACE.into();
+            rec.rel_path = path.into();
+            catalog.register(rec).unwrap();
+            controlled_version(&fx, &mut market, id, version, D);
+        }
+        for id in ["parent", "child"] {
+            let err = market.resolve_component(&catalog, id, SPACE, true, 7_100).unwrap_err();
+            assert!(err.contains("重叠"), "{err}");
+            let err = crate::assembler::verify_original(id, &catalog, &market, std::path::Path::new(".")).unwrap_err();
+            assert!(err.contains("重叠"), "{err}");
+        }
+        market.register_grant(grant("old", OTHER, "parent", "1.0.0", 10_000)).unwrap();
+        market.register_grant(grant("new", OTHER, "parent", "2.0.0", 8_000)).unwrap();
+        let lookup = |at| market.resolve_component(&catalog, "parent@2.0.0", OTHER, true, at);
+        assert_eq!(lookup(7_500).unwrap().grant_id.as_deref(), Some("new"));
+        assert!(lookup(8_001).unwrap_err().contains("grant-expired"));
+    }
+
+    #[test]
+    fn component_versions_keep_the_original_id_and_reject_aliases_or_wrong_owners() {
+        let mut first = legacy_asset("comp-v", "1.0.0");
+        first.space_id = SPACE.into();
+        let old = serde_json::json!({"assets": {"comp-v": first}});
+        let mut catalog: AssetCatalog = serde_json::from_value(old).unwrap();
+        let mut second = first.clone();
+        second.version = "2.0.0".into();
+        let market = MarketStore::default();
+        assert!(market.check_asset_registration(&catalog, &second).is_err());
+        second.rel_path = "components/comp-v-next".into();
+        let mut foreign = second.clone();
+        foreign.space_id = OTHER.into();
+        assert!(catalog.register(foreign).is_err());
+        catalog.register(second.clone()).unwrap();
+        assert!(catalog.register(second.clone()).is_err());
+        assert_eq!(catalog.assets["comp-v"].version, "1.0.0");
+        assert_eq!(catalog.search(Some(AssetKind::Component), None, false).len(), 2);
+        let mut alias = legacy_asset("other", "1.0.0");
+        alias.rel_path = second.rel_path.clone();
+        assert!(market.check_asset_registration(&catalog, &alias).is_err());
+        alias.rel_path.push_str("/nested");
+        assert!(market.check_asset_registration(&catalog, &alias).is_err());
+        let restored: AssetCatalog = serde_json::from_slice(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+        assert_eq!(restored, catalog);
+        let resolve = |ids: &[&str]| assembly_plan(SPACE, ids).build_deployment(&restored, false);
+        assert!(resolve(&["comp-v@3.0.0"]).is_err());
+        assert!(resolve(&["comp-v", "comp-v@2.0.0"]).is_err());
+        assert_eq!(resolve(&["comp-v@2.0.0"]).unwrap().resolved_assets, ["comp-v@2.0.0 (components/comp-v-next)"]);
     }
 
     /// I-1 / 探针 P1：资产版本串在市场里没有对应版本记录时，组装必须拒绝并点名

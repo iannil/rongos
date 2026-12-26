@@ -3,11 +3,14 @@
 //! - 复制构件不跟随符号链接，复制前后文件数与字节数一致
 //! - 先在临时目录组装，全部成功后原子替换旧产物
 
-use crate::assets::AssetCatalog;
+use crate::assets::{AssetCatalog, AssetRecord};
 use crate::ids::{is_safe_id, is_safe_rel_path, is_safe_version};
 use crate::lines::{AssemblyError, AssemblyPlan, ComponentSummary, DeploymentManifest};
+use crate::market::MarketStore;
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::PermissionsExt;
+use sha2::{Digest, Sha256};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -17,10 +20,155 @@ pub struct AssemblyResult {
 }
 
 /// 已通过校验的构件源目录
-struct Source {
+struct Source<'a> {
     id: String,
     version: String,
     dir: PathBuf,
+    binding: Option<(&'a str, Option<&'a str>)>,
+}
+
+/// 目录摘要 v2：按文件名字节排序、深度优先，类型和大端长度分隔路径及文件内容。
+/// 包括空目录和每个文件的执行位掩码，不含时间戳、属主和宿主绝对路径。
+pub fn component_digest(dir: &Path) -> Result<String, String> {
+    fn visit(root: &Path, dir: &Path, hash: &mut Sha256) -> std::io::Result<()> {
+        let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let md = std::fs::symlink_metadata(&path)?;
+            let name = path.strip_prefix(root).expect("目录项位于遍历根下").as_os_str().as_bytes();
+            hash.update(if md.is_dir() { b"D" } else { b"F" });
+            hash.update((name.len() as u64).to_be_bytes());
+            hash.update(name);
+            if md.is_dir() {
+                visit(root, &path, hash)?;
+            } else if md.is_file() && md.nlink() == 1 && md.mode() & 0o7000 == 0 {
+                hash.update([(md.mode() & 0o111) as u8]);
+                hash.update(md.len().to_be_bytes());
+                let mut file = std::fs::File::open(&path)?;
+                if std::io::copy(&mut file, hash)? != md.len() {
+                    return Err(std::io::Error::other("读取期间文件长度变化"));
+                }
+            } else {
+                return Err(std::io::Error::other("构件含链接、特殊文件或特殊权限"));
+            }
+        }
+        Ok(())
+    }
+    if !std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?.is_dir() {
+        return Err("构件摘要根不是真实目录".into());
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"rongos-component-v2\0");
+    visit(dir, dir, &mut hash).map_err(|e| format!("构件目录摘要计算失败: {e}"))?;
+    Ok(format!("sha256:{:x}", hash.finalize()))
+}
+
+fn source_dir(shared_root: &Path, rec: &AssetRecord) -> Result<PathBuf, String> {
+    if !is_safe_id(&rec.id, 64) || !is_safe_version(&rec.version, 32) || !is_safe_rel_path(&rec.rel_path, 8) {
+        return Err(format!("资产记录含非法字段，拒绝组装: {}", rec.id));
+    }
+    let root = shared_root.canonicalize().map_err(|e| format!("共享资源库不可访问: {e}"))?;
+    let mut path = root.clone();
+    for part in rec.rel_path.split('/') {
+        path.push(part);
+        let md = std::fs::symlink_metadata(&path).map_err(|e| format!("构件物理目录不存在: {e}"))?;
+        if !md.is_dir() {
+            return Err(format!("构件物理目录不存在或是符号链接: {}", path.display()));
+        }
+    }
+    let canon = path.canonicalize().map_err(|e| format!("构件物理目录不可访问: {e}"))?;
+    if canon != path || canon == root || !canon.starts_with(&root) {
+        return Err(format!("构件目录越出共享资源库或映射不一致: {}", path.display()));
+    }
+    Ok(canon)
+}
+
+fn check_digest(dir: &Path, expected: &str) -> Result<(), String> {
+    let actual = component_digest(dir)?;
+    if actual != expected && actual.strip_prefix("sha256:") != Some(expected) {
+        return Err("构件目录内容与制品摘要不一致".into());
+    }
+    Ok(())
+}
+
+/// 历史不透明编号仅保留查询，不能作为新的原件证明。迁移需以新版本重新
+/// 登记目录、提交实算摘要及对应质量证据，不能原位篡改已批准的版本。
+fn verify_component_original(
+    shared: &Path,
+    rec: &AssetRecord,
+    digest: &str,
+    market_entry: Option<&str>,
+) -> Result<(), String> {
+    if rec.kind != crate::assets::AssetKind::Component {
+        return Err("可执行原件不是构件".into());
+    }
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        return Err("不透明摘要不能绑定原件，须以新版本登记目录 SHA-256 并重新晋升".into());
+    }
+    let dir = source_dir(shared, rec)?;
+    check_digest(&dir, digest)?;
+    if scan_dir(&dir)?.0 == 0 {
+        return Err("构件目录为空".into());
+    }
+    component_entry(&dir, &rec.id, &rec.version, market_entry)?;
+    Ok(())
+}
+
+fn binding<'a>(market: &'a MarketStore, rec: &AssetRecord) -> Result<(&'a str, Option<&'a str>), String> {
+    if let Some(v) = market.version(&rec.id, &rec.version) {
+        let entry = v.entrypoint.as_deref().ok_or("市场版本缺少行为入口")?;
+        return Ok((&v.artifact_digest, Some(entry)));
+    }
+    let legacy = market.legacy_supplements.get(&rec.id).ok_or("旧资产缺少补录摘要")?;
+    Ok((&legacy.artifact_digest, None))
+}
+
+/// 调用方已通过市场闸门，在物化、消费和发布写入前复核相同原件。
+pub fn verify_original(
+    selector: &str, catalog: &AssetCatalog, market: &MarketStore, shared: &Path,
+) -> Result<(), String> {
+    let rec = catalog.selected(selector).ok_or_else(|| format!("构件资产不存在: {selector}"))?;
+    crate::market::check_original_directory(catalog, rec)?;
+    let (digest, entry) = binding(market, rec)?;
+    verify_component_original(shared, rec, digest, entry)
+}
+
+pub fn verify_plan_originals(plan: &AssemblyPlan, catalog: &AssetCatalog, market: &MarketStore, shared: &Path) -> Result<(), String> {
+    for selector in &plan.component_asset_ids {
+        verify_original(selector, catalog, market, shared)?;
+    }
+    Ok(())
+}
+
+fn component_entry(dir: &Path, id: &str, version: &str, market_entry: Option<&str>) -> Result<Option<String>, String> {
+    let dsl = dir.join("component-dsl.toml").is_file()
+        .then(|| read_dsl(dir, id, version)).transpose()?.map(|d| d.behaviors.entrypoint);
+    let entry = if let Some(entry) = market_entry {
+        if !is_safe_rel_path(entry, 4) || dsl.as_deref().is_some_and(|other| other != entry) {
+            return Err(format!("构件 {id} 市场入口不安全或与 DSL 入口不一致"));
+        }
+        Some(entry.to_owned())
+    } else {
+        dsl.or_else(|| dir.join("hook.sh").is_file().then(|| "hook.sh".to_owned()))
+    };
+    if let Some(path) = &entry {
+        if !dir.join(path).is_file() {
+            return Err(format!("构件 {id} 行为入口不存在: {path}"));
+        }
+    }
+    Ok(entry)
+}
+
+fn read_dsl(dir: &Path, id: &str, version: &str) -> Result<crate::dsl::ComponentDsl, String> {
+    let raw = std::fs::read_to_string(dir.join("component-dsl.toml"))
+        .map_err(|e| format!("读取 component-dsl.toml 失败 ({id}): {e}"))?;
+    let dsl = crate::dsl::ComponentDsl::parse_toml(&raw).map_err(|e| format!("构件 {id} DSL 校验失败: {e}"))?;
+    if dsl.metadata.id != id || dsl.metadata.version != version {
+        return Err(format!("构件 {id}@{version} 的 component-dsl.toml metadata.id 或版本不一致"));
+    }
+    Ok(dsl)
 }
 
 /// 统计目录里的常规文件数与总字节数；遇到符号链接或特殊文件即报错
@@ -53,7 +201,7 @@ fn scan_dir(root: &Path) -> Result<(u64, u64), String> {
 }
 
 /// 递归复制目录；只复制目录与常规文件，符号链接与特殊文件一律报错
-fn copy_dir_strict(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_dir_strict(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst)
         .map_err(|e| format!("创建目标目录失败 ({}): {e}", dst.display()))?;
     let rd = std::fs::read_dir(src)
@@ -68,6 +216,9 @@ fn copy_dir_strict(src: &Path, dst: &Path) -> Result<(), String> {
         if ft.is_dir() {
             copy_dir_strict(&p, &target)?;
         } else if ft.is_file() {
+            if entry.metadata().map_err(|e| e.to_string())?.nlink() != 1 {
+                return Err("构件含硬链接，拒绝组装".into());
+            }
             std::fs::copy(&p, &target)
                 .map_err(|e| format!("拷贝构件文件失败 ({}): {e}", p.display()))?;
             // 产物属主是 factoryd（部署形态下是 root）：源文件上的 setuid/setgid/sticky 位一律拒绝，
@@ -96,7 +247,7 @@ pub fn assemble(
     dist_root: &Path,
 ) -> Result<AssemblyResult, AssemblyError> {
     let manifest = plan.build_deployment(catalog, true)?;
-    assemble_with_manifest(plan, catalog, manifest, shared_root, dist_root)
+    assemble_with_manifest(plan, catalog, None, manifest, shared_root, dist_root)
 }
 
 /// 10.1 构件市场感知的组装（加性扩展）：在 `build_deployment_in_market` 校验后产出文件
@@ -110,19 +261,17 @@ pub fn assemble_in_market(
     dist_root: &Path,
 ) -> Result<AssemblyResult, AssemblyError> {
     let manifest = plan.build_deployment_in_market(catalog, market, true, now_ms)?;
-    assemble_with_manifest(plan, catalog, manifest, shared_root, dist_root)
+    assemble_with_manifest(plan, catalog, Some(market), manifest, shared_root, dist_root)
 }
 
 fn assemble_with_manifest(
     plan: &AssemblyPlan,
     catalog: &AssetCatalog,
+    market: Option<&MarketStore>,
     mut manifest: DeploymentManifest,
     shared_root: &Path,
     dist_root: &Path,
 ) -> Result<AssemblyResult, AssemblyError> {
-    let shared_canon = shared_root.canonicalize().map_err(|e| {
-        AssemblyError::Invalid(format!("共享资源库不可访问 ({}): {e}", shared_root.display()))
-    })?;
     // 输出目录一侧同样严格：dist_root 本身是符号链接就拒绝，否则组装输出会被重定向到空间之外
     let dist_md = std::fs::symlink_metadata(dist_root).map_err(|e| {
         AssemblyError::Invalid(format!("组装输出目录不存在 ({}): {e}", dist_root.display()))
@@ -146,39 +295,11 @@ fn assemble_with_manifest(
     // 构件源目录：记录字段过白名单，物理目录是真实目录且仍在共享根内
     let mut sources = Vec::with_capacity(plan.component_asset_ids.len());
     for id in &plan.component_asset_ids {
-        let rec = catalog
-            .assets
-            .get(id)
+        let rec = catalog.selected(id)
             .ok_or_else(|| AssemblyError::NotFound(format!("构件资产不存在: {id}")))?;
-        if rec.id != *id
-            || !is_safe_id(&rec.id, 64)
-            || !is_safe_version(&rec.version, 32)
-            || !is_safe_rel_path(&rec.rel_path, 8)
-        {
-            return Err(AssemblyError::Invalid(format!("资产记录含非法字段，拒绝组装: {id}")));
-        }
-        let src = shared_canon.join(&rec.rel_path);
-        let ft = std::fs::symlink_metadata(&src)
-            .map_err(|e| {
-                AssemblyError::Invalid(format!("构件物理目录不存在 ({}): {e}", src.display()))
-            })?
-            .file_type();
-        if !ft.is_dir() {
-            return Err(AssemblyError::Invalid(format!(
-                "构件物理目录不存在或是符号链接: {}",
-                src.display()
-            )));
-        }
-        let canon = src.canonicalize().map_err(|e| {
-            AssemblyError::Invalid(format!("构件物理目录不可访问 ({}): {e}", src.display()))
-        })?;
-        if canon == shared_canon || !canon.starts_with(&shared_canon) {
-            return Err(AssemblyError::Invalid(format!(
-                "构件目录越出共享资源库: {}",
-                src.display()
-            )));
-        }
-        sources.push(Source { id: rec.id.clone(), version: rec.version.clone(), dir: canon });
+        let dir = source_dir(shared_root, rec).map_err(AssemblyError::Invalid)?;
+        let binding = market.map(|m| binding(m, rec)).transpose().map_err(AssemblyError::Invalid)?;
+        sources.push(Source { id: rec.id.clone(), version: rec.version.clone(), dir, binding });
     }
 
     let app_dir = dist_canon.join(&plan.app_id);
@@ -230,46 +351,14 @@ fn assemble_with_manifest(
                     src.id
                 )));
             }
-            // 若构件携带 component-dsl.toml,强制做 DSL 契约校验并以声明的 entrypoint 为入口(兼容无 DSL 的旧构件)
-            let entry_rel = {
-                let dsl_path = dst.join("component-dsl.toml");
-                if dsl_path.is_file() {
-                    let raw = std::fs::read_to_string(&dsl_path).map_err(|e| {
-                        AssemblyError::Invalid(format!("读取 component-dsl.toml 失败 ({}): {e}", src.id))
-                    })?;
-                    let dsl = crate::dsl::ComponentDsl::parse_toml(&raw).map_err(|e| {
-                        AssemblyError::Invalid(format!("构件 {} DSL 校验失败: {e}", src.id))
-                    })?;
-                    if dsl.metadata.id != src.id {
-                        return Err(AssemblyError::Invalid(format!(
-                            "构件 {} 的 component-dsl.toml metadata.id={} 与资产 ID 不一致",
-                            src.id, dsl.metadata.id
-                        )));
-                    }
-                    let ep = dst.join(&dsl.behaviors.entrypoint);
-                    if !ep.is_file() {
-                        return Err(AssemblyError::Invalid(format!(
-                            "构件 {} 的 DSL entrypoint 不存在: {}",
-                            src.id, dsl.behaviors.entrypoint
-                        )));
-                    }
-                    Some(dsl.behaviors.entrypoint)
-                } else if dst.join("hook.sh").is_file() {
-                    Some("hook.sh".to_string())
-                } else {
-                    None
-                }
-            };
+            if let Some((expected, _)) = src.binding {
+                // 核验即将原子就位的副本，防止预检后同长度原件被调换。
+                check_digest(&dst, expected).map_err(AssemblyError::Invalid)?;
+            }
+            let entry_rel = component_entry(&dst, &src.id, &src.version, src.binding.and_then(|(_, entry)| entry))
+                .map_err(AssemblyError::Invalid)?;
             if let Some(rel) = entry_rel {
-                let hook = dst.join(&rel);
-                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).map_err(
-                    |e| {
-                        AssemblyError::Invalid(format!(
-                            "设置 {rel} 可执行权限失败 ({}): {e}",
-                            hook.display()
-                        ))
-                    },
-                )?;
+                // 入口由 sh 读取；执行位已计入构件摘要，核验后不能再改写。
                 // 10.3：逐节点开始标记（故障定位用）。既有行一个字符都不改，标记只加在它之前。
                 run_script.push_str(&format!(
                     "echo \"node_start={} version={}\"\n",

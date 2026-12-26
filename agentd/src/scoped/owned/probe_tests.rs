@@ -192,12 +192,20 @@ fn write_only_log_is_not_a_query_handle() {
     let reader = File::open(&path).unwrap();
     #[cfg(target_os = "linux")]
     let path_only = {
-        use std::os::unix::fs::OpenOptionsExt;
-        File::options()
-            .read(true)
-            .custom_flags(libc::O_PATH)
-            .open(&path)
-            .unwrap()
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        // On musl O_ACCMODE includes O_PATH. OpenOptions clears access-mode
+        // bits from custom_flags, so create the actual path-only descriptor.
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is NUL terminated. O_PATH never creates a file.
+        let fd = unsafe { libc::open(name.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: open returned a fresh descriptor with no other owner.
+        let file = unsafe { File::from_raw_fd(fd) };
+        // SAFETY: file remains open and F_GETFL takes no third argument.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_PATH != 0);
+        file
     };
     std::fs::remove_file(path).unwrap();
     let mut t = Table::new();

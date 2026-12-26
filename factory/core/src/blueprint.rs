@@ -1659,7 +1659,11 @@ impl BlueprintStore {
                     node.node_id
                 ));
             };
-            let resolved = market.resolve_component(assets, &node.component_id, &bp.space_id, true, at_ms)?;
+            // key 是经过拓扑校验的 id@version。先精确定位，再按该版的属主和摘要检查授权。
+            let resolved = market.resolve_component(assets, key, &bp.space_id, true, at_ms)?;
+            if resolved.organization != bp.organization {
+                return Err(format!("{AUDIT_LABEL_BLUEPRINT_STALE_LOCK}: 构件 {key} 与蓝图组织不一致"));
+            }
             if resolved.legacy {
                 return Err(format!(
                     "{AUDIT_LABEL_MARKET_VERSION}: 蓝图节点 {}（构件 {}@{}）只能引用市场版本：纯遗留资产不得作为蓝图节点——须先登记为市场版本",
@@ -1741,7 +1745,12 @@ impl BlueprintStore {
                 artifact_digest: resolved.artifact_digest.clone(),
                 grant_id: resolved.grant_id.clone(),
             });
-            asset_ids.push(node.component_id.clone());
+            // 仅单版本保持旧计划的裸 ID，后续登记也不会改变其指向。
+            asset_ids.push(if assets.has_multiple(&node.component_id) {
+                key.clone()
+            } else {
+                node.component_id.clone()
+            });
         }
         let plan = AssemblyPlan {
             app_id: bp.draft.app_id.clone(),

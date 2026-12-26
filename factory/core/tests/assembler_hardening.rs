@@ -352,6 +352,86 @@ entrypoint = "entry.sh"
 }
 
 #[test]
+fn assembled_entry_preserves_every_verified_execution_bit() {
+    use factory_core::assembler::component_digest;
+    let mut e = new_env("entry-mask");
+    component_dir(&e, "biz-sensor", "#!/bin/sh\nexit 0\n");
+    promote(&mut e, "biz-sensor");
+    let source = e.shared.join("components/biz-sensor");
+    for mode in [0o644, 0o744, 0o654, 0o645, 0o755] {
+        std::fs::set_permissions(source.join("hook.sh"), std::fs::Permissions::from_mode(mode)).unwrap();
+        let expected = component_digest(&source).unwrap();
+        let built = assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist).unwrap();
+        let app = PathBuf::from(&built.output_dir);
+        assert_eq!(component_digest(&app.join("components/biz-sensor")).unwrap(), expected, "{mode:o}");
+        assert_eq!(component_digest(&source).unwrap(), expected);
+        assert_eq!(app.join("run.sh").metadata().unwrap().permissions().mode() & 0o111, 0o111);
+    }
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn component_original_digest_binds_the_execution_mask() {
+    use factory_core::assembler::component_digest;
+    let e = new_env("exec-mask");
+    let helper = e.shared.join("helper");
+    std::fs::write(&helper, b"exit 0").unwrap();
+    let mut digests = std::collections::BTreeSet::new();
+    for mode in [0o644, 0o755, 0o744, 0o654, 0o645] {
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(digests.insert(component_digest(&e.shared).unwrap()), "{mode:o}");
+    }
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn component_directory_digest_is_stable_and_rejects_linked_roots() {
+    use factory_core::assembler::component_digest;
+    let e = new_env("directory-digest");
+    let one = e.shared.join("one");
+    let two = e.shared.join("two");
+    for dir in [&one, &two] {
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/data"), b"data").unwrap();
+        std::fs::write(dir.join("hook.sh"), b"hook").unwrap();
+    }
+    let digest = component_digest(&one).unwrap();
+    assert_eq!(component_digest(&two).unwrap(), digest);
+    std::fs::rename(two.join("nested/data"), two.join("nested/else")).unwrap();
+    assert_ne!(component_digest(&two).unwrap(), digest);
+    std::fs::hard_link(one.join("hook.sh"), two.join("alias")).unwrap();
+    assert!(component_digest(&one).is_err());
+    std::fs::remove_file(two.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&one, e.shared.join("alias")).unwrap();
+    assert!(component_digest(&e.shared.join("alias")).is_err());
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn component_version_must_match_dsl_and_reject_intermediate_symlinks() {
+    let mut e = new_env("version-mismatch");
+    component_dir(&e, "biz-sensor", "#!/bin/sh\n");
+    promote(&mut e, "biz-sensor");
+    let dir = e.shared.join("components/biz-sensor");
+    std::fs::write(dir.join("component-dsl.toml"), r#"
+[metadata]
+id = "biz-sensor"
+name = "sensor"
+version = "2.0.0"
+[behaviors]
+entrypoint = "hook.sh"
+"#).unwrap();
+    let build = || assemble(&plan(&["biz-sensor"]), &e.catalog, &e.shared, &e.dist);
+    assert!(build().is_err(), "不能用声明 2.0.0 的目录组装 1.0.0");
+    std::fs::remove_file(dir.join("component-dsl.toml")).unwrap();
+    std::fs::rename(e.shared.join("components"), e.shared.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", e.shared.join("components")).unwrap();
+    assert!(build().is_err(), "中间路径不能通过链接替换登记的目录");
+    assert!(!e.dist.join("edge-iot-hub").exists());
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
 fn component_dsl_mismatch_traversal_and_missing_entrypoint_are_rejected() {
     // metadata.id 与资产 ID 不一致
     let mut e = new_env("dsl-mismatch");

@@ -977,6 +977,34 @@ fn escalate(r: &Rig, id: &str) -> Req {
     }
 }
 #[test]
+fn ticket_escalation_keeps_sibling_usage_private_and_audits_budget_denial() {
+    let r = Rig::new();
+    let mut s = r.open();
+    let meter = gateway::usage::LocalGateway::start(
+        &r.0,
+        ["dept".into(), "p".into(), "q".into()].into(),
+    ).unwrap();
+    s.use_local_gateway(&meter);
+    ok(call(&mut s, 0, Req::SpaceSetBudget { space_id: "dept".into(), token_budget: 123_456 }));
+    meter.register(8, "q", 123_456).unwrap();
+    meter.debit(8, 123_456).unwrap();
+    meter.unregister(8).unwrap();
+    let before = s.audits.len();
+    let denied = call(&mut s, 3, escalate(&r, "open"));
+    assert!(matches!(&denied, Resp::Err { code, message }
+        if *code == abi::EPERM && message == "预算池无法担保本次派发"), "{denied:?}");
+    let audit = s.audits[before..].last().unwrap();
+    assert!(!audit.allowed && audit.actor == "ops" && audit.target == "ticket:open");
+    assert!(!audit.reason.contains("123456") && !audit.reason.contains("dept"));
+    assert!(s.runtime.spawned.lock().unwrap().is_empty());
+    assert!(s.workflows.get("new").is_none());
+    drop(meter);
+    let before = s.audits.len();
+    assert!(matches!(call(&mut s, 3, escalate(&r, "open")), Resp::Err { code: abi::EAGAIN, .. }));
+    assert!(s.audits[before..].iter().any(|a| !a.allowed && a.target == "ticket:open"));
+}
+
+#[test]
 fn resolved_ticket_rejected_before_spawn() {
     let r = Rig::new();
     let mut s = r.open();
@@ -993,16 +1021,56 @@ fn resolved_ticket_rejected_before_spawn() {
         Resp::Ticket(_)
     ));
     assert_eq!(contexts(&mut s, "new")[0]["actor"], "ops");
+    let before = s.tickets.clone();
+    drop(s);
+    let restored = r.open();
+    assert_eq!(restored.tickets, before);
+    assert_eq!(restored.workflows.get("new").unwrap().space_id, "p");
+    assert!(matches!(restored.tickets.history("open").unwrap().events.last().unwrap().step,
+        factory_core::tickets::TicketStep::Escalated { ref workflow_id } if workflow_id == "new"));
 }
+#[test]
+fn ordinary_owned_proxy_checks_directory_owner_and_member_before_list_and_invoke() {
+    let r = Rig::new();
+    let mut s = r.open();
+    let aid = create(&r, &mut s, "ordinary");
+    let snapshot = s.snapshot();
+    let ctx = snapshot.knowledge.task(aid).unwrap();
+    assert!(ctx.owner.is_some() && ctx.files.is_none() && ctx.rules.is_empty() && !ctx.controlled);
+    let list = |s: &mut Service| call(s, 0, Req::ToolProxy(ToolProxyRequest::ListTools { aid }));
+    let path = r.0.join("members.toml");
+    let data = fs::read_to_string(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let before = s.audits.len();
+    assert!(matches!(list(&mut s), Resp::ToolProxy(ToolProxyResponse::Err { code: abi::EPERM, .. })));
+    denied(&mut s, aid, "kb_read", "不可用");
+    assert_eq!(s.audits.len(), before + 2);
+    assert!(s.audits[before..].iter().all(|a| !a.allowed && a.actor == "dev" && a.target == "knowledge"
+        && a.reason == "成员关系目录不可用"));
+    fs::write(&path, &data).unwrap();
+    assert!(matches!(list(&mut s), Resp::ToolProxy(ToolProxyResponse::Tools(t)) if !t.is_empty()));
+    assert!(matches!(invoke(&mut s, aid, "kb_read"), ToolProxyResponse::Result { .. }));
+    for replacement in [data.replace("principal=\"dev\"", "principal=\"former\""), data.replace("alpha", "beta")] {
+        fs::write(&path, replacement).unwrap();
+        assert!(matches!(list(&mut s), Resp::ToolProxy(ToolProxyResponse::Err { code: abi::EPERM, .. })));
+        denied(&mut s, aid, "kb_read", "不可用");
+    }
+    assert_eq!(s.proxy.executor.0.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn proxy_recovers_memberships_and_honors_replacement_and_disable() {
     let r = Rig::new();
     let mut s = r.open();
     publish(&mut s, "rule", 1, "block");
     let aid = create(&r, &mut s, "live");
-    drop(s);
     let path = r.0.join("members.toml");
     let data = fs::read_to_string(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    denied(&mut s, aid, "kb_read", "不可用");
+    fs::write(&path, &data).unwrap();
+    assert!(matches!(invoke(&mut s, aid, "kb_read"), ToolProxyResponse::Result { .. }));
+    drop(s);
     fs::remove_file(&path).unwrap();
     let mut s = r.open();
     denied(&mut s, aid, "kb_read", "不可用");
@@ -1352,3 +1420,100 @@ fn oversized_second_manifest_preserves_observed_exit_across_restart() {
 
 #[path = "common/controlled_kb.rs"]
 mod controlled_kb;
+
+#[test]
+fn ticket_rejection_allows_disable_and_does_not_dispatch_skill_after_restart() {
+    let r = Rig::new();
+    let mut s = r.open();
+    publish(&mut s, "skill", 1, "plan");
+    assert!(matches!(
+        call(
+            &mut s,
+            0,
+            Req::TicketReject {
+                id: "case".into(),
+                reason: "still broken".into()
+            }
+        ),
+        Resp::Ticket(_)
+    ));
+    let disable = change("skill", 1, json!("disable"));
+    reject(send(&mut s, 1, disable.clone()));
+    ok(send(&mut s, 3, disable.clone()));
+    drop(s);
+    let mut s = r.open();
+    assert_eq!(list(&mut s)[0]["active"], false);
+    ok(send(&mut s, 3, disable));
+    reject(send(&mut s, 3, change("skill", 1, json!("enable"))));
+    create(&r, &mut s, "no-skill");
+    assert_eq!(contexts(&mut s, "no-skill")[0]["skills"], json!([]));
+}
+
+#[test]
+fn ticket_rejection_blocks_use_even_before_disable() {
+    let r = Rig::new();
+    let mut s = r.open();
+    publish(&mut s, "skill", 1, "plan");
+    assert!(matches!(
+        call(
+            &mut s,
+            0,
+            Req::TicketReject {
+                id: "case".into(),
+                reason: "still broken".into()
+            }
+        ),
+        Resp::Ticket(_)
+    ));
+    drop(s);
+    let mut s = r.open();
+    create(&r, &mut s, "no-skill");
+    assert_eq!(contexts(&mut s, "no-skill")[0]["skills"], json!([]));
+}
+
+#[test]
+fn ticket_recreated_space_cannot_register_from_old_case() {
+    let r = Rig::new();
+    let mut s = r.open();
+    let space = s.spaces.get("p").unwrap().clone();
+    ok(call(
+        &mut s,
+        0,
+        Req::SpaceArchive {
+            space_id: "p".into(),
+        },
+    ));
+    ok(call(&mut s, 0, Req::SpaceCreate(space)));
+    drop(s);
+    let mut s = r.open();
+    reject(send(
+        &mut s,
+        1,
+        change("skill", 1, edit("plan", Some("case"))),
+    ));
+    assert_eq!(list(&mut s), json!([]));
+}
+
+#[test]
+fn ticket_recreated_space_cannot_dispatch_skill_or_list_source_even_after_replay() {
+    let r = Rig::new();
+    let mut s = r.open();
+    publish(&mut s, "skill", 1, "plan");
+    let space = s.spaces.get("p").unwrap().clone();
+    ok(call(
+        &mut s,
+        0,
+        Req::SpaceArchive {
+            space_id: "p".into(),
+        },
+    ));
+    ok(call(&mut s, 0, Req::SpaceCreate(space)));
+    drop(s);
+    let mut s = r.open();
+    assert_eq!(list(&mut s), json!([]));
+    create(&r, &mut s, "no-archived-skill");
+    assert_eq!(
+        contexts(&mut s, "no-archived-skill")[0]["skills"],
+        json!([])
+    );
+}

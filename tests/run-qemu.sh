@@ -21,10 +21,14 @@ EXTRA_APPEND="${EXTRA_APPEND:-}"
 # M5:health_demo 场景 memhog 3 采样窗(~15s)吃 ~300MiB,512M 偏近 OOM 兜底线,
 # 场景自身升 1024M;缺省 512M 其余场景零回归。
 MEMORY_MB="${MEMORY_MB:-512M}"
-# M3a:持久盘透传(存在才挂;deep_suspend 场景需要,其余场景无盘自动走 tmpfs)
+# 每次测试独享空盘，避免跨场景继承 AID 水位；同一场景的两次 boot 必须共用它。
+# 不擦写构建目录的持久盘。未配置磁盘的场景仍使用 tmpfs。
 DRIVE_ARG=""
 if [ -f "$BUILDDIR/persist-disk.img" ]; then
-  DRIVE_ARG="-drive file=$BUILDDIR/persist-disk.img,format=raw,if=virtio"
+  TEST_DISK=$(mktemp /tmp/rongos-scenario.XXXXXXXX)
+  trap 'rm -f "$TEST_DISK"' EXIT
+  truncate -s "$(wc -c < "$BUILDDIR/persist-disk.img" | tr -d '[:space:]')" "$TEST_DISK"
+  DRIVE_ARG="-drive file=$TEST_DISK,format=raw,if=virtio"
 fi
 # M5:模型盘透传(存在才挂;nl_demo/health_demo 场景需要,其余场景无盘自动走
 # 无模型形态——与 persist-disk 同语义)。MODEL_DISK 缺省空,x86 零回归。

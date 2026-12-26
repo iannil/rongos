@@ -352,6 +352,27 @@ impl VersionPlan {
     }
 }
 
+/// 在线调用只接收需求库。旧版 WAL 恢复凭据只能由加载器构造，不能序列化或由请求传入。
+pub struct PlanInput<'a> {
+    pub(crate) requirements: &'a RequirementStore,
+    pub(crate) history: Option<crate::wal::LegacyRequirement>,
+}
+
+impl<'a> From<&'a RequirementStore> for PlanInput<'a> {
+    fn from(requirements: &'a RequirementStore) -> Self {
+        Self { requirements, history: None }
+    }
+}
+
+impl<'a> PlanInput<'a> {
+    fn items(&self, record: &'a RequirementSetRecord) -> Result<Vec<&'a RequirementItem>, String> {
+        if self.history.is_some() {
+            return Ok(record.items.iter().collect());
+        }
+        record.approved_items()
+    }
+}
+
 impl PlanStore {
     /// 草案键：`组织@需求集:版本`（三字段字符集不含 `@` 与 `:`，编码无歧义）。
     pub fn draft_key(organization: &str, set_id: &str, rev: u64) -> String {
@@ -372,9 +393,9 @@ impl PlanStore {
     /// 超量项回需求池。排期与 WAL 重放共用同一校验（幂等：里程碑 ID 已存在拒绝）。
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    pub fn schedule_milestone(
+    pub fn schedule_milestone<'a>(
         &mut self,
-        requirements: &RequirementStore,
+        requirements: impl Into<PlanInput<'a>>,
         organization: &str,
         set_id: &str,
         rev: u64,
@@ -389,12 +410,14 @@ impl PlanStore {
             return Err(format!("里程碑 {milestone_id} 的排期人不能为空"));
         }
         let key = RequirementStore::key(organization, set_id, rev);
-        let record = requirements
+        let input = requirements.into();
+        let record = input.requirements
             .get(organization, set_id, rev)
             .ok_or_else(|| format!("需求集版本不存在: {key}"))?;
         let Some(baseline) = &record.frozen else {
             return Err(format!("需求集 {key} 未冻结为基线，禁止排期（里程碑只装已批准条目）"));
         };
+        let approved = input.items(record)?;
         if let Some(inv) = &baseline.invalidated {
             return Err(format!(
                 "需求集 {key} 的基线 {} 已因需求变更失效（{AUDIT_LABEL_REQ_APPROVAL_INVALIDATED}，失效人 {}），禁止排期；重新评审走新版本",
@@ -408,7 +431,7 @@ impl PlanStore {
         let mut item_ids = Vec::new();
         let mut planned = 0u64;
         let mut returned = Vec::new();
-        for item in &record.items {
+        for item in approved {
             if packed.contains_key(&item.item_id) {
                 continue; // 已被先前里程碑装走：同一基线不重复装包
             }
@@ -461,13 +484,11 @@ impl PlanStore {
     }
 
     /// 从冻结基线确定性重建草案内容（06.2 3.03）：段与正文只依赖基线输入。
-    fn rebuild_sections(record: &RequirementSetRecord) -> Vec<DraftSection> {
-        record
-            .items
-            .iter()
-            .map(|item| DraftSection {
+    fn rebuild_sections(approved: &[&RequirementItem]) -> Vec<DraftSection> {
+        approved.iter().enumerate()
+            .map(|(index, item)| DraftSection {
                 item_id: item.item_id.clone(),
-                ordinal: item.ordinal,
+                ordinal: index as u32 + 1,
                 text: item.text.clone(),
                 acceptance: item.acceptance.clone(),
             })
@@ -501,21 +522,23 @@ impl PlanStore {
 
     /// 文档草案生成（06.2 3.03）：服务端从冻结基线确定性重建（未冻结拒绝）。
     /// 已签发的草案不可重建覆盖（变更后重新签署走新版本——06.3 数据入口）。
-    pub fn generate_draft(
+    pub fn generate_draft<'a>(
         &mut self,
-        requirements: &RequirementStore,
+        requirements: impl Into<PlanInput<'a>>,
         organization: &str,
         set_id: &str,
         rev: u64,
         at_ms: u64,
     ) -> Result<LinkedDraft, String> {
         let key = RequirementStore::key(organization, set_id, rev);
-        let record = requirements
+        let input = requirements.into();
+        let record = input.requirements
             .get(organization, set_id, rev)
             .ok_or_else(|| format!("需求集版本不存在: {key}"))?;
         let Some(baseline) = &record.frozen else {
             return Err(format!("需求集 {key} 未冻结为基线，无批准条目可生成草案"));
         };
+        let approved = input.items(record)?;
         if let Some(inv) = &baseline.invalidated {
             return Err(format!(
                 "需求集 {key} 的基线 {} 已因需求变更失效（{AUDIT_LABEL_REQ_APPROVAL_INVALIDATED}，失效人 {}），禁止生成草案；重新评审走新版本",
@@ -529,7 +552,7 @@ impl PlanStore {
                 issued.by
             ));
         }
-        let sections = Self::rebuild_sections(record);
+        let sections = Self::rebuild_sections(&approved);
         let draft = LinkedDraft {
             organization: organization.to_string(),
             space_id: record.space_id.clone(),
@@ -551,9 +574,9 @@ impl PlanStore {
     /// → 拒绝（显式列出缺项条目 ID）；段的文本/验收须与基线条目逐字节一致（回链
     /// 可核），未知条目 ID 拒绝。签发与 WAL 重放共用同一校验（已签发拒绝重复签发）。
     #[allow(clippy::too_many_arguments)]
-    pub fn issue_draft(
+    pub fn issue_draft<'a>(
         &mut self,
-        requirements: &RequirementStore,
+        requirements: impl Into<PlanInput<'a>>,
         organization: &str,
         set_id: &str,
         rev: u64,
@@ -565,12 +588,14 @@ impl PlanStore {
             return Err(format!("草案 {}@{set_id}:{rev} 的签发人不能为空", organization));
         }
         let key = RequirementStore::key(organization, set_id, rev);
-        let record = requirements
+        let input = requirements.into();
+        let record = input.requirements
             .get(organization, set_id, rev)
             .ok_or_else(|| format!("需求集版本不存在: {key}"))?;
         let Some(baseline) = &record.frozen else {
             return Err(format!("需求集 {key} 未冻结为基线，无批准条目可签发"));
         };
+        let approved = input.items(record)?;
         if let Some(inv) = &baseline.invalidated {
             return Err(format!(
                 "需求集 {key} 的基线 {} 已因需求变更失效（{AUDIT_LABEL_REQ_APPROVAL_INVALIDATED}，失效人 {}），禁止签发；重新评审走新版本",
@@ -589,7 +614,7 @@ impl PlanStore {
         // 回链可核：每段指向基线条目，文本与验收逐字节一致，一条目一段
         let mut seen: Vec<&str> = Vec::new();
         for section in sections {
-            let item = record.items.iter().find(|i| i.item_id == section.item_id).ok_or_else(|| {
+            let item = approved.iter().find(|i| i.item_id == section.item_id).ok_or_else(|| {
                 format!("草案段 {} 不属于基线 {} 的任何批准条目（回链不可核）", section.item_id, baseline.baseline_id)
             })?;
             if section.text != item.text || section.acceptance != item.acceptance {
@@ -604,8 +629,7 @@ impl PlanStore {
             seen.push(section.item_id.as_str());
         }
         // 缺项阻止签发：显式列出缺项条目 ID
-        let missing: Vec<String> = record
-            .items
+        let missing: Vec<String> = approved
             .iter()
             .filter(|item| !seen.contains(&item.item_id.as_str()))
             .map(|item| item.item_id.clone())
@@ -618,7 +642,7 @@ impl PlanStore {
             ));
         }
         // 签发内容 = 基线确定性重建（与提交段一致——上面已逐段核对）
-        let canonical = Self::rebuild_sections(record);
+        let canonical = Self::rebuild_sections(&approved);
         let mut draft = LinkedDraft {
             organization: organization.to_string(),
             space_id: record.space_id.clone(),
@@ -642,9 +666,9 @@ impl PlanStore {
     /// 共用同一校验（计划 ID 已存在拒绝）。
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    pub fn build_version_plan(
+    pub fn build_version_plan<'a>(
         &mut self,
-        requirements: &RequirementStore,
+        requirements: impl Into<PlanInput<'a>>,
         organization: &str,
         set_id: &str,
         rev: u64,
@@ -662,12 +686,14 @@ impl PlanStore {
             return Err(format!("版本计划 {plan_id} 的派发角色为空或超过 {MAX_PLAN_LABEL_BYTES} 字节"));
         }
         let key = RequirementStore::key(organization, set_id, rev);
-        let record = requirements
+        let input = requirements.into();
+        let record = input.requirements
             .get(organization, set_id, rev)
             .ok_or_else(|| format!("需求集版本不存在: {key}"))?;
         let Some(baseline) = &record.frozen else {
             return Err(format!("需求集 {key} 未冻结为基线，迭代未批准，禁止生成版本计划"));
         };
+        let approved = input.items(record)?;
         if let Some(inv) = &baseline.invalidated {
             return Err(format!(
                 "需求集 {key} 的基线 {} 已因需求变更失效（{AUDIT_LABEL_REQ_APPROVAL_INVALIDATED}，失效人 {}），禁止生成版本计划；重新评审走新版本",
@@ -688,7 +714,7 @@ impl PlanStore {
             return Err(format!("版本计划已存在，拒绝重复生成: {plan_id}"));
         }
         let by_id: BTreeMap<&str, &RequirementItem> =
-            record.items.iter().map(|i| (i.item_id.as_str(), i)).collect();
+            approved.into_iter().map(|i| (i.item_id.as_str(), i)).collect();
         let mut remaining = group_capacity;
         let mut entries = Vec::new();
         for item_id in &milestone.item_ids {
@@ -733,8 +759,9 @@ impl PlanStore {
     /// 按剩余容量/顺序重排，人工锁定项不动）、阻塞（回计划表，显式状态与记录）。
     /// 更新与 WAL 重放共用同一校验。
     #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_update(
+    pub fn dispatch_update<'a>(
         &mut self,
+        requirements: impl Into<PlanInput<'a>>,
         organization: &str,
         set_id: &str,
         rev: u64,
@@ -744,6 +771,10 @@ impl PlanStore {
         at_ms: u64,
     ) -> Result<VersionPlan, String> {
         let key = RequirementStore::key(organization, set_id, rev);
+        let input = requirements.into();
+        let record = input.requirements.get(organization, set_id, rev)
+            .ok_or_else(|| format!("需求集版本不存在: {key}"))?;
+        let approved = input.items(record)?;
         let plan = self
             .plans
             .get_mut(plan_id)
@@ -753,6 +784,11 @@ impl PlanStore {
                 "版本计划 {plan_id} 不属于需求集 {key}（{}@{}:{}），拒绝跨集更新",
                 plan.organization, plan.set_id, plan.rev
             ));
+        }
+        // 故障重排可触及整份计划，故所有派发项都要属于当前批准集合。
+        if input.history.is_none() && (record.frozen.as_ref().is_none_or(|b| b.invalidated.is_some())
+            || plan.entries.iter().any(|e| !approved.iter().any(|item| item.item_id == e.item_id))) {
+            return Err(format!("版本计划 {plan_id} 含未批准条目或基线已失效，禁止更新派发"));
         }
         let entry = plan
             .entries
@@ -791,8 +827,8 @@ impl PlanStore {
 mod tests {
     use super::*;
     use crate::requirements::{
-        build_requirement_set, report_digest, AdjudicationOutcome, ItemPlan, ReportRecord,
-        ReportState, RequirementStore, SPECIALIST_ORDER,
+        build_requirement_set, report_digest, ItemPlan, ReportRecord, RequirementStore,
+        SPECIALIST_ORDER,
     };
 
     /// 冻结就绪的需求集：三条条目（容量 2/3/1，验收互不重复/冲突），三份报告在档。
@@ -830,6 +866,7 @@ mod tests {
                 })
                 .unwrap();
         }
+        store.confirm_fixture_items("set-p", 1, 2_000);
         let baseline = store.freeze_baseline("alpha", "set-p", 1, "carol", 2_000).unwrap();
         assert_eq!(baseline.baseline_id, "set-p-b0001");
         store
@@ -863,6 +900,7 @@ mod tests {
                 })
                 .unwrap();
         }
+        store.confirm_fixture_items("set-o", 1, 2_000);
         store.freeze_baseline("alpha", "set-o", 1, "carol", 2_000).unwrap();
 
         let mut plans = PlanStore::default();
@@ -882,7 +920,7 @@ mod tests {
     /// 超限）；同一基线不重复装包；未冻结禁止排期。
     #[test]
     fn milestones_pack_by_capacity_and_return_overflow_to_the_pool() {
-        let mut requirements = frozen_store();
+        let requirements = frozen_store();
         let mut plans = PlanStore::default();
 
         // 未冻结的版本：禁止排期
@@ -935,6 +973,19 @@ mod tests {
         assert!(plans
             .schedule_milestone(&requirements, "alpha", "set-p", 1, "Bad ID", "iter-1", "rel-1", 9, "erin", 7_000)
             .is_err());
+    }
+
+    #[test]
+    fn historical_unconfirmed_baselines_cannot_create_new_plans() {
+        let mut req = frozen_store();
+        let mut plans = PlanStore::default();
+        plans.schedule_milestone(&req, "alpha", "set-p", 1, "ms", "i", "r", 2, "erin", 1).unwrap();
+        req.sets.get_mut("alpha@set-p:1").unwrap().items[1].confirmed = None;
+        let before = plans.clone();
+        assert!(plans.build_version_plan(&req, "alpha", "set-p", 1, "ms", "vp", "dev", [3,4], "erin", 2).is_err());
+        assert!(plans.schedule_milestone(&req, "alpha", "set-p", 1, "ms2", "i", "r", 10, "erin", 3).is_err());
+        assert!(plans.generate_draft(&req, "alpha", "set-p", 1, 4).is_err());
+        assert_eq!(plans, before);
     }
 
     /// 06.2 可回链草案：确定性重建（同基线输入重建结果一致）、每段携带来源条目 ID、
@@ -1032,21 +1083,21 @@ mod tests {
 
         // 锁定 0003（组 1）：显式设置，可解除
         let locked = plans
-            .dispatch_update("alpha", "set-p", 1, "vp-1", "set-p-0003", DispatchAction::Lock(true), 5_000)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-1", "set-p-0003", DispatchAction::Lock(true), 5_000)
             .unwrap();
         assert!(locked.entries[2].locked);
         plans
-            .dispatch_update("alpha", "set-p", 1, "vp-1", "set-p-0003", DispatchAction::Lock(false), 5_100)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-1", "set-p-0003", DispatchAction::Lock(false), 5_100)
             .unwrap();
         assert!(!plans.plans.get("vp-1").unwrap().entries[2].locked);
 
         // 重新锁定 0003（组 1，容量 1）并让 0001 故障：重排按剩余容量/顺序——
         // 锁定项 0003 不动（仍组 1），未锁定项 0001/0002 重新择组（0001→组 0、0002→组 1）
         plans
-            .dispatch_update("alpha", "set-p", 1, "vp-1", "set-p-0003", DispatchAction::Lock(true), 5_200)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-1", "set-p-0003", DispatchAction::Lock(true), 5_200)
             .unwrap();
         let rearranged = plans
-            .dispatch_update("alpha", "set-p", 1, "vp-1", "set-p-0001", DispatchAction::Fail { reason: "构建环境失联".into() }, 6_000)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-1", "set-p-0001", DispatchAction::Fail { reason: "构建环境失联".into() }, 6_000)
             .unwrap();
         let by_item = |p: &VersionPlan, id: &str| p.entries.iter().find(|e| e.item_id == id).unwrap().clone();
         assert_eq!(by_item(&rearranged, "set-p-0003").group, 1, "人工锁定项重排不动");
@@ -1060,16 +1111,16 @@ mod tests {
 
         // 阻塞 0002：回计划表（显式状态与记录），重复阻塞拒绝
         let blocked = plans
-            .dispatch_update("alpha", "set-p", 1, "vp-1", "set-p-0002", DispatchAction::Block { reason: "上游接口未定".into() }, 7_000)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-1", "set-p-0002", DispatchAction::Block { reason: "上游接口未定".into() }, 7_000)
             .unwrap();
         let entry = by_item(&blocked, "set-p-0002");
         assert_eq!(entry.blocked.as_ref().map(|b| b.reason.as_str()), Some("上游接口未定"));
         assert!(plans
-            .dispatch_update("alpha", "set-p", 1, "vp-1", "set-p-0002", DispatchAction::Block { reason: "再阻塞".into() }, 7_100)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-1", "set-p-0002", DispatchAction::Block { reason: "再阻塞".into() }, 7_100)
             .is_err());
         // 阻塞项不参与重排（容量不占组）：再故障 0001，0002 组位不被重排触碰
         let after = plans
-            .dispatch_update("alpha", "set-p", 1, "vp-1", "set-p-0001", DispatchAction::Fail { reason: "再次故障".into() }, 8_000)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-1", "set-p-0001", DispatchAction::Fail { reason: "再次故障".into() }, 8_000)
             .unwrap();
         assert_eq!(by_item(&after, "set-p-0002").group, 1, "阻塞项组位不被重排改写");
         assert_eq!(by_item(&after, "set-p-0001").failures.len(), 2, "故障历史累积");
@@ -1085,17 +1136,17 @@ mod tests {
             .build_version_plan(&requirements, "alpha", "set-p", 1, "ms-9", "vp-3", "dev", [4, 3], "erin", 9_200)
             .is_err());
         assert!(plans
-            .dispatch_update("alpha", "set-p", 1, "vp-1", "set-p-9999", DispatchAction::Lock(true), 9_300)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-1", "set-p-9999", DispatchAction::Lock(true), 9_300)
             .is_err());
         assert!(plans
-            .dispatch_update("alpha", "set-p", 1, "vp-9", "set-p-0001", DispatchAction::Lock(true), 9_400)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-9", "set-p-0001", DispatchAction::Lock(true), 9_400)
             .is_err());
         // 故障/阻塞原因为空：拒绝
         assert!(plans
-            .dispatch_update("alpha", "set-p", 1, "vp-1", "set-p-0001", DispatchAction::Fail { reason: " ".into() }, 9_500)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-1", "set-p-0001", DispatchAction::Fail { reason: " ".into() }, 9_500)
             .is_err());
         assert!(plans
-            .dispatch_update("alpha", "set-p", 1, "vp-1", "set-p-0001", DispatchAction::Block { reason: String::new() }, 9_600)
+            .dispatch_update(&requirements, "alpha", "set-p", 1, "vp-1", "set-p-0001", DispatchAction::Block { reason: String::new() }, 9_600)
             .is_err());
         // 空里程碑（不存在成员）上的计划：不存在的里程碑 → 拒绝
         assert!(PlanStore::default()

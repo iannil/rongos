@@ -655,6 +655,29 @@ pub fn report_gate(
     space_id: &str,
     artifact_digest: &str,
 ) -> Result<ReportGateReport, String> {
+    report_gate_for_decision(builds, designs, requirements, organization, space_id, artifact_digest, ReportDecision::Current)
+}
+
+pub(crate) enum ReportDecision<'a> {
+    Current,
+    Product,
+    Legacy(&'a crate::wal::LegacyReplay),
+}
+
+pub(crate) fn report_gate_for_decision(
+    builds: &BuildStore,
+    designs: &DesignStore,
+    requirements: &RequirementStore,
+    organization: &str,
+    space_id: &str,
+    artifact_digest: &str,
+    decision: ReportDecision<'_>,
+) -> Result<ReportGateReport, String> {
+    // 历史晋升在选择构建和逐条核对覆盖时，必须按同一个旧版判据恢复。
+    let history = match decision {
+        ReportDecision::Legacy(replay) => Some(replay),
+        _ => None,
+    };
     check_id("报告闸门的组织", organization)?;
     check_id("报告闸门的空间", space_id)?;
     check_digest("报告闸门的制品摘要", artifact_digest)?;
@@ -676,26 +699,23 @@ pub fn report_gate(
     let mut stale: Option<(&crate::build::IsolatedBuild, String)> = None;
     let mut first_error = String::new();
     for build in &bound {
-        if builds.build_is_current(designs, build).is_ok() {
-            let better = match current {
-                Some(best) => (build.at_ms, build.build_id.as_str()) > (best.at_ms, best.build_id.as_str()),
-                None => true,
-            };
-            if better {
-                current = Some(build);
-            }
-        } else {
+        if let Err(msg) = builds.build_for_decision(designs, build, history) {
             if first_error.is_empty() {
-                first_error = builds
-                    .build_is_current(designs, build)
-                    .err()
-                    .unwrap_or_else(|| "构建不可用".to_string());
+                first_error = msg;
             }
             if stale.is_none() {
                 if let Some(reason) = stale_reason(builds, designs, build) {
                     stale = Some((build, reason));
                 }
             }
+            continue;
+        }
+        let better = match current {
+            Some(best) => (build.at_ms, build.build_id.as_str()) > (best.at_ms, best.build_id.as_str()),
+            None => true,
+        };
+        if better {
+            current = Some(build);
         }
     }
     let Some(build) = current else {
@@ -747,8 +767,12 @@ pub fn report_gate(
     // 覆盖口径：只按变更声明的必测需求条目逐条判定。声明了条目但条目在空间内不存在、或变更
     // 记录缺失导致必测列表为空时，需求覆盖**无法核对**——显式拒绝并点名原因，不制造缺口行
     // （空间内没有需求条目时 08.2 不允许登记变更，也就不存在可核对的构建，闸门在「缺报告」处拒绝）。
-    let coverage = match builds.coverage_report(designs, requirements, organization, &build.build_id, &required_items)
-    {
+    let coverage = if matches!(decision, ReportDecision::Product) {
+        product::current_coverage(builds, designs, requirements, build, &required_items)
+    } else {
+        builds.coverage_for_runs(designs, requirements, organization, &build.build_id, &required_items, history, |_, _| true)
+    };
+    let coverage = match coverage {
         Ok(report) => report,
         Err(msg) => {
             return Err(format!(
@@ -879,7 +903,14 @@ pub fn qa_signoff_gate(
                 && record.artifact_digest == artifact_digest
                 && record.object_type == object_type
         })
-        .max_by(|a, b| (a.at_ms, a.approval_id.as_str()).cmp(&(b.at_ms, b.approval_id.as_str())))
+        .max_by(|a, b| {
+            // 新审批按追加顺序打破同毫秒并列；纯旧台账保留旧 ID 顺序。
+            if promotions.approval_builds.contains_key(&a.approval_id) || promotions.approval_builds.contains_key(&b.approval_id) {
+                a.at_ms.cmp(&b.at_ms)
+            } else {
+                (a.at_ms, a.approval_id.as_str()).cmp(&(b.at_ms, b.approval_id.as_str()))
+            }
+        })
         .cloned();
     let Some(approval) = approval else {
         let other_kinds: Vec<String> = promotions
@@ -973,12 +1004,7 @@ pub struct GatedPromotion {
     pub gate_record: GatedPromotionRecord,
 }
 
-/// 报告闸门晋升（09.3 两个晋升入口共用）：09.3 既有的拒绝语义先行、原样保留——先在**副本**
-/// 上试跑 09.3 `PromotionStore::promote`（不改动任何状态），未登记入库 / 越级 / 回退或重复 /
-/// 目标库冲突 / 1.06 测试门禁 / 决策时刻重核未通过等拒绝按 09.3 原样返回；09.3 前置全部成立
-/// 时才施加报告前置闸门（dev→controlled 与 controlled→product 均须当前有效的完整四类通过报告
-/// 且需求覆盖无缺口），送产品库另须独立 QA 签署闸门，最后在真实台账上落 09.3 晋升
-/// （库阶段、逐级、决策时刻重核与历史留存全部沿用，不重写、不绕过）。闸门不得掩盖 09.3 拒绝。
+/// 先做 09.3 决策重核，再验报告、独立 QA 和来源，全部通过后同步登记两个台账。
 #[allow(clippy::too_many_arguments)]
 pub fn promote_with_report_gate(
     promotions: &mut PromotionStore,
@@ -990,35 +1016,31 @@ pub fn promote_with_report_gate(
     provenance: &ProvenanceStore,
     req: &PromotionRequest,
 ) -> Result<GatedPromotion, String> {
-    // 09.3 既有拒绝先行（副本试跑，不落任何状态）：闸门是前置条件，但不得掩盖这些拒绝。
-    {
-        let mut probe = promotions.clone();
-        probe.promote(req, standards, provenance)?;
-    }
-    let gate = report_gate(
-        builds,
-        designs,
-        requirements,
-        &req.organization,
-        &req.space_id,
-        &req.artifact_digest,
+    promote_gated(promotions,releases,builds,designs,requirements,standards,provenance,req,None)
+}
+
+pub(crate) struct ReportInputs<'a> {
+    pub gated: bool,
+    pub builds: &'a BuildStore,
+    pub designs: &'a DesignStore,
+    pub requirements: &'a RequirementStore,
+}
+
+pub(crate) fn promote_gated(
+    promotions: &mut PromotionStore,
+    releases: &mut ReleaseStore,
+    builds: &BuildStore,
+    designs: &DesignStore,
+    requirements: &RequirementStore,
+    standards: &StandardsStore,
+    provenance: &ProvenanceStore,
+    req: &PromotionRequest,
+    history: Option<crate::wal::LegacyReplay>,
+) -> Result<GatedPromotion, String> {
+    let (record, report, gate) = promotions.promote_bound(
+        req, standards, provenance, Some(ReportInputs { gated: true, builds, designs, requirements }), history,
     )?;
-    if req.to_stage == LibraryStage::Product {
-        // 报告闸门与独立 QA 签署两者缺一不可（逐级成立已由上面的 09.3 试跑保证）
-        qa_signoff_gate(
-            promotions,
-            standards,
-            provenance,
-            &req.organization,
-            &req.space_id,
-            &req.target_space_id,
-            &req.object_type,
-            &req.artifact_digest,
-            &req.qa,
-            req.at_ms,
-        )?;
-    }
-    let (record, report) = promotions.promote(req, standards, provenance)?;
+    let gate = gate.expect("报告闸门晋升通过时已生成报告");
     let gate_record = GatedPromotionRecord {
         promotion_id: record.promotion_id.clone(),
         organization: record.organization.clone(),
@@ -1212,10 +1234,15 @@ pub struct ReleaseStore {
     /// 故障 ID → 转交记录
     pub handoffs: BTreeMap<String, TicketHandoff>,
     pub releases: BTreeMap<String, ReleaseRecord>,
+    /// 发布决策复核的构建，可能不同于历史晋升构建。旧快照缺此证据，不从摘要补造。
+    #[serde(default)]
+    pub release_builds: BTreeMap<String, String>,
     /// 报告闸门晋升落账（按晋升 ID）
     #[serde(default)]
     pub gated_promotions: BTreeMap<String, GatedPromotionRecord>,
 }
+
+mod product;
 
 impl ReleaseStore {
     /// 流水线故障登记：构建须存在且与声明的组织/空间一致；运行（若给出）须属该构建；
@@ -1315,7 +1342,7 @@ impl ReleaseStore {
             ),
             status: TicketStatus::Open,
         };
-        tickets.open(ticket)?;
+        tickets.open_recorded(ticket, None, by, at_ms)?;
         let handoff = TicketHandoff {
             failure_id: failure.failure_id.clone(),
             ticket_id: ticket_id.to_string(),
@@ -1326,94 +1353,6 @@ impl ReleaseStore {
         };
         self.handoffs.insert(failure.failure_id.clone(), handoff.clone());
         Ok(handoff)
-    }
-
-    /// 发布记录登记：制品须已在该空间的产品库，且**经报告闸门路径**晋升到产品库
-    /// （未过报告闸门的晋升不得登记发布）；闸门晋升绑定的构建在登记时刻须仍当前有效
-    /// （`build_is_current`）；发布 ID 唯一、版本标签非空。
-    pub fn register_release(
-        &mut self,
-        promotions: &PromotionStore,
-        builds: &BuildStore,
-        designs: &DesignStore,
-        record: ReleaseRecord,
-    ) -> Result<(), String> {
-        check_id("发布 ID", &record.release_id)?;
-        check_id("发布所属组织", &record.organization)?;
-        check_id("发布所属空间", &record.space_id)?;
-        if !is_safe_version(&record.version_label, MAX_RELEASE_VERSION_BYTES) {
-            return Err(format!(
-                "发布版本标签非法（须为字母数字与 . _ + -，≤{MAX_RELEASE_VERSION_BYTES} 字节）: {:?}",
-                record.version_label
-            ));
-        }
-        check_digest("发布制品摘要", &record.artifact_digest)?;
-        check_text("发布人", &record.released_by, MAX_RELEASE_TEXT_BYTES)?;
-        if self.releases.contains_key(&record.release_id) {
-            return Err(format!("发布 ID 已存在，拒绝重复登记: {}", record.release_id));
-        }
-        let Some(entry) = promotions.stage_of(&record.organization, &record.space_id, &record.artifact_digest)
-        else {
-            return Err(format!(
-                "发布 {} 引用的制品 {} 在组织 {} 空间 {} 未登记入库",
-                record.release_id, record.artifact_digest, record.organization, record.space_id
-            ));
-        };
-        if entry.stage != LibraryStage::Product {
-            return Err(format!(
-                "发布 {} 被拒：制品 {} 在空间 {} 当前在 {} 库，发布须在产品库（dev→controlled→product 逐级晋升）",
-                record.release_id,
-                record.artifact_digest,
-                record.space_id,
-                entry.stage.as_label()
-            ));
-        }
-        let gated = self
-            .gated_promotions
-            .values()
-            .filter(|gated| {
-                gated.organization == record.organization
-                    && gated.target_space_id == record.space_id
-                    && gated.artifact_digest == record.artifact_digest
-                    && gated.to_stage == LibraryStage::Product
-            })
-            .max_by(|a, b| (a.at_ms, a.promotion_id.as_str()).cmp(&(b.at_ms, b.promotion_id.as_str())));
-        let Some(gated) = gated else {
-            return Err(format!(
-                "{AUDIT_LABEL_RELEASE_MISSING_REPORT}: 发布 {} 被拒：制品 {} 在空间 {} 没有经报告闸门晋升到产品库的记录——缺报告禁止晋升，未经报告闸门的晋升不得登记发布",
-                record.release_id, record.artifact_digest, record.space_id
-            ));
-        };
-        // M-7：登记时刻复核闸门晋升绑定的构建仍当前有效——闸门之后构建失效（变更修订 / 08.1
-        // 接口升版等）不得据此登记发布；须重建并重新经报告闸门晋升。
-        let Some(build) = builds.builds.get(&gated.build_id) else {
-            return Err(format!(
-                "{AUDIT_LABEL_RELEASE_MISSING_REPORT}: 发布 {} 被拒：闸门晋升 {} 绑定的构建 {} 不在档——无法复核发布依据，须重建并重新经报告闸门晋升",
-                record.release_id, gated.promotion_id, gated.build_id
-            ));
-        };
-        if build.organization != record.organization
-            || build.space_id != record.space_id
-            || build.artifact_digest != record.artifact_digest
-        {
-            return Err(format!(
-                "{AUDIT_LABEL_RELEASE_MISSING_REPORT}: 发布 {} 被拒：闸门晋升 {} 绑定的构建 {} 与发布制品 {}（组织 {}/空间 {}）不对应——无法复核发布依据",
-                record.release_id,
-                gated.promotion_id,
-                gated.build_id,
-                record.artifact_digest,
-                record.organization,
-                record.space_id
-            ));
-        }
-        if let Err(msg) = builds.build_is_current(designs, build) {
-            return Err(format!(
-                "{AUDIT_LABEL_RELEASE_MISSING_REPORT}: 发布 {} 被拒：闸门晋升 {} 绑定的构建 {} 已非当前有效通过构建（{msg}）——发布不得登记在已失效构建上，须重建并重新经报告闸门晋升",
-                record.release_id, gated.promotion_id, gated.build_id
-            ));
-        }
-        self.releases.insert(record.release_id.clone(), record);
-        Ok(())
     }
 
     /// 从发布 ID 反查七类活动与责任人；缺类显式列缺口。
@@ -1776,8 +1715,17 @@ impl ReleaseStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    mod product_decisions;
+
+    pub(crate) fn direct_product_build() -> (BuildStore, DesignStore, RequirementStore) {
+        let requirements = requirements();
+        let mut designs = designs();
+        let mut builds = chain(&["set-a-0001"]);
+        covered_build(&mut builds, &mut designs, &requirements, "build-7", D, 1_400);
+        (builds, designs, requirements)
+    }
     use crate::build::{
         BuildContext, CaseInput, CaseResult, CodeChange, ContextDispatch, ContextSource,
         IsolatedBuildInput, LifecycleStatus, PerfMetric, ProjectRecord, RunInput, WorkRef,
@@ -2260,7 +2208,7 @@ mod tests {
                 at_ms: 1_500,
             })
             .unwrap();
-        (store, standards, ProvenanceStore::default())
+        (store, standards, crate::provenance::tests::signed_product(digest, "p1"))
     }
 
     fn promo_req(id: &str, digest: &str, to_stage: LibraryStage) -> PromotionRequest {
@@ -2685,8 +2633,16 @@ mod tests {
         assert_eq!(gate.build_id, "bld-2");
         assert!(gate.coverage.covered && gate.coverage.gaps.is_empty(), "{:?}", gate.coverage.gaps);
 
+        let mut retest = promotions.test_results["tr-1"].clone();
+        retest.result_id = "tr-2".into();
+        retest.build_id = "bld-2".into();
+        retest.at_ms = 6_110;
+        promotions.register_test_result(retest).unwrap();
+        assert!(promotions.release_quality_gate("ev-2", ORG, SPACE, D, "release", "carol", 6_120).unwrap().met);
         // 送产品库：独立 QA 签署 + rebuilt 闸门 → 通过，闸门记录绑定新构建
-        promotions.approve(&approval_req("ap-1", D, "carol"), &standards, &provenance).unwrap();
+        let mut renewed = approval_req("ap-1", D, "carol");
+        renewed.at_ms = 6_150;
+        promotions.approve_for_build(&renewed, &standards, &provenance, &store, &designs).unwrap();
         let product = promote_with_report_gate(
             &mut promotions,
             &mut releases,
@@ -2695,7 +2651,7 @@ mod tests {
             &reqs,
             &standards,
             &provenance,
-            &promo_req("p-3", D, LibraryStage::Product),
+            &PromotionRequest { at_ms: 6_200, ..promo_req("p-3", D, LibraryStage::Product) },
         )
         .unwrap();
         assert_eq!(product.record.to_stage, LibraryStage::Product);
@@ -2845,7 +2801,7 @@ mod tests {
         // 另一对象类型（model）的独立 QA 签署不得满足 release 制品的产品库晋升
         let mut other_kind = approval_req("ap-model", D, "carol");
         other_kind.object_type = "model".into();
-        promotions.approve(&other_kind, &standards, &provenance).unwrap();
+        promotions.approve_for_build(&other_kind, &standards, &provenance, &store, &designs).unwrap();
         assert_eq!(promotions.approvals.len(), 1);
         let err = promote_with_report_gate(
             &mut promotions,
@@ -2863,7 +2819,7 @@ mod tests {
         assert_eq!(promotions.stage_of(ORG, SPACE, D).map(|e| e.stage), Some(LibraryStage::Controlled));
 
         // 补上同对象类型的独立签署 → 报告闸门与 QA 签署齐备，通过
-        promotions.approve(&approval_req("ap-ok", D, "carol"), &standards, &provenance).unwrap();
+        promotions.approve_for_build(&approval_req("ap-ok", D, "carol"), &standards, &provenance, &store, &designs).unwrap();
         let ok = promote_with_report_gate(
             &mut promotions,
             &mut releases,
@@ -2876,6 +2832,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.record.to_stage, LibraryStage::Product);
+    }
+
+    // 旧版本允许差异生成人确认他人的补丁。分别把压实边界置于产品晋升前后，
+    // 证明裸行恢复与已入快照的事实一致，但当前请求和新版 WAL 都不能授权。
+    fn replay_legacy_review(product_in_snapshot: bool) {
+        use crate::wal::{FactoryStateSnapshot, FactoryWal, FactoryWalOp as Op};
+        let mut s = FactoryStateSnapshot::default();
+        s.requirements = requirements();
+        s.designs = designs();
+        s.builds = chain(&["set-a-0001"]);
+        covered_build(&mut s.builds, &mut s.designs, &s.requirements, "bld-1", D, 4_000);
+        (s.promotions, s.standards, s.provenance) = promotion_ready(D);
+        s.apply(&Op::PromotionReportGatedCreate(promo_req("controlled", D, LibraryStage::Controlled))).unwrap();
+        product_evaluation(&mut s.promotions, D);
+        s.promotions.approve_for_build(&approval_req("qa", D, "carol"), &s.standards, &s.provenance,
+            &s.builds, &s.designs).unwrap();
+        let req = promo_req("product", D, LibraryStage::Product);
+        let promote = Op::PromotionReportGatedCreate(req.clone());
+        let release = ReleaseRecord {
+            release_id: "old".into(), organization: ORG.into(), space_id: SPACE.into(),
+            version_label: "1.0".into(), artifact_digest: D.into(), released_by: "alice".into(), at_ms: 8_000,
+        };
+        if product_in_snapshot { s.apply(&promote).unwrap(); }
+        let reviewer = s.builds.confirmations["cfm-a"].by.clone();
+        assert_ne!(reviewer, s.builds.changes["chg-a"].author);
+        s.builds.diffs.get_mut("diff-a").unwrap().generated_by = reviewer;
+        let dir = std::env::temp_dir().join(format!("factory-legacy-review-{}-{product_in_snapshot}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let wal = FactoryWal::new(dir.join("state.json"), 100);
+        wal.compact(&s).unwrap();
+        let line = |op: &Op| format!("{}\n", serde_json::to_string(op).unwrap());
+        let mut lines = if product_in_snapshot { String::new() } else { line(&promote) };
+        lines.push_str(&line(&Op::ReleaseRegister(release.clone())));
+        std::fs::write(wal.wal_path(), lines).unwrap();
+        let recovered = wal.load().unwrap();
+        assert_eq!(recovered.releases.releases["old"], release);
+        assert_eq!(recovered.releases.gated_promotions["product"].build_id, "bld-1");
+        assert_eq!(recovered.builds, s.builds);
+        assert!(report_gate(&recovered.builds, &recovered.designs, &recovered.requirements, ORG, SPACE, D).is_err());
+        wal.compact(&recovered).unwrap();
+        let mut restored = wal.load().unwrap();
+        assert_eq!(restored.releases, recovered.releases);
+        let fresh = ReleaseRecord { release_id: "fresh".into(), ..release.clone() };
+        let err = restored.releases.register_release(&restored.promotions, &restored.builds, &restored.designs,
+            &restored.requirements, &restored.standards, &restored.provenance, &req.qa, fresh).unwrap_err();
+        assert!(err.contains("生成人"), "{err}");
+        let modern = if product_in_snapshot {
+            Op::ReleaseRegisterChecked { record: release, qa: req.qa }
+        } else {
+            assert!(s.apply(&promote).unwrap_err().contains("生成人"));
+            promote
+        };
+        wal.compact(&s).unwrap();
+        std::fs::write(wal.wal_path(), format!("{}\n", serde_json::json!({"ProductV2": modern}))).unwrap();
+        let error = wal.load().unwrap_err().to_string();
+        assert!(error.contains("生成人"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_review_preserves_release_wal_after_product_snapshot() {
+        replay_legacy_review(true);
+    }
+
+    #[test]
+    fn legacy_review_preserves_product_and_release_wal_after_controlled_snapshot() {
+        replay_legacy_review(false);
     }
 
     /// M-7：发布登记时刻复核闸门构建仍现行——闸门晋升后构建失效（接口升版）不得登记发布。
@@ -2899,7 +2923,7 @@ mod tests {
         )
         .unwrap();
         product_evaluation(&mut promotions, D);
-        promotions.approve(&approval_req("ap-ok", D, "carol"), &standards, &provenance).unwrap();
+        promotions.approve_for_build(&approval_req("ap-ok", D, "carol"), &standards, &provenance, &store, &designs).unwrap();
         promote_with_report_gate(
             &mut promotions,
             &mut releases,
@@ -2919,6 +2943,7 @@ mod tests {
                 &promotions,
                 &store,
                 &designs,
+                &reqs, &standards, &provenance, &promo_req("pr-p",D,LibraryStage::Product).qa,
                 ReleaseRecord {
                     release_id: "rel-1".into(),
                     organization: ORG.into(),
@@ -3007,7 +3032,7 @@ mod tests {
         assert!(promotions.approvals.is_empty());
 
         // 独立 QA carol 签署 → 通过；报告闸门与 QA 签署缺一不可（换摘要无报告 → 报告闸门拒）
-        promotions.approve(&approval_req("ap-ok", D, "carol"), &standards, &provenance).unwrap();
+        promotions.approve_for_build(&approval_req("ap-ok", D, "carol"), &standards, &provenance, &store, &designs).unwrap();
         assert_eq!(promotions.approvals.len(), 1);
         let (mut promotions2, standards2, provenance2) = promotion_ready(D2);
         let (mut promotions, standards, provenance) = (promotions, standards, provenance);
@@ -3175,7 +3200,7 @@ mod tests {
         };
 
         // 制品尚未在产品库 → 拒绝
-        let err = releases.register_release(&promotions, &store, &designs, release("rel-1")).unwrap_err();
+        let err = releases.register_release(&promotions, &store, &designs, &reqs, &standards, &provenance, &promo_req("pr-p",D,LibraryStage::Product).qa, release("rel-1")).unwrap_err();
         assert!(err.contains("dev 库"), "{err}");
         // 未经报告闸门的 09.3 直晋（到产品库但不经闸门）→ 不得登记发布
         let (mut plain, standards_plain, provenance_plain) = {
@@ -3184,9 +3209,10 @@ mod tests {
         };
         plain.promote(&promo_req("p-plain-c", D, LibraryStage::Controlled), &standards_plain, &provenance_plain).unwrap();
         product_evaluation(&mut plain, D);
-        plain.promote(&promo_req("p-plain-p", D, LibraryStage::Product), &standards_plain, &provenance_plain).unwrap();
+        plain.approve_for_build(&approval_req("ap-plain", D, "carol"), &standards_plain, &provenance_plain, &store, &designs).unwrap();
+        plain.promote_for_build(&promo_req("p-plain-p", D, LibraryStage::Product), &standards_plain, &provenance_plain, &store, &designs, &reqs).unwrap();
         assert_eq!(plain.stage_of(ORG, SPACE, D).unwrap().stage, LibraryStage::Product);
-        let ungated = releases.register_release(&plain, &store, &designs, release("rel-plain")).unwrap_err();
+        let ungated = releases.register_release(&plain, &store, &designs, &reqs, &standards_plain, &provenance_plain, &promo_req("pr-p",D,LibraryStage::Product).qa, release("rel-plain")).unwrap_err();
         assert!(ungated.starts_with(AUDIT_LABEL_RELEASE_MISSING_REPORT), "{ungated}");
 
         // 报告闸门逐级晋升到产品库
@@ -3202,7 +3228,7 @@ mod tests {
         )
         .unwrap();
         product_evaluation(&mut promotions, D);
-        promotions.approve(&approval_req("ap-ok", D, "carol"), &standards, &provenance).unwrap();
+        promotions.approve_for_build(&approval_req("ap-ok", D, "carol"), &standards, &provenance, &store, &designs).unwrap();
         promote_with_report_gate(
             &mut promotions,
             &mut releases,
@@ -3214,8 +3240,8 @@ mod tests {
             &promo_req("pr-p", D, LibraryStage::Product),
         )
         .unwrap();
-        releases.register_release(&promotions, &store, &designs, release("rel-1")).unwrap();
-        assert!(releases.register_release(&promotions, &store, &designs, release("rel-1")).is_err(), "重复发布 ID 拒绝");
+        releases.register_release(&promotions, &store, &designs, &reqs, &standards, &provenance, &promo_req("pr-p",D,LibraryStage::Product).qa, release("rel-1")).unwrap();
+        assert!(releases.register_release(&promotions, &store, &designs, &reqs, &standards, &provenance, &promo_req("pr-p",D,LibraryStage::Product).qa, release("rel-1")).is_err(), "重复发布 ID 拒绝");
 
         // 反查：七类活动与责任人逐类列出，无缺口
         let trace = releases.trace_release(&promotions, &store, &designs, ORG, SPACE, "rel-1").unwrap();

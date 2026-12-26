@@ -51,6 +51,11 @@ $(KERNEL_DIR)/Makefile:
 	tar -xJf /tmp/linux.tar.xz -C kernel
 	touch $@
 
+# olddefconfig 会静默丢弃依赖不满足的符号。复用 .config 时也检查预览所需的命名空间。
+check_preview_ns = for required in CONFIG_IPC_NS=y CONFIG_PID_NS=y CONFIG_UTS_NS=y CONFIG_NET_NS=y; do \
+  grep -Fqx "$$required" .config || { echo "rongos: .config missing $$required" >&2; exit 1; }; \
+done
+
 # 架构指纹:.config 是内核源树单槽,x86 与 arm64 不能共享一份。指纹文件记录上次
 # 构建架构;目标架构与指纹不符时强制重走配置(mrproper 清树,秒级),防跨架构
 # 假 up-to-date。指纹在配置重走成功后更新。
@@ -66,6 +71,7 @@ define kconfig_recipe
 	     && make ARCH=$(KARCH_$(1)) tinyconfig \
 	     && scripts/kconfig/merge_config.sh -m .config /w/$(A_$(1)_CFG) $(A_$(1)_CFG_EXTRA) \
 	     && make ARCH=$(KARCH_$(1)) olddefconfig; fi \
+	   && $(check_preview_ns) \
 	   && make -j$$(nproc) $(A_$(1)_KIMG) \
 	   && echo $(1) > /w/$(KERNEL_DIR)/.rongos-arch'
 	mkdir -p $(A_$(1)_BUILDDIR)
@@ -100,7 +106,10 @@ define fs_recipe
 	rm -rf $(2)/fs
 	mkdir -p $(2)/fs/bin $(2)/fs/dev $(2)/fs/proc $(2)/fs/sys $(2)/fs/run \
 	  $(2)/fs/var/lib/rongos/agents $(2)/fs/var/lib/rongos/workspaces \
-	  $(2)/fs/opt/rongos/test $(2)/fs/etc/rongos/tools.d $(2)/fs/usr/bin
+	  $(2)/fs/opt/rongos/test $(2)/fs/etc/rongos/tools.d $(2)/fs/usr/bin $(2)/fs/mnt/rongos/preview
+# agentd 登记 AID 时检查每级祖先。DATA 挂载后仍保留镜像的 /var 和 /var/lib。
+	chmod 0755 $(2)/fs/var $(2)/fs/var/lib $(2)/fs/var/lib/rongos
+	chmod 0700 $(2)/fs/var/lib/rongos/agents
 	cp image/test/*.sh $(2)/fs/opt/rongos/test/
 	cp tests/scenarios/*.sh $(2)/fs/opt/rongos/test/
 	ln -sf busybox $(2)/fs/bin/sh
@@ -111,11 +120,12 @@ define fs_recipe
 	cp $(RELEASE_$(1))/rongos-model $(2)/fs/usr/bin/rongos-model
 	ln -sf /agsh $(2)/fs/bin/agsh
 	ln -sf /factoryctl $(2)/fs/bin/factoryctl
-	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker; do \
+	for a in echo counter longrun memhog spin parent ckpt llm-demo llm-loop health worker preview; do \
 	  mkdir -p $(2)/fs/agents/$$a; \
 	  cp $(RELEASE_$(1))/$$a $(2)/fs/agents/$$a/agent; \
 	  cp agents/$$a/manifest.toml $(2)/fs/agents/$$a/manifest.toml; \
 	done
+	python3 -I packaging/preview-digest.py $(2)/fs/agents/preview
 	cp deploy/tools.d/*.toml $(2)/fs/etc/rongos/tools.d/
 	cp image/init.sh $(2)/fs/init
 	chmod +x $(2)/fs/init
@@ -127,12 +137,16 @@ define fs_recipe
 	id=$$(docker create --platform $(A_$(1)_PLATFORM) \
 	  busybox:musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6) \
 	  && docker cp $$id:/bin/busybox $(2)/fs/bin/busybox && docker rm $$id >/dev/null
-	chmod +x $(2)/fs/bin/busybox
+# 预览校验挂载点的每级祖先和解释器。固定这些路径的权限,避免继承宿主 umask。
+	chmod 0755 $(2)/fs $(2)/fs/mnt $(2)/fs/mnt/rongos $(2)/fs/mnt/rongos/preview \
+	  $(2)/fs/bin $(2)/fs/bin/busybox $(2)/fs/agents $(2)/fs/agents/preview $(2)/fs/agents/preview/agent
+	chmod 0644 $(2)/fs/agents/preview/manifest.toml
 	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR)/image/fetch-tools.sh:/fetch-tools.sh:ro \
 	  -v $(CURDIR)/$(2)/fs:/out $(ALPINE) sh /fetch-tools.sh /out
-	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR)/$(2):/out $(A_$(1)_IMAGE) sh -c \
+# cp -a 保留宿主 uid/gid,仅在 newc 头中统一为 root,与 squashfs 的 -all-root 一致。
+	docker run --rm --platform $(A_$(1)_PLATFORM) -v $(CURDIR)/$(2):/out $(A_$(1)_IMAGE) bash -o pipefail -c \
 	  'cp -a /out/fs /tmp/fs && cd /tmp/fs && mknod dev/console c 5 1 \
-	   && find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.cpio.gz'
+	   && find . | cpio -o -H newc --owner=0:0 --quiet | gzip -9 > /out/initramfs.cpio.gz'
 endef
 
 build/initramfs.cpio.gz: build-image bins-in-container
@@ -395,6 +409,14 @@ test-cargo:
 test-cargo-aarch64:
 	$(call test_cargo_recipe,aarch64)
 
+# 10.3: only in an isolated Linux guest with this image's /agents/preview,
+# static /bin/busybox, PID and mount namespaces, and writable cgroup v2.
+.PHONY: test-preview-isolated
+test-preview-isolated:
+	@test "$$(uname -s)" = Linux && test -x /agents/preview/agent && test -x /bin/busybox
+	CARGO_BUILD_JOBS=2 cargo build --locked --offline -p agent-worker -p factory-toolbus --target $$(uname -m)-unknown-linux-musl
+	CARGO_BUILD_JOBS=2 cargo test --locked --offline -p agentd --test p5_branch_factories_real --target $$(uname -m)-unknown-linux-musl -- --ignored --exact p5_isolated_preview --nocapture
+
 # ---- M13: ThinkPad / 通用 x86_64 PC UEFI 裸机可启动 U 盘镜像 ----
 # 将 initramfs 内嵌至 EFI Stub 内核(单一 BOOTX64.EFI), 叠加 board/configs/x86_64-thinkpad.cfg
 # (UEFI GOP SimpleDRM 亮屏 + PS/2 & USB 键盘 + NVMe/SATA/USB 存储 + Intel e1000e/igc + Realtek r8169 + RTC/ACPI)
@@ -415,6 +437,7 @@ build-pc/bzImage: $(KERNEL_DIR)/Makefile kernel/rongos.cfg board/configs/x86_64-
 	     && scripts/kconfig/merge_config.sh -m .config /w/kernel/rongos.cfg /w/board/configs/x86_64-thinkpad.cfg \
 	     && printf "CONFIG_INITRAMFS_SOURCE=\"/w/build-pc/initramfs.cpio.gz\"\nCONFIG_INITRAMFS_COMPRESSION_GZIP=y\n" >> .config \
 	     && make ARCH=x86_64 olddefconfig; fi \
+	   && $(check_preview_ns) \
 	   && make -j$$(nproc) bzImage \
 	   && echo x86_64-pc > /w/$(KERNEL_DIR)/.rongos-arch'
 	mkdir -p build-pc
@@ -527,6 +550,7 @@ build-arm64-uefi/Image: $(KERNEL_DIR)/Makefile kernel/rongos-arm64.cfg board/con
 	     && scripts/kconfig/merge_config.sh -m .config /w/kernel/rongos-arm64.cfg /w/board/configs/aarch64-virt.cfg \
 	     && printf "CONFIG_CMDLINE=\"console=ttyAMA0,115200 panic=-1\"\nCONFIG_INITRAMFS_SOURCE=\"/w/build-arm64-uefi/initramfs.cpio.gz\"\nCONFIG_INITRAMFS_COMPRESSION_GZIP=y\n" >> .config \
 	     && make ARCH=arm64 olddefconfig; fi \
+	   && $(check_preview_ns) \
 	   && make -j$$(nproc) Image \
 	   && echo aarch64-uefi > /w/$(KERNEL_DIR)/.rongos-arch'
 	mkdir -p build-arm64-uefi
@@ -861,8 +885,18 @@ test-app-bundle-lifecycle:
 test-factory-cli:
 	bash tests/scenarios/app_bundle_lifecycle.sh --cli-only
 
+.PHONY: test-blueprint-evidence
+test-blueprint-evidence:
+	python3 -IB -m unittest discover -s tests/scenarios -p 'test_blueprint_*.py' -v
+
 # ---- 线 1:1.0 发布汇总与校验 ----
-packages-1.0: bins-in-container bins-aarch64 build/llama-server-amd64 build/llama-server-aarch64
+# Same pinned static interpreter as fs_recipe. Never copy a shell from the host.
+build/preview-busybox-x86_64 build/preview-busybox-aarch64: build/preview-busybox-%:
+	mkdir -p build
+	set -e; id=$$(docker create --platform $(A_$*_PLATFORM) busybox:musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6); \
+	  trap 'docker rm "$$id" >/dev/null' EXIT; docker cp "$$id:/bin/busybox" "$@.tmp"; mv "$@.tmp" "$@"
+
+packages-1.0: bins-in-container bins-aarch64 build/llama-server-amd64 build/llama-server-aarch64 build/preview-busybox-x86_64 build/preview-busybox-aarch64
 	./packaging/build-packages.sh 1.0.0 x86_64 build-pkgs
 	./packaging/build-packages.sh 1.0.0 aarch64 build-pkgs
 	./packaging/make-tarballs.sh 1.0.0 x86_64 build-pkgs

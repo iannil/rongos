@@ -932,7 +932,7 @@ mod guest {
             let deadline = Instant::now() + Duration::from_secs(10);
             let auth = loop {
                 match Authority::open(&cfg, &a.pin()) {
-                    Ok(mut opened) => match opened.revoke(a.principal, 1) {
+                    Ok(opened) => match opened.revoke(a.principal, 1) {
                         Ok(()) => break opened,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(e) => panic!("revocation failed: {e}"),

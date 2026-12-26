@@ -113,8 +113,7 @@ fn assert_sandboxed(aid: abi::Aid) {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux sandbox and aarch64 container")]
-#[ignore = "需要真实上游与特权 aarch64 容器；运行命令见 docs/superpowers/plans/2026-12-18-rongos-p2-sandbox-deep-gate.md"]
+#[ignore = "需要真实上游与特权 Linux aarch64 容器；运行命令见 docs/superpowers/plans/2026-12-18-rongos-p2-sandbox-deep-gate.md"]
 fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream() {
     let upstream_url = env_required("P2_UPSTREAM_URL");
     let model = env_required("P2_UPSTREAM_MODEL");
@@ -444,9 +443,14 @@ fn p2_sandboxed_five_stage_workflow_survives_agentd_restart_with_real_upstream()
 
     // 网关账本：真实模型的全部 Token 都归到 dept-sbx
     let snap = svc.lock().unwrap().efficiency_snapshot();
+    // This legacy, single-identity gateway has no managed live projection.
+    // Verify the actual durable charges independently, never feed them to admission.
+    assert_eq!(snap.usage.status, factory_core::budget::UsageStatus::Unavailable);
+    assert!(snap.tokens_by_space.is_empty());
+    let charges = gateway::ledger::load(&ledger_path).space_tokens;
     assert_eq!(snap.completed_workflows, 1);
-    let total = snap.tokens_by_space.get("dept-sbx").copied().unwrap_or(0);
-    assert!(total > 0, "dept-sbx 应归集真实 Token: {:?}", snap.tokens_by_space);
+    let total = charges.get("dept-sbx").copied().unwrap_or(0);
+    assert!(total > 0, "dept-sbx 应归集真实 Token: {:?}", charges);
     let view = factory_core::budget::read_budget_view(&ledger_path).expect("网关账本可读");
     assert_eq!(view.space_tokens.len(), 1, "全部 Token 应归到 dept-sbx: {:?}", view.space_tokens);
     assert_eq!(view.space_tokens.get("dept-sbx"), Some(&total));

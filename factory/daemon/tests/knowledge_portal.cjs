@@ -23,6 +23,21 @@ const ctx = vm.createContext({document: {getElementById:get, querySelectorAll:()
 vm.runInContext(html.split('<script>')[1].split('</script>')[0].replace(/\nrefreshAll\(\);/, ''),ctx);
 (async()=>{
   const token=get('token'), data=get('kb-data'); token.value='dev';get('kb-org').value='alpha';get('kb-space').value='p';
+  const ticketId = '<img onerror=1>';
+  get('ticket-id').value=ticketId;
+  let lookup=ctx.ticketAction('history');let call=calls.shift();
+  assert.equal(call.url,'/api/v1/tickets/history');
+  assert.deepEqual(JSON.parse(call.options.body), {id:ticketId});
+  const details={status:200,json:async()=>({TicketHistory:{ticket:{id:ticketId},events:[],sla:{target_ms:null}}})};
+  call.resolve(details);await lookup;assert.match(get('ticket-output').textContent, /<img onerror=1>/);
+  lookup=ctx.ticketAction('history');call=calls.shift();token.input();call.resolve(details);await lookup;
+  assert.equal(get('ticket-output').textContent,'');
+  get('ticket-id').value='test';get('ticket-note').value='not done';
+  ctx.window.confirm=()=>true;lookup=ctx.ticketAction('reject');call=calls.shift();
+  assert.equal(call.url,'/api/v1/tickets/reject');
+  assert.deepEqual(JSON.parse(call.options.body),{id:'test',reason:'not done'});
+  call.resolve({status:403,json:async()=>({Err:{message:'拒绝'}})});await lookup;
+  assert.match(get('ticket-output').textContent,/拒绝/);
   const list=()=>ctx.queryKnowledge('list');
   const ok={ok:true,json:async()=>({KnowledgeVersions:[{id:'<img onerror=1>',kind:'skill',version:1,active:true,approved_by:'peer',binding:{}}]})};
   let pending=list();let req=calls.shift();assert.equal(req.url,'/api/v1/knowledge/list');assert.equal(req.options.headers.Authorization,'Bearer dev');

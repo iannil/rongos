@@ -38,6 +38,11 @@
   header, .role-bar, .card h2 { flex-wrap: wrap; gap: 10px; }
   input, select, .role-bar { max-width: 100%; min-width: 0; }
   #operations { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+  #req-review { font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+  #req-review pre, #req-review li, #req-review blockquote { white-space: pre-wrap; }
+  #req-review blockquote { margin: 6px 0; padding-left: 10px; border-left: 3px solid var(--accent); }
+  #req-review article { padding: 12px 0; border-bottom: 1px solid var(--border); }
+  #req-review h3 { margin-bottom: 4px; }
   #operations h2 { font-size: 18px; }
   #operations p { margin: 6px 0; }
   #operations summary { cursor: pointer; color: var(--text); }
@@ -77,6 +82,48 @@
   #kb-data button { margin: 4px 8px 0 0; }
   #kb-data strong { margin-right: 12px; }
   #knowledge button:not(.secondary) { background: #245bc7; color: white; }
+  #workbench { font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+  #workbench h2 { font-size: 18px; }
+  #workbench h3 { margin: 0; font-size: 15px; }
+  #workbench small, #workbench label { font-size: 13px; color: #afc0df; }
+  #workbench small { font-weight: 400; }
+  #workbench #wb-status.warn { color: #ffd698; padding: 3px 8px; }
+  #workbench fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+  #workbench label { display: grid; gap: 4px; min-width: 0; }
+  #workbench input, #workbench select { width: 100%; }
+  #workbench button, #workbench input, #workbench select { min-height: 34px; }
+  #workbench button:not(.secondary,.wb-tile) { color: white; background: #235fc7; border-color: #4989ef; }
+  #workbench button:disabled { opacity: .55; cursor: default; }
+  #workbench button:enabled:hover { border-color: #aecfff; }
+  #workbench :focus-visible { outline: 2px solid white; outline-offset: 2px; }
+  #workbench .form-row { align-items: end; margin: 8px 0; }
+  #workbench .form-row small { align-self: center; }
+  #workbench summary { cursor: pointer; color: #a9cbff; }
+  #workbench p { margin: 4px 0; }
+  #workbench #wb-panel { margin-top: 12px; }
+  #workbench #wb-rev { width: auto; }
+  #wb-name { margin-right: auto; align-self: center; }
+  .wb-tools, #wb-edges, #wb-report, #wb-impact { font-variant-numeric: tabular-nums; }
+  .wb-layout { display: grid; grid-template-columns: 210px minmax(0,1fr) 225px; margin: 12px 0; border: 1px solid var(--border); border-radius: 8px; }
+  .wb-side { display: flex; flex-direction: column; gap: 9px; padding: 14px; min-width: 0; }
+  .wb-middle { display: grid; grid-template-rows: 1fr auto; min-width: 0; }
+  .wb-middle > small { padding: 8px 12px; background: #192540; }
+  #wb-scroll { overflow: auto; min-height: 340px; max-height: 60vh; background: radial-gradient(#2a3856 1px, transparent 1px) 0 0 / 20px 20px var(--bg); }
+  #wb-board { min-height: 100%; position: relative; isolation: isolate; }
+  #wb-board > p { text-align: center; padding-top: 130px; color: #afc0df; }
+  #wb-board svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #wb-board .wb-tile { position: absolute; display: grid; width: 164px; height: 84px; padding: 9px 12px; text-align: left; background: #1b2a49; border-color: #55709d; cursor: grab; }
+  #wb-board .wb-tile[aria-pressed=true] { z-index: 1; border: 2px solid #80dcd9; background: #173842; }
+  #wb-board .wb-tile > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #wb-edges button { margin-left: 12px; }
+  #wb-report:not(:empty), #wb-impact:not(:empty) { padding: 12px; margin-top: 12px; border-left: 3px solid #80dcd9; background: var(--bg); }
+  #wb-report.warn:not(:empty) { border-color: #ffc569; color: #ffdcaa; }
+  #wb-impact { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,260px),1fr)); gap: 12px; }
+  @media (max-width: 950px) {
+    .wb-layout { grid-template-columns: minmax(0,1fr); }
+    .wb-side { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,165px),1fr)); align-items: end; }
+    .wb-side h3 { grid-column: 1 / -1; }
+  }
 </style>
 </head>
 <body>
@@ -99,6 +146,76 @@
     <div class="kpi"><div class="label">已验公共资产</div><div class="val" id="k-assets">-</div></div>
     <div class="kpi"><div class="label">运行工单 (开/结)</div><div class="val" id="k-tickets">-</div></div>
     <div class="kpi"><div class="label">平均交付周期</div><div class="val" id="k-lead">-</div></div>
+    <div class="kpi"><div class="label">可见空间 Token 用量</div><div class="val" id="k-usage" aria-live="polite">不可用</div></div>
+  </section>
+
+  <section class="card" id="workbench" aria-labelledby="wb-title">
+    <h2 id="wb-title">业务工作台 <small id="wb-status" role="status">填写组织和空间，选择一项任务</small></h2>
+    <form id="wb-scope" class="form-row" autocomplete="off">
+      <label>组织<input id="wb-org" required placeholder="组织 ID"></label>
+      <label>项目空间<input id="wb-space" required placeholder="空间 ID"></label>
+      <button id="wb-load">构件组装</button>
+      <button type="button" id="wb-plans" class="secondary">发布影响预览</button>
+    </form>
+    <fieldset id="wb-panel" hidden>
+      <div id="wb-release" hidden>
+        <div class="form-row">
+          <label>空间内的发布计划<select id="wb-plan"></select></label>
+          <button id="wb-view">查看影响</button><small>只读查询，不会批准或执行部署</small>
+        </div>
+        <div id="wb-impact"></div>
+      </div>
+      <div id="wb-editor" hidden>
+        <div class="form-row">
+          <label>已有蓝图<select id="wb-list"></select></label>
+          <button id="wb-open" class="secondary">打开草稿</button>
+          <small>编辑即时写入服务端草稿，保存修订后可按版本重开。</small>
+        </div>
+        <details id="wb-new">
+          <summary>新建蓝图</summary>
+          <form id="wb-create" class="form-row" autocomplete="off">
+            <label>蓝图 ID<input id="wb-id" required></label><label>应用 ID<input id="wb-app" required></label>
+            <label>产线<select id="wb-line"><option value="component">构件</option><option value="main">主线</option><option value="embedded">嵌入式</option></select></label>
+            <label>目标<select id="wb-target"><option value="cloud_linux">云端 Linux</option><option value="edge_arm64">边缘 ARM64</option><option value="terminal_pc_uefi">终端 PC</option></select></label>
+            <button>创建并打开</button>
+          </form>
+        </details>
+        <div id="wb-draft" hidden>
+          <div class="form-row wb-tools">
+            <strong id="wb-name"></strong><button id="wb-undo" class="secondary">撤销一步</button>
+            <button id="wb-save" class="secondary">保存修订</button>
+            <select aria-label="已保存修订" id="wb-rev"></select><button class="secondary" id="wb-reopen">重开修订</button>
+            <button id="wb-check">校验拓扑</button>
+          </div>
+          <div class="wb-layout">
+            <div class="wb-side">
+              <h3>构件目录</h3>
+              <label>可见构件<select id="wb-part"></select></label>
+              <label>版本<select id="wb-version"></select></label>
+              <small id="wb-meta"></small>
+              <label>节点 ID<input id="wb-node" placeholder="留空自动命名" autocomplete="off"></label>
+              <button id="wb-add" draggable="true">添加到画布</button>
+              <small>可拖入画布。选择节点后显式锁定版本。</small>
+            </div>
+            <div class="wb-middle">
+              <div id="wb-scroll" role="region" aria-label="蓝图画布" tabindex="0"><div id="wb-board"></div></div>
+              <small>拖动节点调整位置，或聚焦节点按方向键移动。箭头从需求方指向提供方。</small>
+            </div>
+            <div class="wb-side">
+              <h3>节点与连线</h3>
+              <label>需求方<select id="wb-from"></select></label>
+              <div id="wb-details"></div>
+              <div class="form-row"><button id="wb-lock">锁定版本</button><button class="secondary" id="wb-remove">移除节点</button></div>
+              <label>所需接口<select id="wb-interface"></select></label>
+              <label>提供方<select id="wb-to"></select></label>
+              <button id="wb-connect" class="secondary">连接接口</button>
+            </div>
+          </div>
+          <div id="wb-edges"></div>
+          <div id="wb-report" aria-live="polite"></div>
+        </div>
+      </div>
+    </fieldset>
   </section>
 
   <section class="card" id="operations" aria-labelledby="ops-title">
@@ -177,6 +294,32 @@
     </div>
     <div class="card">
       <h2>运行侧三方协同工单（用户 ↔ 运维 ↔ 研制）</h2>
+      <form id="ticket-form">
+        <div class="form-row">
+          <label>工单 ID <input required id="ticket-id" maxlength="64" autocomplete="off"></label>
+          <button type="submit" class="secondary">查询历程与 SLA</button>
+          <button type="button" onclick="ticketAction('close')">验收关闭</button>
+        </div>
+        <div class="form-row">
+          <label>处理说明 <input id="ticket-note" placeholder="拒收原因或解决方案"></label>
+          <button type="button" class="secondary" onclick="ticketAction('reject')">拒收重办</button>
+          <button type="button" class="secondary" onclick="ticketAction('resolve')">提交解决方案</button>
+        </div>
+        <details><summary>上报、分诊与委托</summary>
+          <div class="form-row">
+            <label>空间 <input id="ticket-space"></label><label>标题 <input id="ticket-title"></label>
+            <label>详情 <input id="ticket-detail"></label>
+            <button type="button" onclick="ticketAction('open')">上报工单</button>
+          </div>
+          <div class="form-row">
+            <label>人员账号 <input id="ticket-person" autocomplete="off"></label>
+            <button type="button" onclick="ticketAction('triage')">分诊</button>
+            <button type="button" onclick="ticketAction('delegate')">委托验收</button>
+            <button type="button" class="secondary" onclick="ticketAction('revoke')">撤销委托</button>
+          </div>
+        </details>
+      </form>
+      <pre id="ticket-output" aria-live="polite">仅已解决工单可验收。拒收后重新办理。</pre>
       <table><thead><tr><th>工单ID</th><th>空间</th><th>标题</th><th>状态</th></tr></thead><tbody id="tb-tickets"></tbody></table>
     </div>
   </section>
@@ -213,6 +356,11 @@
       <h2>共享资源库（构件 / 工具 / 代码 / 知识库 / 数据集）</h2>
       <table><thead><tr><th>资产ID</th><th>类型</th><th>版本</th><th>产线</th><th>状态</th></tr></thead><tbody id="tb-assets"></tbody></table>
     </div>
+  </section>
+  <section id="req-review" class="card">
+    <h2>需求逐条确认 <button id="req-load" type="button">加载我的项目需求</button></h2>
+    <p id="req-status" role="status">请核对原文和验收条件。每次确认只对当前版本的一条需求生效。</p>
+    <div id="req-data"></div>
   </section>
   <section class="grid2">
     <div class="card">
@@ -393,8 +541,10 @@ el('ops-reset').onclick = () => {el('ops-filter').reset(); refreshOperations({},
 let kbGeneration = 0, identityGeneration = 0;
 function expireIdentity(generation, token) {
   if (generation!==identityGeneration || token!==el('token').value.trim()) return;
-  ++identityGeneration; ++refreshGeneration;
+  ++identityGeneration; ++refreshGeneration; clearTicket(); el('cp-text').value='';
   el('auth-msg').textContent='令牌缺失或无效';
+  clearWorkbench('无访问权限，请核对令牌',true);
+  clearRequirements('无访问权限，请核对令牌');
   clearKnowledge('无访问权限，请核对令牌'); el('kb-draft').reset();
   clearOperations('无访问权限，请核对令牌');
   document.querySelectorAll('.kpi .val, tbody, pre').forEach(n=>n.replaceChildren());
@@ -498,12 +648,417 @@ el('kb-draft').onsubmit=e=>{
     {edit:{app_id:kbValue('app'),resource:kbValue('resource'),ticket:kbValue('ticket') || null}},'登记');
 };
 el('token').addEventListener('input', () => {
-  ++identityGeneration; el('auth-msg').textContent='';
+  ++identityGeneration; clearTicket(); el('cp-text').value=''; el('auth-msg').textContent='';
+  clearWorkbench('令牌已变更，请重新查询',true);
+  clearRequirements('令牌已变更，请重新加载');
   clearKnowledge('令牌已变更，请重新查询'); el('kb-filter').reset(); el('kb-draft').reset(); el('kb-edit').open=false;
   ++refreshGeneration;
   el('ops-filter').reset(); clearOperations('令牌已变更，请刷新');
   document.querySelectorAll('.kpi .val, tbody, pre').forEach(n => n.replaceChildren());
 });
+let ticketGeneration = 0;
+function clearTicket() {
+  ++ticketGeneration; el('ticket-form').reset(); el('ticket-output').textContent='';
+}
+el('ticket-form').onsubmit = event => { event.preventDefault(); ticketAction('history'); };
+el('ticket-id').addEventListener('input', () => { ++ticketGeneration; el('ticket-output').textContent=''; });
+async function ticketAction(op) {
+  const value = field => el('ticket-'+field).value.trim();
+  const output=el('ticket-output'), id=value('id'), note=value('note'), person=value('person');
+  const seq=++ticketGeneration, identity=identityGeneration;
+  const current=()=>seq===ticketGeneration && identity===identityGeneration && id===value('id');
+  const payload = {open:{space_id:value('space'),title:value('title'),detail:value('detail'),reporter:'',reporter_party:'end_user'},
+    triage:{ops_owner:person},resolve:{resolution:note},reject:{reason:note},delegate:{principal:person},revoke:{principal:null},close:{},history:{}}[op];
+  if (!id || Object.entries(payload).some(([k,v])=>k!=='reporter' && v==='')) {
+    output.textContent='请填写工单 ID 和本次操作所需的内容'; return;
+  }
+  const label={open:'上报',triage:'分诊',resolve:'提交解决方案',reject:'拒收重办',delegate:'委托 '+person+' 验收',revoke:'撤销委托',close:'验收关闭'}[op];
+  if (label && !window.confirm(`确认${label}工单 ${id}？`)) return;
+  output.textContent='正在处理…';
+  try {
+    const res=await api('/api/v1/tickets/'+(op==='revoke'?'delegate':op),'POST',{id,...payload});
+    if (!current()) return;
+    if (res.Err) { output.textContent=res.Err.message; return; }
+    if (res.TicketHistory) {
+      const {ticket,events,sla}=res.TicketHistory;
+      const duration=n=>n==null?'未知':n+' ms';
+      output.textContent=[`${ticket.id} · ${ticket.title || ''} · ${JSON.stringify(ticket.status)}`,
+        `SLA 实测（自上报） · 首次分诊 ${duration(sla.triage_ms)} · 最近解决 ${duration(sla.resolution_ms)} · 关闭 ${duration(sla.closure_ms)}`,
+        '未配置 SLA 目标，不判定达标情况。', ...events.map(e=>`${new Date(e.at_ms).toLocaleString()} · ${e.actor} · ${JSON.stringify(e.step)}`)].join('\n');
+    } else if (res.Ticket) {
+      output.textContent=`${label}成功 · ${id} · ${JSON.stringify(res.Ticket.status)}`;
+      await refreshAll();
+    } else output.textContent='未确认结果，请核对工单历程';
+  } catch { if (current()) output.textContent='请求失败，请核对工单历程'; }
+}
+// Workbench state is confined to the current identity and scope. Only server
+// acknowledgements can replace the draft, including after undo and reopen.
+const clearWorkbench = (() => {
+  const field = key => el('wb-'+key);
+  const value = key => field(key).value.trim();
+  const scope = () => ({organization:value('org'), space_id:value('space')});
+  const panel = field('panel'), board = field('board');
+  let generation = 0, catalog = [], draft = null, drag = null, draftSeq = 0;
+  const guarded = edit => ({BlueprintEdit:{expected_seq:draftSeq,edit}});
+  function status(text, warning = false) {
+    field('status').textContent = text;
+    field('status').className = warning ? 'warn' : '';
+  }
+  function reset(message, identity = false) {
+    ++generation;
+    draftSeq = 0; draft = drag = null; catalog = [];
+    panel.disabled = false;
+    for (const key of ['panel','editor','release','draft']) field(key).hidden = true;
+    for (const key of ['list','name','part','version','meta','from','to','interface','board','details','edges','rev','report','impact','plan']) {
+      field(key).replaceChildren();
+    }
+    field('create').reset(); field('node').value = ''; field('new').open = false;
+    if (identity) field('scope').reset();
+    status(message);
+  }
+  function choices(key, rows, empty, selected) {
+    const select = field(key);
+    select.replaceChildren();
+    for (const [id, label] of rows.length ? rows : [['',empty]]) {
+      const option = node('option',label);
+      option.value = id; select.append(option);
+    }
+    select.disabled = !rows.length;
+    if (rows.some(([id]) => id === selected)) select.value = selected;
+  }
+  function checkScope(record) {
+    if (record.organization !== value('org') || record.space_id !== value('space')) throw Error();
+    return record;
+  }
+  async function run(task) {
+    if (panel.disabled) return;
+    const token = el('token').value.trim(), identity = identityGeneration;
+    if (!token || !value('org') || !value('space')) return reset('请填写访问令牌、组织和空间');
+    const serial = ++generation, query = scope();
+    const current = () => serial === generation && identity === identityGeneration && token === el('token').value.trim()
+      && query.organization === value('org') && query.space_id === value('space');
+    panel.disabled = true; drag = null; status('正在请求服务端…');
+    const send = async (body, key) => {
+      const response = await fetch('/api/v1/workbench', {
+        method:'POST', cache:'no-store', signal:AbortSignal.timeout(20000),
+        headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'}, body:JSON.stringify(body)
+      });
+      if (!current()) throw Error();
+      if (response.status === 401) { expireIdentity(identity,token); throw Error(); }
+      if (response.status === 403) throw Error('无权限，请核对身份和空间');
+      if (response.status === 409) throw Error('蓝图已变更，请重新打开草稿');
+      const result = await response.json();
+      if (!current()) throw Error();
+      if (!response.ok || result.Err || result[key] == null) {
+        throw Error(response.status === 400 && result.Err?.message ? '请求被拒，'+result.Err.message : '');
+      }
+      return result[key];
+    };
+    try { await task(send); }
+    catch (err) {
+      if (current()) {
+        reset('');
+        status((/^(无权限|请求被拒|蓝图已变更)/.test(err.message) ? err.message : '请求未确认')+'。请重新查询，核对服务端记录后再操作。',true);
+      }
+    } finally { if (current()) panel.disabled = false; }
+  }
+  window.addEventListener('pagehide',()=>reset('请重新查询',true));
+  field('scope').addEventListener('input',()=>reset('范围已更改，请重新查询'));
+  field('scope').onsubmit = event => {
+    event.preventDefault(); reset('');
+    return run(async send => {
+      const blueprints = await send({BlueprintList:scope()},'Blueprints');
+      const entries = await send('MarketListing','MarketListing');
+      catalog = entries.filter(e => e.origin === 'market' && e.organization === value('org'));
+      choices('list',blueprints.map(checkScope).map(b=>[b.blueprint_id,`${b.blueprint_id} · ${b.draft.app_id}`]),'暂无蓝图');
+      field('open').disabled = !blueprints.length;
+      field('new').open = !blueprints.length;
+      choices('part',[...new Set(catalog.map(e=>e.component_id))].map(id=>[id,id]),'暂无可见构件');
+      versions();
+      panel.hidden = field('editor').hidden = false;
+      status('打开已有草稿或新建蓝图');
+    });
+  };
+  field('plans').onclick = () => {
+    reset('');
+    return run(async send => {
+      const plans = await send({RolloutPlans:scope()},'RolloutPlans');
+      choices('plan',plans.map(checkScope).map(p=>[p.plan_id,`${p.plan_id} · ${p.env_id} · ${p.version_label}`]),'暂无可见计划');
+      field('view').disabled = !plans.length;
+      panel.hidden = field('release').hidden = false;
+      status(plans.length ? '选择计划，查看已登记的影响范围' : '此空间暂无可见计划');
+    });
+  };
+  field('plan').onchange = () => field('impact').replaceChildren();
+  field('view').onclick = () => {
+    const plan_id = field('plan').value;
+    field('impact').replaceChildren();
+    return run(async send => {
+      const {plan,environment,rollback_point} = await send({RolloutPlanView:{plan_id}},'RolloutPlanView');
+      if (checkScope(plan).plan_id !== plan_id || field('plan').value !== plan_id) throw Error();
+      const block = (title,...lines) => {
+        const part = node('div'); part.append(node('h3',title));
+        for (const line of lines) part.append(node('p',line));
+        field('impact').append(part);
+      };
+      const states = {draft:'草稿',approved:'已批准',executing:'执行中',paused:'已暂停',completed:'已完成',rolled_back:'已回退',cancelled:'已取消'};
+      const target = plan.target_state, point = rollback_point;
+      block('变更内容',`${plan.plan_id} · ${states[plan.state] || plan.state}`,plan.change_diff || '未填写差异',
+        `制品 ${plan.version_label} · ${plan.artifact_digest}`,`计划摘要 ${plan.plan_digest}`);
+      block('目标环境与设备',environment ? `${environment.name} · ${environment.stage==='prod'?'生产':'测试'} · ${plan.env_id}` : `${plan.env_id} · 环境不可见`,
+        `${plan.device_group} 组，共 ${plan.targets.length} 台`,plan.targets.join('、'),
+        `集群 ${target.cluster} · 网络 ${target.network} · 配置 ${target.config} · 存储 ${target.storage} · 数据库 ${target.database}`);
+      const until = Number(plan.approval_valid_until_ms);
+      const time = until && until <= 8640000000000000 ? new Date(until).toLocaleString('zh-CN') : '未登记';
+      block('审批与回退',`提交人 ${plan.submitted_by}`,`批准人 ${plan.approved_by || '尚未批准'}`,
+        `审批截止 ${time}${until && until<=Date.now()?'（已过期）':''}`,`回退点 ${plan.rollback_point_id}`,
+        point ? `${point.version_label} · ${point.artifact_digest} · ${point.verified?'已验证，验真人 '+point.verified_by:'未验证'}` : '回退点不可见或未登记');
+      status('只读预览已更新，未执行部署');
+    });
+  };
+  function versions() {
+    const names = {controlled:'受控',draft:'草稿',revoked:'已撤回'};
+    const rows = catalog.filter(e=>e.component_id===value('part'));
+    choices('version',rows.map(e=>[e.version,`${e.version} · ${names[e.status] || e.status}`]),'暂无版本');
+    versionInfo();
+  }
+  function versionInfo() {
+    const e = catalog.find(e=>e.component_id===value('part') && e.version===value('version'));
+    const types = {business:'业务',integration:'集成',algorithm:'算法',rule:'规则',dataset:'数据集',solution:'解决方案'};
+    const usable = e && e.status==='controlled' && !['dataset','solution'].includes(e.category);
+    field('meta').textContent = e ? `${types[e.category] || e.category} · ${e.organization} / ${e.space_id} · ${e.artifact_digest}${usable?'':' · 仅受控且可执行的版本可组装'}` : '请先在市场登记构件';
+    field('add').disabled = !usable; field('add').draggable = !!usable;
+  }
+  field('part').onchange = versions;
+  field('version').onchange = versionInfo;
+  function hideDraft() {
+    draftSeq = 0; draft = drag = null; field('draft').hidden = true;
+    for (const key of ['board','details','from','to','interface','edges','name','report','rev']) field(key).replaceChildren();
+    field('node').value = ''; status('请打开草稿');
+  }
+  field('list').onchange = hideDraft;
+  field('open').onclick = () => {
+    hideDraft();
+    return edit('BlueprintGet',{blueprint_id:field('list').value});
+  };
+  field('create').onsubmit = event => {
+    event.preventDefault(); hideDraft();
+    return edit('BlueprintCreate',{...scope(),blueprint_id:value('id'),app_id:value('app'),line:value('line'),target:value('target')});
+  };
+  function edit(command, args={}, focusId) {
+    const blueprint_id = draft?.blueprint_id ?? args.blueprint_id;
+    const selected = focusId || field('from').value;
+    field('report').replaceChildren();
+    return run(async send => {
+      const save = command==='BlueprintSave';
+      const request = {[command]:{blueprint_id,...args}};
+      const result = await send(draft ? guarded(request) : request,save?'BlueprintSaved':'Blueprint');
+      const bp = checkScope(save ? result.blueprint : result);
+      if (bp.blueprint_id !== blueprint_id) throw Error();
+      if (command==='BlueprintCreate') {
+        const option = node('option',`${bp.blueprint_id} · ${bp.draft.app_id}`); option.value = blueprint_id;
+        if (field('list').disabled) field('list').replaceChildren();
+        field('list').append(option); field('list').disabled = field('open').disabled = false;
+        field('list').value = blueprint_id; field('create').reset(); field('new').open = false;
+      }
+      draft = bp; draftSeq = bp.history.length; field('draft').hidden = false;
+      field('name').textContent = `${blueprint_id} / ${bp.draft.app_id} · ${bp.draft.nodes.length} 个节点`;
+      choices('rev',bp.revisions.slice().reverse().map(r=>[String(r.rev),`修订 ${r.rev}${r.validated?' · 已校验':''}`]),'尚未保存');
+      field('reopen').disabled = !bp.revisions.length;
+      field('undo').disabled = !bp.undo_stack.length;
+      choices('from',bp.draft.nodes.map(n=>[n.node_id,n.node_id]),'请添加节点',selected);
+      if (command==='BlueprintNodeAdd') field('node').value = '';
+      draw(); inspect();
+      status(save ? `已保存修订 ${result.rev}` : command==='BlueprintReopen' ? `已重开修订 ${args.rev}，请重新校验` : '草稿已同步');
+      if (focusId) {
+        panel.disabled = false;
+        board.querySelector('[aria-pressed="true"]')?.focus();
+      }
+    });
+  }
+  field('undo').onclick = () => edit('BlueprintUndo');
+  field('save').onclick = () => edit('BlueprintSave');
+  field('reopen').onclick = () => edit('BlueprintReopen',{rev:Number(value('rev'))});
+  field('lock').onclick = () => edit('BlueprintLock',{node_id:value('from')});
+  field('remove').onclick = () => edit('BlueprintNodeRemove',{node_id:value('from')});
+  field('connect').onclick = () => edit('BlueprintEdgeConnect',{from_node_id:value('from'),to_node_id:value('to'),interface:value('interface')});
+  field('check').onclick = () => run(async send => {
+    const report = field('report'); report.replaceChildren();
+    const r = await send(guarded({BlueprintValidate:{blueprint_id:draft.blueprint_id}}),'BlueprintValidation');
+    // A successful stamp appends one validated event. Refusals leave history unchanged.
+    if (r.ok) ++draftSeq;
+    report.className = r.ok ? '' : 'warn';
+    report.append(node('h3',r.ok ? '校验通过' : '校验未通过，草稿已保留'));
+    if (r.cycle) report.append(node('p','依赖成环，请断开循环中的连线或撤销上一步。'));
+    for (const [key,label] of [['unlocked','未锁定'],['conflicts','接口冲突'],['missing','缺失'],['ambiguous','多个提供方']]) {
+      for (const item of r[key]) report.append(node('p',`${label} · ${item}`));
+    }
+    if (r.ok) {
+      report.append(node('p',`依赖顺序 ${r.order.join(' → ')}`),node('p',`锁摘要 ${r.lock_digest}`));
+      for (const item of r.resolutions) report.append(node('p',`${item.node_id} → ${item.provider_node_id} · ${item.interface} · ${item.how==='explicit'?'指定连线':'唯一匹配'}`));
+    }
+    status(r.ok?'校验通过，可保存修订':'校验未通过，请检查下方报告',!r.ok);
+  });
+  function inspect() {
+    const id = value('from'), n = draft.draft.nodes.find(item=>item.node_id===id);
+    for (const tile of board.querySelectorAll('button')) tile.setAttribute('aria-pressed',String(tile.value===id));
+    field('details').textContent = !n ? '选择节点查看契约' : !n.lock ? `${n.component_id} @ ${n.version} · 未锁定` :
+      `${n.component_id} @ ${n.version} · 已锁定 ${n.lock.artifact_digest} · 提供 ${n.lock.interfaces.provides.join('、') || '无'}`;
+    field('lock').disabled = !n || !!n.lock;
+    field('remove').disabled = !n;
+    choices('interface',(n?.lock?.interfaces.requires || []).map(i=>[i,i]),n?.lock?'无需接口':'请先锁定');
+    providers();
+  }
+  function providers() {
+    const required = value('interface');
+    const rows = draft.draft.nodes.filter(n=>n.node_id!==value('from') && n.lock).map(n=>[
+      n.node_id,`${n.node_id} · ${n.lock.interfaces.provides.includes(required)?'匹配':'未匹配'}`
+    ]);
+    const match = draft.draft.nodes.find(n=>n.node_id!==value('from') && n.lock?.interfaces.provides.includes(required));
+    choices('to',rows,'请锁定其他节点',match?.node_id);
+    field('connect').disabled = !required || !rows.length;
+  }
+  field('from').onchange = inspect;
+  field('interface').onchange = providers;
+  const slot = index => [24+248*(index%2),24+132*Math.floor(index/2)];
+  const clamp = n => Math.max(8,Math.min(10000,Math.round(n)));
+  function position(n,index) {
+    const match = /^(?:x=)?(-?\d+),\s*(?:y=)?(-?\d+)$/.exec(n.layout);
+    return match ? [clamp(+match[1]),clamp(+match[2])] : slot(index);
+  }
+  function add(point) {
+    const nodes = draft.draft.nodes;
+    const occupied = nodes.map(position);
+    let index = 0;
+    while (!point && occupied.some(([x,y])=>Math.abs(slot(index)[0]-x)<176 && Math.abs(slot(index)[1]-y)<96)) ++index;
+    let count = 1;
+    while (nodes.some(n=>n.node_id===`n${count}`)) ++count;
+    const node_id = value('node') || `n${count}`;
+    return edit('BlueprintNodeAdd',{node_id,component_id:value('part'),version:value('version'),layout:(point || slot(index)).join(',')},node_id);
+  }
+  function move(node_id,x,y) {
+    return edit('BlueprintNodeMove',{node_id,layout:`${clamp(x)},${clamp(y)}`},node_id);
+  }
+  field('add').onclick = () => add();
+  function draggable(button, id) {
+    button.ondragstart = event => {
+      if (!draft || panel.disabled || button.disabled) return event.preventDefault();
+      const box = button.getBoundingClientRect();
+      drag = {id, dx:event.clientX-box.left, dy:event.clientY-box.top};
+      event.dataTransfer.setData('text/plain','workbench');
+      event.dataTransfer.effectAllowed = id?'move':'copy';
+    };
+    button.ondragend = () => { drag = null; };
+  }
+  draggable(field('add'),null);
+  board.ondragover = event => { if (drag) event.preventDefault(); };
+  board.ondrop = event => {
+    event.preventDefault();
+    if (!drag || !draft || panel.disabled) return;
+    const {id,dx,dy} = drag; drag = null;
+    const box = board.getBoundingClientRect();
+    const x = clamp(event.clientX-box.left-dx), y = clamp(event.clientY-box.top-dy);
+    return id ? move(id,x,y) : add([x,y]);
+  };
+  function draw() {
+    const {nodes,edges} = draft.draft, positions = new Map();
+    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('aria-hidden','true');
+    board.replaceChildren(svg); field('edges').replaceChildren();
+    let width = 0, height = 310;
+    if (!nodes.length) board.append(node('p','从构件目录选择版本，添加或拖入第一个节点。'));
+    nodes.forEach((n,index)=>{
+      const [x,y] = position(n,index);
+      width = Math.max(width,x+194); height = Math.max(height,y+108);
+      positions.set(n.node_id,[x+82,y+42]);
+      const button = node('button',null,'wb-tile');
+      button.value = n.node_id; button.draggable = true;
+      button.style.left = x+'px'; button.style.top = y+'px';
+      button.append(node('strong',n.node_id),node('span',`${n.component_id} @ ${n.version}`),node('small',n.lock?'已锁定':'待锁定'));
+      button.title = `${n.node_id} · ${n.component_id} @ ${n.version} · ${n.lock?.artifact_digest || '待锁定'}`;
+      button.onclick = () => { field('from').value = n.node_id; inspect(); };
+      button.onkeydown = event => {
+        const delta = {ArrowLeft:[-20,0],ArrowRight:[20,0],ArrowUp:[0,-20],ArrowDown:[0,20]}[event.key];
+        if (!delta) return;
+        event.preventDefault(); move(n.node_id,x+delta[0],y+delta[1]);
+      };
+      draggable(button,n.node_id); board.append(button);
+    });
+    board.style.minWidth = width+'px'; board.style.height = height+'px';
+    for (const edge of edges) {
+      const {from_node_id:from,to_node_id:to,interface:contract} = edge;
+      const row = node('p',`${from} → ${to} · ${contract}`);
+      row.append(action('断开',()=>edit('BlueprintEdgeRemove',edge)));
+      field('edges').append(row);
+      const [x,y] = positions.get(from), [tx,ty] = positions.get(to);
+      const dx = tx-x, dy = ty-y;
+      const scale = Math.max(Math.abs(dx)/82, Math.abs(dy)/42);
+      if (scale <= 2) continue;
+      const path = document.createElementNS('http://www.w3.org/2000/svg','path');
+      const length = Math.hypot(dx,dy)*(1-2/scale);
+      path.setAttribute('transform',`translate(${x+dx/scale} ${y+dy/scale}) rotate(${Math.atan2(dy,dx)*180/Math.PI})`);
+      path.setAttribute('d',`M0 0 H${length} m-9 -5 l8 5 -8 5`);
+      path.setAttribute('fill','none'); path.setAttribute('stroke','#95bfff'); path.setAttribute('stroke-width','2');
+      svg.append(path);
+    }
+  }
+  return reset;
+})();
+let reqGeneration = 0;
+function clearRequirements(message) {
+  ++reqGeneration;
+  el('req-data').replaceChildren();
+  el('req-status').textContent = message;
+}
+function requirementView(row, current) {
+  const {organization, space_id, set_id, rev} = row;
+  const section = node('section');
+  section.append(node('h3', `${organization} / ${space_id} · ${set_id} · 第 ${rev} 版`),
+    node('div', `原文 ${row.source_id} · ${row.source_anchor}`), node('pre', row.source_text));
+  for (const item of row.items) {
+    const entry = node('article');
+    entry.append(node('strong', `${item.item_id} · 原文字节 [${item.span.start}, ${item.span.end})`),
+      node('blockquote', item.text), node('strong', '验收条件'));
+    const criteria = node('ul');
+    for (const text of item.acceptance) criteria.append(node('li', text));
+    entry.append(item.acceptance.length ? criteria : node('p', '未提供验收条件', 'badge warn'));
+    if (item.confirmed) entry.append(node('span', `已确认 · ${item.confirmed.by}`, 'badge ok'));
+    else if (row.frozen) entry.append(node('span', '旧基线未确认，请在新版本重新评审', 'badge warn'));
+    else entry.append(action(`确认 ${item.item_id}`, () => {
+      if (current() && window.confirm(`已核对第 ${rev} 版 ${item.item_id} 的原文和验收条件，确认此条需求？`)) {
+        return reviewRequirements({organization, set_id, rev, item_id:item.item_id});
+      }
+    }));
+    section.append(entry);
+  }
+  return section;
+}
+async function reviewRequirements(item) {
+  const token = el('token').value.trim(), identity = identityGeneration;
+  clearRequirements(item ? '正在提交确认…' : '正在加载需求…');
+  if (!token) return clearRequirements('请先填写顶栏令牌');
+  const serial = reqGeneration;
+  const current = () => serial === reqGeneration && identity === identityGeneration && token === el('token').value.trim();
+  try {
+    const response = await fetch(item ? '/api/v1/requirements/confirm' : '/api/v1/requirements', {
+      method:item ? 'POST' : 'GET', headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      body:item ? JSON.stringify(item) : undefined, cache:'no-store'
+    });
+    if (!current()) return;
+    if (response.status === 401) return expireIdentity(identity, token);
+    if (response.status === 403) return clearRequirements('无确认权限，请核对项目成员身份');
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    if (!current()) return;
+    const rows = item ? [data.Requirement] : data.Requirements;
+    el('req-data').replaceChildren(...rows.map(row => requirementView(row, current)));
+    el('req-status').textContent = item ? `已确认 ${item.item_id}。当前显示本版，重新加载可查看全部项目。`
+      : rows.length ? '请逐条对照原文与验收条件，已确认的条目不能重复确认。' : '当前没有可复核的项目需求';
+  } catch {
+    if (current()) clearRequirements(item ? '未取得确认回执，请重新加载核对状态' : '加载失败，请重新查询');
+  }
+}
+el('req-load').onclick = () => reviewRequirements();
 async function api(path, method = 'GET', body = null) {
   const generation=identityGeneration;
   const headers = {};
@@ -515,14 +1070,19 @@ async function api(path, method = 'GET', body = null) {
   const msg = document.getElementById('auth-msg');
   if (r.status === 401) { expireIdentity(generation,token); return {}; }
   msg.textContent = '';
-  return r.json();
+  const result = await r.json();
+  if (generation!==identityGeneration || token !== el('token').value.trim()) return {};
+  return result;
 }
 let refreshGeneration = 0;
 async function refreshAll() {
+  if (!el('wb-panel').hidden) clearWorkbench('大盘已刷新，请重新查询');
   const generation = ++refreshGeneration;
   refreshOperations();
   const current = () => generation === refreshGeneration;
   document.querySelectorAll('.kpi .val, tbody, #md-out').forEach(n => n.replaceChildren());
+  el('k-usage').textContent = '不可用';
+  const started = performance.now();
   const eff = await api('/api/v1/efficiency');
   if (!current()) return;
   if (eff.Efficiency) {
@@ -534,6 +1094,14 @@ async function refreshAll() {
     document.getElementById('k-assets').textContent = `${e.verified_shared_assets}/${e.total_assets}`;
     document.getElementById('k-tickets').textContent = `${e.open_tickets}/${e.resolved_tickets}`;
     document.getElementById('k-lead').textContent = `${e.avg_lead_time_ms} ms`;
+    const stamp = e.usage, usage = el('k-usage');
+    const remaining = stamp?.expires_ms - stamp?.sampled_ms - (performance.now() - started);
+    const rows = Object.entries(e.tokens_by_space || {});
+    if (stamp?.status === 'fresh' && remaining > 0 && rows.length && Number.isSafeInteger(stamp.seq)
+        && rows.every(([,n]) => Number.isSafeInteger(n))) {
+      usage.textContent = `序号 ${stamp.seq} · ` + rows.map(([id,n]) => `${id}: ${n}`).join('，');
+      setTimeout(() => { if (current()) usage.textContent = '已过期，请刷新'; }, Math.min(remaining, 2147483647));
+    } else if (stamp?.status === 'stale' || stamp?.status === 'fresh' && remaining <= 0) usage.textContent = '已过期，请刷新';
   }
   const sp = await api('/api/v1/spaces');
   if (!current()) return;
@@ -571,14 +1139,26 @@ async function refreshAll() {
     `<tr><td>${esc(p.label)}</td><td>pm</td><td>${esc((p.allowed_slots || []).join(', '))}</td><td>${esc(p.system_focus)}</td></tr>`
   ).join('');
 }
+// The two actions share cp-out. Only the latest request for this identity may publish.
+let complianceGeneration = 0;
+function complianceOutput() {
+  const request = ++complianceGeneration, generation = identityGeneration, token = el('token').value.trim();
+  return result => {
+    if (generation===identityGeneration && token===el('token').value.trim() && request===complianceGeneration) {
+      el('cp-out').textContent = JSON.stringify(result, null, 2);
+    }
+  };
+}
 async function runDesensitize() {
+  const publish = complianceOutput();
   const text = document.getElementById('cp-text').value;
   const res = await api('/api/v1/compliance/desensitize', 'POST', { text });
-  document.getElementById('cp-out').textContent = JSON.stringify(res, null, 2);
+  publish(res);
 }
 async function loadSbom() {
+  const publish = complianceOutput();
   const res = await api('/api/v1/sbom');
-  document.getElementById('cp-out').textContent = JSON.stringify(res, null, 2);
+  publish(res);
 }
 async function refreshModels() {
   const generation = refreshGeneration;
@@ -588,24 +1168,30 @@ async function refreshModels() {
   document.getElementById('md-out').textContent = lines.length ? lines.join('\n') : JSON.stringify(m, null, 2);
 }
 async function setModelRoute() {
+  const identity = identityGeneration;
   const route = document.getElementById('md-route').value;
   const res = await api('/api/v1/models/route', 'POST', { route });
+  if (identity !== identityGeneration) return;
   if (res.Err) alert('失败: ' + res.Err.message);
   else alert('已请求切换路由为 ' + route + ' (exit=' + res.exit_code + ')');
   await refreshModels();
 }
 async function useModelTier() {
+  const identity = identityGeneration;
   const id = document.getElementById('md-use').value;
   const res = await api('/api/v1/models/use', 'POST', { id });
+  if (identity !== identityGeneration) return;
   if (res.Err) alert('失败: ' + res.Err.message);
   else alert('已请求切换任务档为 ' + id + ' (exit=' + res.exit_code + ')');
   await refreshModels();
 }
 async function setModelUpstream() {
+  const identity = identityGeneration;
   const provider = document.getElementById('up-provider').value;
   const url = document.getElementById('up-url').value.trim();
   const model = document.getElementById('up-model').value.trim();
   const res = await api('/api/v1/models/upstream', 'POST', { provider, url, model });
+  if (identity !== identityGeneration) return;
   if (res.Err) alert('失败: ' + res.Err.message);
   else alert('已更新上游配置 (exit=' + res.exit_code + '，密钥文件未改动)');
   await refreshModels();
@@ -627,14 +1213,26 @@ async function wfAct(kind, id) {
   if (res.Err) alert('失败: ' + res.Err.message);
   refreshAll();
 }
+let priceGeneration = 0;
 async function runPricing() {
+  const serial = ++priceGeneration, identity = identityGeneration, started = performance.now();
+  el('pr-out').textContent = '正在估价…';
   const res = await api('/api/v1/price', 'POST', {
     complexity: document.getElementById('pr-comp').value,
     line: document.getElementById('pr-line').value,
     reusable_assets: Number(document.getElementById('pr-reuse').value || 0),
     unit_price_per_1k_tokens_cny: 0.002
   });
-  document.getElementById('pr-out').textContent = JSON.stringify(res, null, 2);
+  const current = () => serial === priceGeneration && identity === identityGeneration;
+  if (!current()) return;
+  const stamp = res.Pricing?.usage;
+  if (stamp?.status === 'fresh') {
+    const remaining = stamp.expires_ms - stamp.sampled_ms - (performance.now() - started);
+    const expire = () => { if (current()) el('pr-out').textContent = '计量已过期，请重新估价'; };
+    if (!(remaining > 0)) return expire();
+    setTimeout(expire, Math.min(remaining, 2147483647));
+  }
+  el('pr-out').textContent = JSON.stringify(res, null, 2);
 }
 refreshAll();
 </script>

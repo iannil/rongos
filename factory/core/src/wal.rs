@@ -57,7 +57,7 @@ use crate::standards::{
 use crate::compliance::SrsInput;
 use crate::tickets::{Ticket, TicketStore};
 use crate::workflow::{AgentExit, ArtifactRef, StageEvent, WorkItem, WorkItemStatus, WorkflowStore};
-use crate::workflow_event::{WorkflowEvent, WorkflowEventLog};
+use crate::workflow_event::{DeliveredPage, EventSubscription, PageReceipt, WorkflowEvent, WorkflowEventLog};
 use crate::workflow_template::{TemplateInstance, TemplateStore, WorkflowTemplate};
 use crate::roles::Stage;
 use abi::Aid;
@@ -123,6 +123,12 @@ pub struct FactoryStateSnapshot {
     /// 05.3 撤销水位（只增不减）；旧快照没有这个字段。
     #[serde(default)]
     pub revocations: RevocationWatermark,
+    /// 曾加载过成员源。仅有旧标记时，比对基线为空，已有撤销水位仍生效。
+    #[serde(default)]
+    pub memberships_configured: bool,
+    /// 只供撤销比对的岗位键、版本和任期，不含组织映射或认证凭据。
+    #[serde(default)]
+    pub membership_baseline: Vec<crate::membership::MembershipRecord>,
     /// 07.1 版本化流程模板注册表；旧快照没有这个字段。
     #[serde(default)]
     pub templates: TemplateStore,
@@ -191,6 +197,9 @@ pub struct FactoryStateSnapshot {
     /// 14.2 调度域：结项结果（按 task_id，仅当前最大尝试号可写）；旧快照没有这个字段。
     #[serde(default)]
     pub task_results: BTreeMap<String, TaskResult>,
+    /// Explicitly approved offline inspections only. Legacy tasks never opt in.
+    #[serde(default)]
+    pub inspections: BTreeMap<String, InspectionApproval>,
     /// 13.1 交付与运维：环境 / 回退点 / 发布计划 / 发布批次 / 实际回执；旧快照没有这个字段。
     #[serde(default)]
     pub rollouts: RolloutStore,
@@ -242,6 +251,16 @@ pub enum FactoryWalOp {
     Knowledge(Box<crate::knowledge::Event>),
     KnowledgeDiscarded { dispatch: String, item: crate::knowledge::Discarded },
     KnowledgeSearch { aid: Aid, dispatch: String, record: Box<crate::knowledge::SearchRecord> },
+    TicketSubmitted {
+        ticket: Ticket, owner: Option<crate::knowledge::Owner>,
+        submitter: Option<crate::membership::MembershipRecord>,
+        actor: String, at_ms: u64,
+    },
+    TicketUpdated {
+        id: String, event: crate::tickets::TicketEvent,
+        delegate: Option<crate::membership::MembershipRecord>,
+        workflow: Option<Box<WorkItem>>,
+    },
     ScopedTicket { ticket: Ticket, owner: crate::knowledge::Owner },
     TicketOpen(Ticket),
     TicketTriage { id: String, ops_owner: String },
@@ -252,12 +271,16 @@ pub enum FactoryWalOp {
     ToolGrant {
         aid: Aid, slots: Vec<String>, workspace: PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_receipt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<Box<crate::knowledge::TaskContext>>,
     },
     /// 撤销 aid 的全部工具授权
     ToolRevoke { aid: Aid },
     /// 05.3 会签台账追加一条岗位会签记录
     CountersignAppend(CountersignRecord),
+    MembershipsConfigured,
+    MembershipBaseline(Vec<crate::membership::MembershipRecord>),
     /// 05.3 撤销水位推进（只增不减；低版本重放不得回退水位）
     RevocationAdvance {
         organization: String,
@@ -292,6 +315,12 @@ pub enum FactoryWalOp {
         subscriber: String,
         cursor: u64,
     },
+    /// 有受管订阅时管理员确认也须核对原订阅集合，防止漏放慢订阅。
+    EventMaintenance { prior: String, subscriber: String, cursor: u64 },
+    EventRegister { prior: String, subscriber: String, registration: EventSubscription },
+    EventUnregister { prior: String, subscriber: String, generation: String },
+    EventPageDelivered { prior: String, subscriber: String, page: DeliveredPage },
+    EventPageAck { prior: String, subscriber: String, generation: String, page: PageReceipt },
     /// 06.1 需求集导入（全新版本；重放走 `RequirementStore::import` 同一校验，
     /// 键已存在拒绝——daemon 不写重放/冲突记录）
     RequirementImport(RequirementSetRecord),
@@ -863,6 +892,8 @@ pub enum FactoryWalOp {
     /// 08.3 发布记录登记（重放走 `ReleaseStore::register_release`：制品须经报告闸门晋升
     /// 到产品库）
     ReleaseRegister(ReleaseRecord),
+    /// 新登记将决策时刻的在岗 QA 随同发布请求落盘，重放不查询宿主成员源。
+    ReleaseRegisterChecked { record: ReleaseRecord, qa: Vec<(String,String)> },
     /// 08.3 流水线故障登记（重放走 `ReleaseStore::register_failure`：构建与运行须存在且
     /// 归属一致）
     PipelineFailureRegister(PipelineFailure),
@@ -946,6 +977,12 @@ pub enum FactoryWalOp {
     TeamProfileSet { profile: TeamProfile },
     /// 14.2 调度域：任务提交（同 task_id 已存在则幂等跳过，不覆盖进度）
     TaskSubmit { task: TaskRecord },
+    InspectionSubmit {
+        task: TaskRecord,
+        root_digest: String,
+        #[serde(default)]
+        origin: Option<InspectionOrigin>,
+    },
     /// 14.2 调度域：落租约（同任务旧 Held 先置 Released，同 task+attempt 重放幂等跳过）
     TaskLease { lease: LeaseRecord },
     /// 14.2 调度域：结果提交（仅当前最大尝试号且 Held 租约生效，记录结果摘要；
@@ -970,7 +1007,7 @@ pub enum FactoryWalOp {
     /// 13.1 交付与运维：设置回退点（同 point_id 整体替换；已验证须有验真者与验真时间；
     /// 重放走 `RolloutStore::set_rollback_point` 同一校验）
     RolloutRollbackPointSet { point: RollbackPoint },
-    /// 13.1 交付与运维：提交发布计划（plan_id 已存在幂等忽略；store 重算写入审批摘要；
+    /// 13.1 交付与运维：提交发布计划（相同内容重放幂等；store 重算写入审批摘要；
     /// 重放走 `RolloutStore::submit_plan` 同一校验）
     RolloutPlanSubmit { plan: PlanRecord },
     /// 13.1 交付与运维：批准发布计划（自批拒绝；有效期晚于批准时间；重放走
@@ -981,11 +1018,15 @@ pub enum FactoryWalOp {
         approved_at_ms: u64,
         valid_until_ms: u64,
     },
-    /// 13.1 交付与运维：创建发布批次（batch_id 已存在幂等忽略；重放走
+    /// 原子写入新批次与首次激活；执行时间由 daemon 绑定，恢复时按当时的审批校验。
+    RolloutBatchStart { batch: BatchRecord, executor: String, at_ms: u64 },
+    RolloutBatchActivate { batch_id: String, executor: String, at_ms: u64 },
+    /// 回执及其裁定共用一个持久化边界。
+    RolloutReceiptAssess { receipt: RolloutReceipt, at_ms: u64 },
+    /// 13.1 交付与运维：创建发布批次（相同内容重放幂等；重放走
     /// `RolloutStore::create_batch` 同一校验：计划 Approved/Executing、目标为计划子集）
     RolloutBatchCreate { batch: BatchRecord },
-    /// 13.1 交付与运维：批次状态迁移（非法迁移拒绝、同态幂等；Frozen→Active 重投
-    /// attempt + 1；重放走 `RolloutStore::set_batch_state` 同一校验）
+    /// 旧版批次状态记录兼容重放。新请求只用该操作暂停或冻结。
     RolloutBatchState {
         batch_id: String,
         state: BatchState,
@@ -1035,10 +1076,300 @@ pub enum FactoryWalOp {
 pub mod feedback;
 pub mod operations;
 
+mod product;
+pub(crate) use product::LegacyReplay;
+
 impl FactoryStateSnapshot {
+    // 只在磁盘恢复时导入旧格式事实。实时请求和预检仍走 apply 的严格校验。
+    fn recover_rollout(
+        &mut self,
+        op: &FactoryWalOp,
+        legacy_dirty: &mut bool,
+    ) -> Option<Result<(), String>> {
+        use FactoryWalOp::*;
+        // 升级后追加的新操作是基于已修复的旧数据生成的。第二次重启也要先复核旧段。
+        match op {
+            RolloutBatchCreate { .. }
+            | RolloutReceiptRecord { .. }
+            | RolloutBatchState {
+                state: BatchState::Active | BatchState::Completed | BatchState::RolledBack,
+                ..
+            } => *legacy_dirty = true,
+            RolloutBatchStart { .. }
+            | RolloutBatchActivate { .. }
+            | RolloutReceiptAssess { .. }
+                if *legacy_dirty =>
+            {
+                self.rollouts.reconcile();
+                *legacy_dirty = false;
+            }
+            _ => (),
+        }
+        Some(match op {
+            RolloutBatchCreate { batch } => self.rollouts.import_batch(batch),
+            RolloutReceiptRecord { receipt } => self.rollouts.import_receipt(receipt),
+            RolloutBatchState {
+                batch_id,
+                state,
+                reason,
+            } => self
+                .rollouts
+                .import_batch_state(batch_id, *state, reason.clone()),
+            // 旧提交对重复 ID 采用首次写入胜出，不得用旧重复请求覆盖批准内容。
+            RolloutPlanSubmit { plan } if self.rollouts.plans.contains_key(&plan.plan_id) => Ok(()),
+            RolloutEnvironmentSet { .. }
+            | RolloutRollbackPointSet { .. }
+            | RolloutPlanSubmit { .. }
+            | RolloutPlanApprove { .. }
+            | RolloutRollback { .. }
+            | RolloutBatchStart { .. }
+            | RolloutBatchActivate { .. } => self.apply(op),
+            RolloutReceiptAssess { receipt, at_ms } => self.rollouts.restore_assessment(receipt, *at_ms),
+            _ => return None,
+        })
+    }
+}
+
+/// Absence of this witness on an old approval is not proof of a local deployment.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum InspectionOrigin {
+    Local,
+    Organization(String),
+}
+
+/// A node id can be reused. Bind readback to the registration active at settlement.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct InspectionApproval {
+    #[serde(default)]
+    pub origin: Option<InspectionOrigin>,
+    pub root_digest: String,
+    pub receipt_owner: Option<String>,
+}
+
+/// 仅本模块的恢复路径可构造，不是可由客户端输入的操作。
+#[derive(Clone, Copy)]
+pub(crate) struct LegacyRequirement(());
+
+impl FactoryWalOp {
+    fn is_impact_operation(&self) -> bool {
+        matches!(self, Self::RequirementChangeAnalyze { .. } | Self::RequirementExternalUpdate { .. })
+    }
+
+    fn versioned_requirement(&self) -> bool {
+        self.is_baseline_operation() || self.is_impact_operation()
+    }
+
+    fn is_baseline_operation(&self) -> bool {
+        matches!(self, Self::RequirementFreeze { .. } | Self::MilestoneSchedule { .. }
+            | Self::RequirementDraftGenerate { .. } | Self::RequirementDraftIssue { .. }
+            | Self::RequirementVersionPlan { .. } | Self::RequirementDispatchUpdate { .. }
+            | Self::RequirementChangeConfirm { .. })
+    }
+}
+
+impl FactoryStateSnapshot {
+    /// 即使恢复旧日志，也要校验报告、未决冲突、基线只读、文档回链及计划结构。
+    fn apply_baseline(&mut self, op: &FactoryWalOp, history: Option<LegacyRequirement>) -> Result<(), String> {
+        let input = crate::planning::PlanInput { requirements: &self.requirements, history };
+        match op {
+            FactoryWalOp::RequirementFreeze { organization, set_id, rev, frozen_by, at_ms } => {
+                self.requirements
+                    .record_freeze(organization, set_id, *rev, frozen_by, *at_ms, history)?;
+                // 06.3 重新签署闭环：该版本的变更已确认时，冻结即闭环 revised
+                self.changes
+                    .record_revised(&self.requirements, organization, set_id, *rev, frozen_by, *at_ms, history)?;
+            }
+            FactoryWalOp::MilestoneSchedule {
+                milestone_id,
+                organization,
+                set_id,
+                rev,
+                iteration,
+                release,
+                capacity,
+                planner,
+                at_ms,
+            } => {
+                self.plans.schedule_milestone(
+                    input,
+                    organization,
+                    set_id,
+                    *rev,
+                    milestone_id,
+                    iteration,
+                    release,
+                    *capacity,
+                    planner,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::RequirementDraftGenerate { organization, set_id, rev, at_ms } => {
+                self.plans.generate_draft(input, organization, set_id, *rev, *at_ms)?;
+            }
+            FactoryWalOp::RequirementDraftIssue { organization, set_id, rev, sections, by, at_ms } => {
+                self.plans
+                    .issue_draft(input, organization, set_id, *rev, sections, by, *at_ms)?;
+            }
+            FactoryWalOp::RequirementVersionPlan {
+                plan_id,
+                organization,
+                set_id,
+                rev,
+                milestone_id,
+                role,
+                group_capacity,
+                planner,
+                at_ms,
+            } => {
+                self.plans.build_version_plan(
+                    input,
+                    organization,
+                    set_id,
+                    *rev,
+                    milestone_id,
+                    plan_id,
+                    role,
+                    *group_capacity,
+                    planner,
+                    *at_ms,
+                )?;
+            }
+            FactoryWalOp::RequirementDispatchUpdate {
+                organization,
+                set_id,
+                rev,
+                plan_id,
+                item_id,
+                action,
+                at_ms,
+            } => {
+                self.plans
+                    .dispatch_update(input, organization, set_id, *rev, plan_id, item_id, action.clone(), *at_ms)?;
+            }
+            FactoryWalOp::RequirementChangeConfirm {
+                organization,
+                set_id,
+                next_rev,
+                by,
+                at_ms,
+            } => {
+                // confirm 会撤销前版批准。先验新版资格，避免被拒行在恢复时留下半次失效。
+                if history.is_none() {
+                    crate::change::ChangeStore::check_revision_approval(&self.requirements, organization, set_id, *next_rev)?;
+                }
+                self.changes.confirm(
+                    &mut self.requirements,
+                    &mut self.plans,
+                    organization,
+                    set_id,
+                    *next_rev,
+                    by,
+                    *at_ms,
+                )?;
+                // 确认时新版本若已冻结（先冻结后确认的次序），确认即闭环 revised
+                self.changes
+                    .record_revised(&self.requirements, organization, set_id, *next_rev, by, *at_ms, history)?;
+            }
+            _ => return Err("非基线操作".into()),
+        }
+        Ok(())
+    }
+
+    // 旧版裸行只计算规划图。切勿在重放时引入当年未参与判定的测试和发布，
+    // 否则相同分析会因为是否已压缩而得到不同的遗漏结论。
+    fn impact_links(&self, organization: &str, set_id: &str, rev: u64, history: Option<LegacyRequirement>)
+        -> Result<Option<crate::ontology::OntologyGraph>, String> {
+        if history.is_some() {
+            return Ok(None);
+        }
+        crate::change::impact::graph(self, organization, set_id, rev).map(Some)
+    }
+
+    fn apply_impact(&mut self, op: &FactoryWalOp, history: Option<LegacyRequirement>) -> Result<(), String> {
+        match op {
+            FactoryWalOp::RequirementChangeAnalyze {
+                organization,
+                set_id,
+                next_rev,
+                max_depth,
+                by,
+                at_ms,
+            } => {
+                let extra = self.impact_links(organization, set_id, *next_rev, history)?;
+                let record = self.changes.compute_analysis(
+                    &self.requirements,
+                    &self.plans,
+                    organization,
+                    set_id,
+                    *next_rev,
+                    extra.as_ref(),
+                    *max_depth,
+                    by,
+                    *at_ms,
+                )?;
+                self.changes.record_analysis(record)?;
+            }
+            FactoryWalOp::RequirementExternalUpdate { .. } => {
+                self.apply_external_with_history(op, history)?;
+            }
+            _ => return Err("非变更分析操作".into()),
+        }
+        Ok(())
+    }
+
+    /// 写路径只发布通过 WAL 预演的状态，重启按完全相同的持久关系重建。
+    pub fn apply_external_update(&mut self, op: &FactoryWalOp) -> Result<crate::change::ExternalDelivery, String> {
+        self.apply_external_with_history(op, None)
+    }
+
+    fn apply_external_with_history(&mut self, op: &FactoryWalOp, history: Option<LegacyRequirement>)
+        -> Result<crate::change::ExternalDelivery, String> {
+        let FactoryWalOp::RequirementExternalUpdate {
+            organization,
+            space_id,
+            set_id,
+            source_id,
+            rev,
+            source_anchor,
+            source_text,
+            items,
+            delivered_by,
+            at_ms,
+            max_depth,
+        } = op else { return Err("不是外部需求更新操作".into()) };
+        let extra = self.impact_links(organization, set_id, *rev, history)?;
+        self.changes.deliver_external_with_graph(
+            &mut self.requirements,
+            &self.plans,
+            organization,
+            space_id,
+            set_id,
+            source_id,
+            *rev,
+            source_anchor,
+            source_text,
+            items,
+            delivered_by,
+            *at_ms,
+            *max_depth,
+            extra.as_ref(),
+        )
+    }
+
     /// 重放一条 WAL 记录。被当前校验拒绝的记录返回 `Err`（记录本身不进入状态），
     /// 由调用方决定记日志还是中止；哪些记录被接受、哪些被丢弃由各 store 的校验决定。
     pub fn apply(&mut self, op: &FactoryWalOp) -> Result<(), String> {
+        self.check_current_qa(op)?;
+        self.apply_recorded(op)
+    }
+
+    // 新操作先核名单，已提交的 ProductV2 重放使用决策当时已落盘的名单。
+    fn apply_recorded(&mut self, op: &FactoryWalOp) -> Result<(), String> {
+        if let Some(prior) = op.retention_prior() {
+            if self.events.retention_checkpoint() != prior {
+                return Err("订阅变更的前置状态不匹配".into());
+            }
+        }
         match op {
             FactoryWalOp::Feedback { input, actor, at_ms } => {
                 self.apply_feedback(input, actor, *at_ms)?;
@@ -1058,6 +1389,7 @@ impl FactoryStateSnapshot {
                 if let Ok(dept) = self.spaces.department_of(space_id) {
                     self.budgets.archive(space_id, &dept);
                 }
+                self.tickets.retire_space(space_id);
                 self.spaces.spaces.remove(space_id);
             }
             FactoryWalOp::BudgetSet { space_id, token_budget } => {
@@ -1094,7 +1426,7 @@ impl FactoryStateSnapshot {
                 // I-2 / n-7：资产记录登记与 daemon 处理器同一校验（该 ID 已有市场版本 / 旧资产补录时
                 // 须声明属主空间且与之一致；共享目录不得与另一条资产记录相同）。被拒的行按既有重放
                 // 语义由 `load` 跳过并打印行号。
-                self.market.check_asset_registration(&self.assets, a)?;
+                self.market.replay_asset_registration(&self.assets, a)?;
                 self.assets.register(a.clone())?;
             }
             FactoryWalOp::AssetPromote { id, by, at_ms } => {
@@ -1115,8 +1447,39 @@ impl FactoryStateSnapshot {
                 self.knowledge.record_search(*aid, dispatch, record)?;
             }
             FactoryWalOp::Knowledge(event) => { self.apply_knowledge(event)?; }
+            FactoryWalOp::TicketSubmitted { ticket, owner, submitter, actor, at_ms } => {
+                if submitter.as_ref().is_some_and(|m| m.principal != *actor || owner.as_ref().is_none_or(|o| o.organization != m.organization || o.space_id != ticket.space_id)) {
+                    return Err("工单上报人归属无效".into());
+                }
+                self.tickets.open_recorded(ticket.clone(), submitter.clone(), actor, *at_ms)?;
+                if let Some(owner) = owner {
+                    self.knowledge.sources.insert(ticket.id.clone(), owner.clone());
+                }
+            }
+            FactoryWalOp::TicketUpdated { id, event, delegate, workflow } => {
+                // 转研工单和五态工作项共同提交。重放失败也不能留下半个状态。
+                match (&event.step, workflow) {
+                    (crate::tickets::TicketStep::Escalated { workflow_id }, Some(w))
+                        if workflow_id == &w.id && self.tickets.get(id).is_some_and(|t| t.space_id == w.space_id) => {
+                            let mut workflows = self.workflows.clone();
+                            workflows.create((**w).clone())?;
+                            self.tickets.update(id, event, None)?;
+                            self.workflows = workflows;
+                        }
+                    (crate::tickets::TicketStep::Escalated { .. }, _) | (_, Some(_)) => return Err("转研工作项与工单不匹配".into()),
+                    _ => self.tickets.update(id, event, delegate.as_ref())?,
+                }
+            }
             FactoryWalOp::ScopedTicket { ticket, owner } => {
                 self.tickets.open(ticket.clone())?;
+                // 只有在重放开单这一刻归档已发生且空间树已按原项目重建，才有本代证明。
+                // 不能在加载快照时从今天的同名空间反推，也不补造 Opened 或提交人。
+                if self.budgets.archived_department(&ticket.space_id).is_some()
+                    && owner.space_id == ticket.space_id
+                    && self.spaces.project_of(&ticket.space_id) == Some(owner.project.as_str())
+                {
+                    self.tickets.records.entry(ticket.id.clone()).or_default().opened_after_archive = true;
+                }
                 self.knowledge.sources.insert(ticket.id.clone(), owner.clone());
             }
             FactoryWalOp::TicketOpen(t) => {
@@ -1134,7 +1497,10 @@ impl FactoryStateSnapshot {
             FactoryWalOp::TicketClose { id } => {
                 self.tickets.close(id)?;
             }
-            FactoryWalOp::ToolGrant { aid, slots, workspace, context } => {
+            FactoryWalOp::ToolGrant { aid, slots, workspace, context, dispatch_receipt } => {
+                if dispatch_receipt.as_ref().is_some_and(|r| context.is_none() || r.len() != 64 || !r.bytes().all(|b| b.is_ascii_hexdigit())) {
+                    return Err("派发回执缺少有效的上下文或请求指纹".into());
+                }
                 if *aid == 0 {
                     return Err("工具授权的 aid 不能为 0".into());
                 }
@@ -1149,6 +1515,9 @@ impl FactoryStateSnapshot {
                 } else {
                     self.knowledge.live.remove(aid);
                 }
+                if let Some(receipt) = dispatch_receipt {
+                    self.budgets.dispatch_grants.insert((*aid, receipt.clone()));
+                }
                 self.tool_grants
                     .insert(*aid, ToolGrantRecord { slots: slots.clone(), workspace: workspace.clone() });
             }
@@ -1158,6 +1527,11 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::CountersignAppend(record) => {
                 self.countersigns.append(record.clone())?;
+            }
+            FactoryWalOp::MembershipsConfigured => self.memberships_configured = true,
+            FactoryWalOp::MembershipBaseline(records) => {
+                self.memberships_configured = true;
+                self.membership_baseline.clone_from(records);
             }
             FactoryWalOp::RevocationAdvance {
                 organization,
@@ -1206,8 +1580,19 @@ impl FactoryStateSnapshot {
                 self.events.commit_in_spaces(&self.spaces, event.clone())?;
                 self.template_instances.insert(instance.instance_id.clone(), instance.clone());
             }
-            FactoryWalOp::EventCursorConfirm { subscriber, cursor } => {
+            FactoryWalOp::EventCursorConfirm { subscriber, cursor }
+            | FactoryWalOp::EventMaintenance { subscriber, cursor, .. } => {
                 self.events.confirm(subscriber, *cursor)?;
+            }
+            FactoryWalOp::EventRegister { subscriber, registration, .. } => {
+                self.events.register(subscriber, registration)?;
+            }
+            FactoryWalOp::EventUnregister { subscriber, generation, .. } => self.events.unregister(subscriber, generation)?,
+            FactoryWalOp::EventPageDelivered { subscriber, page, .. } => {
+                self.events.deliver_page(subscriber, page)?;
+            }
+            FactoryWalOp::EventPageAck { subscriber, generation, page, .. } => {
+                self.events.ack_page(subscriber, generation, page)?;
             }
             FactoryWalOp::RequirementImport(record) => {
                 self.requirements.import(record.clone())?;
@@ -1245,150 +1630,12 @@ impl FactoryStateSnapshot {
                 self.requirements
                     .adjudicate(organization, set_id, *rev, left, right, *outcome, adjudicator, reason, *at_ms)?;
             }
-            FactoryWalOp::RequirementFreeze { organization, set_id, rev, frozen_by, at_ms } => {
-                self.requirements
-                    .freeze_baseline(organization, set_id, *rev, frozen_by, *at_ms)?;
-                // 06.3 重新签署闭环：该版本的变更已确认时，冻结即闭环 revised
-                self.changes
-                    .note_revised(&self.requirements, organization, set_id, *rev, frozen_by, *at_ms)?;
-            }
-            FactoryWalOp::MilestoneSchedule {
-                milestone_id,
-                organization,
-                set_id,
-                rev,
-                iteration,
-                release,
-                capacity,
-                planner,
-                at_ms,
-            } => {
-                self.plans.schedule_milestone(
-                    &self.requirements,
-                    organization,
-                    set_id,
-                    *rev,
-                    milestone_id,
-                    iteration,
-                    release,
-                    *capacity,
-                    planner,
-                    *at_ms,
-                )?;
-            }
-            FactoryWalOp::RequirementDraftGenerate { organization, set_id, rev, at_ms } => {
-                self.plans.generate_draft(&self.requirements, organization, set_id, *rev, *at_ms)?;
-            }
-            FactoryWalOp::RequirementDraftIssue { organization, set_id, rev, sections, by, at_ms } => {
-                self.plans
-                    .issue_draft(&self.requirements, organization, set_id, *rev, sections, by, *at_ms)?;
-            }
-            FactoryWalOp::RequirementVersionPlan {
-                plan_id,
-                organization,
-                set_id,
-                rev,
-                milestone_id,
-                role,
-                group_capacity,
-                planner,
-                at_ms,
-            } => {
-                self.plans.build_version_plan(
-                    &self.requirements,
-                    organization,
-                    set_id,
-                    *rev,
-                    milestone_id,
-                    plan_id,
-                    role,
-                    *group_capacity,
-                    planner,
-                    *at_ms,
-                )?;
-            }
-            FactoryWalOp::RequirementDispatchUpdate {
-                organization,
-                set_id,
-                rev,
-                plan_id,
-                item_id,
-                action,
-                at_ms,
-            } => {
-                self.plans
-                    .dispatch_update(organization, set_id, *rev, plan_id, item_id, action.clone(), *at_ms)?;
-            }
-            FactoryWalOp::RequirementChangeAnalyze {
-                organization,
-                set_id,
-                next_rev,
-                max_depth,
-                by,
-                at_ms,
-            } => {
-                // 重放与写路径同源：由已落地数据确定性重建分析，再走同一落档校验
-                let record = self.changes.compute_analysis(
-                    &self.requirements,
-                    &self.plans,
-                    organization,
-                    set_id,
-                    *next_rev,
-                    None,
-                    *max_depth,
-                    by,
-                    *at_ms,
-                )?;
-                self.changes.record_analysis(record)?;
-            }
-            FactoryWalOp::RequirementChangeConfirm {
-                organization,
-                set_id,
-                next_rev,
-                by,
-                at_ms,
-            } => {
-                self.changes.confirm(
-                    &mut self.requirements,
-                    &mut self.plans,
-                    organization,
-                    set_id,
-                    *next_rev,
-                    by,
-                    *at_ms,
-                )?;
-                // 确认时新版本若已冻结（先冻结后确认的次序），确认即闭环 revised
-                self.changes
-                    .note_revised(&self.requirements, organization, set_id, *next_rev, by, *at_ms)?;
-            }
-            FactoryWalOp::RequirementExternalUpdate {
-                organization,
-                space_id,
-                set_id,
-                source_id,
-                rev,
-                source_anchor,
-                source_text,
-                items,
-                delivered_by,
-                at_ms,
-                max_depth,
-            } => {
-                self.changes.deliver_external(
-                    &mut self.requirements,
-                    &self.plans,
-                    organization,
-                    space_id,
-                    set_id,
-                    source_id,
-                    *rev,
-                    source_anchor,
-                    source_text,
-                    items,
-                    delivered_by,
-                    *at_ms,
-                    *max_depth,
-                )?;
+            FactoryWalOp::RequirementFreeze { .. } | FactoryWalOp::MilestoneSchedule { .. }
+            | FactoryWalOp::RequirementDraftGenerate { .. } | FactoryWalOp::RequirementDraftIssue { .. }
+            | FactoryWalOp::RequirementVersionPlan { .. } | FactoryWalOp::RequirementDispatchUpdate { .. }
+            | FactoryWalOp::RequirementChangeConfirm { .. } => self.apply_baseline(op, None)?,
+            FactoryWalOp::RequirementChangeAnalyze { .. } | FactoryWalOp::RequirementExternalUpdate { .. } => {
+                self.apply_impact(op, None)?;
             }
             FactoryWalOp::StandardsRegister(record) => {
                 self.standards.register_standard(record.clone())?;
@@ -1461,7 +1708,7 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::ProvenanceBindingRegister(binding) => {
                 // 变更记录由登记确定性推导（内容不随 op 携带，重放始终同源）
-                self.provenance.register_binding(binding.clone())?;
+                self.provenance.register_build_binding(binding.clone(), &self.builds, &self.designs)?;
             }
             FactoryWalOp::ProvenanceSignatureVerify {
                 verification_id,
@@ -1500,7 +1747,8 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::PromotionCreate(request) => {
                 // 重放与写路径同源：五项重核在 op 记录的判定时刻重算（不缓存旧判定）
-                self.promotions.promote(request, &self.standards, &self.provenance)?;
+                self.promotions.promote_for_build(request, &self.standards, &self.provenance,
+                    &self.builds, &self.designs, &self.requirements)?;
             }
             FactoryWalOp::ClassificationMarkSet(mark) => {
                 self.promotions.set_classification(mark.clone())?;
@@ -1512,7 +1760,7 @@ impl FactoryStateSnapshot {
                 self.promotions.register_assessment(record.clone())?;
             }
             FactoryWalOp::TestResultRegister(record) => {
-                self.promotions.register_test_result(record.clone())?;
+                self.promotions.register_test_for_build(record.clone(), &self.builds)?;
             }
             FactoryWalOp::ReleaseQualityGate {
                 evaluation_id,
@@ -1571,7 +1819,7 @@ impl FactoryStateSnapshot {
             }
             FactoryWalOp::QualityApprove(request) => {
                 // 重放与写路径同源：审批时刻重核在 op 记录的判定时刻重算（不缓存旧判定）
-                self.promotions.approve(request, &self.standards, &self.provenance)?;
+                self.promotions.approve_for_build(request, &self.standards, &self.provenance, &self.builds, &self.designs)?;
             }
             FactoryWalOp::DesignCandidateRegister(record) => {
                 self.designs.register_candidate(&self.requirements, record.clone())?;
@@ -1692,6 +1940,11 @@ impl FactoryStateSnapshot {
                 self.designs.register_receipt(&self.provenance, record.clone())?;
             }
             FactoryWalOp::BuildContextRegister(record) => {
+                if let crate::build::WorkRef::WorkItem { id } = &record.work {
+                    if !crate::change::impact::workflow_owner_matches(self, &record.organization, &record.space_id, id) {
+                        return Err(format!("上下文引用的工单 {id} 与原始归属不一致"));
+                    }
+                }
                 self.builds.register_context(&self.requirements, &self.workflows, record.clone())?;
             }
             FactoryWalOp::BuildContextDispatch { organization, context_id, source, by, at_ms } => {
@@ -1720,6 +1973,13 @@ impl FactoryStateSnapshot {
                 self.builds.apply_context_state(organization, context_id, action, by, *at_ms)?;
             }
             FactoryWalOp::BuildChangeRegister(record) => {
+                if let Some(ctx) = self.builds.contexts.get(&record.context_id) {
+                    if let crate::build::WorkRef::WorkItem { id } = &ctx.work {
+                        if !crate::change::impact::workflow_owner_matches(self, &record.organization, &record.space_id, id) {
+                            return Err(format!("变更上下文的工单 {id} 与原始归属不一致"));
+                        }
+                    }
+                }
                 self.builds.register_change(&self.requirements, &self.designs, record.clone())?;
             }
             FactoryWalOp::BuildChangeRevise {
@@ -1882,8 +2142,13 @@ impl FactoryStateSnapshot {
                     request,
                 )?;
             }
-            FactoryWalOp::ReleaseRegister(record) => {
-                self.releases.register_release(&self.promotions, &self.builds, &self.designs, record.clone())?;
+            FactoryWalOp::ReleaseRegister(record) | FactoryWalOp::ReleaseRegisterChecked { record, .. } => {
+                let qa = crate::membership::active_qa(&self.membership_baseline, &self.revocations,
+                    &record.organization, &record.space_id, record.at_ms / 1000);
+                if let FactoryWalOp::ReleaseRegisterChecked { qa: claimed, .. } = op {
+                    if claimed != &qa { return Err("approval-rejected: 在岗 QA 名单与当前成员依据不符".into()); }
+                }
+                self.register_product(record,&qa)?;
             }
             FactoryWalOp::PipelineFailureRegister(record) => {
                 self.releases.register_failure(&self.builds, record.clone())?;
@@ -1984,6 +2249,20 @@ impl FactoryStateSnapshot {
                 if node.teams.is_empty() {
                     return Err(format!("节点 {} 的团队列表不能为空", node.node_id));
                 }
+                // A valid rotation and invalidation are one durable operation. A
+                // rejected registration must not retire the existing credential.
+                if self.nodes.get(&node.node_id).is_some_and(|n| n.token_sha256 != node.token_sha256) {
+                    for lease in &mut self.leases {
+                        if lease.state == LeaseState::Held && lease.node_id == node.node_id
+                            && self.inspections.contains_key(&lease.task_id)
+                        {
+                            lease.state = LeaseState::Expired;
+                            if let Some(task) = self.tasks.get_mut(&lease.task_id) {
+                                if task.state == TaskState::Dispatched { task.state = TaskState::Queued; }
+                            }
+                        }
+                    }
+                }
                 self.nodes.insert(node.node_id.clone(), node.clone());
             }
             FactoryWalOp::NodeState { node_id, state } => {
@@ -1996,7 +2275,35 @@ impl FactoryStateSnapshot {
                 if profile.team.is_empty() {
                     return Err("团队名不能为空".into());
                 }
+                // Expire the affected inspections in this same WAL transition.
+                // A later regrant, even before the next poll, cannot revive them.
+                for lease in &mut self.leases {
+                    if lease.state != LeaseState::Held || !self.inspections.contains_key(&lease.task_id) {
+                        continue;
+                    }
+                    let Some(task) = self.tasks.get_mut(&lease.task_id) else { continue };
+                    if task.team == profile.team && (!profile.spaces.contains(&task.space_id)
+                        || !profile.lines.contains(&task.line)
+                        || self.spaces.department_of(&task.space_id).as_ref().ok() != Some(&profile.department)) {
+                        lease.state = LeaseState::Expired;
+                        if task.state == TaskState::Dispatched { task.state = TaskState::Queued; }
+                    }
+                }
                 self.teams.insert(profile.team.clone(), profile.clone());
+            }
+            FactoryWalOp::InspectionSubmit { task, root_digest, origin } => {
+                if task.task_id.is_empty() || !task.sandbox_required || task.workspace.is_empty()
+                    || task.state != TaskState::Queued || root_digest.len() != 64
+                    || !root_digest.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err("invalid inspection approval".into());
+                }
+                if !self.tasks.contains_key(&task.task_id) {
+                    self.inspections.insert(task.task_id.clone(), InspectionApproval {
+                        origin: origin.clone(), root_digest: root_digest.clone(), receipt_owner: None,
+                    });
+                    self.tasks.insert(task.task_id.clone(), task.clone());
+                }
             }
             FactoryWalOp::TaskSubmit { task } => {
                 if task.task_id.is_empty() {
@@ -2068,6 +2375,9 @@ impl FactoryStateSnapshot {
                 }
                 task.state = TaskState::Completed;
                 self.leases[idx].state = LeaseState::Committed;
+                if let Some(approval) = self.inspections.get_mut(task_id) {
+                    approval.receipt_owner = self.nodes.get(node_id).map(|n| n.token_sha256.clone());
+                }
                 self.task_results.insert(
                     task_id.clone(),
                     TaskResult {
@@ -2132,11 +2442,20 @@ impl FactoryStateSnapshot {
                     *valid_until_ms,
                 )?;
             }
+            FactoryWalOp::RolloutBatchStart { batch, executor, at_ms } => {
+                self.rollouts.start_batch(batch.clone(), executor, *at_ms)?;
+            }
+            FactoryWalOp::RolloutBatchActivate { batch_id, executor, at_ms } => {
+                self.rollouts.activate_batch(batch_id, executor, *at_ms)?;
+            }
+            FactoryWalOp::RolloutReceiptAssess { receipt, at_ms } => {
+                self.rollouts.assess_receipt(receipt.clone(), *at_ms)?;
+            }
             FactoryWalOp::RolloutBatchCreate { batch } => {
                 self.rollouts.create_batch(batch.clone())?;
             }
             FactoryWalOp::RolloutBatchState { batch_id, state, reason } => {
-                self.rollouts.set_batch_state(batch_id, *state, reason.clone())?;
+                self.rollouts.replay_batch_state(batch_id, *state, reason.clone())?;
             }
             FactoryWalOp::RolloutReceiptRecord { receipt } => {
                 self.rollouts.record_receipt(receipt.clone())?;
@@ -2182,6 +2501,59 @@ impl FactoryStateSnapshot {
     }
 }
 
+impl FactoryWalOp {
+    fn retention_prior(&self) -> Option<&str> {
+        match self {
+            Self::EventRegister { prior, .. } | Self::EventUnregister { prior, .. }
+            | Self::EventPageDelivered { prior, .. } | Self::EventPageAck { prior, .. }
+            | Self::EventMaintenance { prior, .. } => Some(prior),
+            _ => None,
+        }
+    }
+}
+
+// 仅处理反序列化失败的行。标签只在首键位置识别，不能在普通业务正文里搜索。
+fn is_retention_or_revocation_line(line: &[u8]) -> bool {
+    const TAGS: &[&str] = &[
+        "EventRegister", "EventUnregister", "EventPageDelivered", "EventPageAck", "EventMaintenance",
+        "ProvenanceSignerRevocation", "RevocationAdvance",
+    ];
+    // 最外层左花括号可能丢失或单字节损坏。只容许首键紧跟在这个位置之后。
+    let line = line.trim_ascii_start();
+    let key = match line {
+        [b'"', ..] => line,
+        [_, rest @ ..] => rest.trim_ascii_start(),
+        [] => return false,
+    };
+    let mut tokens = serde_json::Deserializer::from_slice(key).into_iter::<String>();
+    let args = tokens.next().and_then(Result::ok).and_then(|name| {
+        let suffix = key[tokens.byte_offset()..].trim_ascii_start();
+        suffix.strip_prefix(b":").map(|body| (name, body))
+    });
+    let bytes = if let Some((name, body)) = args {
+        if TAGS.contains(&name.as_str()) {
+            return true;
+        }
+        body
+    } else {
+        // 首键或分隔符损坏：只在这里允许首键位置的原始标签前缀。
+        if key.strip_prefix(b"\"").is_some_and(|raw| TAGS.iter().any(|tag| raw.starts_with(tag.as_bytes()))) {
+            return true;
+        }
+        let Some(start) = key.iter().position(|b| *b == b'{') else { return false };
+        &key[start..]
+    };
+    // 第一条登记可能是尾行，没有下一条 prior 可作佐证。仅认参数对象的
+    // 直接字段，不递归匹配嵌套业务数据。
+    let mut body = serde_json::Deserializer::from_slice(bytes);
+    serde_json::Value::deserialize(&mut body).is_ok_and(|v| {
+        let has = |fields: &[&str]| fields.iter().all(|field| v.get(*field).is_some());
+        (v["prior"].is_string() && v["subscriber"].is_string() && v["registration"].is_object())
+            || has(&["organization", "space", "principal", "post", "revoked_through"])
+            || has(&["organization", "signer", "action", "reason", "by", "at_ms"])
+    })
+}
+
 /// 加载状态失败的原因。三种情况都拒绝启动：快照读不出、快照解析不了、WAL 读不出。
 #[derive(Debug)]
 pub enum WalLoadError {
@@ -2223,8 +2595,29 @@ impl FactoryWal {
     }
 
     /// 加载快照并重放 WAL。
+    /// 新写入的基线、变更确认和影响分析共用版本封套，仅旧裸行按历史规则恢复。
+    /// 不修改确认回执，也不把旧版可写权限带入恢复后的状态。
+    fn decode_operation(line: &[u8]) -> Result<(FactoryWalOp, bool), serde_json::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Current { requirement_v2: FactoryWalOp }
+        match serde_json::from_slice::<FactoryWalOp>(line) {
+            Ok(op) => {
+                let legacy = op.versioned_requirement();
+                Ok((op, legacy))
+            }
+            Err(err) => match serde_json::from_slice::<Current>(line) {
+                Ok(row) if row.requirement_v2.versioned_requirement() => Ok((row.requirement_v2, false)),
+                _ => Err(err),
+            },
+        }
+    }
+
     /// 快照或 WAL 不存在视为空；存在但读不出 / 解析不了返回 `Err`（调用方拒绝启动）；
-    /// 受控知识记录不能静默丢失（可能使强制规则失效）。其余损坏或被拒的单行沿用跳过语义。
+    /// 签发者和成员撤销、受控知识、受管订阅变更不能静默丢失。受管订阅存在时，坏行也可能
+    /// 是注销记录，不能恢复旧负责人。未使用新订阅的旧库保留原有坏行容错。
+    /// 完整工单授权记录不能静默丢失（可能使强制规则或撤权失效）。
+    /// 未写完的工单 JSON 仍按截断行处理，即使后来追加记录已为半行补上换行。
     pub fn load(&self) -> Result<FactoryStateSnapshot, WalLoadError> {
         let mut snap = match std::fs::read_to_string(&self.snapshot_path) {
             Ok(text) => serde_json::from_str::<FactoryStateSnapshot>(&text).map_err(|source| {
@@ -2235,6 +2628,15 @@ impl FactoryWal {
                 return Err(WalLoadError::SnapshotRead { path: self.snapshot_path.clone(), source })
             }
         };
+        let lost_authority = |msg: String| WalLoadError::WalRead {
+            path: self.wal_path.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, msg),
+        };
+        // 必须在无 WAL 提前返回前隔离旧快照，避免同名空间继承历史工单。
+        snap.tickets.restore_archives(&snap.budgets);
+        snap.events.validate_subscriptions().map_err(&lost_authority)?;
+        snap.rollouts.reconcile();
+        snap.builds.restore_revision_bindings();
         // WAL 按字节读、逐行严格解析：某一行不是合法 UTF-8（截断或损坏）只影响这一行，
         // 不会被替换字符带进状态；只有真正的 I/O 错误才算 WalRead。
         let bytes = match std::fs::read(&self.wal_path) {
@@ -2253,6 +2655,7 @@ impl FactoryWal {
                 })
                 .map_or(0, |i| i + 1),
         };
+        let mut legacy_rollout_dirty = false;
         for (idx, line) in lines.iter().enumerate().skip(start) {
             if line.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
@@ -2260,26 +2663,83 @@ impl FactoryWal {
             if serde_json::from_slice::<CompactionMarker>(line).is_ok() {
                 continue; // 标记行永不进入 apply
             }
+            // 跳过无法解码的验收/撤权记录可能复活历史委托，须拒绝恢复。
+            let lost_ticket = || WalLoadError::WalRead {
+                path: self.wal_path.clone(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    format!("第 {} 行工单授权记录不可用", idx + 1)),
+            };
             let lost_policy = || WalLoadError::WalRead {
                 path: self.wal_path.clone(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidData,
                     format!("第 {} 行知识版本记录不可用", idx + 1)),
             };
-            match serde_json::from_slice::<FactoryWalOp>(line) {
-                Ok(op) => {
-                    if let Err(msg) = snap.apply(&op) {
+            if product::restore_checked(&mut snap, line).map_err(|msg| WalLoadError::WalRead {
+                path:self.wal_path.clone(),source:std::io::Error::new(std::io::ErrorKind::InvalidData,format!("第 {} 行产品记录不可用: {msg}",idx+1))
+            })? { continue; }
+            let rollout_error = |msg: String| WalLoadError::WalRead {
+                path: self.wal_path.clone(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    format!("第 {} 行发布记录无法安全恢复: {msg}", idx + 1)),
+            };
+            match Self::decode_operation(line) {
+                Ok((op, legacy)) => {
+                    if let Some(result) = snap.recover_rollout(&op, &mut legacy_rollout_dirty) {
+                        result.map_err(rollout_error)?;
+                        continue;
+                    }
+                    let result = match &op {
+                        FactoryWalOp::Knowledge(event) => snap.replay_knowledge(event).map(|_| ()),
+                        _ if legacy && op.is_impact_operation() => snap.apply_impact(&op, Some(LegacyRequirement(()))),
+                        _ if legacy => snap.apply_baseline(&op, Some(LegacyRequirement(()))),
+                        _ => snap.restore_legacy(&op),
+                    };
+                    if let Err(msg) = result {
+                        if matches!(op, FactoryWalOp::TicketSubmitted { .. } | FactoryWalOp::TicketUpdated { .. }) {
+                            return Err(lost_ticket());
+                        }
+                        if product::legacy_product(&op) {
+                            return Err(WalLoadError::WalRead {
+                                path: self.wal_path.clone(),
+                                source: std::io::Error::new(std::io::ErrorKind::InvalidData,
+                                    format!("第 {} 行历史产品记录无法迁移: {msg}", idx + 1)),
+                            });
+                        }
                         if matches!(op, FactoryWalOp::Knowledge(_) | FactoryWalOp::KnowledgeSearch { .. }
                             | FactoryWalOp::KnowledgeDiscarded { .. }) { return Err(lost_policy()); }
+                        if matches!(op, FactoryWalOp::ProvenanceSignerRevocation(_) | FactoryWalOp::RevocationAdvance { .. }) {
+                            return Err(lost_authority(format!("第 {} 行撤销记录不可用: {msg}", idx + 1)));
+                        }
+                        if op.retention_prior().is_some()
+                            || (snap.events.has_managed() && matches!(op, FactoryWalOp::EventCursorConfirm { .. }))
+                        {
+                            return Err(lost_authority(format!("第 {} 行订阅记录不可用: {msg}", idx + 1)));
+                        }
                         eprintln!("factoryd: WAL 第 {} 行被当前校验拒绝，跳过: {msg}", idx + 1);
                     }
                 }
+                Err(e) if line.trim_ascii_start().strip_prefix(b"{")
+                    .is_some_and(|rest| rest.trim_ascii_start().starts_with(b"\"Rollout")) => {
+                    return Err(rollout_error(e.to_string()));
+                }
+                Err(e) if e.is_eof() && (line.starts_with(br#"{"TicketSubmitted":"#) || line.starts_with(br#"{"TicketUpdated":"#)) => {
+                    eprintln!("factoryd: WAL 第 {} 行工单记录截断，跳过", idx + 1);
+                }
+                Err(_) if line.starts_with(br#"{"TicketSubmitted":"#) || line.starts_with(br#"{"TicketUpdated":"#)
+                    || serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|v|
+                        v.get("TicketUpdated").is_some() || v.get("TicketSubmitted").is_some()) => return Err(lost_ticket()),
                 Err(_) if line.starts_with(br#"{"Knowledge":"#) || serde_json::from_slice::<serde_json::Value>(line)
                     .is_ok_and(|v| v.get("KnowledgeSearch").is_some() || v.get("KnowledgeDiscarded").is_some()) => return Err(lost_policy()),
                 Err(e) => {
+                    if snap.events.has_managed() || is_retention_or_revocation_line(line) {
+                        return Err(lost_authority(format!("第 {} 行损坏，无法确认订阅或撤销状态", idx + 1)));
+                    }
                     eprintln!("factoryd: WAL 第 {} 行损坏或截断({e}), 跳过", idx + 1);
                 }
             }
         }
+        snap.rollouts.reconcile();
+        snap.tickets.restore_archives(&snap.budgets);
         Ok(snap)
     }
 
@@ -2307,20 +2767,62 @@ impl FactoryWal {
     /// 压缩在 `op` 写进 WAL 之后用它生成快照，规格 §5 的崩溃表才成立。
     /// 压缩失败时返回 `Err`，此时 `op` 与标记行都已在 WAL 里（崩溃表第 2 行）。
     pub fn append(&mut self, state: &FactoryStateSnapshot, op: &FactoryWalOp) -> std::io::Result<()> {
+        self.append_synced(op)?;
+        if self.pending_ops >= self.compact_every {
+            self.compact(state)?;
+            self.pending_ops = 0;
+        }
+        Ok(())
+    }
+
+    /// 有幂等回执的授权：若到压缩边界，先压缩授权前状态，最后才发布授权及回执。
+    /// 否则压缩失败后的杀树补偿会与已同步的成功回执矛盾。其他操作仍沿用先追加后压缩。
+    pub fn append_receipted_grant(
+        &mut self,
+        before: &FactoryStateSnapshot,
+        op: &FactoryWalOp,
+    ) -> std::io::Result<()> {
+        if !matches!(op, FactoryWalOp::ToolGrant { dispatch_receipt: Some(_), .. }) {
+            return Err(std::io::Error::other("expected a receipted grant"));
+        }
+        self.append_after_compaction(before, op)
+    }
+
+    /// 转研认领与授权回执同样在压缩完成后才提交。失败时旧授权仍无工作项认领，重启即丢弃。
+    pub fn append_ticket_claim(
+        &mut self,
+        before: &FactoryStateSnapshot,
+        op: &FactoryWalOp,
+    ) -> std::io::Result<()> {
+        if !matches!(op, FactoryWalOp::TicketUpdated { workflow: Some(_), .. }) {
+            return Err(std::io::Error::other("expected a ticket workflow claim"));
+        }
+        self.append_after_compaction(before, op)
+    }
+
+    fn append_after_compaction(&mut self, before: &FactoryStateSnapshot, op: &FactoryWalOp) -> std::io::Result<()> {
+        if self.pending_ops >= self.compact_every - 1 {
+            self.compact(before)?;
+            self.pending_ops = 0;
+        }
+        self.append_synced(op)
+    }
+
+    fn append_synced(&mut self, op: &FactoryWalOp) -> std::io::Result<()> {
         if let Some(dir) = self.wal_path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut line = serde_json::to_string(op).map_err(std::io::Error::other)?;
+        let mut line = if op.versioned_requirement() {
+            serde_json::to_string(&serde_json::json!({ "requirement_v2": op }))
+        } else {
+            product::encode(op)
+        }.map_err(std::io::Error::other)?;
         line.push('\n');
         let mut f = self.open_wal_for_append()?;
         f.write_all(line.as_bytes())?;
         f.sync_data()?;
 
         self.pending_ops += 1;
-        if self.pending_ops >= self.compact_every {
-            self.compact(state)?;
-            self.pending_ops = 0;
-        }
         Ok(())
     }
 
@@ -2574,6 +3076,34 @@ mod tests {
     }
 
     #[test]
+    fn nested_historical_assets_survive_both_wal_orders_and_snapshot() {
+        let dir = std::env::temp_dir().join(format!("rongos-nested-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |id: &str, path: &str| AssetRecord {
+            id: id.into(), name: id.into(), kind: crate::assets::AssetKind::Component,
+            rel_path: path.into(), version: "1.0.0".into(), space_id: "proj-a".into(),
+            source_line: "component".into(), tags: vec![], shared_verified: false,
+        };
+        let a = make("parent", "components/a");
+        let b = make("child", "components/a/sub");
+        let mut old = FactoryStateSnapshot::default();
+        old.assets.register(a.clone()).unwrap();
+        old.assets.register(b.clone()).unwrap();
+        let path = dir.join("old.json");
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let from_snapshot = FactoryWal::new(path, 100).load().unwrap();
+        let wal = FactoryWal::new(dir.join("new.json"), 100);
+        for records in [[&a, &b], [&b, &a]] {
+            let rows = records.map(|r| serde_json::to_string(&FactoryWalOp::AssetRegister(r.clone())).unwrap());
+            std::fs::write(wal.wal_path(), rows.join("\n")).unwrap();
+            let replayed = wal.load().unwrap();
+            assert_eq!(replayed.assets, from_snapshot.assets);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn load_returns_empty_state_when_snapshot_is_missing() {
         let dir = std::env::temp_dir().join(format!("rongos-fwal-load-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2605,6 +3135,41 @@ mod tests {
         let err = FactoryWal::new(snap_path, 100).load().unwrap_err();
         assert!(matches!(err, WalLoadError::SnapshotRead { .. }), "读不出必须是 SnapshotRead，得到 {err:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lost_revocation_rows_report_the_physical_wal_line() {
+        let dir = std::env::temp_dir().join(format!("rongos-revocation-loss-{}", new_compaction_id()));
+        std::fs::create_dir(&dir).unwrap();
+        let wal = FactoryWal::new(dir.join("state.json"), 100);
+        let invalid = [
+            r#"{"RevocationAdvance":{"organization":"alpha","space":"proj-a","principal":"alice","post":"dev","revoked_through":0}}"#,
+            r#"  { "RevocationAdvance" : { "revoked_through": "invalid" }}"#,
+            r#"{"RevocationAdvance":{"organization":"alpha"#,
+            r#" { "ProvenanceSignerRevocation": { "action":"invalid" }}"#,
+            r#"{"ProvenanceSignerRevocation":{"signer":"release"#,
+            r##"#"RevocationAdvance":{"organization":"alpha","space":"proj-a","principal":"alice","post":"dev","revoked_through":1}}"##,
+            r#"{"BrokenName":{"organization":"alpha","signer":"release","action":"revoke","reason":"lost","by":"qa","at_ms":12}}"#,
+        ];
+        for line in invalid {
+            let input = format!("\n  \n{line}\n");
+            std::fs::write(wal.wal_path(), &input).unwrap();
+            match wal.load() {
+                Err(WalLoadError::WalRead { source, .. }) => {
+                    assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+                    assert!(source.to_string().contains("第 3 行"), "{source}");
+                }
+                _ => panic!("不得跳过撤销记录 {line}"),
+            }
+            assert_eq!(std::fs::read_to_string(wal.wal_path()).unwrap(), input);
+        }
+        for line in [r#"{"SpaceCreate":{"id":"ProvenanceSignerRevocation"#,
+            r#"{"RevocationAdvanceOther":{"id":"RevocationAdvance"#,
+            r#"{"SpaceCreate":{"body":{"organization":"alpha","space":"proj-a","principal":"alice","post":"dev","revoked_through":1}}}"#] {
+            std::fs::write(wal.wal_path(), line).unwrap();
+            assert!(wal.load().is_ok(), "普通坏行仍可跳过: {line}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2970,17 +3535,17 @@ mod tests {
         let mut wal = FactoryWal::new(snap_path.clone(), 100);
         let state = FactoryStateSnapshot::default();
 
-        wal.append(&state, &FactoryWalOp::ToolGrant { context: None, aid: 7, slots: vec!["kb.docs".into()], workspace: PathBuf::from("/w/7") }).unwrap();
-        wal.append(&state, &FactoryWalOp::ToolGrant { context: None, aid: 8, slots: vec![], workspace: PathBuf::from("/w/8") }).unwrap();
+        wal.append(&state, &FactoryWalOp::ToolGrant { dispatch_receipt: None, context: None, aid: 7, slots: vec!["kb.docs".into()], workspace: PathBuf::from("/w/7") }).unwrap();
+        wal.append(&state, &FactoryWalOp::ToolGrant { dispatch_receipt: None, context: None, aid: 8, slots: vec![], workspace: PathBuf::from("/w/8") }).unwrap();
         wal.append(&state, &FactoryWalOp::ToolRevoke { aid: 7 }).unwrap();
         let recovered = FactoryWal::new(snap_path.clone(), 100).load().unwrap();
         assert!(recovered.tool_grants.get(&7).is_none(), "撤销后不得残留");
         assert_eq!(recovered.tool_grants.get(&8).unwrap().workspace, PathBuf::from("/w/8"));
 
         let mut snap = FactoryStateSnapshot::default();
-        assert!(snap.apply(&FactoryWalOp::ToolGrant { context: None, aid: 0, slots: vec![], workspace: PathBuf::from("/w") }).is_err());
-        assert!(snap.apply(&FactoryWalOp::ToolGrant { context: None, aid: 1, slots: vec!["".into()], workspace: PathBuf::from("/w") }).is_err());
-        assert!(snap.apply(&FactoryWalOp::ToolGrant { context: None, aid: 1, slots: vec![], workspace: PathBuf::from("relative") }).is_err());
+        assert!(snap.apply(&FactoryWalOp::ToolGrant { dispatch_receipt: None, context: None, aid: 0, slots: vec![], workspace: PathBuf::from("/w") }).is_err());
+        assert!(snap.apply(&FactoryWalOp::ToolGrant { dispatch_receipt: None, context: None, aid: 1, slots: vec!["".into()], workspace: PathBuf::from("/w") }).is_err());
+        assert!(snap.apply(&FactoryWalOp::ToolGrant { dispatch_receipt: None, context: None, aid: 1, slots: vec![], workspace: PathBuf::from("relative") }).is_err());
         assert!(snap.tool_grants.is_empty(), "被拒绝的授权不得进入状态");
 
         // 旧快照（没有 tool_grants / compaction_id）必须可读：写到一个没有 WAL 的新路径上，
@@ -3828,6 +4393,13 @@ mod tests {
         assert!(matches!(&back.reports[1].state, ReportState::Recorded(r) if r.failure.is_some() && r.attempt == 1));
         assert_eq!(back.reports[2].state, ReportState::Pending);
 
+        // 导入行只能创建待确认条目，不能偷带确认代替逐条确认日志。
+        let mut forged = record.clone();
+        forged.items[0].confirmed = back.items[0].confirmed.clone();
+        let mut empty = FactoryStateSnapshot::default();
+        assert!(empty.apply(&FactoryWalOp::RequirementImport(forged)).is_err());
+        assert!(empty.requirements.sets.is_empty());
+
         // 压缩后的快照同样带需求集状态
         wal.compact(&state).unwrap();
         let compacted = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
@@ -3897,11 +4469,12 @@ mod tests {
         let mut wal = FactoryWal::new(snap_path.clone(), 100);
         let mut state = FactoryStateSnapshot::default();
 
-        // 三条目（容量 2/3/1，验收互不冲突）+ 一对必须/禁止冲突（第 4 条与第 1 条）
+        // 四条获准条目 + 一对必须/禁止冲突（第 5 条与第 3 条）
         let plans_meta = [
             ItemPlan { acceptance: vec!["离线推理可验证".into()], owner: "erin".into(), iteration: "iter-1".into(), capacity: 2 },
             ItemPlan { acceptance: vec!["审计留存可验证".into()], owner: "dave".into(), iteration: "iter-1".into(), capacity: 3 },
             ItemPlan { acceptance: vec!["网关必须记录审计日志".into()], owner: "erin".into(), iteration: "iter-2".into(), capacity: 1 },
+            ItemPlan { acceptance: vec!["断网后可用".into()], owner: "dave".into(), iteration: "iter-2".into(), capacity: 1 },
             ItemPlan { acceptance: vec!["网关禁止记录审计日志".into()], owner: "dave".into(), iteration: "iter-2".into(), capacity: 1 },
         ];
         let record = build_requirement_set(
@@ -3911,7 +4484,7 @@ mod tests {
             1,
             "src-1",
             "p3#7",
-            "1. 支持离线推理\n2. 审计日志留存 180 天\n3. 网关审计策略甲\n4. 网关审计策略乙",
+            "1. 支持离线推理\n2. 审计日志留存 180 天\n3. 网关审计策略甲\n4. 断网运行\n5. 网关审计策略乙",
             &plans_meta,
             "alice",
             1_000,
@@ -3959,7 +4532,7 @@ mod tests {
             set_id: "req-p".into(),
             rev: 1,
             left: "req-p-0003".into(),
-            right: "req-p-0004".into(),
+            right: "req-p-0005".into(),
             outcome: AdjudicationOutcome::KeepLeft,
             adjudicator: "carol".into(),
             reason: "保留甲方案".into(),
@@ -3974,6 +4547,30 @@ mod tests {
             frozen_by: "carol".into(),
             at_ms: 1_700,
         };
+        // 压缩前旧版原始行，没有逐条确认。旧写入已提交，仍须恢复为只读历史。
+        let history_path = dir.join("history.json");
+        let history = FactoryWal::new(history_path.clone(), 100);
+        std::fs::copy(&wal.wal_path, &history.wal_path).unwrap();
+        let historical_line = |op: &FactoryWalOp| {
+            writeln!(OpenOptions::new().append(true).open(&history.wal_path).unwrap(),
+                "{}", serde_json::to_string(op).unwrap()).unwrap();
+        };
+        assert!(state.apply(&freeze).is_err());
+        historical_line(&freeze);
+        let recovered_history = history.load().unwrap();
+        assert!(recovered_history.requirements.get("alpha", "req-p", 1).unwrap().is_frozen());
+        // 新格式的缺确认冻结行仍必须拒绝。
+        wal.append(&state, &freeze).unwrap();
+        let skipped = wal.load().unwrap();
+        assert!(!skipped.requirements.get("alpha", "req-p", 1).unwrap().is_frozen());
+        for item in &record.items {
+            let op = FactoryWalOp::RequirementItemConfirm {
+                organization: "alpha".into(), set_id: "req-p".into(), rev: 1,
+                item_id: item.item_id.clone(), by: "gina".into(), at_ms: 1_650,
+            };
+            state.apply(&op).unwrap();
+            wal.append(&state, &op).unwrap();
+        }
         state.apply(&freeze).unwrap();
         wal.append(&state, &freeze).unwrap();
 
@@ -4017,6 +4614,22 @@ mod tests {
             by: "carol".into(),
             at_ms: 2_000,
         };
+        // 历史快照可能已经冻结，但缺少条目确认。历史只读，不得重放新版签发。
+        let legacy_path = dir.join("legacy.json");
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        let key = RequirementStore::key("alpha", "req-p", 1);
+        let items = legacy["requirements"]["sets"][&key]["items"].as_array_mut().unwrap();
+        items[1].as_object_mut().unwrap().remove("confirmed");
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut old_wal = FactoryWal::new(legacy_path, 100);
+        let mut old = old_wal.load().unwrap();
+        let old_record = old.requirements.get("alpha", "req-p", 1).unwrap();
+        assert!(old_record.is_frozen() && old_record.items[1].confirmed.is_none());
+        assert!(old.apply(&issue).unwrap_err().contains("未确认"));
+        old_wal.append(&old, &issue).unwrap();
+        let restored = old_wal.load().unwrap();
+        assert!(restored.plans.drafts[&PlanStore::draft_key("alpha", "req-p", 1)].issued.is_none());
+
         state.apply(&issue).unwrap();
         wal.append(&state, &issue).unwrap();
 
@@ -4086,6 +4699,45 @@ mod tests {
         assert_eq!(plan.entries.iter().find(|e| e.item_id == "req-p-0001").unwrap().failures.len(), 1);
         assert!(plan.entries.iter().find(|e| e.item_id == "req-p-0002").unwrap().blocked.is_some());
 
+        // 老版本未逐条确认，原签发包含当时的全部五条，恢复不得删除旧回链或回填确认。
+        let mut historic_sections = sections.clone();
+        let removed = &record.items[4];
+        historic_sections.push(DraftSection {
+            item_id: removed.item_id.clone(), ordinal: 5, text: removed.text.clone(),
+            acceptance: removed.acceptance.clone(),
+        });
+        let old_issue = FactoryWalOp::RequirementDraftIssue {
+            organization: "alpha".into(), set_id: "req-p".into(), rev: 1,
+            sections: historic_sections, by: "carol".into(), at_ms: 2_000,
+        };
+        for op in [&milestone, &generate, &old_issue, &version_plan, &lock, &fail, &block] {
+            historical_line(op);
+        }
+        let raw = history.load().unwrap();
+        assert_eq!(raw.plans.drafts[&key].sections.len(), 5);
+        assert!(raw.plans.drafts[&key].issued.is_some());
+        assert_eq!(raw.plans.plans["vp-1"], *plan);
+        assert_eq!(raw.plans.pool.len(), 2);
+        history.compact(&raw).unwrap();
+        let compressed = history.load().unwrap();
+        assert_eq!(compressed.requirements, raw.requirements);
+        assert_eq!(compressed.plans, raw.plans);
+        for mut snapshot in [raw, compressed] {
+            let before = snapshot.clone();
+            assert!(snapshot.requirements.sets[&key].items.iter().all(|item| item.confirmed.is_none()));
+            let post_confirm = FactoryWalOp::RequirementItemConfirm {
+                organization: "alpha".into(), set_id: "req-p".into(), rev: 1,
+                item_id: "req-p-0001".into(), by: "gina".into(), at_ms: 3_000,
+            };
+            let mut next = version_plan.clone();
+            if let FactoryWalOp::RequirementVersionPlan { plan_id, .. } = &mut next { *plan_id = "vp-next".into(); }
+            for op in [&post_confirm, &freeze, &issue, &next, &fail] {
+                assert!(snapshot.apply(op).is_err());
+            }
+            assert_eq!(snapshot.plans, before.plans);
+            assert_eq!(snapshot.requirements, before.requirements);
+        }
+
         // 压缩后的快照同样带两个域
         wal.compact(&state).unwrap();
         let compacted = FactoryWal::new(snap_path, 100).load().expect("加载应成功");
@@ -4101,7 +4753,7 @@ mod tests {
             set_id: "req-p".into(),
             rev: 1,
             left: "req-p-0003".into(),
-            right: "req-p-0004".into(),
+            right: "req-p-0005".into(),
             outcome: AdjudicationOutcome::Merge,
             adjudicator: "carol".into(),
             reason: "冻结后裁决".into(),
@@ -4575,6 +5227,9 @@ mod tests {
         let mut wal = FactoryWal::new(snap_path.clone(), 100);
         let mut state = FactoryStateSnapshot::default();
         let digest = "sha256:artifact-a";
+        state.provenance = crate::provenance::tests::signed_product(digest, "p1");
+        (state.builds, state.designs, state.requirements) = crate::release::tests::direct_product_build();
+        wal.compact(&state).unwrap();
 
         // 前置：受控标准 + 条款 + 签署（重核的适用范围面）
         let standard = FactoryWalOp::StandardsRegister(StandardRecord {
@@ -4755,23 +5410,6 @@ mod tests {
             at_ms: 2_100,
         });
         push(&mut state, &mut wal, promotion.clone());
-        push(
-            &mut state,
-            &mut wal,
-            FactoryWalOp::PromotionCreate(PromotionRequest {
-                promotion_id: "pr-2".into(),
-                organization: "alpha".into(),
-                space_id: "proj-a".into(),
-                target_space_id: "proj-a".into(),
-                artifact_digest: digest.into(),
-                to_stage: LibraryStage::Product,
-                object_type: "release".into(),
-                signer: "carol".into(),
-                qa: vec![("carol".into(), "proj-a".into())],
-                at_ms: 2_200,
-            }),
-        );
-
         // 审批对象绑定与审批记录（审批时刻重核随 op 重放同源）
         push(
             &mut state,
@@ -4801,6 +5439,24 @@ mod tests {
             at_ms: 2_260,
         });
         push(&mut state, &mut wal, approval.clone());
+        push(
+            &mut state,
+            &mut wal,
+            FactoryWalOp::PromotionCreate(PromotionRequest {
+                promotion_id: "pr-2".into(),
+                organization: "alpha".into(),
+                space_id: "proj-a".into(),
+                target_space_id: "proj-a".into(),
+                artifact_digest: digest.into(),
+                to_stage: LibraryStage::Product,
+                object_type: "release".into(),
+                signer: "carol".into(),
+                qa: vec![("carol".into(), "proj-a".into())],
+                at_ms: 2_270,
+            }),
+        );
+
+
 
         // 制度版本与工单钉版重放：wo-a 钉 v1（当时最新受控），随后 v2 受控（新工单执行新版）
         push(
@@ -5610,6 +6266,504 @@ mod tests {
         }
     }
 
+    fn legacy_rollout_fixture() -> (FactoryStateSnapshot, BatchRecord, RolloutReceipt) {
+        let mut snap = FactoryStateSnapshot::default();
+        snap.rollouts
+            .set_environment(EnvironmentRecord {
+                env_id: "env-test".into(),
+                organization: "org-alpha".into(),
+                space_id: "space-proj".into(),
+                name: "test".into(),
+                stage: EnvStage::Test,
+            })
+            .unwrap();
+        snap.rollouts
+            .set_rollback_point(rollout_point("rp", "env-test", true))
+            .unwrap();
+        snap.rollouts
+            .submit_plan(rollout_plan("p", "rp", "env-test"))
+            .unwrap();
+        snap.rollouts.approve_plan("p", "bob", 100, 2000).unwrap();
+        let plan = &snap.rollouts.plans["p"];
+        let batch = rollout_batch("b", "p", "env-test", vec!["d1"]);
+        let receipt = RolloutReceipt {
+            device_id: "d1".into(),
+            batch_id: "b".into(),
+            plan_digest: plan.plan_digest.clone(),
+            artifact_digest: plan.artifact_digest.clone(),
+            version: plan.version_label.clone(),
+            attempt: 1,
+            healthy: true,
+            offline: false,
+            at_ms: 200,
+        };
+        (snap, batch, receipt)
+    }
+
+    fn rollout_load(
+        snap: &FactoryStateSnapshot,
+        ops: &[FactoryWalOp],
+        tail: &[u8],
+    ) -> Result<FactoryStateSnapshot, WalLoadError> {
+        let dir = std::env::temp_dir().join(format!(
+            "rollout-legacy-{}-{:?}-{}",
+            std::process::id(),
+            std::thread::current().id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("factory.state.json");
+        std::fs::write(&path, serde_json::to_vec(snap).unwrap()).unwrap();
+        let wal = FactoryWal::new(path, 100);
+        let mut lines = Vec::new();
+        for op in ops {
+            serde_json::to_writer(&mut lines, op).unwrap();
+            lines.push(b'\n');
+        }
+        lines.extend_from_slice(tail);
+        std::fs::write(wal.wal_path(), lines).unwrap();
+        let result = wal.load();
+        std::fs::remove_dir_all(dir).unwrap();
+        result
+    }
+
+    fn old_state(id: &str, state: BatchState) -> FactoryWalOp {
+        FactoryWalOp::RolloutBatchState {
+            batch_id: id.into(),
+            state,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn wal_rollout_terminal_tail_matches_snapshot() {
+        let (snap, batch, good) = legacy_rollout_fixture();
+        for rollback in [false, true] {
+            let mut compacted = snap.clone();
+            let mut ops = vec![
+                FactoryWalOp::RolloutBatchCreate {
+                    batch: batch.clone(),
+                },
+                old_state("b", BatchState::Active),
+                FactoryWalOp::RolloutReceiptRecord {
+                    receipt: good.clone(),
+                },
+                old_state("b", BatchState::Completed),
+            ];
+            for op in &ops {
+                compacted.apply(op).unwrap();
+            }
+            if rollback {
+                ops.push(old_state("b", BatchState::RolledBack));
+                compacted.rollouts.batches.get_mut("b").unwrap().state = BatchState::RolledBack;
+            } else {
+                let bad = RolloutReceipt {
+                    healthy: false,
+                    ..good.clone()
+                };
+                ops.push(FactoryWalOp::RolloutReceiptRecord {
+                    receipt: bad.clone(),
+                });
+                compacted.rollouts.receipts.push(bad);
+            }
+            let from_snapshot = rollout_load(&compacted, &[], b"").unwrap();
+            let mut from_wal = rollout_load(&snap, &ops, b"").unwrap();
+            assert_eq!(
+                from_wal.rollouts, from_snapshot.rollouts,
+                "rollback={rollback}"
+            );
+            assert!(from_wal
+                .rollouts
+                .start_batch(
+                    rollout_batch("next", "p", "env-test", vec!["d2"]),
+                    "exec",
+                    300
+                )
+                .is_err());
+            from_wal
+                .rollouts
+                .apply_rollback("p", "b", "ops", 301)
+                .unwrap();
+            assert_eq!(from_wal.rollouts.plans["p"].state, PlanState::RolledBack);
+        }
+    }
+
+    #[test]
+    fn wal_rollout_legacy_active_across_compaction_is_not_authority() {
+        let (mut snap, batch, _) = legacy_rollout_fixture();
+        snap.rollouts.create_batch(batch).unwrap();
+        let active = [old_state("b", BatchState::Active)];
+        let started = rollout_load(&snap, &active, b"").unwrap();
+        assert_eq!(started.rollouts.batches["b"].state, BatchState::Active);
+        for state in [BatchState::Frozen, BatchState::Paused] {
+            let mut frozen = started.clone();
+            frozen
+                .rollouts
+                .set_batch_state("b", state, Some("wait".into()))
+                .unwrap();
+            let mut restored = rollout_load(&frozen, &active, b"").unwrap();
+            assert_eq!(restored.rollouts.batches, frozen.rollouts.batches);
+            // 冻结后裸激活只增加恢复元数据；暂停恢复不会分配新编号。
+            if state == BatchState::Frozen {
+                frozen.rollouts.legacy_attempt_ceiling.insert("b".into(), 2);
+            }
+            assert_eq!(restored.rollouts, frozen.rollouts);
+            restored.rollouts.activate_batch("b", "exec", 500).unwrap();
+            assert_eq!(restored.rollouts.batches["b"].state, BatchState::Active);
+        }
+    }
+
+    #[test]
+    fn wal_rollout_legacy_parallel_batch_and_non_one_attempt_preserve_authorized_rollback() {
+        let (snap, batch, _) = legacy_rollout_fixture();
+        for attempt in [1, 2] {
+            let mut next = rollout_batch("next", "p", "env-test", vec!["d2"]);
+            next.attempt = attempt;
+            let ops = vec![
+                FactoryWalOp::RolloutBatchCreate {
+                    batch: batch.clone(),
+                },
+                old_state("b", BatchState::Active),
+                old_state("b", BatchState::Frozen),
+                FactoryWalOp::RolloutBatchCreate { batch: next },
+                old_state("next", BatchState::Active),
+                FactoryWalOp::RolloutRollback {
+                    plan_id: "p".into(),
+                    batch_id: "next".into(),
+                    authorized_by: "ops".into(),
+                    at_ms: 500,
+                },
+            ];
+            let restored = rollout_load(&snap, &ops, b"").unwrap();
+            assert_eq!(restored.rollouts.plans["p"].state, PlanState::RolledBack);
+            assert_eq!(restored.rollouts.batches["next"].attempt, attempt);
+            assert!(restored
+                .rollouts
+                .batches
+                .values()
+                .all(|b| b.state == BatchState::RolledBack));
+            assert_eq!(
+                rollout_load(&restored, &[], b"").unwrap().rollouts,
+                restored.rollouts
+            );
+        }
+    }
+
+    #[test]
+    fn wal_rollout_unreadable_or_unapplicable_rollback_stops_recovery() {
+        let (snap, _, _) = legacy_rollout_fixture();
+        for line in [
+            br#"{"RolloutRollback":{"plan_id":"p"}}"#.as_slice(),
+            br#" {"RolloutRollback":{ "#.as_slice(),
+        ] {
+            assert!(rollout_load(&snap, &[], line).is_err());
+        }
+        let missing = FactoryWalOp::RolloutRollback {
+            plan_id: "p".into(),
+            batch_id: "none".into(),
+            authorized_by: "ops".into(),
+            at_ms: 500,
+        };
+        assert!(rollout_load(&snap, &[missing], b"").is_err());
+    }
+
+    #[test]
+    fn wal_rollout_mixed_legacy_and_authorized_retry_restore_after_second_restart() {
+        let (snap, batch, _) = legacy_rollout_fixture();
+        let mut ops = vec![
+            FactoryWalOp::RolloutBatchCreate { batch },
+            old_state("b", BatchState::Active),
+            old_state("b", BatchState::Completed),
+            FactoryWalOp::ProvenanceToolRegister(crate::provenance::ToolIdentity {
+                vendor: "acme".into(),
+                tool_id: "builder".into(),
+                version: "2.0".into(),
+            }),
+            FactoryWalOp::EventRegister {
+                subscriber: "sub".into(),
+                prior: snap.events.retention_checkpoint().to_owned(),
+                registration: EventSubscription::new("sub", "bob".into(), "org-alpha".into(), 0, "test-nonce".into()).unwrap(),
+            },
+        ];
+        let mut live = rollout_load(&snap, &ops, b"").unwrap();
+        assert_eq!(live.rollouts.batches["b"].state, BatchState::Frozen);
+        assert_ne!(live.events, snap.events);
+        assert_ne!(live.provenance, snap.provenance);
+        let activate = FactoryWalOp::RolloutBatchActivate {
+            batch_id: "b".into(),
+            executor: "exec".into(),
+            at_ms: 300,
+        };
+        live.apply(&activate).unwrap();
+        ops.push(activate);
+        assert_eq!(rollout_load(&snap, &ops, b"").unwrap(), live);
+    }
+
+    #[test]
+    fn wal_rollout_old_rollback_preserves_authorizer_on_siblings() {
+        let (mut snap, batch, _) = legacy_rollout_fixture();
+        snap.rollouts.create_batch(batch).unwrap();
+        snap.rollouts
+            .set_batch_state("b", BatchState::Frozen, None)
+            .unwrap();
+        let mut next = rollout_batch("next", "p", "env-test", vec!["d2"]);
+        next.state = BatchState::Active;
+        snap.rollouts.batches.insert("next".into(), next);
+        let ops = [FactoryWalOp::RolloutRollback {
+            plan_id: "p".into(),
+            batch_id: "next".into(),
+            authorized_by: "ops".into(),
+            at_ms: 500,
+        }];
+        let from_wal = rollout_load(&snap, &ops, b"").unwrap();
+        snap.rollouts.plans.get_mut("p").unwrap().state = PlanState::RolledBack;
+        let old = snap.rollouts.batches.get_mut("next").unwrap();
+        old.state = BatchState::RolledBack;
+        old.reason = Some("rollback: ops".into());
+        let compacted = rollout_load(&snap, &[], b"").unwrap();
+        assert_eq!(
+            compacted.rollouts.batches["b"],
+            from_wal.rollouts.batches["b"]
+        );
+    }
+
+    #[test]
+    fn wal_rollout_preloaded_retry_replay_is_quarantined_but_new_observation_survives() {
+        let (mut snap, batch, mut staged) = legacy_rollout_fixture();
+        snap.rollouts.create_batch(batch).unwrap();
+        snap.rollouts
+            .set_batch_state("b", BatchState::Frozen, None)
+            .unwrap();
+        staged.attempt = 2;
+        staged.at_ms = 420;
+        let mut ops = vec![
+            FactoryWalOp::RolloutReceiptAssess {
+                receipt: staged.clone(),
+                at_ms: 250,
+            },
+            FactoryWalOp::RolloutBatchActivate {
+                batch_id: "b".into(),
+                executor: "exec".into(),
+                at_ms: 400,
+            },
+            FactoryWalOp::RolloutReceiptAssess {
+                receipt: staged.clone(),
+                at_ms: 450,
+            },
+        ];
+        let mut live = rollout_load(&snap, &ops, b"").unwrap();
+        assert_eq!(live.rollouts.pending_receipts, vec![staged.clone()]);
+        assert!(live.rollouts.receipts.is_empty());
+        assert_eq!(live.rollouts.batches["b"].state, BatchState::Active);
+        let fresh = RolloutReceipt {
+            at_ms: 460,
+            ..staged
+        };
+        let op = FactoryWalOp::RolloutReceiptAssess {
+            receipt: fresh.clone(),
+            at_ms: 470,
+        };
+        live.apply(&op).unwrap();
+        ops.push(op);
+        assert_eq!(live.rollouts.batches["b"].state, BatchState::Completed);
+        assert_eq!(live.rollouts.receipts, vec![fresh]);
+        assert_eq!(rollout_load(&live, &[], b"").unwrap(), live);
+        assert_eq!(rollout_load(&snap, &ops, b"").unwrap(), live);
+    }
+
+    #[test]
+    fn wal_rollout_legacy_unobserved_retry_reserves_its_number_across_compaction() {
+        let (mut first, batch, mut failed) = legacy_rollout_fixture();
+        first.rollouts.create_batch(batch).unwrap();
+        first.rollouts.activate_batch("b", "exec", 150).unwrap();
+        failed.healthy = false;
+        first.rollouts.assess_receipt(failed.clone(), 200).unwrap();
+        let mut second = first.clone();
+        let frozen = second.rollouts.batches.get_mut("b").unwrap();
+        frozen.attempt = 2;
+        frozen.reason = Some("manual".into());
+        let tail = [
+            old_state("b", BatchState::Active),
+            FactoryWalOp::RolloutBatchState {
+                batch_id: "b".into(),
+                state: BatchState::Frozen,
+                reason: Some("manual".into()),
+            },
+        ];
+        let active_only = rollout_load(&first, &tail[..1], b"").unwrap();
+        assert_eq!(active_only.rollouts.batches, first.rollouts.batches);
+        assert_eq!(active_only.rollouts.receipts, first.rollouts.receipts);
+        let mut from_tail = rollout_load(&first, &tail, b"").unwrap();
+        let mut compacted = rollout_load(&second, &[], b"").unwrap();
+        let mut split = rollout_load(&active_only, &tail[1..], b"").unwrap();
+        assert_eq!(from_tail.rollouts, compacted.rollouts);
+        assert_eq!(split.rollouts, compacted.rollouts);
+        let late = RolloutReceipt {
+            attempt: 2,
+            offline: true,
+            at_ms: 300,
+            ..failed.clone()
+        };
+        for restored in [&mut from_tail, &mut compacted, &mut split] {
+            assert_eq!(restored.rollouts.batches["b"].state, BatchState::Frozen);
+            restored.rollouts.activate_batch("b", "exec", 400).unwrap();
+            assert_eq!(restored.rollouts.batches["b"].attempt, 3);
+            let before = restored.rollouts.clone();
+            assert!(restored.rollouts.assess_receipt(late.clone(), 450).is_err());
+            assert_eq!(restored.rollouts, before);
+            assert_eq!(restored.rollouts.receipts, vec![failed.clone()]);
+        }
+        assert_eq!(from_tail.rollouts, compacted.rollouts);
+        assert_eq!(split.rollouts, compacted.rollouts);
+    }
+
+    #[test]
+    fn wal_rollout_legacy_unobserved_retry_upper_bound_survives_restart() {
+        let (mut first, batch, _) = legacy_rollout_fixture();
+        first.rollouts.create_batch(batch).unwrap();
+        first
+            .rollouts
+            .set_batch_state("b", BatchState::Frozen, Some("offline".into()))
+            .unwrap();
+        let tail = [
+            old_state("b", BatchState::Active),
+            old_state("b", BatchState::Active),
+            old_state("b", BatchState::Frozen),
+            old_state("b", BatchState::Active),
+        ];
+        for (count, expected) in [(1, 3), (2, 3), (3, 3), (4, 4)] {
+            let upgraded = rollout_load(&first, &tail[..count], b"").unwrap();
+            let mut restored = rollout_load(&upgraded, &[], b"").unwrap();
+            let before = restored.rollouts.clone();
+            assert!(restored.rollouts.activate_batch("b", "bob", 400).is_err());
+            assert_eq!(restored.rollouts, before);
+            restored.rollouts.activate_batch("b", "exec", 400).unwrap();
+            assert_eq!(
+                restored.rollouts.batches["b"].attempt, expected,
+                "prefix={count}"
+            );
+            let mut ops = tail[..count].to_vec();
+            ops.push(FactoryWalOp::RolloutBatchActivate {
+                batch_id: "b".into(),
+                executor: "exec".into(),
+                at_ms: 400,
+            });
+            assert_eq!(rollout_load(&first, &ops, b"").unwrap(), restored);
+        }
+        // 已保留最大编号时，正式授权也不能回绕或消耗上界。
+        first.rollouts.batches.get_mut("b").unwrap().attempt = u32::MAX - 1;
+        let mut full = rollout_load(&first, &tail[..1], b"").unwrap();
+        let before = full.clone();
+        assert!(full.rollouts.activate_batch("b", "exec", 400).is_err());
+        assert_eq!(full, before);
+    }
+
+    #[test]
+    fn wal_rollout_legacy_observed_retry_never_reuses_an_attempt() {
+        let (mut first, batch, mut failed) = legacy_rollout_fixture();
+        first.rollouts.create_batch(batch).unwrap();
+        first.rollouts.activate_batch("b", "exec", 150).unwrap();
+        failed.healthy = false;
+        first.rollouts.assess_receipt(failed.clone(), 200).unwrap();
+        failed.attempt = 2;
+        failed.at_ms = 300;
+        let mut second = first.clone();
+        second.rollouts.batches.get_mut("b").unwrap().attempt = 2;
+        second.rollouts.receipts.push(failed.clone());
+        let tail = [
+            old_state("b", BatchState::Active),
+            FactoryWalOp::RolloutReceiptRecord {
+                receipt: failed.clone(),
+            },
+            FactoryWalOp::RolloutBatchState {
+                batch_id: "b".into(),
+                state: BatchState::Frozen,
+                reason: Some("failed: d1".into()),
+            },
+        ];
+        let mut from_tail = rollout_load(&first, &tail, b"").unwrap();
+        let mut compacted = rollout_load(&second, &[], b"").unwrap();
+        for restored in [&mut from_tail, &mut compacted] {
+            assert_eq!(restored.rollouts.batches["b"].state, BatchState::Frozen);
+            restored.rollouts.activate_batch("b", "exec", 400).unwrap();
+            assert_eq!(restored.rollouts.batches["b"].attempt, 3);
+            assert!(restored.rollouts.receipts.contains(&failed));
+            assert_eq!(restored.rollouts.receipts.len(), 2);
+        }
+        assert_eq!(from_tail.rollouts, compacted.rollouts);
+    }
+
+    #[test]
+    fn wal_rollout_legacy_pending_healthy_packet_cannot_establish_retry_success() {
+        let (mut first, batch, mut good) = legacy_rollout_fixture();
+        first.rollouts.create_batch(batch).unwrap();
+        first
+            .rollouts
+            .set_batch_state("b", BatchState::Frozen, None)
+            .unwrap();
+        good.attempt = 2;
+        let ops = [
+            old_state("b", BatchState::Active),
+            FactoryWalOp::RolloutReceiptRecord {
+                receipt: good.clone(),
+            },
+        ];
+        let mut restored = rollout_load(&first, &ops, b"").unwrap();
+        assert_eq!(restored.rollouts.batches["b"].state, BatchState::Frozen);
+        restored.rollouts.activate_batch("b", "exec", 400).unwrap();
+        assert_eq!(restored.rollouts.batches["b"].attempt, 3);
+        assert!(restored.rollouts.pending_receipts.contains(&good));
+        assert!(restored.rollouts.assess_receipt(good, 500).is_err());
+    }
+
+    #[test]
+    fn wal_rollout_legacy_duplicate_creation_cannot_thaw_a_batch() {
+        let dir = std::env::temp_dir().join(format!(
+            "rongos-fwal-rollout-duplicate-{}-{}",
+            std::process::id(),
+            crate::workflow::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = FactoryWal::new(dir.join("factory.state.json"), 100);
+        let mut snap = FactoryStateSnapshot::default();
+        let batch = rollout_batch("b", "p", "env-test", vec!["d1"]);
+        snap.rollouts
+            .set_rollback_point(rollout_point("rp", "env-test", true))
+            .unwrap();
+        snap.rollouts
+            .submit_plan(rollout_plan("p", "rp", "env-test"))
+            .unwrap();
+        snap.rollouts.approve_plan("p", "bob", 100, 2_000).unwrap();
+        snap.rollouts.create_batch(batch.clone()).unwrap();
+        snap.rollouts
+            .set_batch_state("b", BatchState::Frozen, Some("offline".into()))
+            .unwrap();
+        std::fs::write(
+            dir.join("factory.state.json"),
+            serde_json::to_vec(&snap).unwrap(),
+        )
+        .unwrap();
+        let mut lines = String::new();
+        for op in [
+            FactoryWalOp::RolloutBatchCreate { batch },
+            FactoryWalOp::RolloutBatchState {
+                batch_id: "b".into(),
+                state: BatchState::Active,
+                reason: None,
+            },
+        ] {
+            lines.push_str(&serde_json::to_string(&op).unwrap());
+            lines.push('\n');
+        }
+        std::fs::write(wal.wal_path(), lines).unwrap();
+        let restored = wal.load().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(restored.rollouts.batches["b"], snap.rollouts.batches["b"]);
+    }
+
     #[test]
     fn wal_rollout_ops_round_trip_and_apply_idempotent() {
         use crate::rollout::plan_digest_of;
@@ -5736,16 +6890,30 @@ mod tests {
         })
         .unwrap();
         assert_eq!(snap.rollouts.batches["batch-2"].attempt, 1);
-        snap.apply(&FactoryWalOp::RolloutBatchState {
-            batch_id: "batch-2".into(),
-            state: BatchState::Active,
-            reason: None,
-        })
-        .unwrap();
+        let before = snap.clone();
+        assert!(snap.apply(&old_state("batch-2", BatchState::Active)).is_err());
+        assert_eq!(snap, before);
+        snap.apply(&FactoryWalOp::RolloutBatchActivate {
+            batch_id: "batch-2".into(), executor: "exec".into(), at_ms: 300,
+        }).unwrap();
         let retried = &snap.rollouts.batches["batch-2"];
         assert_eq!(retried.state, BatchState::Active);
         assert_eq!(retried.attempt, 2, "冻结后重投同批次 attempt 必须 +1");
         assert!(retried.reason.is_none());
+
+        let before = snap.clone();
+        assert!(snap.apply(&FactoryWalOp::RolloutBatchState {
+            batch_id: "batch-2".into(), state: BatchState::Completed, reason: None,
+        }).is_err(), "无回执不得直置 Completed");
+        assert_eq!(snap, before);
+        let plan = &snap.rollouts.plans["plan-2"];
+        snap.apply(&FactoryWalOp::RolloutReceiptRecord {
+            receipt: RolloutReceipt {
+                device_id: "d1".into(), batch_id: "batch-2".into(),
+                plan_digest: plan.plan_digest.clone(), artifact_digest: plan.artifact_digest.clone(),
+                attempt: 2, healthy: true, offline: false, version: plan.version_label.clone(), at_ms: 400,
+            },
+        }).unwrap();
 
         // Completed 可回滚；Completed → Active 非法迁移拒绝
         snap.apply(&FactoryWalOp::RolloutBatchState {
@@ -5817,6 +6985,15 @@ mod tests {
             valid_until_ms: 2_000,
         })
         .unwrap();
+        let before = snap.clone();
+        assert!(snap.apply(&FactoryWalOp::RolloutBatchCreate {
+            batch: rollout_batch("batch-3", "plan-3", "env-test", vec!["d1"]),
+        }).is_err());
+        assert_eq!(snap, before);
+        snap.apply(&FactoryWalOp::RolloutRollbackPointSet {
+            point: rollout_point("rp-unverified", "env-test", true),
+        })
+        .unwrap();
         snap.apply(&FactoryWalOp::RolloutBatchCreate {
             batch: rollout_batch("batch-3", "plan-3", "env-test", vec!["d1"]),
         })
@@ -5825,6 +7002,11 @@ mod tests {
             batch_id: "batch-3".into(),
             state: BatchState::Active,
             reason: None,
+        })
+        .unwrap();
+        // 建批时有效，回退前撤销验真，保留原回退拒绝断言。
+        snap.apply(&FactoryWalOp::RolloutRollbackPointSet {
+            point: rollout_point("rp-unverified", "env-test", false),
         })
         .unwrap();
         let err = snap

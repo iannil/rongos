@@ -247,18 +247,44 @@ pub fn may_execute(
     if !matches!(plan.state, PlanState::Approved | PlanState::Executing) {
         return Err(format!("计划状态不可执行（state）: {:?}", plan.state));
     }
-    if now_ms >= plan.approval_valid_until_ms {
+    if now_ms < plan.approved_at_ms || now_ms >= plan.approval_valid_until_ms {
         return Err(format!(
             "审批已过期（approval-expired）: now_ms={now_ms} valid_until_ms={}",
             plan.approval_valid_until_ms
         ));
     }
+    check_approval(plan, rollback_points)?;
+    if executor.is_empty() || executor == plan.approved_by || executor == plan.submitted_by {
+        return Err(format!(
+            "计划、批准与执行须分离（separation）: executor={executor:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_approval(
+    plan: &PlanRecord,
+    rollback_points: &BTreeMap<String, RollbackPoint>,
+) -> Result<(), String> {
+    if plan.approved_by.is_empty()
+        || plan.submitted_by.is_empty()
+        || plan.approved_by == plan.submitted_by
+        || plan.approved_at_ms >= plan.approval_valid_until_ms
+    {
+        return Err("计划审批记录无效（separation/approval-expired）".into());
+    }
     match rollback_points.get(&plan.rollback_point_id) {
         None => {
-            return Err(format!("回退点缺失（rollback-point）: {}", plan.rollback_point_id));
+            return Err(format!(
+                "回退点缺失（rollback-point）: {}",
+                plan.rollback_point_id
+            ));
         }
         Some(point) if !point.verified => {
-            return Err(format!("回退点未验证（rollback-point）: {}", plan.rollback_point_id));
+            return Err(format!(
+                "回退点未验证（rollback-point）: {}",
+                plan.rollback_point_id
+            ));
         }
         Some(point) if point.env_id != plan.env_id => {
             return Err(format!(
@@ -267,12 +293,6 @@ pub fn may_execute(
             ));
         }
         Some(_) => {}
-    }
-    if executor.is_empty() || executor == plan.approved_by {
-        return Err(format!(
-            "计划、批准与执行须分离（separation）: executor={executor:?} approved_by={:?}",
-            plan.approved_by
-        ));
     }
     let recomputed = plan_digest_of(plan);
     if plan.plan_digest != recomputed {
@@ -333,8 +353,21 @@ pub fn batch_verdict(
     receipts: &[RolloutReceipt],
     now_ms: u64,
 ) -> BatchVerdict {
-    if now_ms >= plan.approval_valid_until_ms {
+    if now_ms < plan.approved_at_ms || now_ms >= plan.approval_valid_until_ms {
         return BatchVerdict::Pause("approval-expired".into());
+    }
+    if !matches!(
+        plan.state,
+        PlanState::Approved | PlanState::Executing | PlanState::Completed
+    ) || batch.state == BatchState::RolledBack
+        || batch.plan_id != plan.plan_id
+        || batch.env_id != plan.env_id
+        || batch.device_group != plan.device_group
+        || batch.attempt == 0
+        || plan.plan_digest != plan_digest_of(plan)
+        || batch.targets.iter().any(|t| !plan.targets.contains(t))
+    {
+        return BatchVerdict::Pause("plan-mismatch".into());
     }
     // 只计数本批、本计划摘要、本尝试号的回执；按 (device_id, batch_id, attempt) 去重。
     let mut counted: Vec<&RolloutReceipt> = Vec::new();
@@ -365,6 +398,12 @@ pub fn batch_verdict(
     }
     if let Some(bad) = counted.iter().find(|r| r.version != plan.version_label) {
         return BatchVerdict::Freeze(format!("version-drift: {}", bad.device_id));
+    }
+    if let Some(bad) = counted
+        .iter()
+        .find(|r| r.artifact_digest != plan.artifact_digest)
+    {
+        return BatchVerdict::Freeze(format!("artifact-drift: {}", bad.device_id));
     }
     for target in &batch.targets {
         if !counted.iter().any(|r| &r.device_id == target) {
@@ -397,6 +436,18 @@ pub struct RolloutStore {
     pub batches: BTreeMap<String, BatchRecord>,
     #[serde(default)]
     pub receipts: Vec<RolloutReceipt>,
+    /// 授权前观察只作留痕，永不提升为当前尝试的有效证据。
+    #[serde(default)]
+    pub pending_receipts: Vec<RolloutReceipt>,
+    /// 旧快照没有重试授权记录。不能仅凭非首轮尝试号认定旧预置回执有效。
+    #[serde(default)]
+    pub authorized_retries: BTreeMap<String, u32>,
+    /// 已授权重试轮的服务端开始时间。暂停恢复、重复激活不得刷新窗口。
+    #[serde(default)]
+    pub retry_started_ms: BTreeMap<String, u64>,
+    /// 旧 Frozen → Active 可能已发出的编号。仅用于避开旧轮次，不代表执行授权。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub legacy_attempt_ceiling: BTreeMap<String, u32>,
 }
 
 fn check_targets(targets: &[String]) -> Result<(), String> {
@@ -435,7 +486,7 @@ impl RolloutStore {
     }
 
     /// 设置回退点：id/env/artifact_digest/version_label 非空；已验证时验真者与验真时间必填；
-    /// 同 id 整体替换。
+    /// 同 id 必须保持环境、制品及版本不变；允许撤销、重新验真。
     pub fn set_rollback_point(&mut self, point: RollbackPoint) -> Result<(), String> {
         if point.point_id.is_empty() {
             return Err("回退点 ID 不得为空".into());
@@ -455,17 +506,29 @@ impl RolloutStore {
                 point.point_id
             ));
         }
+        if let Some(old) = self.rollback_points.get(&point.point_id) {
+            if point.env_id != old.env_id || point.artifact_digest != old.artifact_digest
+                || point.version_label != old.version_label
+            {
+                return Err("回退点环境、制品或版本冲突（rollback-point）".into());
+            }
+        }
         self.rollback_points.insert(point.point_id.clone(), point);
         Ok(())
     }
 
-    /// 提交发布计划：plan_id 已存在 → Ok 幂等忽略；否则校验字段、目标集合、Draft 状态、
+    /// 提交发布计划：同一提交者重放相同内容幂等；否则校验字段、目标集合、Draft 状态、
     /// 目标状态环境一致，并由 store 重算写入审批摘要。
     pub fn submit_plan(&mut self, mut plan: PlanRecord) -> Result<(), String> {
         if plan.plan_id.is_empty() {
             return Err("发布计划 ID 不得为空".into());
         }
-        if self.plans.contains_key(&plan.plan_id) {
+        if let Some(old) = self.plans.get(&plan.plan_id) {
+            if old.submitted_by != plan.submitted_by || old.plan_digest != plan_digest_of(&plan)
+                || old.plan_digest != plan_digest_of(old)
+            {
+                return Err(format!("发布计划 ID 内容冲突: {}", plan.plan_id));
+            }
             return Ok(());
         }
         for (label, value) in [
@@ -539,106 +602,340 @@ impl RolloutStore {
         Ok(())
     }
 
-    /// 创建发布批次：batch_id 已存在 → Ok 幂等忽略；计划须 Approved/Executing；
-    /// 环境/设备组一致、目标非空无重复且为计划目标子集；attempt 从 1 起；初始 Planned。
-    /// 入库后计划 Approved → Executing。
-    pub fn create_batch(&mut self, batch: BatchRecord) -> Result<(), String> {
-        if batch.batch_id.is_empty() {
-            return Err("发布批次 ID 不得为空".into());
-        }
-        if self.batches.contains_key(&batch.batch_id) {
-            return Ok(());
-        }
-        let plan = self
-            .plans
-            .get(&batch.plan_id)
-            .ok_or_else(|| format!("发布计划不存在: {}", batch.plan_id))?;
-        if !matches!(plan.state, PlanState::Approved | PlanState::Executing) {
-            return Err(format!(
-                "计划状态不可创建批次（state）: {:?}",
-                plan.state
-            ));
-        }
-        if batch.env_id != plan.env_id {
-            return Err(format!(
-                "批次环境与计划不符（env）: {} != {}",
-                batch.env_id, plan.env_id
-            ));
-        }
-        if batch.device_group != plan.device_group {
-            return Err(format!(
-                "批次设备组与计划不符（device_group）: {} != {}",
-                batch.device_group, plan.device_group
-            ));
+    /// 完成标记本身不构成扩批凭据。回放时按原审批窗口核验证据，
+    /// 当前有效期由执行入口使用服务端时间单独核验。
+    fn proven(&self, plan: &PlanRecord, batch: &BatchRecord) -> bool {
+        batch.state == BatchState::Completed
+            && batch_verdict(batch, plan, &self.receipts, plan.approved_at_ms)
+                == BatchVerdict::Expand
+    }
+
+    fn check_batch(&self, batch: &BatchRecord, plan: &PlanRecord) -> Result<(), String> {
+        if batch.env_id != plan.env_id || batch.device_group != plan.device_group {
+            return Err("批次环境或设备组与计划不符（env/device_group）".into());
         }
         check_targets(&batch.targets)?;
-        if let Some(extra) = batch.targets.iter().find(|t| !plan.targets.contains(t)) {
-            return Err(format!("批次目标不在计划目标集合内: {extra}"));
+        if batch.targets.iter().any(|t| !plan.targets.contains(t)) {
+            return Err("批次目标不在计划目标集合内".into());
         }
-        if batch.attempt < 1 {
-            return Err(format!("批次尝试号必须从 1 起: {}", batch.attempt));
-        }
-        if batch.state != BatchState::Planned {
-            return Err(format!(
-                "新创建批次必须为 Planned（state）: {:?}",
-                batch.state
-            ));
-        }
-        let plan_id = batch.plan_id.clone();
-        self.batches.insert(batch.batch_id.clone(), batch);
-        if let Some(plan) = self.plans.get_mut(&plan_id) {
-            if plan.state == PlanState::Approved {
-                plan.state = PlanState::Executing;
+        for prior in self
+            .batches
+            .values()
+            .filter(|b| b.plan_id == plan.plan_id && b.batch_id != batch.batch_id)
+        {
+            if !self.proven(plan, prior) {
+                return Err(format!(
+                    "同计划批次 {} 未完成或缺少健康证明",
+                    prior.batch_id
+                ));
+            }
+            if prior.targets.iter().any(|t| batch.targets.contains(t)) {
+                return Err(format!("目标已由批次 {} 覆盖", prior.batch_id));
             }
         }
         Ok(())
     }
 
-    /// 批次状态迁移：Planned → Active|Paused|Frozen；Active → Completed|Paused|Frozen；
-    /// Paused → Active|Frozen|RolledBack；Frozen → Active|RolledBack（Frozen → Active 为
-    /// 回滚复测后重投同批次，attempt + 1）；Completed → RolledBack；RolledBack 终态。
-    /// 同态重复 → Ok 幂等（忽略 reason）；`reason` 原样写入。
+    /// 创建请求的原始 attempt 固定为 1，当前状态、原因和重试游标由服务端维护。
+    fn is_replay(&self, batch: &BatchRecord) -> Result<bool, String> {
+        if batch.batch_id.is_empty() || batch.attempt != 1 || batch.state != BatchState::Planned {
+            return Err("建批须提供批次 ID、Planned 状态和初始 attempt=1".into());
+        }
+        let Some(old) = self.batches.get(&batch.batch_id) else {
+            return Ok(false);
+        };
+        if old.plan_id != batch.plan_id
+            || old.env_id != batch.env_id
+            || old.device_group != batch.device_group
+            || old.targets != batch.targets
+        {
+            return Err(format!("发布批次 ID 内容冲突: {}", batch.batch_id));
+        }
+        Ok(true)
+    }
+
+    /// 旧 WAL 的建批阶段。仅登记 Planned，不能借重放激活任何批次。
+    pub fn create_batch(&mut self, mut batch: BatchRecord) -> Result<(), String> {
+        if self.is_replay(&batch)? {
+            return Ok(());
+        }
+        let plan = self.plans.get(&batch.plan_id).ok_or("发布计划不存在")?;
+        if !matches!(plan.state, PlanState::Approved | PlanState::Executing) {
+            return Err(format!("计划状态不可创建批次（state）: {:?}", plan.state));
+        }
+        check_approval(plan, &self.rollback_points)?;
+        self.check_batch(&batch, plan)?;
+        batch.reason = None;
+        self.plans.get_mut(&batch.plan_id).unwrap().state = PlanState::Executing;
+        self.batches.insert(batch.batch_id.clone(), batch);
+        Ok(())
+    }
+
+    fn check_execution(&self, plan_id: &str, executor: &str, at_ms: u64) -> Result<(), String> {
+        let plan = self.plans.get(plan_id).ok_or("发布计划不存在")?;
+        may_execute(plan, &self.rollback_points, executor, at_ms)?;
+        let env = self
+            .environments
+            .get(&plan.env_id)
+            .ok_or("rollout-env: 环境不存在")?;
+        if env.organization != plan.organization || env.space_id != plan.space_id {
+            return Err("rollout-env-space: 环境归属不符".into());
+        }
+        Ok(())
+    }
+
+    /// 新建和首次激活作为一次事务。旧 WAL 只写完 Planned 时可补齐首次激活。
+    pub fn start_batch(
+        &mut self,
+        batch: BatchRecord,
+        executor: &str,
+        at_ms: u64,
+    ) -> Result<(), String> {
+        if self.is_replay(&batch)? {
+            if self.batches[&batch.batch_id].state == BatchState::Planned {
+                return self.activate_batch(&batch.batch_id, executor, at_ms);
+            }
+            return Ok(());
+        }
+        self.check_execution(&batch.plan_id, executor, at_ms)?;
+        let id = batch.batch_id.clone();
+        self.create_batch(batch)?;
+        self.batches.get_mut(&id).unwrap().state = BatchState::Active;
+        Ok(())
+    }
+
+    pub fn activate_batch(&mut self, id: &str, executor: &str, at_ms: u64) -> Result<(), String> {
+        let batch = self.batches.get(id).ok_or("发布批次不存在")?;
+        self.check_execution(&batch.plan_id, executor, at_ms)?;
+        self.activate(id, at_ms)
+    }
+
+    fn activate(&mut self, id: &str, at_ms: u64) -> Result<(), String> {
+        let batch = self.batches.get(id).ok_or("发布批次不存在")?;
+        let plan = self.plans.get(&batch.plan_id).ok_or("发布计划不存在")?;
+        if plan.state != PlanState::Executing
+            || matches!(batch.state, BatchState::Completed | BatchState::RolledBack)
+        {
+            return Err("计划或批次状态不可激活（state）".into());
+        }
+        check_approval(plan, &self.rollback_points)?;
+        self.check_batch(batch, plan)?;
+        let batch = self.batches.get_mut(id).unwrap();
+        if batch.state == BatchState::Frozen {
+            let reserved = self.legacy_attempt_ceiling.get(id).copied().unwrap_or(0);
+            batch.attempt = batch
+                .attempt
+                .max(reserved)
+                .checked_add(1)
+                .ok_or("批次尝试号溢出")?;
+            self.legacy_attempt_ceiling.remove(id);
+            self.authorized_retries.insert(id.into(), batch.attempt);
+            self.retry_started_ms.insert(id.into(), at_ms);
+        }
+        batch.state = BatchState::Active;
+        batch.reason = None;
+        Ok(())
+    }
+
+    /// 手动迁移只能暂停或冻结。重试需要执行人和时间，终态需要实际回执或授权回退。
     pub fn set_batch_state(
         &mut self,
         batch_id: &str,
         state: BatchState,
         reason: Option<String>,
     ) -> Result<(), String> {
-        let batch = self
-            .batches
-            .get_mut(batch_id)
-            .ok_or_else(|| format!("发布批次不存在: {batch_id}"))?;
+        let batch = self.batches.get_mut(batch_id).ok_or("发布批次不存在")?;
+        if !matches!(state, BatchState::Paused | BatchState::Frozen) {
+            return Err("批次状态需要专用操作（state）".into());
+        }
         if batch.state == state {
             return Ok(());
         }
-        let allowed = matches!(
-            (batch.state, state),
-            (
-                BatchState::Planned,
-                BatchState::Active | BatchState::Paused | BatchState::Frozen
-            ) | (
-                BatchState::Active,
-                BatchState::Completed | BatchState::Paused | BatchState::Frozen
-            ) | (
-                BatchState::Paused,
-                BatchState::Active | BatchState::Frozen | BatchState::RolledBack
-            ) | (
-                BatchState::Frozen,
-                BatchState::Active | BatchState::RolledBack
-            ) | (BatchState::Completed, BatchState::RolledBack)
-        );
-        if !allowed {
+        if !matches!(batch.state, BatchState::Planned | BatchState::Active)
+            && !(batch.state == BatchState::Paused && state == BatchState::Frozen)
+        {
             return Err(format!(
                 "非法批次状态迁移（state）: {:?} → {:?}",
                 batch.state, state
             ));
         }
-        if batch.state == BatchState::Frozen && state == BatchState::Active {
-            batch.attempt += 1;
+        batch.state = state;
+        batch.reason = reason;
+        Ok(())
+    }
+
+    // 以下导入只服务磁盘上的旧记录，保留已经发生的事实，不能用作执行入口。
+    pub(crate) fn import_batch(&mut self, batch: &BatchRecord) -> Result<(), String> {
+        if self.batches.contains_key(&batch.batch_id) {
+            return Ok(());
+        }
+        let plan = self.plans.get_mut(&batch.plan_id).ok_or("旧批次缺少计划")?;
+        check_targets(&batch.targets)?;
+        if batch.batch_id.is_empty()
+            || batch.attempt == 0
+            || batch.state != BatchState::Planned
+            || batch.env_id != plan.env_id
+            || batch.device_group != plan.device_group
+            || batch.targets.iter().any(|t| !plan.targets.contains(t))
+        {
+            return Err("旧批次与计划不匹配".into());
+        }
+        if matches!(plan.state, PlanState::Approved | PlanState::Completed) {
+            plan.state = PlanState::Executing;
+        }
+        self.batches.insert(batch.batch_id.clone(), batch.clone());
+        Ok(())
+    }
+
+    pub(crate) fn import_batch_state(
+        &mut self,
+        id: &str,
+        state: BatchState,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        let batch = self.batches.get_mut(id).ok_or("旧状态缺少批次")?;
+        // 裸激活不能解冻，但旧版可能已把下一轮编号发给设备。连续 Active
+        // 属同态重放，只保留一个上界；重新冻结后才算该轮结束。
+        if batch.state == BatchState::Frozen {
+            match state {
+                BatchState::Active => {
+                    self.legacy_attempt_ceiling
+                        .entry(id.into())
+                        .or_insert_with(|| batch.attempt.saturating_add(1));
+                    return Ok(());
+                }
+                BatchState::Frozen => {
+                    if let Some(reserved) = self.legacy_attempt_ceiling.remove(id) {
+                        batch.attempt = batch.attempt.max(reserved);
+                        batch.reason = reason;
+                    }
+                    return Ok(());
+                }
+                BatchState::Paused if self.legacy_attempt_ceiling.contains_key(id) => {
+                    // 未授权轮次不能经 Paused → Active 原号恢复。
+                    return Ok(());
+                }
+                _ => (),
+            }
+        }
+        // 跨压缩边界的重复建批与无执行人、时间的旧重试不可区分。
+        // 只有 Planned 可首次激活。后续裸完成也不能解除暂停或冻结。
+        if batch.state == BatchState::RolledBack
+            || batch.state == state
+            || (state == BatchState::Active && batch.state != BatchState::Planned)
+            || (state == BatchState::Completed && batch.state != BatchState::Active)
+        {
+            return Ok(());
         }
         batch.state = state;
         batch.reason = reason;
         Ok(())
+    }
+
+    pub(crate) fn import_receipt(&mut self, receipt: &RolloutReceipt) -> Result<(), String> {
+        if !self.batches.contains_key(&receipt.batch_id) {
+            return Err("旧回执缺少批次".into());
+        }
+        // 旧版没有独立预置区。统一交给 reconcile 处理，避免 WAL 与快照分叉。
+        if !self.receipts.contains(receipt) {
+            self.receipts.push(receipt.clone());
+        }
+        Ok(())
+    }
+
+    /// 兼容旧版已持久化的分步操作。Completed 必须有匹配回执，绝不接受裸 RolledBack。
+    pub(crate) fn replay_batch_state(
+        &mut self,
+        id: &str,
+        state: BatchState,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        match state {
+            BatchState::Active
+                if self
+                    .batches
+                    .get(id)
+                    .is_some_and(|b| b.state == BatchState::Planned) =>
+            {
+                self.activate(id, 0)
+            }
+            BatchState::Completed => {
+                let batch = self.batches.get(id).ok_or("发布批次不存在")?;
+                let plan = self.plans.get(&batch.plan_id).ok_or("发布计划不存在")?;
+                if !matches!(batch.state, BatchState::Active | BatchState::Completed)
+                    || batch_verdict(batch, plan, &self.receipts, plan.approved_at_ms)
+                        != BatchVerdict::Expand
+                {
+                    return Err("缺少完成批次所需的健康证明（state）".into());
+                }
+                self.complete(id);
+                Ok(())
+            }
+            _ => self.set_batch_state(id, state, reason),
+        }
+    }
+
+    fn complete(&mut self, id: &str) {
+        let batch = self.batches.get_mut(id).unwrap();
+        batch.state = BatchState::Completed;
+        batch.reason = None;
+        let plan_id = batch.plan_id.clone();
+        let plan = &self.plans[&plan_id];
+        if self.fully_covered(plan) {
+            self.plans.get_mut(&plan_id).unwrap().state = PlanState::Completed;
+        }
+    }
+
+    fn fully_covered(&self, plan: &PlanRecord) -> bool {
+        let mut covered = BTreeSet::new();
+        for batch in self.batches.values().filter(|b| b.plan_id == plan.plan_id) {
+            if !self.proven(plan, batch) || !batch.targets.iter().all(|t| covered.insert(t)) {
+                return false;
+            }
+        }
+        !covered.is_empty() && covered.len() == plan.targets.len()
+    }
+
+    /// 仅限制可作为成功证明的观测，失败、离线或漂移仍须留档。
+    fn stale_observation(&self, receipt: &RolloutReceipt, received_ms: u64) -> bool {
+        let Some(batch) = self.batches.get(&receipt.batch_id) else {
+            return false;
+        };
+        let Some(plan) = self.plans.get(&batch.plan_id) else {
+            return false;
+        };
+        if receipt.attempt != batch.attempt
+            || !receipt.healthy
+            || receipt.offline
+            || receipt.artifact_digest != plan.artifact_digest
+            || receipt.version != plan.version_label
+            || receipt.plan_digest != plan.plan_digest
+            || !batch.targets.contains(&receipt.device_id)
+        {
+            return false;
+        }
+        self.pending_receipts.contains(receipt)
+            || (batch.attempt > 1
+                && (self
+                    .retry_started_ms
+                    .get(&batch.batch_id)
+                    .is_none_or(|start| receipt.at_ms < *start)
+                    || receipt.at_ms > received_ms))
+    }
+
+    /// 旧版曾把预置包再次写成裁定记录。恢复时隔离旧包，不能遗失原始观测或再次放行。
+    pub(crate) fn restore_assessment(
+        &mut self,
+        receipt: &RolloutReceipt,
+        at_ms: u64,
+    ) -> Result<(), String> {
+        if self.stale_observation(receipt, at_ms) {
+            if !self.pending_receipts.contains(receipt) {
+                self.pending_receipts.push(receipt.clone());
+            }
+            return Ok(());
+        }
+        self.assess_receipt(receipt.clone(), at_ms)
     }
 
     /// 记录实际回执：字段非空、attempt 从 1 起、批次须存在；离线不得成功；
@@ -658,8 +955,17 @@ impl RolloutStore {
         if receipt.attempt < 1 {
             return Err(format!("回执尝试号必须从 1 起: {}", receipt.attempt));
         }
-        if !self.batches.contains_key(&receipt.batch_id) {
-            return Err(format!("回执引用的发布批次不存在: {}", receipt.batch_id));
+        let batch = self
+            .batches
+            .get(&receipt.batch_id)
+            .ok_or("回执引用的发布批次不存在")?;
+        let plan = self.plans.get(&batch.plan_id).ok_or("发布计划不存在")?;
+        if !batch.targets.contains(&receipt.device_id) || !plan.targets.contains(&receipt.device_id)
+        {
+            return Err("回执设备不属于批次（device）".into());
+        }
+        if receipt.plan_digest != plan.plan_digest || plan.plan_digest != plan_digest_of(plan) {
+            return Err("回执计划摘要不符（digest）".into());
         }
         if receipt.offline && receipt.healthy {
             return Err(format!(
@@ -667,16 +973,229 @@ impl RolloutStore {
                 receipt.device_id
             ));
         }
+        // 只有当前尝试允许幂等重放。冻结时只暂存下一轮匹配批准内容的健康回执，
+        // 避免旧的错误回执或未来的漂移回执借用当前尝试的 Expand。
+        if receipt.attempt != batch.attempt
+            && !(batch.state == BatchState::Frozen
+                && batch.attempt.checked_add(1) == Some(receipt.attempt)
+                && receipt.healthy
+                && !receipt.offline
+                && receipt.artifact_digest == plan.artifact_digest
+                && receipt.version == plan.version_label)
+        {
+            return Err("回执尝试号或预置内容不符（attempt）".into());
+        }
+        if receipt.attempt != batch.attempt {
+            if !self.pending_receipts.contains(&receipt) {
+                self.pending_receipts.push(receipt);
+            }
+            return Ok(());
+        }
+        if self.stale_observation(&receipt, u64::MAX) {
+            return Err("回执为预置包或早于重试授权（stale-receipt）".into());
+        }
         if self.receipts.contains(&receipt) {
             return Ok(());
         }
+        if !matches!(
+            plan.state,
+            PlanState::Executing | PlanState::Completed | PlanState::RolledBack
+        ) || !matches!(
+            batch.state,
+            BatchState::Active
+                | BatchState::Paused
+                | BatchState::Frozen
+                | BatchState::Completed
+                | BatchState::RolledBack
+        ) {
+            return Err("批次状态不接受新回执（state）".into());
+        }
+        let id = receipt.batch_id.clone();
         self.receipts.push(receipt);
+        if self.batches[&id].state == BatchState::Completed {
+            self.recheck_completed(&id);
+        }
         Ok(())
     }
 
-    /// 授权回退：计划/批次存在；授权人非空；计划引用的回退点已验证且环境相符；
-    /// 批次归属该计划；已 RolledBack 的同计划/批次 → Ok 幂等忽略；否则批次须为
-    /// Active/Paused/Frozen/Completed，置计划与批次为 RolledBack 并记录授权者。
+    /// 单批证据和同计划门禁分别判断，暂停的前批不能让在途批次丢失实报。
+    pub fn receipt_verdict(&self, batch: &BatchRecord, at_ms: u64) -> BatchVerdict {
+        let Some(plan) = self.plans.get(&batch.plan_id) else {
+            return BatchVerdict::Pause("missing-plan".into());
+        };
+        let verdict = batch_verdict(batch, plan, &self.receipts, at_ms);
+        if verdict == BatchVerdict::Expand
+            && batch.state != BatchState::Completed
+            && self.check_batch(batch, plan).is_err()
+        {
+            return BatchVerdict::Pause("unproven-peer".into());
+        }
+        verdict
+    }
+
+    /// 使用服务端接收时间裁定，重放不读取当前时钟。暂停或冻结时仅补录证据。
+    pub fn assess_receipt(&mut self, receipt: RolloutReceipt, at_ms: u64) -> Result<(), String> {
+        if self.stale_observation(&receipt, at_ms) {
+            return Err("预置回执或观测时间不在重试授权窗口（stale-receipt）".into());
+        }
+        let id = receipt.batch_id.clone();
+        self.record_receipt(receipt)?;
+        let batch = &self.batches[&id];
+        if batch.state == BatchState::Active {
+            match self.receipt_verdict(batch, at_ms) {
+                BatchVerdict::Expand => self.complete(&id),
+                // 缺少其余设备的证据仅冻结扩批，不结束当前轮观测。
+                BatchVerdict::Freeze(reason) if reason.starts_with("missing: ") => (),
+                BatchVerdict::Freeze(reason) => {
+                    self.set_batch_state(&id, BatchState::Frozen, Some(reason))?
+                }
+                BatchVerdict::Pause(reason) => {
+                    self.set_batch_state(&id, BatchState::Paused, Some(reason))?
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn recheck_completed(&mut self, id: &str) {
+        let batch = &self.batches[id];
+        let Some(plan) = self.plans.get(&batch.plan_id) else {
+            return;
+        };
+        let verdict = batch_verdict(batch, plan, &self.receipts, plan.approved_at_ms);
+        let batch = self.batches.get_mut(id).unwrap();
+        match verdict {
+            BatchVerdict::Expand => return,
+            BatchVerdict::Pause(reason) => {
+                batch.state = BatchState::Paused;
+                batch.reason = Some(reason);
+            }
+            BatchVerdict::Freeze(_) => {
+                batch.state = BatchState::Frozen;
+                batch.reason = Some("unproven-completion".into());
+            }
+        }
+        if plan.state == PlanState::Completed {
+            self.plans.get_mut(&batch.plan_id).unwrap().state = PlanState::Executing;
+        }
+        let plan_id = batch.plan_id.clone();
+        for other in self
+            .batches
+            .values_mut()
+            .filter(|b| b.plan_id == plan_id && b.state == BatchState::Active)
+        {
+            other.state = BatchState::Paused;
+            other.reason = Some(format!("unproven-peer: {id}"));
+        }
+    }
+
+    /// 快照和旧日志导入后都按同一组规则复核，未授权的单批回退保持阻塞。
+    pub(crate) fn reconcile(&mut self) {
+        // 旧格式混存预置和实报。看见过的轮次不能再次分配，即使裸 Active 没有权限解冻。
+        // 仅旧版混存区参与推断，新版明确预置的数据不占用轮次。
+        for receipt in &self.receipts {
+            let Some(batch) = self.batches.get_mut(&receipt.batch_id) else {
+                continue;
+            };
+            if receipt.attempt > batch.attempt {
+                batch.attempt = receipt.attempt;
+                if batch.state != BatchState::RolledBack {
+                    batch.state = BatchState::Frozen;
+                    batch.reason = Some("unverified-legacy-attempt".into());
+                }
+            }
+        }
+        // 若实报已将游标推进到旧上界，无需再为同一轮保留额外编号。
+        self.legacy_attempt_ceiling.retain(|id, ceiling| {
+            self.batches
+                .get(id)
+                .is_some_and(|b| b.state == BatchState::Frozen && b.attempt < *ceiling)
+        });
+        for receipt in std::mem::take(&mut self.receipts) {
+            let unverified = self.batches.get(&receipt.batch_id).is_some_and(|b| {
+                b.state == BatchState::Planned
+                    || (receipt.attempt == b.attempt
+                        && b.attempt > 1
+                        && self
+                            .retry_started_ms
+                            .get(&b.batch_id)
+                            .is_none_or(|start| receipt.at_ms < *start))
+            });
+            let positive = self
+                .batches
+                .get(&receipt.batch_id)
+                .and_then(|b| self.plans.get(&b.plan_id))
+                .is_some_and(|p| {
+                    receipt.healthy
+                        && !receipt.offline
+                        && receipt.artifact_digest == p.artifact_digest
+                        && receipt.version == p.version_label
+                        && receipt.plan_digest == p.plan_digest
+                });
+            if positive && (unverified || self.pending_receipts.contains(&receipt)) {
+                if !self.pending_receipts.contains(&receipt) {
+                    self.pending_receipts.push(receipt);
+                }
+            } else {
+                self.receipts.push(receipt);
+            }
+        }
+        // 旧授权回退只为被指定批次保存授权人，向同计划其余批次同步已有审计原因。
+        let mut rollback_reasons = BTreeMap::new();
+        for batch in self
+            .batches
+            .values()
+            .filter(|b| b.state == BatchState::RolledBack)
+        {
+            if let Some(reason) = batch
+                .reason
+                .as_ref()
+                .filter(|r| r.starts_with("rollback: "))
+            {
+                rollback_reasons
+                    .entry(batch.plan_id.clone())
+                    .or_insert_with(|| reason.clone());
+            }
+        }
+        for id in self.batches.keys().cloned().collect::<Vec<_>>() {
+            let batch = self.batches.get_mut(&id).unwrap();
+            let Some(plan) = self.plans.get(&batch.plan_id) else {
+                continue;
+            };
+            if plan.state == PlanState::RolledBack && batch.state != BatchState::RolledBack {
+                batch.state = BatchState::RolledBack;
+                batch.reason = rollback_reasons
+                    .get(&batch.plan_id)
+                    .cloned()
+                    .or_else(|| Some("recovered-plan-rollback".into()));
+            } else if batch.attempt > 1
+                && (self.authorized_retries.get(&id) != Some(&batch.attempt)
+                    || !self.retry_started_ms.contains_key(&id))
+                && matches!(
+                    batch.state,
+                    BatchState::Active | BatchState::Completed | BatchState::Paused
+                )
+            {
+                batch.state = BatchState::Frozen;
+                batch.reason = Some("unverified-legacy-attempt".into());
+            } else if batch.state == BatchState::Completed {
+                self.recheck_completed(&id);
+            }
+        }
+        for id in self.plans.keys().cloned().collect::<Vec<_>>() {
+            let plan = &self.plans[&id];
+            if matches!(plan.state, PlanState::Executing | PlanState::Completed) {
+                let state = if self.fully_covered(plan) {
+                    PlanState::Completed
+                } else {
+                    PlanState::Executing
+                };
+                self.plans.get_mut(&id).unwrap().state = state;
+            }
+        }
+    }
+
+    /// 授权回退覆盖整个计划。先核验回退点和归属，再判幂等，兼容旧版单批回退。
     pub fn apply_rollback(
         &mut self,
         plan_id: &str,
@@ -706,7 +1225,9 @@ impl RolloutStore {
             .get(&rollback_point_id)
             .ok_or_else(|| format!("回退点缺失（rollback-point）: {rollback_point_id}"))?;
         if !point.verified {
-            return Err(format!("回退点未验证（rollback-point）: {rollback_point_id}"));
+            return Err(format!(
+                "回退点未验证（rollback-point）: {rollback_point_id}"
+            ));
         }
         if point.env_id != plan_env_id {
             return Err(format!(
@@ -719,27 +1240,22 @@ impl RolloutStore {
                 "批次不属于该发布计划: {batch_plan_id} != {plan_id}"
             ));
         }
-        if batch_state == BatchState::RolledBack {
-            return Ok(());
+        if batch_state == BatchState::Planned {
+            return Err("批次状态不可回滚（state）: Planned".into());
         }
-        if !matches!(
-            batch_state,
-            BatchState::Active | BatchState::Paused | BatchState::Frozen | BatchState::Completed
-        ) {
-            return Err(format!(
-                "批次状态不可回滚（state）: {:?}",
-                batch_state
-            ));
-        }
-        if let Some(plan) = self.plans.get_mut(plan_id) {
-            plan.state = PlanState::RolledBack;
-        }
-        if let Some(batch) = self.batches.get_mut(batch_id) {
-            batch.state = BatchState::RolledBack;
-            batch.reason = Some(format!("rollback: {authorized_by}"));
+        let plan = self.plans.get_mut(plan_id).unwrap();
+        let already_rolled_back = plan.state == PlanState::RolledBack;
+        plan.state = PlanState::RolledBack;
+        for batch in self.batches.values_mut().filter(|b| b.plan_id == plan_id) {
+            self.legacy_attempt_ceiling.remove(&batch.batch_id);
+            if !already_rolled_back || batch.state != BatchState::RolledBack {
+                batch.state = BatchState::RolledBack;
+                batch.reason = Some(format!("rollback: {authorized_by}"));
+            }
         }
         Ok(())
     }
+
 }
 
 #[cfg(test)]
@@ -919,7 +1435,8 @@ mod rollout_tests {
         assert_eq!(stored.state, PlanState::Draft);
         let mut duplicate = plan.clone();
         duplicate.version_label = "v9".into();
-        store.submit_plan(duplicate).unwrap();
+        assert!(store.submit_plan(duplicate).is_err(), "同键不同内容必须拒绝");
+        store.submit_plan(plan.clone()).unwrap();
         assert_eq!(store.plans["plan-1"], stored, "重复提交同 ID 幂等忽略");
 
         // 自批拒绝（计划/批准分离）
@@ -991,7 +1508,7 @@ mod rollout_tests {
             .create_batch(batch_record("batch-1", "plan-1", vec!["d1", "d2"]))
             .unwrap();
         assert_eq!(store.plans["plan-1"].state, PlanState::Executing);
-        store.set_batch_state("batch-1", BatchState::Active, None).unwrap();
+        store.activate_batch("batch-1", "exec", 150).unwrap();
         let batch = store.batches["batch-1"].clone();
 
         let d1_ok = receipt_for(&plan, "batch-1", 1, "d1", true, false, "v1.0.0");
@@ -1109,6 +1626,216 @@ mod rollout_tests {
             batch_verdict(&batch, &plan, &ok, 2_000),
             BatchVerdict::Pause("approval-expired".into())
         );
+    }
+
+
+    fn executing_store() -> RolloutStore {
+        let mut store = RolloutStore::default();
+        store.set_environment(environment("env-test")).unwrap();
+        store
+            .set_rollback_point(verified_point("rp-1", "env-test"))
+            .unwrap();
+        store.submit_plan(draft_plan("p")).unwrap();
+        store.approve_plan("p", "bob", 100, 2_000).unwrap();
+        store
+            .create_batch(batch_record("b", "p", vec!["d1"]))
+            .unwrap();
+        store.activate_batch("b", "exec", 150).unwrap();
+        store
+    }
+
+    #[test]
+    fn legacy_completed_requires_healthy_bound_evidence() {
+        let mut store = executing_store();
+        store.batches.get_mut("b").unwrap().state = BatchState::Completed;
+        let next = batch_record("next", "p", vec!["d2"]);
+        let good = receipt_for(&store.plans["p"], "b", 1, "d1", true, false, "v1.0.0");
+        for field in [
+            "missing", "version", "artifact", "device", "digest", "attempt", "offline",
+        ] {
+            let mut probe = store.clone();
+            let mut receipt = good.clone();
+            match field {
+                "version" => receipt.version = "other".into(),
+                "artifact" => receipt.artifact_digest = "other".into(),
+                "device" => receipt.device_id = "d2".into(),
+                "digest" => receipt.plan_digest = "other".into(),
+                "attempt" => receipt.attempt = 2,
+                "offline" => receipt.offline = true,
+                _ => (),
+            }
+            if field != "missing" {
+                probe.receipts.push(receipt);
+            }
+            let before = probe.clone();
+            assert!(probe.create_batch(next.clone()).is_err(), "{field}");
+            assert_eq!(probe, before);
+            assert_ne!(
+                batch_verdict(&probe.batches["b"], &probe.plans["p"], &probe.receipts, 150),
+                BatchVerdict::Expand
+            );
+        }
+        store.receipts.push(good);
+        store.create_batch(next).unwrap();
+    }
+
+    #[test]
+    fn store_rejects_duplicate_key_changes_and_manual_terminals() {
+        let mut store = executing_store();
+        let before = store.clone();
+        assert!(store
+            .create_batch(batch_record("b", "p", vec!["d2"]))
+            .is_err());
+        assert!(store
+            .set_batch_state("b", BatchState::Completed, None)
+            .is_err());
+        assert_eq!(store, before);
+        store
+            .set_batch_state("b", BatchState::Paused, None)
+            .unwrap();
+        let before = store.clone();
+        assert!(store
+            .set_batch_state("b", BatchState::RolledBack, None)
+            .is_err());
+        assert!(store
+            .set_batch_state("b", BatchState::Active, None)
+            .is_err());
+        assert_eq!(store, before);
+    }
+
+    #[test]
+    fn authorized_rollback_repairs_legacy_partial_terminal() {
+        let mut store = executing_store();
+        store.batches.get_mut("b").unwrap().state = BatchState::RolledBack;
+        let before = store.clone();
+        assert!(store.apply_rollback("p", "b", "", 150).is_err());
+        assert_eq!(store, before);
+        store.apply_rollback("p", "b", "ops", 150).unwrap();
+        assert_eq!(store.plans["p"].state, PlanState::RolledBack);
+        assert_eq!(store.batches["b"].reason.as_deref(), Some("rollback: ops"));
+        let repaired = store.clone();
+        store.apply_rollback("p", "b", "admin", 151).unwrap();
+        assert_eq!(store, repaired);
+    }
+
+    #[test]
+    fn plan_content_and_author_are_bound_on_replay() {
+        let mut store = executing_store();
+        let before = store.clone();
+        let mut plan = draft_plan("p");
+        store.submit_plan(plan.clone()).unwrap();
+        plan.version_label = "v9".into();
+        assert!(store.submit_plan(plan).is_err());
+        assert!(may_execute(&store.plans["p"], &store.rollback_points, "alice", 150).is_err());
+        assert_eq!(store, before);
+    }
+
+    #[test]
+    fn rollout_restart_requires_fresh_authorized_activation() {
+        let mut store = executing_store();
+        store
+            .set_batch_state("b", BatchState::Frozen, Some("offline".into()))
+            .unwrap();
+        let before = store.clone();
+        assert!(store.activate_batch("b", "bob", 150).is_err());
+        assert!(store.activate_batch("b", "alice", 150).is_err());
+        assert!(store.activate_batch("b", "exec", 2_000).is_err());
+        assert_eq!(store, before);
+        store.batches.get_mut("b").unwrap().attempt = u32::MAX;
+        let before = store.clone();
+        assert!(store.activate_batch("b", "exec", 150).is_err());
+        assert_eq!(store, before);
+    }
+
+    #[test]
+    fn rollout_expansion_rechecks_proof_on_legacy_planned_activation() {
+        let mut store = executing_store();
+        let pending = batch_record("pending", "p", vec!["d2"]);
+        store.batches.insert("pending".into(), pending.clone());
+        let before = store.clone();
+        assert!(store.start_batch(pending.clone(), "exec", 150).is_err());
+        assert!(store.activate_batch("pending", "exec", 150).is_err());
+        assert_eq!(store, before);
+        store.batches.remove("b");
+        store.start_batch(pending, "exec", 150).unwrap();
+        assert_eq!(store.batches["pending"].state, BatchState::Active);
+        assert_eq!(store.batches["pending"].attempt, 1);
+    }
+
+    #[test]
+    fn rollout_active_batch_rejects_wrong_attempt_even_with_complete_evidence() {
+        let mut store = executing_store();
+        let good = receipt_for(&store.plans["p"], "b", 1, "d1", true, false, "v1.0.0");
+        store.record_receipt(good.clone()).unwrap();
+        let mut wrong = good.clone();
+        wrong.attempt = 2;
+        let before = store.clone();
+        assert!(store.assess_receipt(wrong, 150).is_err());
+        assert_eq!(store, before);
+        store.assess_receipt(good, 2_000).unwrap();
+        assert_eq!(store.batches["b"].state, BatchState::Paused);
+        assert_eq!(
+            store.batches["b"].reason.as_deref(),
+            Some("approval-expired")
+        );
+    }
+
+    #[test]
+    fn rollout_old_artifact_never_gets_new_attempts_expand() {
+        let mut store = executing_store();
+        let mut wrong = receipt_for(&store.plans["p"], "b", 1, "d1", true, false, "v1.0.0");
+        wrong.artifact_digest = "other".into();
+        store.assess_receipt(wrong.clone(), 150).unwrap();
+        store.activate_batch("b", "exec", 151).unwrap();
+        let mut good = receipt_for(&store.plans["p"], "b", 2, "d1", true, false, "v1.0.0");
+        good.at_ms = 152;
+        store.assess_receipt(good.clone(), 152).unwrap();
+        let before = store.clone();
+        assert!(store.assess_receipt(wrong, 153).is_err());
+        store.assess_receipt(good, 154).unwrap();
+        assert_eq!(store, before);
+    }
+
+    #[test]
+    fn rollout_new_batch_does_not_trust_an_unverified_point() {
+        let mut store = executing_store();
+        store.batches.clear();
+        store.plans.get_mut("p").unwrap().state = PlanState::Approved;
+        store.rollback_points.get_mut("rp-1").unwrap().verified = false;
+        let batch = batch_record("b", "p", vec!["d1"]);
+        let before = store.clone();
+        assert!(store.start_batch(batch.clone(), "exec", 150).is_err());
+        assert!(store.create_batch(batch).is_err());
+        assert_eq!(store, before);
+    }
+
+    #[test]
+    fn rollout_activation_time_binds_retry_observations() {
+        let mut store = executing_store();
+        store
+            .set_batch_state("b", BatchState::Frozen, None)
+            .unwrap();
+        let mut good = receipt_for(&store.plans["p"], "b", 2, "d1", true, false, "v1.0.0");
+        good.at_ms = 250;
+        store.assess_receipt(good.clone(), 175).unwrap();
+        store.activate_batch("b", "exec", 200).unwrap();
+        let before = store.clone();
+        for time in [199, 250, 301] {
+            let old = RolloutReceipt {
+                at_ms: time,
+                ..good.clone()
+            };
+            assert!(store.assess_receipt(old, 300).is_err(), "{time}");
+            assert_eq!(store, before);
+        }
+        good.at_ms = 280;
+        store.assess_receipt(good.clone(), 300).unwrap();
+        let completed = store.clone();
+        store.assess_receipt(good, 350).unwrap();
+        assert_eq!(store, completed);
+        assert_eq!(store.batches["b"].state, BatchState::Completed);
+        assert_eq!(store.pending_receipts.len(), 1);
+        assert_eq!(store.receipts.len(), 1);
     }
 
     #[test]

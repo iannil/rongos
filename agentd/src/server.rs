@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+#[path = "exit_queue.rs"]
+mod exit_queue;
+
 pub struct Ctx {
+    exits: exit_queue::ExitQueue,
     pub table: Mutex<Table>,
     pub cv: Condvar,
     pub proc_dir: PathBuf,
@@ -108,7 +112,7 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         // 目录不可读:跳过重建(诚实降级,不崩 agentd;§10 单点语义不变)
         Err(_) => Vec::new(),
     };
-    let rt_snap = crate::runtime::load_runtime(&runtime_path);
+    let mut rt_snap = crate::runtime::load_runtime(&runtime_path);
     let mut table = Table::new();
     #[cfg(target_os = "linux")]
     let recovery = crate::scoped::recovery::restore(
@@ -139,6 +143,7 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         cv: Condvar::new(),
         proc_dir: proc_dir.to_path_buf(),
         runtime_path: runtime_path.clone(),
+        exits: exit_queue::ExitQueue::new(&runtime_path),
         cgroup_enabled,
         suspend_timeout,
         metrics: metrics.clone(),
@@ -153,6 +158,7 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
         #[cfg(not(target_os = "linux"))]
         recovered_templates: Vec::new(),
     };
+    rt_snap.next_aid = ctx.exits.recover(rt_snap.next_aid, ctx.agent_log_dir.as_deref())?;
     // The table is still private. No table lock covers procfs I/O or cleanup.
     restore_deep_groups(&ctx, adopted_deep.iter().map(|r| r.0), &rt_snap);
     let (adopted_live, dead_cgroups) = ctx.table.get_mut().unwrap()
@@ -182,7 +188,12 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     // 只为已接管的普通记录开户，DEEP 仍不启动 wall 定时器。
     for (live, rows) in [(false, adopted_deep), (true, adopted_live)] {
         for (aid, parent, quota, labels) in rows {
-            gw_notify(GatewayRequest::Register { aid, parent, declared: quota.tokens, labels });
+            let identity = {
+                let t = ctx.table.lock().unwrap();
+                let Some(a) = t.get(aid) else { continue };
+                registration_identity(&a.name, &a.bundle_path, &a.args, &a.quota, &a.labels, &a.ro_mounts)
+            };
+            ctx.exits.adopt(aid, parent, quota.tokens, labels, identity);
             if live && quota.wall_ms > 0 {
                 arm_wall_timer(&ctx, aid, quota.wall_ms);
             }
@@ -194,6 +205,12 @@ pub fn run(sock: &Path, proc_dir: &Path, cgroup_enabled: bool, suspend_timeout: 
     }
     let ctx2 = ctx.clone();
     std::thread::spawn(move || reaper_loop(ctx2));
+    // Expiry may sync terminal evidence. Keep it off the waitpid thread.
+    let expiry = ctx.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        reap_expired(&expiry, std::time::Instant::now());
+    });
     // 普通恢复、水位合并及清扫完成后，才允许受限端点发布。
     #[cfg(target_os = "linux")]
     if let Some(pending) = management.scoped {
@@ -338,7 +355,10 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 });
             };
             // DEEP 重建(spec §3.4):bundle → cgroup → fork_exec(+RONGOS_CHECKPOINT)→ 入表
-            // M3b:不发 Register——gateway 账本盘上恢复 + Register 幂等,DEEP 链的余额接续不依赖重发
+            // Never reopen a managed account or trust a recycled AID.
+            if !ctx.exits.can_resume(aid, e.labels.contains_key(abi::REQUIRE_METERED_REGISTRATION)) {
+                return Response::Err { code: abi::EAGAIN, message: "无法核验原网关注册实例".into() };
+            }
             let bundle = PathBuf::from(&e.bundle_path);
             let (m, entry) = match manifest::load_excluding(&bundle, ctx.template_dir.as_deref(), &ctx.recovered_templates) {
                 Ok(x) => x,
@@ -480,14 +500,14 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                         // DEEP 直杀:entry.toml 同步出清(不变式:entry 存在 ⇔ 表中存在 SUSPENDED(DEEP));
                         // reparent 已在 terminate 锁段内完成,此处锁外 IO + publish
                         crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), v);
-                        gw_notify(GatewayRequest::Unregister { aid: v });
+                        ctx.exits.deep_killed(v);
                         publish(ctx);
                     }
                 }
             } else {
                 if terminate(ctx, aid, ExitReason::Other) {
                     crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
-                    gw_notify(GatewayRequest::Unregister { aid });
+                    ctx.exits.deep_killed(aid);
                     publish(ctx);
                 }
             }
@@ -584,14 +604,14 @@ fn handle(ctx: &Arc<Ctx>, cred: Option<crate::auth::PeerCred>, req: Request) -> 
                 match t.get_mut(aid) {
                     None => return Response::Err { code: abi::ESRCH, message: format!("无此 agent: {aid}") },
                     Some(a) if a.state == AgentState::Zombie => {
+                        // Taking the timestamp claims the zombie before leaving
+                        // the lock. Expiry must not steal an in-progress Wait.
+                        let Some(at) = a.zombied_at.take() else {
+                            return Response::Err { code: abi::ESRCH, message: format!("已在回收: {aid}") };
+                        };
                         let st = a.exit.unwrap();
-                        let cg = a.cgroup.take();
-                        t.agents.remove(&aid);
-                        let owner = t.take_deep_group(aid);
                         drop(t);
-                        cgroup::retire(cg, owner);
-                        publish(ctx);
-                        return Response::Status(st);
+                        return collect_zombie(ctx, aid, st, at);
                     }
                     Some(_) => {
                         t = ctx.cv.wait(t).unwrap();
@@ -617,6 +637,15 @@ fn with_agent(ctx: &Arc<Ctx>, aid: Aid, f: impl FnOnce(&mut Agent) -> std::resul
         publish(ctx);
     }
     resp
+}
+
+fn registration_identity(
+    name: &str, bundle: &str, args: &[String], quota: &abi::Quota,
+    labels: &std::collections::BTreeMap<String, String>, mounts: &[abi::MountSpec],
+) -> String {
+    let bytes = serde_json::to_vec(&(name, bundle, args, quota, labels, mounts))
+        .expect("ordinary registration fields are JSON values");
+    abi::sha256::sha256_hex(&bytes)
 }
 
 fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
@@ -651,24 +680,32 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
         };
         (aid, parent_quota)
     };
+    // The runtime snapshot omits failed launches and lives on tmpfs. Retire
+    // the number durably before creating logs or any external account.
+    if let Err(e) = ctx.exits.reserve(aid) {
+        eprintln!("agentd: cannot persist aid={aid}: {e}");
+        return Response::Err { code: abi::EAGAIN, message: "无法持久化 AID 水位".into() };
+    }
     let quota = manifest::resolve_spawn_quota(parent_quota.as_ref(), &m, &spec.quota, spec.inherit);
     let output = match ordinary_output(ctx, aid) {
         Ok(output) => output,
         Err(_) => return Response::Err { code: abi::EINVAL, message: "日志文件不可用".into() },
     };
     // M3b:先开户后 spawn(账户先于进程存在,消首调用竞速);同步短连接,
-    // gateway 缺席即记账缺席(ENOENT 即返),LLM 世界诚实降级
-    gw_notify(GatewayRequest::Register {
-        aid,
-        parent: spec.parent,
-        declared: quota.tokens,
-        labels: spec.labels.clone(),
-    });
+    // A missing listener may only degrade an ordinary, registration-optional request.
+    let identity = registration_identity(&m.name, &spec.bundle_path, &spec.args, &quota, &spec.labels, &spec.ro_mounts);
+    if let Err(e) = ctx.exits.register(aid, spec.parent, quota.tokens, spec.labels.clone(), identity) {
+        eprintln!("agentd: gateway registration refused aid={aid}: {e}");
+        return Response::Err { code: abi::EAGAIN, message: "网关注册未获确认".into() };
+    }
     // 3. cgroup(严格模式:失败即拒绝 spawn,不留半成品)
     let mut cg = if ctx.cgroup_enabled {
         match cgroup::prepare(aid, &quota, false) {
             Ok(d) => Some(d),
-            Err(e) => return Response::Err { code: abi::EINVAL, message: format!("cgroup 创建失败: {e}") },
+            Err(e) => {
+                ctx.exits.launch_failed(aid);
+                return Response::Err { code: abi::EINVAL, message: format!("cgroup 创建失败: {e}") };
+            }
         }
     } else {
         None
@@ -690,6 +727,7 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
     ) {
         Ok(p) => p,
         Err(e) => {
+            ctx.exits.launch_failed(aid);
             return Response::Err { code: abi::EINVAL, message: format!("启动入口失败: {e}") };
         }
     };
@@ -750,24 +788,10 @@ fn do_spawn(ctx: &Arc<Ctx>, spec: AgentSpec) -> Response {
     Response::Spawned(aid)
 }
 
-/// M3b:gateway 通知(fire-and-forget 语义:失败仅串口,不重试不阻塞生命周期判定。
-/// 同步短连接的原因见 do_spawn 调用点注释;读回执防半开连接噪音)
+/// Legacy notifications have no durable registration identity and cannot be replayed.
 fn gw_notify(msg: GatewayRequest) {
-    let sock = abi::gateway_sock_path();
-    match std::os::unix::net::UnixStream::connect(&sock) {
-        Ok(mut s) => {
-            // fix-now I-1:读回执须有超时——gateway 单线程且上游调用期间不 accept,
-            // 无超时则上游停摆(TCP 建连后静默)会把全部 spawn 拖死(Register 在
-            // cgroup/fork 之前同步阻塞在此)。超时按失败降级 eprintln,
-            // 与 fire-and-forget 契约自洽。
-            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-            if let Err(e) = abi::write_msg(&mut s, &msg) {
-                eprintln!("gw_notify 写失败: {e}");
-            } else if let Err(e) = abi::read_msg::<abi::GatewayResponse>(&mut s) {
-                eprintln!("gw_notify 读回执失败(按 gateway 缺席降级): {e}");
-            }
-        }
-        Err(_) => eprintln!("gw_notify: gateway 不在(记账缺席,LLM 诚实降级)"),
+    if !matches!(exit_queue::exchange(&msg, None), Ok(abi::GatewayResponse::Ok)) {
+        eprintln!("agentd: gateway notification unconfirmed");
     }
 }
 
@@ -851,6 +875,9 @@ pub(crate) fn terminate(ctx: &Arc<Ctx>, aid: Aid, reason: ExitReason) -> bool {
                 // 孤儿挂靠 init;调用方据返回值在锁外清 entry.toml + publish。
                 let reason = a.pending_reason.take().unwrap_or(reason);
                 a.exit = Some(ExitStatus { code: None, signal: None, reason });
+                // This explicit DEEP transition, not later Wait or adopted
+                // PID disappearance, owns the bound terminal notification.
+                a.adopted = false;
                 a.state = AgentState::Zombie;
                 a.zombied_at = Some(std::time::Instant::now());
                 a.escalating = false;
@@ -900,7 +927,7 @@ fn arm_wall_timer(ctx: &Arc<Ctx>, aid: Aid, wall_ms: u64) {
         if terminate(&ctx2, aid, ExitReason::WallClockExceeded) {
             // 出清三元组顺序与 kill 路径一致(终审 T7-18,语义等价纯一致性)
             crate::checkpoint::remove_entry(Path::new(crate::checkpoint::CHECKPOINT_ROOT), aid);
-            gw_notify(GatewayRequest::Unregister { aid });
+            ctx2.exits.deep_killed(aid);
             publish(&ctx2);
         }
     });
@@ -995,23 +1022,41 @@ fn reaper_loop(ctx: Arc<Ctx>) {
         if adopted_died {
             publish(&ctx);
         }
-        // 兜底回收(spec §10):僵尸超过宽限无人认领,agentd 代收(wait 等价语义)
-        reap_expired(&ctx, std::time::Instant::now());
     }
 }
 
-fn reap_expired(ctx: &Arc<Ctx>, now: std::time::Instant) {
-    let expired = {
-        let mut t = ctx.table.lock().unwrap();
-        t.reap_expired_zombies(now).into_iter()
-            .map(|(aid, cg)| (cg, t.take_deep_group(aid)))
-            .collect::<Vec<_>>()
-    };
-    if !expired.is_empty() {
-        for (cg, owner) in expired {
-            cgroup::retire(cg, owner);
+// The collector already owns the timestamp. Restore the original grace
+// deadline on persistence failure so a later Wait or expiry can retry.
+fn collect_zombie(ctx: &Arc<Ctx>, aid: Aid, st: ExitStatus, at: std::time::Instant) -> Response {
+    if st.code.is_some() || st.signal.is_some() {
+        if let Err(e) = ctx.exits.exited(aid) {
+            if let Some(a) = ctx.table.lock().unwrap().get_mut(aid) { a.zombied_at = Some(at); }
+            eprintln!("agentd: cannot persist exit aid={aid}: {e}");
+            return Response::Err { code: abi::EIO, message: "退出记录写入失败".into() };
         }
-        publish(ctx);
+    }
+    let (cg, owner, adopted) = {
+        let mut t = ctx.table.lock().unwrap();
+        let Some(a) = t.agents.remove(&aid) else {
+            return Response::Err { code: abi::ESRCH, message: format!("无此 agent: {aid}") };
+        };
+        (a.cgroup, t.take_deep_group(aid), a.adopted)
+    };
+    // An adopted PID disappearance has no waitpid status and cannot close an account.
+    if adopted { ctx.exits.forget(aid); }
+    cgroup::retire(cg, owner);
+    publish(ctx);
+    Response::Status(st)
+}
+
+fn reap_expired(ctx: &Arc<Ctx>, now: std::time::Instant) {
+    let expired: Vec<_> = ctx.table.lock().unwrap().agents.values_mut()
+        .filter(|a| a.state == AgentState::Zombie)
+        .filter(|a| a.zombied_at.is_some_and(|at| crate::table::zombie_expired(at, now)))
+        .filter_map(|a| Some((a.aid, a.exit?, a.zombied_at.take()?)))
+        .collect();
+    for (aid, status, at) in expired {
+        collect_zombie(ctx, aid, status, at);
     }
 }
 
@@ -1053,7 +1098,7 @@ fn publish(ctx: &Arc<Ctx>) {
         let t = ctx.table.lock().unwrap();
         (t.snapshot(), t.runtime_snapshot())
     };
-    procexport::sync(&ctx.proc_dir, &snap);
+    procexport::sync_registered(&ctx.proc_dir, &snap, |aid| ctx.exits.registered(aid));
     let _ = crate::runtime::save_runtime(&ctx.runtime_path, &rt_snap);
     ctx.cv.notify_all();
 }
@@ -1197,6 +1242,7 @@ mod tests {
         let ctx = Arc::new(Ctx {
             table: Mutex::new(table), cv: Condvar::new(),
             proc_dir: dir.join("proc"), runtime_path: dir.join("runtime.json"),
+            exits: exit_queue::ExitQueue::new(&dir.join("runtime.json")),
             cgroup_enabled: false, suspend_timeout: Duration::ZERO, metrics: Arc::default(),
             audit: None, agent_log_dir: None, template_dir: None, recovered_templates: Vec::new(),
         });

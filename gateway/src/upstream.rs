@@ -341,12 +341,27 @@ pub fn call_primary_ext(
     model_override: Option<&str>,
     max_tokens: u32,
 ) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+    call_primary_ext_policy(false, cfg, system, prompt, messages, tools, model_override, max_tokens)
+}
+
+pub(crate) fn call_primary_ext_policy(
+    strict: bool,
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
     match cfg.provider {
+        Provider::Anthropic if strict => call_messages_once_ext(cfg, system, prompt, messages, tools, model_override, max_tokens),
         Provider::Anthropic => call_messages_ext(cfg, system, prompt, messages, tools, model_override, max_tokens),
         Provider::OpenAi => {
             let mut attempt = 0;
             loop {
-                match call_openai_url_ext(
+                match call_openai_url_ext_policy(
+                    strict,
                     &cfg.upstream_url,
                     cfg.api_key.as_deref(),
                     &cfg.model,
@@ -359,7 +374,7 @@ pub fn call_primary_ext(
                     Timeouts::DEFAULT,
                 ) {
                     Ok(v) => return Ok(v),
-                    Err(e) if attempt < 2 && is_transient_error(&e) => {
+                    Err(e) if !strict && attempt < 2 && is_transient_error(&e) => {
                         std::thread::sleep(Duration::from_millis(200 * (1u64 << attempt)));
                         attempt += 1;
                     }
@@ -385,11 +400,30 @@ pub fn call_primary_stream<F>(
 where
     F: FnMut(StreamChunk) -> bool,
 {
+    call_primary_stream_policy(false, cfg, system, prompt, messages, tools, model_override, max_tokens, cancel, on_chunk)
+}
+
+pub(crate) fn call_primary_stream_policy<F>(
+    strict: bool,
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+    cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<StreamOutcome, String>
+where
+    F: FnMut(StreamChunk) -> bool,
+{
     match cfg.provider {
         Provider::Anthropic => {
-            call_messages_stream(cfg, system, prompt, messages, tools, model_override, max_tokens, cancel, on_chunk)
+            call_messages_stream_policy(strict, cfg, system, prompt, messages, tools, model_override, max_tokens, cancel, on_chunk)
         }
-        Provider::OpenAi => call_openai_url_stream(
+        Provider::OpenAi => call_openai_url_stream_policy(
+            strict,
             &cfg.upstream_url,
             cfg.api_key.as_deref(),
             &cfg.model,
@@ -421,15 +455,44 @@ pub fn call_openai_ext(
     model_override: Option<&str>,
     max_tokens: u32,
 ) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+    call_openai_ext_policy(false, cfg, system, prompt, messages, tools, model_override, max_tokens)
+}
+
+pub(crate) fn call_openai_ext_policy(
+    strict: bool,
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
     let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
     // 线 2(L2-14):本地调用一律用 RONGOS_LLM_LOCAL_MODEL,忽略调用方给的模型名
     let model = cfg.local_model.as_deref().unwrap_or("local");
     let _ = model_override;
-    call_openai_url_ext(url, None, model, system, prompt, messages, tools, None, max_tokens, Timeouts::LOCAL_NONSTREAM)
+    call_openai_url_ext_policy(strict, url, None, model, system, prompt, messages, tools, None, max_tokens, Timeouts::LOCAL_NONSTREAM)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn call_openai_url_ext(
+    url: &str,
+    api_key: Option<&str>,
+    default_model: &str,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+    timeouts: Timeouts,
+) -> Result<(String, u64, u64, Vec<serde_json::Value>), String> {
+    call_openai_url_ext_policy(false, url, api_key, default_model, system, prompt, messages, tools, model_override, max_tokens, timeouts)
+}
+
+pub(crate) fn call_openai_url_ext_policy(
+    strict: bool,
     url: &str,
     api_key: Option<&str>,
     default_model: &str,
@@ -465,13 +528,21 @@ pub fn call_openai_url_ext(
                 .as_array()
                 .map(|arr| arr.iter().map(normalize_openai_tool_call).collect())
                 .unwrap_or_default();
-            let it = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-            let ot = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            let (it, ot) = openai_usage(&v, strict)?;
             Ok((content, it, ot, tool_calls))
         }
         Err(ureq::Error::StatusCode(code)) => Err(format!("http {code}")),
         Err(e) => Err(e.to_string()),
     }
+}
+
+fn openai_usage(v: &serde_json::Value, strict: bool) -> Result<(u64, u64), String> {
+    let input = v["usage"]["prompt_tokens"].as_u64();
+    let output = v["usage"]["completion_tokens"].as_u64();
+    if strict && (input.is_none() || output.is_none()) {
+        return Err("响应缺完整 usage".into());
+    }
+    Ok((input.unwrap_or(0), output.unwrap_or(0)))
 }
 
 /// 15.2:Embedding 上游响应(向量 + 可选用量)
@@ -602,6 +673,24 @@ pub fn call_messages_stream<F>(
 where
     F: FnMut(StreamChunk) -> bool,
 {
+    call_messages_stream_policy(false, cfg, system, prompt, messages, tools, model_override, max_tokens, cancel, on_chunk)
+}
+
+pub(crate) fn call_messages_stream_policy<F>(
+    strict: bool,
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+    cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<StreamOutcome, String>
+where
+    F: FnMut(StreamChunk) -> bool,
+{
     if cancel.load(Ordering::Relaxed) {
         return Ok(StreamOutcome {
             text: String::new(),
@@ -640,7 +729,7 @@ where
     match req.send(body) {
         Ok(resp) => {
             let reader = BufReader::new(resp.into_body().into_reader());
-            parse_anthropic_sse_stream(reader, cancel, on_chunk)
+            parse_anthropic_sse_stream_policy(strict, reader, cancel, on_chunk)
         }
         Err(ureq::Error::StatusCode(code)) => Err(format!("http {code}")),
         Err(e) => Err(e.to_string()),
@@ -662,16 +751,55 @@ pub fn call_openai_stream<F>(
 where
     F: FnMut(StreamChunk) -> bool,
 {
+    call_openai_stream_policy(false, cfg, system, prompt, messages, tools, model_override, max_tokens, cancel, on_chunk)
+}
+
+pub(crate) fn call_openai_stream_policy<F>(
+    strict: bool,
+    cfg: &Config,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+    cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<StreamOutcome, String>
+where
+    F: FnMut(StreamChunk) -> bool,
+{
     let url = cfg.local_url.as_deref().ok_or("local 上游未配置")?;
     // 线 2(L2-14):本地调用一律用 RONGOS_LLM_LOCAL_MODEL,忽略调用方给的模型名
     let model = cfg.local_model.as_deref().unwrap_or("local");
     let _ = model_override;
-    call_openai_url_stream(url, None, model, system, prompt, messages, tools, None, max_tokens, cancel, on_chunk, Timeouts::LOCAL_STREAM)
+    call_openai_url_stream_policy(strict, url, None, model, system, prompt, messages, tools, None, max_tokens, cancel, on_chunk, Timeouts::LOCAL_STREAM)
 }
 
 /// M12:OpenAI 兼容流式调用(支持远端 DeepSeek/Qwen/OpenRouter Bearer 鉴权 + stream_options.include_usage)
 #[allow(clippy::too_many_arguments)]
 pub fn call_openai_url_stream<F>(
+    url: &str,
+    api_key: Option<&str>,
+    default_model: &str,
+    system: &str,
+    prompt: &str,
+    messages: &[abi::LlmMessage],
+    tools: &[serde_json::Value],
+    model_override: Option<&str>,
+    max_tokens: u32,
+    cancel: &AtomicBool,
+    on_chunk: F,
+    timeouts: Timeouts,
+) -> Result<StreamOutcome, String>
+where
+    F: FnMut(StreamChunk) -> bool,
+{
+    call_openai_url_stream_policy(false, url, api_key, default_model, system, prompt, messages, tools, model_override, max_tokens, cancel, on_chunk, timeouts)
+}
+
+pub(crate) fn call_openai_url_stream_policy<F>(
+    strict: bool,
     url: &str,
     api_key: Option<&str>,
     default_model: &str,
@@ -705,7 +833,7 @@ where
         "messages": all_msgs,
         "stream": true,
     });
-    if api_key.is_some() {
+    if strict || api_key.is_some() {
         payload["stream_options"] = serde_json::json!({ "include_usage": true });
     }
     if !tools.is_empty() {
@@ -722,7 +850,7 @@ where
     match req.send(&body) {
         Ok(resp) => {
             let reader = BufReader::new(resp.into_body().into_reader());
-            parse_openai_sse_stream(reader, cancel, on_chunk)
+            parse_openai_sse_stream_policy(strict, reader, cancel, on_chunk)
         }
         Err(ureq::Error::StatusCode(code)) => Err(format!("http {code}")),
         Err(e) => Err(e.to_string()),
@@ -731,6 +859,15 @@ where
 
 /// 纯函数 Anthropic SSE 解析器(兼容非流式 JSON 单体响应回落)
 pub fn parse_anthropic_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
+    reader: R,
+    cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<StreamOutcome, String> {
+    parse_anthropic_sse_stream_policy(false, reader, cancel, on_chunk)
+}
+
+pub(crate) fn parse_anthropic_sse_stream_policy<R: BufRead, F: FnMut(StreamChunk) -> bool>(
+    strict: bool,
     mut reader: R,
     cancel: &AtomicBool,
     mut on_chunk: F,
@@ -743,6 +880,8 @@ pub fn parse_anthropic_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
     let mut cancelled = false;
     let mut line = String::new();
     let mut saw_non_empty = false;
+    let mut final_usage = false;
+    let mut have_input = false;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -765,7 +904,7 @@ pub fn parse_anthropic_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
         // 非 SSE 兜底:上游直接返回普通 JSON 响应体
         if !saw_non_empty && trimmed.starts_with('{') {
             let mut rest = String::from(trimmed);
-            let _ = reader.read_to_string(&mut rest);
+            if reader.read_to_string(&mut rest).is_err() && strict { return Err("响应流中断".into()); }
             let (text, it, ot, tcs) = parse_message_response_ext(&rest)?;
             let keep = on_chunk(StreamChunk {
                 text_delta: text.clone(),
@@ -788,18 +927,21 @@ pub fn parse_anthropic_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            if strict { return Err("响应流事件截断或损坏".into()); }
             continue;
         };
         match v["type"].as_str() {
             Some("message_start") => {
                 if let Some(it) = v["message"]["usage"]["input_tokens"].as_u64() {
                     input_tokens = it;
+                    have_input = true;
                 }
                 if let Some(ot) = v["message"]["usage"]["output_tokens"].as_u64() {
                     output_tokens = ot;
                 }
             }
             Some("content_block_start") => {
+                final_usage = false;
                 let idx = v["index"].as_u64().unwrap_or(0) as usize;
                 let cb = &v["content_block"];
                 if cb["type"].as_str() == Some("tool_use") {
@@ -822,6 +964,7 @@ pub fn parse_anthropic_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
                 }
             }
             Some("content_block_delta") => {
+                final_usage = false;
                 let idx = v["index"].as_u64().unwrap_or(0) as usize;
                 let delta = &v["delta"];
                 match delta["type"].as_str() {
@@ -874,11 +1017,13 @@ pub fn parse_anthropic_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
                 }
             }
             Some("message_delta") => {
+                final_usage = v["usage"]["output_tokens"].as_u64().is_some();
                 if let Some(ot) = v["usage"]["output_tokens"].as_u64() {
                     output_tokens = ot;
                 }
                 if let Some(it) = v["usage"]["input_tokens"].as_u64() {
                     input_tokens = it;
+                    have_input = true;
                 }
             }
             Some("message_stop") => {
@@ -894,6 +1039,7 @@ pub fn parse_anthropic_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
         }
     }
 
+    if strict && !(have_input && final_usage) { return Err("响应流缺完整 usage".into()); }
     Ok(StreamOutcome {
         text: full_text,
         input_tokens,
@@ -905,6 +1051,15 @@ pub fn parse_anthropic_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
 
 /// 纯函数 OpenAI 兼容 SSE 解析器(供 local llama-server 流式回落)
 pub fn parse_openai_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
+    reader: R,
+    cancel: &AtomicBool,
+    on_chunk: F,
+) -> Result<StreamOutcome, String> {
+    parse_openai_sse_stream_policy(false, reader, cancel, on_chunk)
+}
+
+pub(crate) fn parse_openai_sse_stream_policy<R: BufRead, F: FnMut(StreamChunk) -> bool>(
+    strict: bool,
     mut reader: R,
     cancel: &AtomicBool,
     mut on_chunk: F,
@@ -916,6 +1071,7 @@ pub fn parse_openai_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
     let mut cancelled = false;
     let mut line = String::new();
     let mut saw_non_empty = false;
+    let mut final_usage = false;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -937,15 +1093,14 @@ pub fn parse_openai_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
         }
         if !saw_non_empty && trimmed.starts_with('{') {
             let mut rest = String::from(trimmed);
-            let _ = reader.read_to_string(&mut rest);
+            if reader.read_to_string(&mut rest).is_err() && strict { return Err("响应流中断".into()); }
             let v: serde_json::Value = serde_json::from_str(&rest).map_err(|e| format!("响应非 JSON: {e}"))?;
             let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
             let tcs: Vec<serde_json::Value> = v["choices"][0]["message"]["tool_calls"]
                 .as_array()
                 .map(|arr| arr.iter().map(normalize_openai_tool_call).collect())
                 .unwrap_or_default();
-            let it = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-            let ot = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            let (it, ot) = openai_usage(&v, strict)?;
             let keep = on_chunk(StreamChunk {
                 text_delta: content.clone(),
                 tool_calls_delta: tcs.clone(),
@@ -970,8 +1125,24 @@ pub fn parse_openai_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            if strict { return Err("响应流事件截断或损坏".into()); }
             continue;
         };
+        if strict {
+            // A count applies through its own frame only. Later generated text,
+            // tool arguments, or other output require a new complete count.
+            let more_output = v["choices"].as_array().is_some_and(|choices| {
+                choices.iter().any(|choice| choice["delta"].as_object().is_some_and(|delta| {
+                    delta.iter().any(|(key, value)| key != "role" && !value.is_null()
+                        && value.as_str() != Some("") && !value.as_array().is_some_and(Vec::is_empty))
+                }))
+            });
+            if more_output { final_usage = false; }
+            if !v["usage"].is_null() {
+                openai_usage(&v, true)?;
+                final_usage = true;
+            }
+        }
         if let Some(it) = v["usage"]["prompt_tokens"].as_u64() {
             input_tokens = it;
         }
@@ -1026,6 +1197,7 @@ pub fn parse_openai_sse_stream<R: BufRead, F: FnMut(StreamChunk) -> bool>(
         }
     }
 
+    if strict && !final_usage { return Err("响应流缺完整 usage".into()); }
     Ok(StreamOutcome {
         text: full_text,
         input_tokens,
@@ -1118,6 +1290,41 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metered_http_does_not_synthesize_zero() {
+        use std::io::{Read,Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = crate::config::load_config();
+        cfg.local_url = Some(format!("http://{}/v1/chat/completions",listener.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&sock);
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(),0);
+                if line.trim().is_empty() {break;}
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {len=n.trim().parse().unwrap();}
+            }
+            reader.read_exact(&mut vec![0;len]).unwrap();
+            let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+            write!(sock,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+        });
+        let result = call_openai_ext_policy(true,&cfg,"","x",&[],&[],None,30);
+        server.join().unwrap();
+        assert!(result.is_err(),"{result:?}");
+    }
+    #[test]
+    fn metered_sse_requires_final_usage_even_after_text() {
+        let cancel = AtomicBool::new(false);
+        let openai = b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n";
+        let mut seen=false;
+        let res = parse_openai_sse_stream_policy(true,&openai[..],&cancel,|_|{seen=true;true});
+        assert!(seen && res.is_err(),"{res:?}");
+        let anthropic = b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":0}}}\n";
+        assert!(parse_anthropic_sse_stream_policy(true,&anthropic[..],&cancel,|_|true).is_err());
+    }
 
     #[test]
     fn local_call_always_sends_the_local_model_name() {
@@ -1338,6 +1545,47 @@ mod tests {
         .unwrap();
         assert!(out2.cancelled);
         assert_eq!(called, 0);
+    }
+
+    #[test]
+    fn early_usage_is_not_a_fallback_after_corrupt_or_out_of_order_events() {
+        let cancel = AtomicBool::new(false);
+        let partial = concat!(
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":0}}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"cut-off",
+        );
+        assert!(parse_openai_sse_stream_policy(true, partial.as_bytes(), &cancel, |_| true).is_err());
+        let late = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8}}}\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"late\"}}\n",
+        );
+        assert!(parse_anthropic_sse_stream_policy(true,late.as_bytes(),&cancel,|_|true).is_err());
+    }
+
+    #[test]
+    fn early_usage_must_cover_the_last_text_or_tool_delta() {
+        let early = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":0}}\n";
+        let cancel = AtomicBool::new(false);
+        for delta in [
+            r#"{"content":"x"}"#,
+            r#"{"tool_calls":[{"index":0,"function":{"name":"read"}}]}"#,
+            r#"{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}"#,
+        ] {
+            let partial = format!("{early}data: {{\"choices\":[{{\"delta\":{delta}}}]}}\n");
+            for end in ["", "data: [DONE]\n"] {
+                let sse = format!("{partial}{end}");
+                let mut seen = false;
+                let result = parse_openai_sse_stream_policy(true, sse.as_bytes(), &cancel, |_| { seen = true; true });
+                assert!(seen && result.is_err(), "{result:?}");
+                assert!(parse_openai_sse_stream(sse.as_bytes(), &cancel, |_|true).is_ok());
+            }
+            let sse = format!("{partial}data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":8,\"completion_tokens\":3}}}}\ndata: [DONE]\n");
+            let out = parse_openai_sse_stream_policy(true,sse.as_bytes(),&cancel,|_|true).unwrap();
+            assert_eq!((out.input_tokens,out.output_tokens),(8,3));
+        }
+        let inline = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":1}}\n";
+        assert_eq!(parse_openai_sse_stream_policy(true,inline.as_bytes(),&cancel,|_|true).unwrap().output_tokens,1);
     }
 
     #[test]

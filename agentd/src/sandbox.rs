@@ -57,7 +57,14 @@ pub fn prepare_ro_mounts(
             format!("ro_mounts 数量超限: {} > {}", mounts.len(), abi::MAX_RO_MOUNTS),
         ));
     }
-    let root = shared_root();
+    // An administrator may place strict read-only inputs on a separate volume.
+    // This does not add any source to the ordinary mount allowlist.
+    let root = if policy.isolate_pid {
+        std::env::var_os("RONGOS_ISOLATED_ROOT").map(PathBuf::from).unwrap_or_else(shared_root)
+    } else { shared_root() };
+    if policy.isolate_pid && !root.is_absolute() {
+        return Err((abi::EPERM, "isolated root must be absolute".into()));
+    }
     let canon_root = std::fs::canonicalize(&root).map_err(|e| {
         (
             abi::EINVAL,
@@ -105,6 +112,18 @@ pub fn prepare_ro_mounts(
                 (abi::EINVAL, format!("创建 ro_mount 挂载点失败 ({}): {e}", m.target))
             })?;
         }
+        if policy.isolate_pid {
+            // A strict root must not alias the host root, a writable mountpoint
+            // or a symlink into a different tree. Never accept a nested bind.
+            use std::os::unix::fs::MetadataExt;
+            let trusted = |p: &Path| p.symlink_metadata().is_ok_and(|m|
+                m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0);
+            if root != canon_root || src == canon_root || src.as_os_str() != std::ffi::OsStr::new(&m.source)
+                || target_path.canonicalize().ok().as_deref() != Some(target_path)
+                || !target_path.ancestors().all(trusted)
+                || !src.ancestors().take_while(|p| p.starts_with(&canon_root)).all(trusted)
+            { return Err((abi::EPERM, "untrusted root bind".into())); }
+        }
         let src_c = CString::new(src.as_os_str().as_bytes())
             .map_err(|_| (abi::EINVAL, "ro_mount 源路径含 NUL".into()))?;
         let dst_c = CString::new(target_path.as_os_str().as_bytes())
@@ -133,6 +152,8 @@ pub fn prepare_ro_mounts(
 pub struct SandboxPolicy {
     /// CLONE_NEWNET:隔离网络命名空间(无外网接口,强制走 gateway UDS)
     pub isolate_net: bool,
+    /// Opt-in PID 1 + read-only root profile (requires managed launch).
+    pub isolate_pid: bool,
     /// CLONE_NEWUTS | CLONE_NEWIPC
     pub isolate_uts_ipc: bool,
     /// M10:CLONE_NEWNS 隔离挂载命名空间(MS_REC|MS_PRIVATE + 独立私有 tmpfs /tmp)
@@ -158,6 +179,7 @@ impl SandboxPolicy {
         let gid = std::env::var("RONGOS_AGENT_GID").ok().and_then(|v| v.parse().ok());
         Self {
             isolate_net: enabled,
+            isolate_pid: false,
             isolate_uts_ipc: enabled,
             isolate_mnt: enabled,
             uid,
@@ -168,7 +190,7 @@ impl SandboxPolicy {
     }
 
     pub fn is_active(&self) -> bool {
-        self.isolate_net
+        self.isolate_net || self.isolate_pid
             || self.isolate_uts_ipc
             || self.isolate_mnt
             || self.uid.is_some()
@@ -185,7 +207,7 @@ impl SandboxPolicy {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            self.isolate_net || self.isolate_uts_ipc || self.isolate_mnt || self.no_new_privs || self.seccomp
+            self.isolate_pid || self.isolate_net || self.isolate_uts_ipc || self.isolate_mnt || self.no_new_privs || self.seccomp
         }
     }
 }
@@ -372,7 +394,7 @@ pub unsafe fn apply_in_child(
                 m.source.as_ptr(),
                 m.target.as_ptr(),
                 std::ptr::null(),
-                libc::MS_BIND | libc::MS_REC,
+                libc::MS_BIND | if policy.isolate_pid { 0 } else { libc::MS_REC },
                 std::ptr::null(),
             ) != 0
             {
@@ -403,13 +425,27 @@ pub unsafe fn apply_in_child(
             return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
         }
     }
+    if policy.isolate_pid {
+        // Only the prepared bind is reachable. No proc, production sockets, shared
+        // backing path, credentials, writable host cwd or supplementary groups.
+        if libc::getpid() != 1 || ro_mounts.len() != 1
+            || libc::chroot(ro_mounts[0].target.as_ptr()) != 0
+            || libc::chdir(b"/\0".as_ptr().cast()) != 0
+            // raw clone has no libc fork handlers: avoid libc setxid broadcasts.
+            || libc::syscall(libc::SYS_setgroups, 0usize, 0usize) != 0
+        { return Err(libc::EPERM); }
+    }
     if let Some(gid) = policy.gid {
-        if libc::setgid(gid) != 0 {
+        let failed = if policy.isolate_pid { libc::syscall(libc::SYS_setgid, gid) != 0 }
+            else { libc::setgid(gid) != 0 };
+        if failed {
             return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
         }
     }
     if let Some(uid) = policy.uid {
-        if libc::setuid(uid) != 0 {
+        let failed = if policy.isolate_pid { libc::syscall(libc::SYS_setuid, uid) != 0 }
+            else { libc::setuid(uid) != 0 };
+        if failed {
             return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM));
         }
     }

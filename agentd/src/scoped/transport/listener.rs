@@ -19,7 +19,7 @@ fn check(value: i32) -> io::Result<i32> {
     Ok(value)
 }
 
-fn capacity(fd: BorrowedFd<'_>) -> io::Result<()> {
+pub(super) fn capacity(fd: BorrowedFd<'_>) -> io::Result<()> {
     // Linux AF_UNIX reserves space for overhead. Require double the frame
     // size rather than relying on exact per-kernel accounting.
     for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
@@ -75,10 +75,10 @@ impl Endpoint {
         if !valid_id(principal) || unsafe { libc::geteuid() } != 0 {
             return Err(denied());
         }
-        let path = PathBuf::from(format!(
-            "/proc/self/fd/{}/{principal}.sock",
-            dir.as_raw_fd()
-        ));
+        // A leading dot is never a valid principal. A stale staging name is
+        // an exclusive-bind conflict, not permission to clean up a stranger.
+        let leaf = format!(".new-{principal}");
+        let path = PathBuf::from(format!("/proc/self/fd/{}/{leaf}", dir.as_raw_fd()));
         let bytes = path.as_os_str().as_encoded_bytes();
         // SAFETY: zeroed sockaddr supplies the terminating NUL, with length
         // checked before copying. Linux copies the socket mode at bind time.
@@ -101,10 +101,12 @@ impl Endpoint {
                 size_of::<libc::sockaddr_un>() as _,
             ))?;
         }
+        #[cfg(test)]
+        crate::scoped::online::publication::checkpoint(&path, 0);
         // Without a pinned, matching inode leave any residue for the operator.
         // The musl guest must pin the socket inode without attempting a
         // regular open on a socket (ENXIO). Use the original directory fd.
-        let name = std::ffi::CString::new(format!("{principal}.sock"))?;
+        let name = std::ffi::CString::new(leaf)?;
         // SAFETY: valid single-component name, owned fd on success only.
         let inode = unsafe {
             let raw = libc::syscall(
@@ -135,6 +137,31 @@ impl Endpoint {
         entry.mode = 0o020;
         entry.matches()?;
         Ok(entry)
+    }
+
+    /// Only a listening socket may acquire the public name. Never fall back
+    /// to a replacing rename, even when the filesystem lacks NOREPLACE.
+    fn publish(&mut self, principal: &str) -> io::Result<()> {
+        self.matches()?;
+        let dir = self.dir.as_raw_fd();
+        let leaf = format!("{principal}.sock");
+        let source =
+            std::ffi::CString::new(self.path.file_name().ok_or_else(denied)?.as_encoded_bytes())?;
+        let target = std::ffi::CString::new(leaf.as_str())?;
+        // SAFETY: both single-component C strings and the pinned directory
+        // remain live throughout the syscall. The trusted writer serializes it.
+        check(unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir,
+                source.as_ptr(),
+                dir,
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            ) as i32
+        })?;
+        self.path.set_file_name(leaf);
+        self.matches()
     }
 }
 impl Drop for Endpoint {
@@ -180,9 +207,12 @@ impl Listener {
             ))?;
         }
         capacity(fd.as_fd())?;
-        let endpoint = Endpoint::create(dir, &grant.principal, instance.cred.gid, fd.as_fd())?;
+        let mut endpoint = Endpoint::create(dir, &grant.principal, instance.cred.gid, fd.as_fd())?;
+        #[cfg(test)]
+        crate::scoped::online::publication::checkpoint(&endpoint.path, 0o020);
         // SAFETY: fd is an exclusively bound, permission-checked socket.
         check(unsafe { libc::listen(fd.as_raw_fd(), Self::BACKLOG) })?;
+        endpoint.publish(&grant.principal)?;
         Ok(Self {
             fd,
             endpoint,

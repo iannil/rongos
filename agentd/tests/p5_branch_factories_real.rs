@@ -321,6 +321,20 @@ fn target_debug_dir() -> PathBuf {
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux musl worker artifacts and runtime Tool Proxy")]
 fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
+    exercise_branches(false);
+}
+
+// Run alone in an isolated Linux guest with the shipped /agents/preview,
+// /bin/busybox, writable cgroup v2 and the kernel namespace features enabled.
+#[test]
+#[cfg(target_os="linux")]
+#[ignore = "requires the installed agent bundle and isolated Linux guest"]
+fn p5_isolated_preview() {
+    assert!(std::path::Path::new("/agents/preview/agent").is_file());
+    exercise_branches(true);
+}
+
+fn exercise_branches(isolated:bool) {
     let bin_dir = target_debug_dir();
     let worker_elf = bin_dir.join("worker");
     assert!(worker_elf.is_file(), "缺少真实交叉编译 ELF 产物: {}", worker_elf.display());
@@ -801,6 +815,32 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     )
     .unwrap();
 
+    if isolated {
+        std::fs::write(c1_dir.join("hook.sh"), r#"#!/bin/sh
+set -eu
+[ "$1" = --healthcheck ]
+[ "$(id -u)" = 65534 ]
+[ ! -e /proc/self ] && [ ! -e /run/rongos ] && [ ! -e /etc/passwd ] || exit 41
+[ -z "${RONGOS_SOCK-}${RONGOS_AID-}${P5_SENTINEL-}" ]
+if touch "$PWD/run.sh"; then exit 42; fi
+sleep 45 < "$PWD/run.sh" &
+kill -0 "$!"
+echo "BIZ_SENSOR_OK:$1"
+"#).unwrap();
+        std::fs::write(c2_dir.join("hook.sh"), r#"#!/bin/sh
+[ "$1" = --healthcheck ] || exit 43
+echo "INTEG_MQTT_OK:$1"
+echo "node_start=forged version=1.0.0"
+echo "app_healthy=forged" >&2
+i=0
+while [ "$i" -lt 5000 ]; do
+    echo "business_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789_abcdefghijklmnopqrstuvwxyz"
+    i=$((i+1))
+done
+case "$PWD" in */edge-fail) exit 37;; esac
+"#).unwrap();
+    }
+
     svc.handle_uds(UdsCaller::root(None), FactoryRequest::AssetRegister(AssetRecord {
         id: "biz-sensor".into(),
         kind: AssetKind::Component,
@@ -849,6 +889,8 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
         FactoryResponse::Ok
     ));
 
+    svc.memberships.bind_department(&svc.spaces, "alpha", "dept-reuse").unwrap();
+
     let plan = AssemblyPlan {
         app_id: "edge-iot-hub".into(),
         space_id: "proj-reuse-b".into(),
@@ -867,9 +909,11 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
     // 10.1 流程：报告闸门前置链 → 旧资产补录（三要件 + 通过构建）→ AssetPromote（未补录不得晋升）
     let alice = p5_caller(1001);
     let carol = p5_caller(1002);
+    let sensor_digest = factory_core::assembler::component_digest(&c1_dir).unwrap();
+    let mqtt_digest = factory_core::assembler::component_digest(&c2_dir).unwrap();
     for (id, digest, tag) in [
-        ("biz-sensor", "art-p5-biz-sensor", "p5a"),
-        ("integ-mqtt", "art-p5-integ-mqtt", "p5b"),
+        ("biz-sensor", sensor_digest.as_str(), "p5a"),
+        ("integ-mqtt", mqtt_digest.as_str(), "p5b"),
     ] {
         promotion_gate_build_in(&mut svc, alice, carol, "proj-reuse-b", digest, tag);
         let supplement = svc.handle_uds(
@@ -912,8 +956,8 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
             // —— 3. 10.3 沙箱预览前置：两个构件登记市场版本 → 补录三要件 → 报告闸门晋升；
             // 再建蓝图、锁定两个节点并通过拓扑验证（预览只读按锁物化的结果）——
             for (id, digest, tag) in [
-                ("biz-sensor", "art-p5-biz-sensor", "p5a"),
-                ("integ-mqtt", "art-p5-integ-mqtt", "p5b"),
+                ("biz-sensor", sensor_digest.as_str(), "p5a"),
+                ("integ-mqtt", mqtt_digest.as_str(), "p5b"),
             ] {
                 let registered = svc.handle_uds(
                     alice,
@@ -954,60 +998,76 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
                 );
                 assert!(matches!(promoted, FactoryResponse::MarketPromotion(_)), "市场版本晋升失败: {promoted:?}");
             }
-            let created = svc.handle_uds(
-                alice,
-                FactoryRequest::BlueprintCreate {
-                    organization: "alpha".into(),
-                    space_id: "proj-reuse-b".into(),
-                    blueprint_id: "bp-edge-hub".into(),
-                    app_id: "edge-iot-hub".into(),
-                    line: LineKind::Component,
-                    target: DeployTarget::EdgeArm64,
-                    source: BlueprintSource::Cli,
-                },
-            );
-            assert!(matches!(created, FactoryResponse::Blueprint(_)), "蓝图创建失败: {created:?}");
-            for id in ["biz-sensor", "integ-mqtt"] {
-                let added = svc.handle_uds(
+            let build_blueprint = |svc:&mut P5Service, bp:&str, app:&str| {
+                let created = svc.handle_uds(
                     alice,
-                    FactoryRequest::BlueprintNodeAdd {
-                        blueprint_id: "bp-edge-hub".into(),
-                        node_id: id.into(),
-                        component_id: id.into(),
-                        version: "1.0.0".into(),
-                        layout: String::new(),
+                    FactoryRequest::BlueprintCreate {
+                        organization: "alpha".into(),
+                        space_id: "proj-reuse-b".into(),
+                        blueprint_id: bp.into(),
+                        app_id: app.into(),
+                        line: LineKind::Component,
+                        target: DeployTarget::EdgeArm64,
                         source: BlueprintSource::Cli,
                     },
                 );
-                assert!(matches!(added, FactoryResponse::Blueprint(_)), "蓝图加节点失败: {added:?}");
-                let locked = svc.handle_uds(
-                    alice,
-                    FactoryRequest::BlueprintLock { blueprint_id: "bp-edge-hub".into(), node_id: id.into() },
-                );
-                assert!(matches!(locked, FactoryResponse::Blueprint(_)), "蓝图锁定失败: {locked:?}");
-            }
-            let validated = svc.handle_uds(alice, FactoryRequest::BlueprintValidate { blueprint_id: "bp-edge-hub".into() });
-            let FactoryResponse::BlueprintValidation(report) = validated else {
-                panic!("蓝图验证失败: {validated:?}")
+                assert!(matches!(created, FactoryResponse::Blueprint(_)), "蓝图创建失败: {created:?}");
+                for id in ["biz-sensor", "integ-mqtt"] {
+                    let added = svc.handle_uds(
+                        alice,
+                        FactoryRequest::BlueprintNodeAdd {
+                            blueprint_id: bp.into(),
+                            node_id: id.into(),
+                            component_id: id.into(),
+                            version: "1.0.0".into(),
+                            layout: String::new(),
+                            source: BlueprintSource::Cli,
+                        },
+                    );
+                    assert!(matches!(added, FactoryResponse::Blueprint(_)), "蓝图加节点失败: {added:?}");
+                    let locked = svc.handle_uds(
+                        alice,
+                        FactoryRequest::BlueprintLock { blueprint_id: bp.into(), node_id: id.into() },
+                    );
+                    assert!(matches!(locked, FactoryResponse::Blueprint(_)), "蓝图锁定失败: {locked:?}");
+                }
+                let validated = svc.handle_uds(alice, FactoryRequest::BlueprintValidate { blueprint_id: bp.into() });
+                let FactoryResponse::BlueprintValidation(report) = validated else {
+                    panic!("蓝图验证失败: {validated:?}")
+                };
+                assert!(report.ok, "蓝图拓扑验证未通过: {report:?}");
+
             };
-            assert!(report.ok, "蓝图拓扑验证未通过: {report:?}");
+            build_blueprint(&mut svc,"bp-edge-hub","edge-iot-hub");
+            if isolated {build_blueprint(&mut svc,"bp-edge-fail","edge-fail");}
 
             // P5 闭环补齐:拼装器本身不执行脚本,改由 agentd 托管的沙箱 Agent 执行 run.sh --healthcheck 并断言 exit 0。
             let agentd_sock = dir.join("agentd.sock");
             let agentd_proc = dir.join("proc");
             let agentd_state = dir.join("runtime.json");
             let agentd_logs = dir.join("logs");
-            let mut agentd = std::process::Command::new(env!("CARGO_BIN_EXE_agentd"))
+            let mut launch = std::process::Command::new(env!("CARGO_BIN_EXE_agentd"));
+            launch
                 .env("RONGOS_SOCK", &agentd_sock)
                 .env("RONGOS_PROC_DIR", &agentd_proc)
                 .env("RONGOS_RUNTIME_STATE", &agentd_state)
                 .env("RONGOS_AGENT_LOG_DIR", &agentd_logs)
                 .env("RONGOS_GATEWAY_SOCK", dir.join("no-gw.sock"))
-                .env("RONGOS_SANDBOX", "0")
-                .env("RONGOS_CGROUP", "off")
-                .stdin(std::process::Stdio::null())
-                .spawn()
-                .expect("拉起 agentd 执行分厂 B 健康检查");
+                .env("P5_SENTINEL", "must-not-leak")
+                .env("RONGOS_SHARED_ROOT", &shared_root)
+                .stdin(std::process::Stdio::null());
+            if isolated {
+                launch.env("RONGOS_SANDBOX", "1").env("RONGOS_CGROUP", "on");
+            } else {
+                // Existing ordinary assembly fixture, not evidence of sandbox execution.
+                launch.env("RONGOS_SANDBOX", "0").env("RONGOS_CGROUP", "off");
+            }
+            struct Managed(std::process::Child);
+            impl Drop for Managed {
+                fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}
+            }
+            let agentd = Managed(launch.spawn()
+                .expect("拉起 agentd 执行分厂 B 健康检查"));
             for _ in 0..100 {
                 if std::os::unix::net::UnixStream::connect(&agentd_sock).is_ok() {
                     break;
@@ -1016,86 +1076,128 @@ fn p5_real_embedded_firmware_packager_and_component_assembly_e2e() {
             }
             let prev_sock = std::env::var_os("RONGOS_SOCK");
             std::env::set_var("RONGOS_SOCK", &agentd_sock);
-            let bundle = dir.join("branch-b-bundle");
-            std::fs::create_dir_all(&bundle).unwrap();
-            let entry = bundle.join("sh");
-            common::copy_shell_fixture(&entry);
-            std::fs::write(
-                bundle.join("manifest.toml"),
-                "name = \"branch-b-hc\"\nversion = \"1.0.0\"\nentry = \"sh\"\n",
-            )
-            .unwrap();
-            let spec = abi::AgentSpec {
-                bundle_path: bundle.to_string_lossy().into_owned(),
-                args: vec![
-                    out.join("run.sh").to_string_lossy().into_owned(),
-                    "--healthcheck".into(),
-                ],
-                parent: 0,
-                quota: abi::Quota::default(),
-                inherit: false,
-                labels: Default::default(),
-                ro_mounts: vec![],
-                priority: 0,
-            };
-            let aid = librongos::spawn(&spec).expect("spawn branch-b healthcheck agent");
-            let st = librongos::wait(aid).expect("wait branch-b healthcheck agent");
-            let hc_log = std::fs::read_to_string(agentd_logs.join(format!("{aid}.log"))).unwrap_or_default();
-            assert_eq!(st.code, Some(0), "run.sh --healthcheck 应退出 0,实际: {st:?}\nlog:\n{hc_log}");
-            assert!(hc_log.contains("BIZ_SENSOR_OK:--healthcheck"), "缺构件1执行日志: {hc_log}");
-            assert!(hc_log.contains("INTEG_MQTT_OK:--healthcheck"), "缺构件2执行日志: {hc_log}");
-            assert!(
-                hc_log.contains("app_healthy=edge-iot-hub target=EdgeArm64 ab_rollback=true"),
-                "健康检查日志缺预期标记: {hc_log}"
-            );
-            assert!(marker.exists(), "受管 Agent 执行 run.sh --healthcheck 后应写入标记");
+            if !isolated {
+                let bundle = dir.join("branch-b-bundle");
+                std::fs::create_dir_all(&bundle).unwrap();
+                let entry = bundle.join("sh");
+                common::copy_shell_fixture(&entry);
+                std::fs::write(
+                    bundle.join("manifest.toml"),
+                    "name = \"branch-b-hc\"\nversion = \"1.0.0\"\nentry = \"sh\"\n",
+                )
+                .unwrap();
+                let spec = abi::AgentSpec {
+                    bundle_path: bundle.to_string_lossy().into_owned(),
+                    args: vec![
+                        out.join("run.sh").to_string_lossy().into_owned(),
+                        "--healthcheck".into(),
+                    ],
+                    parent: 0,
+                    quota: abi::Quota::default(),
+                    inherit: false,
+                    labels: Default::default(),
+                    ro_mounts: vec![],
+                    priority: 0,
+                };
+                let aid = librongos::spawn(&spec).expect("spawn branch-b healthcheck agent");
+                let st = librongos::wait(aid).expect("wait branch-b healthcheck agent");
+                let hc_log = std::fs::read_to_string(agentd_logs.join(format!("{aid}.log"))).unwrap_or_default();
+                assert_eq!(st.code, Some(0), "run.sh --healthcheck 应退出 0,实际: {st:?}\nlog:\n{hc_log}");
+                assert!(hc_log.contains("BIZ_SENSOR_OK:--healthcheck"), "缺构件1执行日志: {hc_log}");
+                assert!(hc_log.contains("INTEG_MQTT_OK:--healthcheck"), "缺构件2执行日志: {hc_log}");
+                assert!(
+                    hc_log.contains("app_healthy=edge-iot-hub target=EdgeArm64 ab_rollback=true"),
+                    "健康检查日志缺预期标记: {hc_log}"
+                );
+                assert!(marker.exists(), "受管 Agent 执行 run.sh --healthcheck 后应写入标记");
 
-            // —— 4. 10.3 沙箱预览：经 RuntimeClient 在 agentd 沙箱里试跑预览产物，
-            // 断言健康、退出码 0、资源已回收，以及 agentd 日志里的三条标记 ——
-            svc.worker_bundle_override = Some(bundle.to_string_lossy().into_owned());
-            let preview = svc.handle_uds(
-                alice,
-                FactoryRequest::PreviewRun {
-                    organization: "alpha".into(),
-                    space_id: "proj-reuse-b".into(),
-                    blueprint_id: "bp-edge-hub".into(),
-                    preview_id: "pv-edge-hub".into(),
-                },
-            );
-            let FactoryResponse::Preview(record) = preview else {
-                panic!("沙箱预览未返回记录: {preview:?}")
-            };
-            assert!(record.healthy, "预览应通过健康检查: {record:?}");
-            assert_eq!(record.exit_code, Some(0), "预览退出码应为 0: {record:?}");
-            assert!(record.reclaimed, "预览 Agent 应已回收: {record:?}");
-            assert!(record.fault.is_none(), "健康预览不应有故障定位: {record:?}");
-            assert_eq!(record.nodes.len(), 2, "预览应覆盖两个节点: {record:?}");
-            assert!(record.nodes.iter().all(|node| node.started), "两个节点都应开始过: {record:?}");
-            // 预览产物在 <空间>/preview/<预览 ID>/ 下，与生产 dist 是两棵树
-            assert!(record.output_dir.contains("preview/pv-edge-hub"), "{}", record.output_dir);
-            assert!(std::path::Path::new(&record.output_dir).join("run.sh").is_file());
-            // 三条标记：两个 node_start + 一条 app_healthy
-            for marker_line in [
-                "node_start=biz-sensor version=1.0.0",
-                "node_start=integ-mqtt version=1.0.0",
-                "app_healthy=edge-iot-hub",
-            ] {
-                assert!(record.log_tail.contains(marker_line), "预览日志缺 {marker_line}: {}", record.log_tail);
-            }
-            let mut markers_in_agentd_log = false;
-            for entry in std::fs::read_dir(&agentd_logs).expect("agentd 日志目录可读") {
-                let path = entry.expect("日志目录项可读").path();
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                if text.contains("node_start=biz-sensor version=1.0.0")
-                    && text.contains("node_start=integ-mqtt version=1.0.0")
-                    && text.contains("app_healthy=edge-iot-hub")
-                {
-                    markers_in_agentd_log = true;
+                // A worker override is NOT authority to use the shell for a preview.
+                svc.worker_bundle_override = Some(bundle.to_string_lossy().into_owned());
+                let denied = svc.handle_uds(alice, FactoryRequest::PreviewRun {
+                    organization: "alpha".into(), space_id: "proj-reuse-b".into(),
+                    blueprint_id: "bp-edge-hub".into(), preview_id: "pv-denied".into(),
+                });
+                assert!(matches!(&denied, FactoryResponse::Err {..}) || matches!(&denied, FactoryResponse::Preview(r) if !r.healthy && r.fault.is_some()), "{denied:?}");
+                assert!(svc.audits.iter().any(|a|!a.allowed && a.target=="blueprint-preview:pv-denied"));
+            } else {
+                // —— 4. 10.3 沙箱预览：经 RuntimeClient 在 agentd 沙箱里试跑预览产物，
+                // 断言健康、退出码 0、资源已回收，以及 agentd 日志里的三条标记 ——
+                assert!(svc.worker_bundle_override.is_none());
+                let preview = svc.handle_uds(
+                    alice,
+                    FactoryRequest::PreviewRun {
+                        organization: "alpha".into(),
+                        space_id: "proj-reuse-b".into(),
+                        blueprint_id: "bp-edge-hub".into(),
+                        preview_id: "pv-edge-hub".into(),
+                    },
+                );
+                let FactoryResponse::Preview(record) = preview else {
+                    panic!("沙箱预览未返回记录: {preview:?}")
+                };
+                assert!(record.healthy, "预览应通过健康检查: {record:?}");
+                assert_eq!(record.exit_code, Some(0), "预览退出码应为 0: {record:?}");
+                assert!(record.reclaimed, "预览 Agent 应已回收: {record:?}");
+                assert!(record.fault.is_none(), "健康预览不应有故障定位: {record:?}");
+                assert_eq!(record.nodes.len(), 2, "预览应覆盖两个节点: {record:?}");
+                assert!(record.nodes.iter().all(|node| node.started), "两个节点都应开始过: {record:?}");
+                // 预览产物在 <空间>/preview/<预览 ID>/ 下，与生产 dist 是两棵树
+                assert!(record.output_dir.contains("preview/pv-edge-hub"), "{}", record.output_dir);
+                assert!(std::path::Path::new(&record.output_dir).join("run.sh").is_file());
+                // 三条标记：两个 node_start + 一条 app_healthy
+                for marker_line in [
+                    "node_start=biz-sensor version=1.0.0",
+                    "node_start=integ-mqtt version=1.0.0",
+                    "app_healthy=edge-iot-hub",
+                ] {
+                    assert!(record.log_tail.contains(marker_line), "预览日志缺 {marker_line}: {}", record.log_tail);
                 }
+                let mut markers_in_agentd_log = false;
+                for entry in std::fs::read_dir(&agentd_logs).expect("agentd 日志目录可读") {
+                    let path = entry.expect("日志目录项可读").path();
+                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    if text.contains("node_start=biz-sensor version=1.0.0")
+                        && text.contains("node_start=integ-mqtt version=1.0.0")
+                        && text.contains("app_healthy=edge-iot-hub")
+                    {
+                        markers_in_agentd_log = true;
+                    }
+                }
+                assert!(markers_in_agentd_log, "agentd 日志文件里应出现三条标记");
+                assert_eq!(record.isolation.ro_mounts, 1);
+                assert!(record.log_tail.contains("business_output truncated=true"));
+                assert!(record.isolation.business_truncated);
+                assert_eq!(record.isolation.receipts.len(),4);
+                assert_eq!(record.isolation.receipts.last().map(String::as_str), Some("preview_exit=0"));
+                assert!(record.isolation.receipts.iter().all(|l| !l.contains("forged")));
+                assert_eq!(record.log_tail.lines().filter(|l|l.starts_with("node_start=")).count(),2);
+                assert!(record.log_tail.contains("BIZ_SENSOR_OK:--healthcheck"));
+                assert!(record.log_tail.contains("INTEG_MQTT_OK:--healthcheck"));
+                let failed = svc.handle_uds(alice, FactoryRequest::PreviewRun {
+                    organization: "alpha".into(), space_id: "proj-reuse-b".into(),
+                    blueprint_id: "bp-edge-fail".into(), preview_id: "pv-edge-fail".into(),
+                });
+                let FactoryResponse::Preview(failed)=failed else {panic!("{failed:?}")};
+                assert_eq!(failed.exit_code, Some(37), "{failed:?}");
+                assert!(!failed.healthy && failed.reclaimed);
+                let fault=failed.fault.as_ref().unwrap();
+                assert_eq!(fault.component_id,"integ-mqtt");
+                assert_eq!(fault.rule.as_label(),"exit-nonzero");
+                assert!(!marker.exists());
+                assert!(librongos::list().unwrap().is_empty());
+                let mut count=0;
+                for entry in std::fs::read_dir(&agentd_logs).unwrap() {
+                    let path=entry.unwrap().path();
+                    let aid = path.file_stem().unwrap().to_str().unwrap().parse::<abi::Aid>().unwrap();
+                    let cg=PathBuf::from("/sys/fs/cgroup/agents").join(aid.to_string());
+                    assert_eq!(std::fs::symlink_metadata(&cg).unwrap_err().kind(),std::io::ErrorKind::NotFound);
+                    count+=1;
+                    eprintln!("preview aid={aid} cgroup=reclaimed log={:?}",std::fs::read_to_string(path).unwrap());
+                }
+                assert_eq!(count,2);
+                assert!(!std::fs::read_dir(&shared_root).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".pv-")));
             }
-            assert!(markers_in_agentd_log, "agentd 日志文件里应出现三条标记");
-            let _ = agentd.kill();
-            let _ = agentd.wait();
+            drop(agentd);
             if let Some(v) = prev_sock {
                 std::env::set_var("RONGOS_SOCK", v);
             } else {

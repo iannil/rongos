@@ -248,6 +248,7 @@ name = "factoryd"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "agentd",
  "factory-core",
  "factory-toolbus",
  "gateway",

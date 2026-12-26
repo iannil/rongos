@@ -125,6 +125,27 @@ make test-system-layer-without-apps test-app-bundle-lifecycle
 
 `factoryctl --jsonl app reload` 显式刷新已启用应用，`factoryctl --jsonl app resources` 列出 Agent、Skill、Rule 和产线声明。`make test-factory-cli` 可在没有 Portal 时验证命令。工厂服务仍需受限的 `agentd` 控制身份，当前安装器会拒绝启用该服务。
 
+### 工厂治理与验证入口
+
+| 任务 | 入口 | 需要核实的条件 |
+| --- | --- | --- |
+| 部门预算与离线对账 | [网关计量](gateway/USAGE.md) · [读者配置](deploy/README.md) | 需要独立身份、有效授权与完整计量，旧账本仅作历史资料。 |
+| IDE 变更交接 | [VS Code 与 IDEA 模板](factory/ide/README.md) | 查看当前版本，按版本提交差异，由另一位获授权人员复核。 |
+| 需求与组装 | Portal 的需求复核、组装工作台与发布预览 | 冻结前对照原文逐条确认。画布冲突时重新打开，发布预览只读。 |
+| 上报工单 | `factoryctl ticket history ID` | 解决后由本人或有效受托人验收，拒收时填写重办理由。 |
+| 蓝图验收 | [证据归档](tests/scenarios/blueprint_evidence.md) · [效果复算](tests/scenarios/blueprint_effects.md) | `make test-blueprint-evidence` 运行工具单测。真实结果需要独立复核原始材料。 |
+
+受限诊断脚本 `tests/scenarios/factory_scoped_preflight.sh` 会检查启用拒绝和授权查询。正式工厂服务的激活限制仍生效。预览和节点操作需要受信运行时提供生命周期与日志权限，不能向读者开放通用管理端点。
+
+### 工作流事件订阅与旧游标迁移
+
+`factoryctl --jsonl events pull 0 64` 沿用 `WorkflowEventPull`。它可以跳过不可见事件，只读拉取不会登记订阅或获得裁剪权限。需要参与全局保留水位的归档进程按以下步骤操作。
+
+1. 管理员执行 `factoryctl events register archive-a alice alpha`。订阅名全局唯一，绑定认证主体 `alice` 和组织 `alpha`，从当前保留水位起算。负责人需有该组织的有效成员权限和 `WorkflowAdvance` 角色权限。为不互信的消费者分配不同主体和订阅名，避免共用账号。
+2. 负责人执行 `factoryctl --jsonl events read archive-a 64`，保存返回的 `EventPage`。服务端从本订阅确认点之后连续返回，遇到异组织、组织未标明或当前不可见的事件就停。空页没有回执，不能跳过缺口。只需按可见范围浏览时使用 `pull`。
+3. 持久处理完整页后，用 `EventPage.next_cursor` 执行 `factoryctl events ack archive-a 17`（示例游标为 17），从标准输入传入该页 `receipt` 原文一行。每个订阅串行处理，回包丢失可原样重试确认。重新读取非空页会替换上一份回执，消费者应按原幂等键去重。确认会重查成员权限和事件归属，水位取所有订阅确认点的最小值。
+4. 旧快照和 WAL 的游标仍参与水位计算，未绑定负责人。管理员可用 `factoryctl events confirm legacy 17` 明确维护旧游标，也可用 `factoryctl events unregister legacy` 注销停用或阻塞的订阅。注销本身不裁剪，下次推进可能回收历史。迁移或换负责人前先暂停其他确认，注销后再登记，从保留水位重读。旧确认命令无法覆盖受管订阅。管理、拉取与确认权限审计可由管理员用 `factoryctl audit ls` 查看。
+
 ---
 
 ## 部署形态一览
